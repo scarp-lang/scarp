@@ -1,6 +1,11 @@
 use scarp::diagnostics::DiagnosticKind;
 use scarp::native_object::emit_elf64_linux_executable;
 
+// A concurrent fork can inherit a writable staging descriptor until it execs,
+// making the published image temporarily busy for execution in the other test.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+static NATIVE_PROCESS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const SOURCE: &str = "
     pure funcra compute(x: integer) -> integer {
         var count = 0;
@@ -78,6 +83,7 @@ fn native_fixed_width_signedness_and_failures_match_the_interpreter() {
     use scarp::native_object::write_elf64_linux_executable_new;
     use std::{fs, path::PathBuf, process::Command};
 
+    let _process_guard = NATIVE_PROCESS_TEST.lock().unwrap();
     struct Cleanup(PathBuf);
     impl Drop for Cleanup {
         fn drop(&mut self) {
@@ -221,6 +227,8 @@ fn native_fixed_width_signedness_and_failures_match_the_interpreter() {
 fn linux_process_results_match_interpreter_and_checked_failures() {
     use scarp::native_object::write_elf64_linux_executable_new;
     use std::{fs, process::Command};
+
+    let _process_guard = NATIVE_PROCESS_TEST.lock().unwrap();
     let directory = std::env::temp_dir().join(format!("scarp-linux-exe-{}", std::process::id()));
     fs::create_dir(&directory).unwrap();
     struct Cleanup(std::path::PathBuf);
