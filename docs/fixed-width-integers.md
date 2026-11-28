@@ -51,10 +51,12 @@ shifts, comparisons and compound updates use native instructions with the
 same range and signedness rules as the interpreter. The external function
 ABI continues to use ordinary `integer` parameters and results.
 
-Native lowering rejects 128-bit values, BigInt conversions, and calls to
-the explicit arithmetic and bit-operation helpers. Those operations use
-the interpreter. Native conversion failure is status 14 in the checked
-machine ABI. Arithmetic, division and shift failures retain statuses 1 to 3.
+The explicit arithmetic and bit-operation helpers use baseline x86-64
+instructions on these widths. An overflow-reporting tuple occupies private
+native stack lanes, with the same two-element work charge as the interpreter.
+Native 128-bit values and BigInt conversions remain unsupported. Native
+conversion failure is status 14 in the checked machine ABI. Arithmetic,
+division, shift and rotation failures use statuses 1 to 3.
 
 Widths 8, 16, 32, 64 and 128 use 1, 2, 4, 8 and 16 bytes, respectively.
 The x86-64 layout query reports natural alignment. The type registry

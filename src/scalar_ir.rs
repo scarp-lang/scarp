@@ -15,7 +15,7 @@ use crate::{
     native_platform::{NativeIntrinsic, NativeProfile, NativeValueOp},
     resolver::{ResolvedCall, ResolvedExpression, ResolvedProgram},
     types::TypeRegistry,
-    value::ValueType,
+    value::{fixed_integer::intrinsics::Intrinsic as FixedIntrinsic, ValueType},
 };
 use integer_width::IntegerWidth;
 use std::{borrow::Cow, ops::Range};
@@ -77,6 +77,13 @@ enum Operation {
         dst: usize,
         src: usize,
     },
+    FixedIntrinsic {
+        dst: usize,
+        overflow: Option<usize>,
+        left: usize,
+        right: Option<usize>,
+        op: FixedIntrinsic,
+    },
     Unary {
         dst: usize,
         src: usize,
@@ -121,30 +128,37 @@ enum Operation {
 }
 
 impl Operation {
-    fn register_accesses(&self) -> (Option<usize>, [Option<usize>; 2], &[usize]) {
+    fn register_accesses(&self) -> ([Option<usize>; 2], [Option<usize>; 2], &[usize]) {
         match *self {
-            Self::Work | Self::Jump { .. } => (None, [None, None], &[]),
+            Self::Work | Self::Jump { .. } => ([None, None], [None, None], &[]),
             Self::Integer { dst, .. } | Self::Boolean { dst, .. } | Self::Load { dst, .. } => {
-                (Some(dst), [None, None], &[])
+                ([Some(dst), None], [None, None], &[])
             }
             Self::Move { dst, src }
             | Self::FixedCast { dst, src }
-            | Self::Unary { dst, src, .. } => (Some(dst), [Some(src), None], &[]),
+            | Self::Unary { dst, src, .. } => ([Some(dst), None], [Some(src), None], &[]),
+            Self::FixedIntrinsic {
+                dst,
+                overflow,
+                left,
+                right,
+                ..
+            } => ([Some(dst), overflow], [Some(left), right], &[]),
             Self::Binary {
                 dst, left, right, ..
-            } => (Some(dst), [Some(left), Some(right)], &[]),
-            Self::Branch { condition, .. } => (None, [Some(condition), None], &[]),
+            } => ([Some(dst), None], [Some(left), Some(right)], &[]),
+            Self::Branch { condition, .. } => ([None, None], [Some(condition), None], &[]),
             Self::Index {
                 dst,
                 index,
                 ref elements,
-            } => (Some(dst), [Some(index), None], elements),
+            } => ([Some(dst), None], [Some(index), None], elements),
             Self::Call {
                 dst, ref arguments, ..
             }
             | Self::Native {
                 dst, ref arguments, ..
-            } => (Some(dst), [None, None], arguments),
+            } => ([Some(dst), None], [None, None], arguments),
         }
     }
 
@@ -426,7 +440,14 @@ impl ScalarExpressionIr {
                             tasks.push(Task::FinishCast(index, argument.expression));
                             tasks.push(Task::Visit(argument.expression));
                         }
-                        ExpressionKind::UserCall { arguments, .. } if call_targets.is_some() => {
+                        ExpressionKind::UserCall { arguments, .. }
+                            if call_targets.is_some()
+                                || (frame.is_some()
+                                    && matches!(
+                                        expression.calls[index],
+                                        Some(ResolvedCall::FixedIntrinsic(_))
+                                    )) =>
+                        {
                             tasks.push(Task::FinishCall(index));
                             for argument in arguments.iter().rev() {
                                 tasks.push(Task::Visit(argument.expression));
@@ -445,6 +466,32 @@ impl ScalarExpressionIr {
                     let ExpressionKind::UserCall { arguments, .. } = &node.kind else {
                         return Err(invalid(node.span));
                     };
+                    if let Some(ResolvedCall::FixedIntrinsic(op)) = expression.calls[index] {
+                        let destinations = ranges[index].clone();
+                        if arguments.len() != op.arity()
+                            || destinations.len() != 1 + usize::from(op.reports_overflow())
+                        {
+                            return Err(invalid(node.span));
+                        }
+                        ir.emit(node.span, Operation::Work)?;
+                        // Match the interpreter's work charge for both
+                        // tuple elements even though native lanes are inline.
+                        if op.reports_overflow() {
+                            ir.emit(node.span, Operation::Work)?;
+                            ir.emit(node.span, Operation::Work)?;
+                        }
+                        ir.emit(
+                            node.span,
+                            Operation::FixedIntrinsic {
+                                dst: destinations.start,
+                                overflow: op.reports_overflow().then_some(destinations.start + 1),
+                                left: arguments[0].expression,
+                                right: arguments.get(1).map(|arg| arg.expression),
+                                op,
+                            },
+                        )?;
+                        continue;
+                    }
                     let targets = call_targets.ok_or_else(|| invalid(node.span))?;
                     if let Some(ResolvedCall::Native(intrinsic @ NativeIntrinsic::Value(op))) =
                         expression.calls[index]
@@ -773,6 +820,41 @@ impl ScalarExpressionIr {
                     }
                     require_read(&initialized, types, *src, from, span)?;
                     initialized[*dst] = true;
+                }
+                Operation::FixedIntrinsic {
+                    dst,
+                    overflow,
+                    left,
+                    right,
+                    op,
+                } => {
+                    let kind = *types.get(*left).ok_or_else(|| invalid(span))?;
+                    if IntegerWidth::fixed(kind).is_none()
+                        || op.arity() != 1 + usize::from(right.is_some())
+                        || op.reports_overflow() != overflow.is_some()
+                    {
+                        return Err(invalid(span));
+                    }
+                    require_read(&initialized, types, *left, kind, span)?;
+                    if let Some(right) = *right {
+                        let expected = if op.takes_count() {
+                            ValueType::Integer
+                        } else {
+                            kind
+                        };
+                        require_read(&initialized, types, right, expected, span)?;
+                    }
+                    let result = if op.returns_count() {
+                        ValueType::Integer
+                    } else {
+                        kind
+                    };
+                    register_type(types, *dst, result, span)?;
+                    initialized[*dst] = true;
+                    if let Some(overflow) = *overflow {
+                        register_type(types, overflow, ValueType::Boolean, span)?;
+                        initialized[overflow] = true;
+                    }
                 }
                 Operation::Unary { dst, src, op } => {
                     let kind = *types.get(*src).ok_or_else(|| invalid(span))?;

@@ -8,7 +8,7 @@ use crate::native_object::{
 
 impl Code {
     /// All signed values are sign-extended and unsigned values zero-extended.
-    fn normalize_width(&mut self, width: IntegerWidth) -> Result<(), Diagnostic> {
+    pub(super) fn normalize_width(&mut self, width: IntegerWidth) -> Result<(), Diagnostic> {
         let shift = 64 - width.bits;
         if shift != 0 {
             self.push(&[0x48, 0xc1, 0xe0, shift])?; // shl rax, shift

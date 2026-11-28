@@ -99,13 +99,20 @@ impl ScalarExpressionIr {
                 join(&mut fallthrough, Cow::Owned(incoming));
             }
             let known = fallthrough.as_mut().ok_or_else(|| invalid(step.span))?;
-            let (write, _, _) = step.kind.register_accesses();
-            if let Some(dst) = write {
-                let value = constant_result(&step.kind, known, step.span);
-                if let Some(constant) = value.filter(|_| !literal(&step.kind)) {
-                    folded.push((pc, constant.definition(dst)));
+            let (writes, _, _) = step.kind.register_accesses();
+            match writes {
+                [Some(dst), None] => {
+                    let value = constant_result(&step.kind, known, step.span);
+                    if let Some(constant) = value.filter(|_| !literal(&step.kind)) {
+                        folded.push((pc, constant.definition(dst)));
+                    }
+                    known[dst] = value;
                 }
-                known[dst] = value;
+                [Some(dst), Some(other)] => {
+                    known[dst] = None;
+                    known[other] = None;
+                }
+                _ => {}
             }
             let (next, alternative) = step.kind.successors(pc);
             let alternative = alternative.filter(|&target| target != next);
@@ -149,10 +156,10 @@ impl ScalarExpressionIr {
 
         let mut kept = vec![true; self.steps.len()];
         for (step, keep) in self.steps.iter().zip(&mut kept).rev() {
-            let (write, reads, _) = step.kind.register_accesses();
+            let (writes, reads, _) = step.kind.register_accesses();
             // Literals and moves have no runtime effects after verification.
             // Work checks, calls and possibly failing operators remain.
-            if write.is_some_and(|dst| uses[dst] == 0)
+            if matches!(writes, [Some(dst), None] if uses[dst] == 0)
                 && (literal(&step.kind) || matches!(step.kind, Operation::Move { .. }))
             {
                 *keep = false;

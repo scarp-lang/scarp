@@ -2,6 +2,7 @@
 //! Production emission uses only safe Rust, no external compiler or linker.
 
 mod executable;
+mod fixed_intrinsics;
 mod fixed_width;
 mod layout;
 mod temporaries;
@@ -194,7 +195,11 @@ impl Code {
                 return self.push(&signed.to_le_bytes());
             }
         }
-        self.push(&[0x48, 0xb8])?; // movabs rax, imm64
+        self.immediate64(0, value as u64)
+    }
+
+    fn immediate64(&mut self, register: u8, value: u64) -> Result<(), Diagnostic> {
+        self.push(&[0x48 | (register >> 3), 0xb8 + (register & 7)])?; // movabs reg, imm64
         self.push(&value.to_le_bytes())
     }
 
@@ -379,12 +384,16 @@ impl Code {
     }
 
     fn shift(&mut self, mod_rm: u8, max_count: u8, span: Span) -> Result<(), Diagnostic> {
+        self.guard_shift_count(max_count, span)?;
+        self.push(&[0x48, 0xd3, mod_rm])
+    }
+
+    fn guard_shift_count(&mut self, max_count: u8, span: Span) -> Result<(), Diagnostic> {
         let span_id = self.record_failure_span(span)?;
         // The unsigned comparison also rejects negative counts before
-        // the hardware masks the count to six bits.
+        // the hardware masks the count.
         self.push(&[0x48, 0x83, 0xf9, max_count])?;
-        self.branch_to_failure(Condition::Above, CHECKED_KERNEL_INVALID_SHIFT, span_id)?;
-        self.push(&[0x48, 0xd3, mod_rm])
+        self.branch_to_failure(Condition::Above, CHECKED_KERNEL_INVALID_SHIFT, span_id)
     }
 
     fn compare(&mut self, op: BinaryOperator, signed: bool, span: Span) -> Result<(), Diagnostic> {
@@ -569,6 +578,26 @@ fn expression(
                 code.load_temporary(home(src)?, 0)?;
                 code.fixed_cast(from, to, step.span)?;
                 code.store_temporary(home(dst)?)?;
+            }
+            Operation::FixedIntrinsic {
+                dst,
+                overflow,
+                left,
+                right,
+                op,
+            } if code.metered => {
+                let width =
+                    IntegerWidth::fixed(expr.registers[left]).ok_or_else(|| invalid(step.span))?;
+                code.load_temporary(home(left)?, 0)?;
+                if let Some(right) = right {
+                    code.load_temporary(home(right)?, 1)?;
+                }
+                code.fixed_intrinsic(op, width, step.span)?;
+                code.store_temporary(home(dst)?)?;
+                if let Some(overflow) = overflow {
+                    code.move_register(0, 2)?;
+                    code.store_temporary(home(overflow)?)?;
+                }
             }
             Operation::Unary { dst, src, op } => {
                 code.load_temporary(home(src)?, 0)?;
