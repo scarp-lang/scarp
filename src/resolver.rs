@@ -2084,19 +2084,22 @@ fn resolve_expression(
                             type_arguments.is_empty(),
                             arguments,
                         )?;
-                        for argument in arguments {
-                            require_type(
-                                &types[argument.expression],
-                                ValueType::Integer,
-                                syntax.nodes()[argument.expression].span,
-                            )?;
-                        }
+                        let result = match intrinsic {
+                            NativeIntrinsic::Statement(_) => ValueType::Unit,
+                            NativeIntrinsic::Value(op) => {
+                                for (index, argument) in arguments.iter().enumerate() {
+                                    require_type(
+                                        &types[argument.expression],
+                                        op.parameter_type(index),
+                                        syntax.nodes()[argument.expression].span,
+                                    )?;
+                                }
+                                op.result_type()
+                            }
+                        };
                         slots.push(None);
                         calls.push(Some(ResolvedCall::Native(intrinsic)));
-                        types.push(match intrinsic {
-                            NativeIntrinsic::Statement(_) => ValueType::Unit.into(),
-                            NativeIntrinsic::Value(_) => ValueType::Integer.into(),
-                        });
+                        types.push(result.into());
                         continue;
                     }
                 }

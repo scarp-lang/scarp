@@ -16,6 +16,37 @@ funcra arena_allocate(length: integer, alignment: integer) -> integer {
     return -1;
 }
 
+funcra region_checks(first: integer, second: integer) -> integer {
+    bind a = to_usize(first);
+    bind b = to_usize(second);
+    bind middle = a + to_usize(2);
+    bind pattern = to_u64(506097522914230528); // bytes 00 01 02 03 04 05 06 07
+    kernel_volatile_store_u64(a, pattern);
+    if kernel_volatile_load_u8(a + to_usize(7)) != to_u8(7) { return 31; }
+    kernel_volatile_store_u8(middle, to_u8(170));
+    if kernel_volatile_load_u16(middle) != to_u16(938) { return 32; }
+    bind high = a + to_usize(4);
+    kernel_volatile_store_u16(high, to_u16(48879));
+    if kernel_volatile_load_u16(high) != to_u16(48879) { return 33; }
+    kernel_volatile_store_u32(high, to_u32(117835012));
+    if kernel_volatile_load_u32(high) != to_u32(117835012) { return 34; }
+
+    bind eight = to_usize(8);
+    if kernel_move_bytes(middle, a, eight) != eight { return 35; }
+    if kernel_volatile_load_u16(middle) != to_u16(256) { return 36; }
+    if kernel_move_bytes(a, middle, eight) != eight { return 37; }
+    bind changed = pattern | (to_u64(168) << 16);
+    if kernel_volatile_load_u64(a) != changed { return 38; }
+
+    kernel_move_bytes(b, a, eight);
+    if kernel_volatile_load_u64(b) != changed { return 39; }
+    kernel_volatile_store_u64(b, ~to_u64(0));
+    if kernel_volatile_load_u64(b) != ~to_u64(0) { return 40; }
+    bind end = to_usize(4096);
+    if kernel_move_bytes(end, end, to_usize(0)) != to_usize(0) { return 41; }
+    return 0;
+}
+
 funcra kernel() -> integer {
     bind count = kernel_map_count();
     var pages = 0;
@@ -48,6 +79,8 @@ funcra kernel() -> integer {
     kernel_exchange64(first, 101);
     kernel_exchange64(second, 202);
     if kernel_load64(first) != 101 or kernel_load64(second) != 202 { return 7; }
+    bind memory_status = region_checks(first, second);
+    if memory_status != 0 { return memory_status; }
 
     // SCARP KERNEL PASS followed by LF on the QEMU debug console.
     bind message = [array: 83, 67, 65, 82, 80, 32, 75, 69, 82, 78, 69, 76, 32, 80, 65, 83, 83, 10];

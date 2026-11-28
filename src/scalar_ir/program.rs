@@ -720,8 +720,8 @@ impl ScalarProgramIr {
                     None
                 }
                 ProgramOp::NativeStatement(_) if function => None,
-                ProgramOp::Evaluate { value } if function => {
-                    self.check_expression(value, Some(ValueType::Integer), span, call_arities)?;
+                ProgramOp::Evaluate { value } if function && value.result_width == 1 => {
+                    self.check_expression(value, None, span, call_arities)?;
                     Some(value)
                 }
                 ProgramOp::NativeStatement(_) | ProgramOp::Evaluate { .. } => {

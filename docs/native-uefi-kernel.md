@@ -53,8 +53,10 @@ and planning physical allocations remain future parts of this target.
 
 The following calls require an impure function in the kernel source file.
 Memory offsets are byte offsets into the compiler-owned 4096-byte page.
-The checked region accepts 8-byte-aligned offsets from 0 through 4088. The
-compiler charges each operation against the native work allowance and
+Each cell must be naturally aligned and wholly inside the page. The typed
+volatile operations and moves take `usize` offsets. The original integer
+atomics retain their `integer` signatures and require 8-byte alignment.
+The compiler charges each operation against the native work allowance and
 preserves the order of its memory effects.
 
 | Operation | Contract |
@@ -62,6 +64,9 @@ preserves the order of its memory effects.
 | `kernel_load64(offset)` | Read one aligned 64-bit integer from coherent RAM with x86 acquire ordering. |
 | `kernel_exchange64(offset, value)` | Atomically replace the aligned cell and return its previous bits using a locked exchange. |
 | `kernel_compare_exchange64(offset, expected, replacement)` | Atomically replace the cell only when it matches. Return the previously observed bits on either outcome. The locked operation orders preceding and following accesses. |
+| `kernel_volatile_load_u8/16/32/64(offset)` | Issue one little-endian load of the named unsigned type and return that type. |
+| `kernel_volatile_store_u8/16/32/64(offset, value)` | Issue one little-endian store of the named unsigned type. The value must have that exact type. Return the integer 1. |
+| `kernel_move_bytes(destination, source, length)` | Check both ranges and debit the entire `usize` length before touching memory. Overlap is permitted. A zero-length move permits offsets through 4096 and touches no bytes. Return the length as `usize`. |
 | `kernel_fence()` | Emit x86 `MFENCE` for ordering accesses to coherent RAM. |
 | `kernel_map_count()` | Return the count of validated firmware descriptors retained at handoff. |
 | `kernel_map_type(i)`, `kernel_map_physical(i)`, `kernel_map_virtual(i)`, `kernel_map_pages(i)`, `kernel_map_attributes(i)` | Read one field from an indexed snapshot descriptor. Wide fields are returned as 64-bit patterns and indices are checked against the descriptor count. |
@@ -77,6 +82,11 @@ inspect the snapshot and access the scratch page through these checks. The
 same program has no direct way to overwrite the page table, IDT, or firmware
 pointers, or access arbitrary ports or MMIO. The emulated kernel fixture is
 single-core and masks external interrupts.
+
+Typed loads and stores stay observable to the optimizer. They operate on
+coherent scratch RAM. The atomics and fence retain their separate ordering
+contracts. Moves use overlap-safe byte transfers and restore the direction
+flag. A rejected range or exhausted work budget leaves all bytes unchanged.
 
 The kernel example builds an aligned bump allocator in Scarp over the
 scratch page. A compare-and-exchange publishes each cursor change.

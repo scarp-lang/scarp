@@ -1,5 +1,7 @@
 //! Source-visible capabilities of each native execution environment.
 
+use crate::value::ValueType;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeProfile {
     Scalar,
@@ -24,10 +26,41 @@ pub(crate) enum MapField {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegionWidth {
+    Byte,
+    Word,
+    Dword,
+    Qword,
+}
+
+impl RegionWidth {
+    pub(crate) const fn bytes(self) -> u32 {
+        match self {
+            Self::Byte => 1,
+            Self::Word => 2,
+            Self::Dword => 4,
+            Self::Qword => 8,
+        }
+    }
+
+    const fn value_type(self) -> ValueType {
+        match self {
+            Self::Byte => ValueType::U8,
+            Self::Word => ValueType::U16,
+            Self::Dword => ValueType::U32,
+            Self::Qword => ValueType::U64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeValueOp {
     Load64,
     Exchange64,
     CompareExchange64,
+    VolatileLoad(RegionWidth),
+    VolatileStore(RegionWidth),
+    MoveBytes,
     MapCount,
     Map(MapField),
     DebugByte,
@@ -39,10 +72,26 @@ pub(crate) enum NativeValueOp {
 impl NativeValueOp {
     pub(crate) const fn arity(self) -> usize {
         match self {
-            Self::Load64 | Self::Map(_) | Self::DebugByte => 1,
-            Self::Exchange64 => 2,
-            Self::CompareExchange64 | Self::CpuId => 3,
+            Self::Load64 | Self::VolatileLoad(_) | Self::Map(_) | Self::DebugByte => 1,
+            Self::Exchange64 | Self::VolatileStore(_) => 2,
+            Self::CompareExchange64 | Self::MoveBytes | Self::CpuId => 3,
             Self::MapCount | Self::Timestamp | Self::ReadCr3 => 0,
+        }
+    }
+
+    pub(crate) const fn parameter_type(self, index: usize) -> ValueType {
+        match self {
+            Self::VolatileStore(width) if index == 1 => width.value_type(),
+            Self::VolatileLoad(_) | Self::VolatileStore(_) | Self::MoveBytes => ValueType::Usize,
+            _ => ValueType::Integer,
+        }
+    }
+
+    pub(crate) const fn result_type(self) -> ValueType {
+        match self {
+            Self::VolatileLoad(width) => width.value_type(),
+            Self::MoveBytes => ValueType::Usize,
+            _ => ValueType::Integer,
         }
     }
 }
@@ -56,6 +105,7 @@ pub(crate) enum NativeIntrinsic {
 impl NativeIntrinsic {
     pub(crate) fn named(name: &str) -> Option<Self> {
         use NativeIntrinsic::{Statement, Value};
+        use RegionWidth::{Byte, Dword, Qword, Word};
         Some(match name {
             "x86_pause" => Statement(NativeStatement::Pause),
             "kernel_fence" => Statement(NativeStatement::Fence),
@@ -64,6 +114,15 @@ impl NativeIntrinsic {
             "kernel_load64" => Value(NativeValueOp::Load64),
             "kernel_exchange64" => Value(NativeValueOp::Exchange64),
             "kernel_compare_exchange64" => Value(NativeValueOp::CompareExchange64),
+            "kernel_volatile_load_u8" => Value(NativeValueOp::VolatileLoad(Byte)),
+            "kernel_volatile_load_u16" => Value(NativeValueOp::VolatileLoad(Word)),
+            "kernel_volatile_load_u32" => Value(NativeValueOp::VolatileLoad(Dword)),
+            "kernel_volatile_load_u64" => Value(NativeValueOp::VolatileLoad(Qword)),
+            "kernel_volatile_store_u8" => Value(NativeValueOp::VolatileStore(Byte)),
+            "kernel_volatile_store_u16" => Value(NativeValueOp::VolatileStore(Word)),
+            "kernel_volatile_store_u32" => Value(NativeValueOp::VolatileStore(Dword)),
+            "kernel_volatile_store_u64" => Value(NativeValueOp::VolatileStore(Qword)),
+            "kernel_move_bytes" => Value(NativeValueOp::MoveBytes),
             "kernel_map_count" => Value(NativeValueOp::MapCount),
             "kernel_map_type" => Value(NativeValueOp::Map(MapField::Type)),
             "kernel_map_physical" => Value(NativeValueOp::Map(MapField::Physical)),

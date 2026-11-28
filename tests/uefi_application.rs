@@ -368,6 +368,22 @@ fn kernel_semantics_separate_firmware_and_privileged_code() {
             DiagnosticKind::TypeMismatch,
         ),
         (
+            "funcra kernel() -> integer { return to_integer(kernel_volatile_load_u8(0)); }",
+            DiagnosticKind::TypeMismatch,
+        ),
+        (
+            "funcra kernel() -> integer { return kernel_volatile_store_u16(to_usize(0), to_u8(1)); }",
+            DiagnosticKind::TypeMismatch,
+        ),
+        (
+            "funcra kernel() -> integer { return to_integer(kernel_move_bytes(to_usize(0), to_usize(0), 0)); }",
+            DiagnosticKind::TypeMismatch,
+        ),
+        (
+            "pure funcra kernel() -> integer { return to_integer(kernel_volatile_load_u32(to_usize(0))); }",
+            DiagnosticKind::ImpureFunction,
+        ),
+        (
             "funcra kernel() -> integer { return boot(); }",
             DiagnosticKind::UnknownFunction,
         ),

@@ -931,10 +931,16 @@ impl ScalarExpressionIr {
                     if arguments.len() != op.arity() {
                         return Err(invalid(span));
                     }
-                    for &argument in arguments {
-                        require_read(&initialized, types, argument, ValueType::Integer, span)?;
+                    for (index, &argument) in arguments.iter().enumerate() {
+                        require_read(
+                            &initialized,
+                            types,
+                            argument,
+                            op.parameter_type(index),
+                            span,
+                        )?;
                     }
-                    register_type(types, *dst, ValueType::Integer, span)?;
+                    register_type(types, *dst, op.result_type(), span)?;
                     initialized[*dst] = true;
                 }
             }

@@ -123,7 +123,8 @@ def pe_sections(image):
     return sections
 
 
-def boot_kernel(work, compiler, loader, kernel, code, variables, status, marker=b""):
+def boot_kernel(work, compiler, loader, kernel, code, variables, status, marker=b"",
+                scratch=None):
     boot_dir = work / "disk" / "EFI" / "BOOT"
     boot_dir.mkdir(parents=True)
     image = boot_dir / "BOOTX64.EFI"
@@ -175,12 +176,26 @@ def boot_kernel(work, compiler, loader, kernel, code, variables, status, marker=
                     in_stack = stack_top - 65536 <= regs["RSP"] <= stack_top
                     if (
                         status is not None and actual == status and regs["RAX"] == 0
-                        and "CPL=0" in registers and regs["RFL"] & 0x200 == 0
+                        and "CPL=0" in registers and regs["RFL"] & 0x600 == 0
                         and regs["R12"] == regs["R13"] == 0 and in_stack
                         and regs["R15"] == stack_top - 65536 - 4096
                         and idt and int(idt[1], 16) == regs["R15"] - 4096 and int(idt[2], 16) == 4095
                         and debug.read_bytes() == marker
                     ):
+                        if scratch is not None:
+                            offset, expected = scratch
+                            dump = qmp(guest, "human-monitor-command", **{
+                                "command-line": f"x/{len(expected)}bx {regs['R15'] + offset:#x}"
+                            })
+                            actual_scratch = bytes(
+                                int(byte, 16)
+                                for line in dump.splitlines()
+                                for byte in re.findall(r"0x([0-9a-fA-F]{2})\b", line.partition(":")[2])
+                            )
+                            if actual_scratch != expected:
+                                raise RuntimeError(
+                                    f"Failed operation changed scratch bytes for {kernel.name}: {dump}"
+                                )
                         return f"halted after handoff on the kernel stack with status {status}"
                     break
                 time.sleep(0.05)
@@ -230,7 +245,7 @@ def main():
         loader = HERE / "uefi-loader.srp"
         kernel = HERE / "uefi-kernel.srp"
         outcome = boot_kernel(work / "kernel", compiler, loader, kernel, code, variables, 0, KERNEL_PASSED)
-        print(f"atomic kernel and CPU queries: {outcome}", flush=True)
+        print(f"atomic kernel, typed memory, overlap-safe moves and CPU queries: {outcome}", flush=True)
         for name, body, status in [
             ("unaligned", "return kernel_load64(1);", 9),
             ("outside-region", "return kernel_exchange64(4096, 10);", 9),
@@ -242,6 +257,35 @@ def main():
             entry = work / f"{name}.srp"
             entry.write_text(f"funcra kernel() -> integer {{ {body} }}\n", encoding="utf-8")
             outcome = boot_kernel(work / name, compiler, loader, entry, code, variables, status)
+            print(f"{name}: {outcome}", flush=True)
+        for name, body, status, scratch in [
+            ("typed-cell-alignment", "return to_integer(kernel_volatile_load_u16(to_usize(1)));",
+             9, None),
+            ("typed-cell-boundary", "return kernel_volatile_store_u32(to_usize(4094), to_u32(1));",
+             9, (4094, bytes([0, 0]))),
+            ("move-source-range",
+             "kernel_volatile_store_u8(to_usize(0), to_u8(17));"
+             "kernel_volatile_store_u8(to_usize(4095), to_u8(51));"
+             "return to_integer(kernel_move_bytes(to_usize(0), to_usize(4095), to_usize(2)));",
+             9, (0, bytes([17, 0]))),
+            ("move-destination-range",
+             "return to_integer(kernel_move_bytes(to_usize(4096), to_usize(0), to_usize(1)));",
+             9, None),
+            ("move-size-limit",
+             "return to_integer(kernel_move_bytes(to_usize(0), to_usize(0), to_usize(4097)));",
+             9, None),
+            ("move-budget",
+             "kernel_volatile_store_u8(to_usize(0), to_u8(17));"
+             "kernel_volatile_store_u8(to_usize(1), to_u8(51));"
+             "kernel_move_bytes(to_usize(0), to_usize(0), to_usize(4096));"
+             "kernel_move_bytes(to_usize(0), to_usize(0), to_usize(4096));"
+             "return to_integer(kernel_move_bytes(to_usize(0), to_usize(1), to_usize(4095)));",
+             4, (0, bytes([17, 51]))),
+        ]:
+            entry = work / f"{name}.srp"
+            entry.write_text(f"funcra kernel() -> integer {{ {body} }}\n", encoding="utf-8")
+            outcome = boot_kernel(work / name, compiler, loader, entry, code, variables,
+                                  status, scratch=scratch)
             print(f"{name}: {outcome}", flush=True)
         declined = work / "declined.srp"
         declined.write_text(loader.read_text().replace("return 0;", "return 1;"), encoding="utf-8")

@@ -6,9 +6,9 @@ use super::{
 use crate::{
     native_object::{
         CHECKED_KERNEL_CPU_QUERY, CHECKED_KERNEL_DEBUG_BYTE, CHECKED_KERNEL_MEMORY_MAP_INDEX,
-        CHECKED_KERNEL_REGION_OFFSET, CHECKED_KERNEL_UNHANDLED_TRAP,
+        CHECKED_KERNEL_REGION_OFFSET, CHECKED_KERNEL_UNHANDLED_TRAP, CHECKED_KERNEL_WORK_LIMIT,
     },
-    native_platform::{MapField, NativeValueOp},
+    native_platform::{MapField, NativeValueOp, RegionWidth},
 };
 
 const EFI_INVALID_PARAMETER: u64 = (1 << 63) | 2;
@@ -44,12 +44,7 @@ impl Code {
             NativeValueOp::Load64
             | NativeValueOp::Exchange64
             | NativeValueOp::CompareExchange64 => {
-                let span_id = self.record_failure_span(span)?;
-                self.push(&[0x48, 0x81, 0xf9])?; // cmp rcx, last valid byte offset
-                self.push(&(SCRATCH_BYTES - 8).to_le_bytes())?;
-                self.branch_to_failure(Condition::Above, CHECKED_KERNEL_REGION_OFFSET, span_id)?;
-                self.push(&[0xf6, 0xc1, 7])?; // test cl, 7 (natural alignment)
-                self.branch_to_failure(Condition::NotEqual, CHECKED_KERNEL_REGION_OFFSET, span_id)?;
+                self.guard_scratch_cell(RegionWidth::Qword, span)?;
                 match op {
                     NativeValueOp::Load64 => self.push(&[0x49, 0x8b, 0x04, 0x0f]),
                     NativeValueOp::Exchange64 => self.push(&[0x49, 0x87, 0x04, 0x0f]),
@@ -57,6 +52,26 @@ impl Code {
                     _ => self.push(&[0xf0, 0x4d, 0x0f, 0xb1, 0x04, 0x0f]),
                 }
             }
+            NativeValueOp::VolatileLoad(width) => {
+                self.guard_scratch_cell(width, span)?;
+                self.push(match width {
+                    RegionWidth::Byte => &[0x41, 0x0f, 0xb6, 0x04, 0x0f], // movzx eax, byte [r15+rcx]
+                    RegionWidth::Word => &[0x41, 0x0f, 0xb7, 0x04, 0x0f],
+                    RegionWidth::Dword => &[0x41, 0x8b, 0x04, 0x0f],
+                    RegionWidth::Qword => &[0x49, 0x8b, 0x04, 0x0f],
+                })
+            }
+            NativeValueOp::VolatileStore(width) => {
+                self.guard_scratch_cell(width, span)?;
+                self.push(match width {
+                    RegionWidth::Byte => &[0x41, 0x88, 0x04, 0x0f], // mov byte [r15+rcx], al
+                    RegionWidth::Word => &[0x66, 0x41, 0x89, 0x04, 0x0f],
+                    RegionWidth::Dword => &[0x41, 0x89, 0x04, 0x0f],
+                    RegionWidth::Qword => &[0x49, 0x89, 0x04, 0x0f],
+                })?;
+                self.integer_rax(1)
+            }
+            NativeValueOp::MoveBytes => self.move_scratch_bytes(span),
             NativeValueOp::MapCount => self.push(&[0x49, 0x8b, 0x46, MAP_COUNT]),
             NativeValueOp::Map(field) => {
                 let span_id = self.record_failure_span(span)?;
@@ -117,6 +132,51 @@ impl Code {
             }
             NativeValueOp::ReadCr3 => self.push(&[0x0f, 0x20, 0xd8]),
         }
+    }
+
+    fn guard_scratch_cell(&mut self, width: RegionWidth, span: Span) -> Result<(), Diagnostic> {
+        let span_id = self.record_failure_span(span)?;
+        self.push(&[0x48, 0x81, 0xf9])?; // cmp rcx, last valid offset
+        self.push(&(SCRATCH_BYTES - width.bytes()).to_le_bytes())?;
+        self.branch_to_failure(Condition::Above, CHECKED_KERNEL_REGION_OFFSET, span_id)?;
+        if width != RegionWidth::Byte {
+            self.push(&[0xf6, 0xc1, (width.bytes() - 1) as u8])?; // test cl, alignment mask
+            self.branch_to_failure(Condition::NotEqual, CHECKED_KERNEL_REGION_OFFSET, span_id)?;
+        }
+        Ok(())
+    }
+
+    fn move_scratch_bytes(&mut self, span: Span) -> Result<(), Diagnostic> {
+        // RCX and RAX are destination/source offsets. R8 is the byte length.
+        // Check length first so computing the last valid offset cannot wrap.
+        let span_id = self.record_failure_span(span)?;
+        self.push(&[0x49, 0x81, 0xf8])?; // cmp r8, SCRATCH_BYTES
+        self.push(&SCRATCH_BYTES.to_le_bytes())?;
+        self.branch_to_failure(Condition::Above, CHECKED_KERNEL_REGION_OFFSET, span_id)?;
+        self.immediate64(9, u64::from(SCRATCH_BYTES))?;
+        self.push(&[0x4d, 0x29, 0xc1])?; // sub r9, r8
+        self.push(&[0x4c, 0x39, 0xc9])?; // cmp rcx, r9
+        self.branch_to_failure(Condition::Above, CHECKED_KERNEL_REGION_OFFSET, span_id)?;
+        self.push(&[0x4c, 0x39, 0xc8])?; // cmp rax, r9
+        self.branch_to_failure(Condition::Above, CHECKED_KERNEL_REGION_OFFSET, span_id)?;
+        self.push(&[0x45, 0x29, 0xc2])?; // sub r10d, r8d (charge before the first write)
+        self.branch_to_failure(Condition::Below, CHECKED_KERNEL_WORK_LIMIT, span_id)?;
+        self.push(&[0x4d, 0x85, 0xc0])?; // test r8, r8
+        let empty = self.near_branch(Condition::Equal)?;
+        self.push(&[0x49, 0x8d, 0x3c, 0x0f])?; // lea rdi, [r15 + rcx]
+        self.push(&[0x49, 0x8d, 0x34, 0x07])?; // lea rsi, [r15 + rax]
+        self.move_register(1, 8)?;
+        self.push(&[0x48, 0x39, 0xfe])?; // cmp rsi, rdi
+        let forward = self.near_branch(Condition::AboveEqual)?;
+        self.push(&[0x48, 0x8d, 0x7c, 0x0f, 0xff])?; // lea rdi, [rdi + rcx - 1]
+        self.push(&[0x48, 0x8d, 0x74, 0x0e, 0xff])?; // lea rsi, [rsi + rcx - 1]
+        self.push(&[0xfd])?; // std for the backward transfer
+        let transfer = self.data.len();
+        self.push(&[0xf3, 0xa4, 0xfc])?; // rep movsb; cld
+        let done = self.data.len();
+        patch_forward_branch(&mut self.data, forward, transfer)?;
+        patch_forward_branch(&mut self.data, empty, done)?;
+        self.move_register(0, 8)
     }
 }
 
