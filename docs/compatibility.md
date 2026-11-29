@@ -1,5 +1,10 @@
 # Version and API compatibility
 
+`0.0.7-alpha.5` is **a published GitHub prerelease**. Source tensors,
+differentiation and fixed-width arithmetic run in the interpreter. The
+standalone Linux ELF64 backend accepts a bounded scalar subset.
+[Publication verification](releases/v0.0.7-alpha.5-validation.md)
+
 `0.0.7-alpha.1` is **a published GitHub prerelease**. Its Rust object API
 accepts up to sixteen integer arguments and bounded scalar loops.
 [Public notes](releases/v0.0.7-alpha.1-publication.md) ·
@@ -176,7 +181,7 @@ The opt-in C11 scalar source emitter does not add a native executable CLI;
 its supported integer/Boolean subset is documented in
 [Proposal 0035](proposals/0035-native-scalar-c11.md).
 The latest published prerelease is
-[0.0.7-alpha.4](https://github.com/scarp-lang/scarp/releases/tag/v0.0.7-alpha.4).
+[0.0.7-alpha.5](https://github.com/scarp-lang/scarp/releases/tag/v0.0.7-alpha.5).
 
 Published alpha.4 implements `scarp create DIRECTORY`,
 `scarp launch DIRECTORY` and static `scarp verify DIRECTORY` using a

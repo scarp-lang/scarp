@@ -19,14 +19,16 @@ See the [compiler documentation index](docs/README.md) for those records.
 ## Compiler releases
 
 The latest published prerelease is
-[0.0.7-alpha.4](https://github.com/scarp-lang/scarp/releases/tag/v0.0.7-alpha.4).
-It adds bounded native recursion, nested native aggregate locals, improved
+[0.0.7-alpha.5](https://github.com/scarp-lang/scarp/releases/tag/v0.0.7-alpha.5).
+It adds source tensors and differentiation, fixed-width integers, standalone
+Linux ELF64 executables, and a streaming BigInt file format.
+[Release notes](docs/releases/v0.0.7-alpha.5-publication.md) ·
+[Publication verification](docs/releases/v0.0.7-alpha.5-validation.md)
+
+**0.0.7-alpha.4** adds bounded native recursion, nested native aggregate locals, improved
 generic inference, and scalable and file-backed BigInt arithmetic.
 [Release notes](docs/releases/v0.0.7-alpha.4-publication.md) ·
 [Publication verification](docs/releases/v0.0.7-alpha.4-validation.md)
-
-The development branch targets **0.0.7-alpha.5** with source tensors,
-differentiation and optimizers, fixed-width integers, and Linux ELF64 executables.
 
 **0.0.7-alpha.3** adds generic functions, bounded string operators, and checked native
 array, tuple, and record locals. [Release notes](docs/releases/v0.0.7-alpha.3-publication.md) ·
