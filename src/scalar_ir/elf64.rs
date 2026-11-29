@@ -1,8 +1,13 @@
-//! Self-contained x86-64 SysV integer-kernel code and ELF64 ET_REL encoding.
+//! Self-contained x86-64 integer code with ELF64 and PE32+ image encoders.
 //! Production emission uses only safe Rust, no external compiler or linker.
 
+mod executable;
+mod fixed_intrinsics;
+mod fixed_width;
 mod layout;
 mod temporaries;
+mod uefi;
+mod uefi_kernel;
 
 use self::layout::{
     frame_bytes, slot_offset, stack_argument_offset, FileRegion, ObjectLayout, ELF_HEADER_BYTES,
@@ -11,18 +16,20 @@ use self::layout::{
 use self::temporaries::{TemporaryHome, TemporaryLayout};
 use super::{
     invalid,
-    program::{ProgramOp, ScalarCallGraph, ScalarProgramIr},
-    Operation, ScalarExpressionIr, Unary,
+    program::{LocalStorage, ProgramOp, ScalarCallGraph, ScalarProgramIr},
+    IntegerWidth, Operation, ScalarExpressionIr, Unary,
 };
 use crate::{
     ast::BinaryOperator,
     diagnostics::{Diagnostic, Span},
     native_object::{
-        CheckedElf64Kernel, FreestandingCallLayout, FreestandingEntry, CHECKED_KERNEL_ARRAY_INDEX,
+        CheckedElf64Kernel, FlatEntry, FreestandingCallLayout, FreestandingEntry, LinuxExecutable,
+        UefiApplication, UefiKernel, UefiKernelError, CHECKED_KERNEL_ARRAY_INDEX,
         CHECKED_KERNEL_CALL_DEPTH, CHECKED_KERNEL_DIVISION_BY_ZERO,
         CHECKED_KERNEL_INTEGER_OVERFLOW, CHECKED_KERNEL_INVALID_SHIFT, CHECKED_KERNEL_REPEAT_COUNT,
         CHECKED_KERNEL_WORK_LIMIT,
     },
+    native_platform::{NativeIntrinsic, NativeProfile, NativeStatement},
 };
 use std::borrow::Cow;
 
@@ -44,6 +51,8 @@ struct Code {
     // Keep the two existing kernel encodings byte-for-byte compatible.
     compact_function: bool,
     metered: bool,
+    console: Option<uefi::ConsoleLiterals>,
+    profile: NativeProfile,
 }
 
 // Second opcode byte of a near conditional branch (0F 8x rel32).
@@ -76,6 +85,8 @@ impl Code {
             call_fixups: Vec::new(),
             compact_function,
             metered: false,
+            console: None,
+            profile: NativeProfile::Scalar,
         })
     }
 
@@ -184,7 +195,11 @@ impl Code {
                 return self.push(&signed.to_le_bytes());
             }
         }
-        self.push(&[0x48, 0xb8])?; // movabs rax, imm64
+        self.immediate64(0, value as u64)
+    }
+
+    fn immediate64(&mut self, register: u8, value: u64) -> Result<(), Diagnostic> {
+        self.push(&[0x48 | (register >> 3), 0xb8 + (register & 7)])?; // movabs reg, imm64
         self.push(&value.to_le_bytes())
     }
 
@@ -318,17 +333,21 @@ impl Code {
         Ok(displacement)
     }
 
-    fn signed_division(&mut self, remainder: bool, span: Span) -> Result<(), Diagnostic> {
+    fn signed_division(
+        &mut self,
+        remainder: bool,
+        minimum: i64,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
         let span_id = self.record_failure_span(span)?;
         self.push(&[0x48, 0x85, 0xc9])?; // test rcx, rcx
         self.branch_to_failure(Condition::Equal, CHECKED_KERNEL_DIVISION_BY_ZERO, span_id)?;
 
-        // A 64-bit signed quotient can overflow only for i64::MIN / -1.
-        // IDIV also requires the quotient to fit when only RDX is wanted.
+        // The quotient must fit the source width even when only RDX is used.
         self.push(&[0x48, 0x83, 0xf9, 0xff])?; // cmp rcx, -1
         let ordinary_divisor = self.near_branch(Condition::NotEqual)?;
         self.push(&[0x48, 0xba])?; // movabs rdx, i64::MIN
-        self.push(&i64::MIN.to_le_bytes())?;
+        self.push(&minimum.to_le_bytes())?;
         self.push(&[0x48, 0x39, 0xd0])?; // cmp rax, rdx
         self.branch_to_failure(Condition::Equal, CHECKED_KERNEL_INTEGER_OVERFLOW, span_id)?;
         let division = self.data.len();
@@ -350,11 +369,11 @@ impl Code {
             BinaryOperator::Subtract if checked => (&[0x48, 0x29, 0xc8], true),
             BinaryOperator::Multiply if checked => (&[0x48, 0x0f, 0xaf, 0xc1], true),
             BinaryOperator::Divide | BinaryOperator::Remainder if checked => {
-                return self.signed_division(op == BinaryOperator::Remainder, span);
+                return self.signed_division(op == BinaryOperator::Remainder, i64::MIN, span);
             }
-            BinaryOperator::ShiftLeft if checked => return self.shift(0xe0, span), // shl rax, cl
-            BinaryOperator::ShiftRight if checked => return self.shift(0xf8, span), // sar rax, cl
-            BinaryOperator::UnsignedRight if checked => return self.shift(0xe8, span), // shr rax, cl
+            BinaryOperator::ShiftLeft if checked => return self.shift(0xe0, 63, span), // shl rax, cl
+            BinaryOperator::ShiftRight if checked => return self.shift(0xf8, 63, span), // sar rax, cl
+            BinaryOperator::UnsignedRight if checked => return self.shift(0xe8, 63, span), // shr rax, cl
             _ => return Err(invalid(span)),
         };
         self.push(instruction)?;
@@ -364,23 +383,31 @@ impl Code {
         Ok(())
     }
 
-    fn shift(&mut self, mod_rm: u8, span: Span) -> Result<(), Diagnostic> {
-        let span_id = self.record_failure_span(span)?;
-        // Compare the full count as unsigned. Negative counts also exceed
-        // 63, and the guard runs before x86 can mask the count to six bits.
-        self.push(&[0x48, 0x83, 0xf9, 63])?; // cmp rcx, 63
-        self.branch_to_failure(Condition::Above, CHECKED_KERNEL_INVALID_SHIFT, span_id)?;
+    fn shift(&mut self, mod_rm: u8, max_count: u8, span: Span) -> Result<(), Diagnostic> {
+        self.guard_shift_count(max_count, span)?;
         self.push(&[0x48, 0xd3, mod_rm])
     }
 
-    fn compare(&mut self, op: BinaryOperator, span: Span) -> Result<(), Diagnostic> {
-        let opcode = match op {
-            BinaryOperator::Equal => 0x94,
-            BinaryOperator::NotEqual => 0x95,
-            BinaryOperator::Less => 0x9c,
-            BinaryOperator::LessEqual => 0x9e,
-            BinaryOperator::Greater => 0x9f,
-            BinaryOperator::GreaterEqual => 0x9d,
+    fn guard_shift_count(&mut self, max_count: u8, span: Span) -> Result<(), Diagnostic> {
+        let span_id = self.record_failure_span(span)?;
+        // The unsigned comparison also rejects negative counts before
+        // the hardware masks the count.
+        self.push(&[0x48, 0x83, 0xf9, max_count])?;
+        self.branch_to_failure(Condition::Above, CHECKED_KERNEL_INVALID_SHIFT, span_id)
+    }
+
+    fn compare(&mut self, op: BinaryOperator, signed: bool, span: Span) -> Result<(), Diagnostic> {
+        let opcode = match (op, signed) {
+            (BinaryOperator::Equal, _) => 0x94,
+            (BinaryOperator::NotEqual, _) => 0x95,
+            (BinaryOperator::Less, true) => 0x9c,
+            (BinaryOperator::LessEqual, true) => 0x9e,
+            (BinaryOperator::Greater, true) => 0x9f,
+            (BinaryOperator::GreaterEqual, true) => 0x9d,
+            (BinaryOperator::Less, false) => 0x92,
+            (BinaryOperator::LessEqual, false) => 0x96,
+            (BinaryOperator::Greater, false) => 0x97,
+            (BinaryOperator::GreaterEqual, false) => 0x93,
             _ => return Err(invalid(span)),
         };
         self.push(&[0x48, 0x39, 0xc8])?; // cmp rax, rcx
@@ -437,20 +464,24 @@ fn patch_relative_branch(
     put(code, displacement, &offset.to_le_bytes())
 }
 
-#[derive(Clone, Copy)]
 struct StackSlots {
     /// Slots below the locals are reserved for arguments passed to callees.
     local_base: usize,
     temporary_base: usize,
     call_depth: Option<usize>,
+    packed: Option<Vec<usize>>,
 }
 
 impl StackSlots {
-    fn local(self, index: usize) -> Result<usize, Diagnostic> {
+    fn local(&self, index: usize) -> Result<usize, Diagnostic> {
+        let index = match &self.packed {
+            Some(lanes) => *lanes.get(index).ok_or_else(failure)?,
+            None => index,
+        };
         self.local_base.checked_add(index).ok_or_else(failure)
     }
 
-    fn temporary(self, index: usize) -> Result<usize, Diagnostic> {
+    fn temporary(&self, index: usize) -> Result<usize, Diagnostic> {
         self.temporary_base.checked_add(index).ok_or_else(failure)
     }
 }
@@ -481,9 +512,10 @@ fn text(program: &ScalarProgramIr, checked_arithmetic: bool) -> Result<Code, Dia
         local_base: 0,
         temporary_base: slot_count,
         call_depth: None,
+        packed: None,
     };
     for (slot, expr) in program.integer_stores() {
-        expression(&mut code, expr, slots, checked_arithmetic, None, None)?;
+        expression(&mut code, expr, &slots, checked_arithmetic, None, None)?;
         code.store_rax(slot)?;
     }
 
@@ -497,7 +529,7 @@ fn text(program: &ScalarProgramIr, checked_arithmetic: bool) -> Result<Code, Dia
 fn expression(
     code: &mut Code,
     expr: &ScalarExpressionIr,
-    slots: StackSlots,
+    slots: &StackSlots,
     checked: bool,
     layout: Option<&TemporaryLayout>,
     destination: Option<usize>,
@@ -539,8 +571,41 @@ fn expression(
                 code.load_temporary(home(src)?, 0)?;
                 code.store_temporary(home(dst)?)?;
             }
+            Operation::FixedCast { dst, src } if code.metered => {
+                let from =
+                    IntegerWidth::of(expr.registers[src]).ok_or_else(|| invalid(step.span))?;
+                let to = IntegerWidth::of(expr.registers[dst]).ok_or_else(|| invalid(step.span))?;
+                code.load_temporary(home(src)?, 0)?;
+                code.fixed_cast(from, to, step.span)?;
+                code.store_temporary(home(dst)?)?;
+            }
+            Operation::FixedIntrinsic {
+                dst,
+                overflow,
+                left,
+                right,
+                op,
+            } if code.metered => {
+                let width =
+                    IntegerWidth::fixed(expr.registers[left]).ok_or_else(|| invalid(step.span))?;
+                code.load_temporary(home(left)?, 0)?;
+                if let Some(right) = right {
+                    code.load_temporary(home(right)?, 1)?;
+                }
+                code.fixed_intrinsic(op, width, step.span)?;
+                code.store_temporary(home(dst)?)?;
+                if let Some(overflow) = overflow {
+                    code.move_register(0, 2)?;
+                    code.store_temporary(home(overflow)?)?;
+                }
+            }
             Operation::Unary { dst, src, op } => {
                 code.load_temporary(home(src)?, 0)?;
+                if let Some(width) = IntegerWidth::fixed(expr.registers[src]) {
+                    code.fixed_unary(op, width, step.span)?;
+                    code.store_temporary(home(dst)?)?;
+                    continue;
+                }
                 match op {
                     Unary::BitNot => code.push(&[0x48, 0xf7, 0xd0])?, // not rax
                     Unary::Negate if checked => {
@@ -561,8 +626,10 @@ fn expression(
             } => {
                 code.load_temporary(home(left)?, 0)?;
                 code.load_temporary(home(right)?, 1)?;
-                if control_flow && op.is_comparison() {
-                    code.compare(op, step.span)?;
+                if let Some(width) = IntegerWidth::fixed(expr.registers[left]) {
+                    code.fixed_binary(op, width, step.span)?;
+                } else if control_flow && op.is_comparison() {
+                    code.compare(op, true, step.span)?;
                 } else {
                     code.binary(op, checked, step.span)?;
                 }
@@ -635,6 +702,17 @@ fn expression(
                 code.call(callee)?;
                 code.store_rax(home(dst)?.stack_slot()?)?;
             }
+            Operation::Native {
+                dst,
+                op,
+                ref arguments,
+            } if code.profile == NativeProfile::Kernel => {
+                for (&argument, register) in arguments.iter().zip([1, 0, 8]) {
+                    code.load_temporary(home(argument)?, register)?;
+                }
+                code.kernel_value(op, step.span)?;
+                code.store_temporary(home(dst)?)?;
+            }
             _ => return Err(invalid(step.span)),
         }
     }
@@ -676,6 +754,7 @@ fn plan_function<'a>(
     program: &'a ScalarProgramIr,
     call_arities: Option<&[usize]>,
     recursive: bool,
+    pack_locals: bool,
 ) -> Result<FunctionLayout<'a>, Diagnostic> {
     if !program.is_function() || program.parameters() > MAX_INTEGER_ARGUMENTS {
         return Err(failure());
@@ -707,9 +786,11 @@ fn plan_function<'a>(
             .ok_or_else(failure)?;
         expressions.push(Some((value, layout)));
     }
-    let local_end = outgoing
-        .checked_add(program.integer_slot_count())
-        .ok_or_else(failure)?;
+    let storage = pack_locals.then(|| LocalStorage::plan(program));
+    let local_count = storage
+        .as_ref()
+        .map_or(program.integer_slot_count(), |layout| layout.lane_count);
+    let local_end = outgoing.checked_add(local_count).ok_or_else(failure)?;
     let call_depth = (recursive && calls).then_some(local_end);
     let temporary_base = local_end
         .checked_add(usize::from(call_depth.is_some()))
@@ -718,11 +799,12 @@ fn plan_function<'a>(
         local_base: outgoing,
         temporary_base,
         call_depth,
+        packed: storage.map(|layout| layout.physical_lanes),
     };
     Ok(FunctionLayout {
         expressions,
-        slots,
         frame_bytes: frame_bytes(slots.temporary_base, max_registers)?,
+        slots,
         estimated_steps,
     })
 }
@@ -740,7 +822,7 @@ fn append_function(
     let register_count = parameters.min(REGISTER_ARGUMENTS);
     let registers = &INTEGER_ARGUMENT_REGISTERS[..register_count];
     let stack_size = layout.frame_bytes;
-    let slots = layout.slots;
+    let slots = &layout.slots;
     code.allocate_stack(stack_size)?;
     if let Some(depth) = slots.call_depth {
         code.store_argument(depth, TEMPORARY_REGISTER)?;
@@ -784,10 +866,15 @@ fn append_function(
                 // Pure calls cannot write their caller's slots. Reading the
                 // LHS here yields the same value as the interpreter snapshot.
                 code.push(&[0x48, 0x89, 0xc1])?; // mov rcx, rax
-                let slot = slots.local(*slot)?;
-                code.load_rax(slot)?;
-                code.binary(*operator, true, *operator_span)?;
-                code.store_rax(slot)?;
+                let kind = program.slot_kind(*slot).ok_or_else(|| invalid(step.span))?;
+                let home = slots.local(*slot)?;
+                code.load_rax(home)?;
+                if let Some(width) = IntegerWidth::fixed(kind) {
+                    code.fixed_binary(*operator, width, *operator_span)?;
+                } else {
+                    code.binary(*operator, true, *operator_span)?;
+                }
+                code.store_rax(home)?;
             }
             ProgramOp::Return { .. } => {
                 returns.push(code.jump()?);
@@ -831,6 +918,19 @@ fn append_function(
                 // Scalar slots own no heap payload. Definite initialization
                 // prevents any read following their lexical retirement.
             }
+            ProgramOp::PrintLiteral { text } if code.console.is_some() => {
+                code.firmware_print(text, step.span)?;
+            }
+            ProgramOp::NativeStatement(op)
+                if NativeIntrinsic::Statement(*op).available(code.profile) =>
+            {
+                match op {
+                    NativeStatement::Pause => code.push(&[0xf3, 0x90])?,
+                    NativeStatement::Fence => code.push(&[0x0f, 0xae, 0xf0])?, // mfence
+                    NativeStatement::Breakpoint => code.push(&[0xcc])?,        // int3
+                }
+            }
+            ProgramOp::Evaluate { .. } if code.profile == NativeProfile::Kernel => {}
             _ => return Err(invalid(step.span)),
         }
     }
@@ -857,7 +957,7 @@ fn function_text(
     budget: Option<u32>,
 ) -> Result<(Code, FreestandingCallLayout), Diagnostic> {
     program.verify()?;
-    let layout = plan_function(program, None, false)?;
+    let layout = plan_function(program, None, false, false)?;
     let mut code = Code::new(layout.estimated_steps, true)?;
     code.metered = budget.is_some();
     append_function(&mut code, program, &layout, budget)?;
@@ -966,30 +1066,173 @@ pub(super) fn emit_bounded_entry(
     max_work: u32,
     max_stack_bytes: u32,
 ) -> Result<FreestandingEntry, Diagnostic> {
+    let lowered = bounded_entry_text(graph, max_work, max_stack_bytes, NativeProfile::Scalar, 0)?;
+    let object = object_with_entry(
+        &lowered.code.data,
+        b"\0scarp_bounded_integer_entry\0",
+        lowered.entry_bytes,
+    )?;
+    Ok(FreestandingEntry {
+        kernel: CheckedElf64Kernel {
+            object,
+            failure_spans: lowered.code.failure_spans,
+        },
+        entry_layout: lowered.layout,
+        max_active_frames: lowered.stack.frames,
+        peak_stack_bytes: lowered.stack.bytes,
+    })
+}
+
+pub(super) fn emit_linux_executable(
+    graph: &ScalarCallGraph,
+    max_work: u32,
+    max_stack_bytes: u32,
+) -> Result<LinuxExecutable, Diagnostic> {
+    let lowered = bounded_entry_text(graph, max_work, max_stack_bytes, NativeProfile::Scalar, 0)?;
+    if lowered.layout.integer_arguments != 0 {
+        return Err(crate::diagnostics::Diagnostic::new(
+            crate::diagnostics::DiagnosticKind::NativeUnsupported,
+            Span::default(),
+            "Linux executable entry must have zero parameters",
+        ));
+    }
+    Ok(LinuxExecutable {
+        image: executable::image(&lowered.code.data)?,
+        max_active_frames: lowered.stack.frames,
+        peak_stack_bytes: lowered.stack.bytes,
+    })
+}
+
+pub(super) fn emit_flat_entry(
+    graph: &ScalarCallGraph,
+    max_work: u32,
+    max_stack_bytes: u32,
+) -> Result<FlatEntry, Diagnostic> {
+    let lowered = bounded_entry_text(graph, max_work, max_stack_bytes, NativeProfile::Scalar, 0)?;
+    Ok(FlatEntry {
+        bytes: lowered.code.data,
+        failure_spans: lowered.code.failure_spans,
+        entry_layout: lowered.layout,
+        max_active_frames: lowered.stack.frames,
+        peak_stack_bytes: lowered.stack.bytes,
+    })
+}
+
+pub(super) fn emit_uefi_application(
+    graph: &ScalarCallGraph,
+    max_work: u32,
+    max_stack_bytes: u32,
+) -> Result<UefiApplication, Diagnostic> {
+    let lowered = bounded_entry_text(
+        graph,
+        max_work,
+        max_stack_bytes,
+        NativeProfile::Firmware,
+        uefi::ENTRY_FRAME_BYTES,
+    )?;
+    Ok(UefiApplication {
+        image: uefi::image(lowered.code)?,
+        max_active_frames: lowered.stack.frames,
+        peak_stack_bytes: lowered.stack.bytes,
+    })
+}
+
+pub(super) fn emit_uefi_kernel(
+    loader: &ScalarCallGraph,
+    kernel: &ScalarCallGraph,
+    max_work: u32,
+    max_stack_bytes: u32,
+) -> Result<UefiKernel, UefiKernelError> {
+    if max_stack_bytes < uefi_kernel::MIN_LOADER_STACK {
+        return Err(UefiKernelError::Loader(Diagnostic::new(
+            crate::diagnostics::DiagnosticKind::NativeUnsupported,
+            Span::default(),
+            format!(
+                "the firmware handoff requires {} generated stack bytes",
+                uefi_kernel::MIN_LOADER_STACK
+            ),
+        )));
+    }
+    let loader = bounded_entry_text(
+        loader,
+        max_work,
+        max_stack_bytes,
+        NativeProfile::Firmware,
+        uefi_kernel::LOADER_FRAME_BYTES,
+    )
+    .map_err(UefiKernelError::Loader)?;
+    let kernel = bounded_entry_text(kernel, max_work, max_stack_bytes, NativeProfile::Kernel, 0)
+        .map_err(UefiKernelError::Kernel)?;
+    let loader_stack_bytes = loader.stack.bytes.max(uefi_kernel::MIN_LOADER_STACK);
+    let kernel_stack_bytes = kernel.stack.bytes;
+    let (image, kernel_failure_spans) =
+        uefi_kernel::image(loader.code, kernel.code).map_err(UefiKernelError::Image)?;
+    Ok(UefiKernel {
+        image,
+        loader_stack_bytes,
+        kernel_stack_bytes,
+        kernel_failure_spans,
+    })
+}
+
+struct BoundedEntryText {
+    code: Code,
+    layout: FreestandingCallLayout,
+    stack: super::program::StackBound,
+    entry_bytes: usize,
+}
+
+fn bounded_entry_text(
+    graph: &ScalarCallGraph,
+    max_work: u32,
+    max_stack_bytes: u32,
+    profile: NativeProfile,
+    entry_frame_bytes: u32,
+) -> Result<BoundedEntryText, Diagnostic> {
     let bodies = graph.bodies();
     let entry = graph.entry();
     let recursion_frames = graph.recursion_frames();
     let arities: Vec<_> = bodies.iter().map(ScalarProgramIr::parameters).collect();
     let layouts = bodies
         .iter()
-        .map(|body| plan_function(body, Some(&arities), recursion_frames.is_some()))
+        .map(|body| {
+            plan_function(
+                body,
+                Some(&arities),
+                recursion_frames.is_some(),
+                profile != NativeProfile::Scalar,
+            )
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let frame_sizes = layouts
         .iter()
         .map(|layout| layout.frame_bytes)
         .collect::<Vec<_>>();
-    let stack = graph.verify_stack(&frame_sizes, max_stack_bytes)?;
+    let order = graph.emission_order();
+    let mut entry_overhead = entry_frame_bytes;
+    if profile == NativeProfile::Firmware
+        && order.iter().any(|&id| {
+            bodies[id]
+                .operations()
+                .iter()
+                .any(|step| matches!(step.kind, ProgramOp::PrintLiteral { .. }))
+        })
+    {
+        entry_overhead += uefi::CONSOLE_CALL_BYTES;
+    }
+    let stack = graph.verify_stack(&frame_sizes, max_stack_bytes, entry_overhead)?;
     let entry_layout = FreestandingCallLayout {
         frame_bytes: frame_sizes[entry],
         integer_arguments: bodies[entry].parameters(),
     };
-    let order = graph.emission_order();
     let steps = order.iter().try_fold(0usize, |sum, &id| {
         sum.checked_add(layouts[id].estimated_steps)
             .ok_or_else(failure)
     })?;
     let mut code = Code::new(steps, true)?;
     code.metered = true;
+    code.profile = profile;
+    code.console = (profile == NativeProfile::Firmware).then(uefi::ConsoleLiterals::default);
     let mut targets = vec![None; bodies.len()];
     let mut entry_bytes = 0;
     for id in order {
@@ -1009,19 +1252,15 @@ pub(super) fn emit_bounded_entry(
             entry_bytes = code.data.len();
         }
     }
-    for (displacement, callee) in code.call_fixups {
+    for &(displacement, callee) in &code.call_fixups {
         let target = targets.get(callee).copied().flatten().ok_or_else(failure)?;
         patch_relative_branch(&mut code.data, displacement, target)?;
     }
-    let object = object_with_entry(&code.data, b"\0scarp_bounded_integer_entry\0", entry_bytes)?;
-    Ok(FreestandingEntry {
-        kernel: CheckedElf64Kernel {
-            object,
-            failure_spans: code.failure_spans,
-        },
-        entry_layout,
-        max_active_frames: stack.frames,
-        peak_stack_bytes: stack.bytes,
+    Ok(BoundedEntryText {
+        code,
+        layout: entry_layout,
+        stack,
+        entry_bytes,
     })
 }
 

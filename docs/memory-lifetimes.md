@@ -44,6 +44,29 @@ retain their own references to shared backing storage. Retiring a source slot
 does not change those values. Shared storage is released when its final holder
 is dropped. A small window can retain a much larger original buffer.
 
+## Last-use retirement
+
+The resolver computes which heap-backed bindings can still be read at each
+point in an interpreter frame. It plans retirement separately for each
+outgoing edge of a branch, match or loop. A value used on only one branch can
+be released when execution takes the other branch. Pattern bindings become
+available on the matching edge, and a loop preserves values used in a later
+iteration.
+
+The interpreter applies the plan when it reaches the next resolved operation
+after finishing the previous operation and any pending output. Calls and
+expression evaluation keep their temporaries until that point. The function
+body can release an unused parameter after defaults and preconditions finish.
+Parameters read by a postcondition stay live until it runs. Returned values
+and output snapshots keep their references when a frame releases its own.
+
+Analysis and retained plan size have per-compilation bounds. A frame that
+exceeds them uses lexical retirement, which is also the schedule used by native
+targets. Path-sensitive retirement preserves the frame's slot count and
+all existing execution and payload charges. Regression tests observe storage
+release during a nested call and check output, diagnostics and execution
+charges across budget boundaries.
+
 ## Verification and limits
 
 Unit-test builds automatically audit resolver plans using a reachable-control-flow
@@ -95,6 +118,23 @@ A **nonempty** window remains a zero-copy shared view and may keep a much
 larger source allocation live after the original binding is retired. Window
 offset and length validation is unchanged. Empty constructors also reuse
 their type-specific empty allocation.
+
+Tensor source values share their finite vector backing across reshapes and
+slices. A tensor graph releases each primal and adjoint handle after its
+last reverse use and clears both tapes on return or failure. Frames reuse
+empty tape buffers across selected calls. The spare-frame pool caps retained
+tape capacity at 128 entries per buffer. Every selected graph charges the
+same logical tape sizes, including when the host can reuse an allocation.
+
+For native heap-backed values, a future escape analysis should begin with
+resolved value origins and trace them through local assignments, projections,
+returns, outputs and call arguments. A return, output, unresolved effect or
+call without a proven borrowing contract marks the corresponding origin
+as escaping. At joins, union the possible origins. Begin with frame-owned
+storage for proven local origins and keep shared immutable backing for
+the escaping class. Emit checked ownership and retirement events in the
+verified IR before introducing native heap allocation. The current native
+backend uses inline aggregate lanes and supplies a scalar process boundary.
 
 There is no guarantee that the host allocator immediately returns released
 physical pages to the operating system. String formatting, output capture,
@@ -177,3 +217,24 @@ the integer-only call signature. Replacing a mutable binding copies the
 completed value into its own frame lanes, preserving earlier immutable
 aliases. Expression temporaries use the existing liveness-based stack and
 register planner. Scope retirement ends reads of the local's lanes.
+
+### UEFI stack storage
+
+The UEFI backend uses backward liveness over the verified control-flow graph
+to assign physical stack lanes. It uses the union of possible successor
+reads at branches and iterates across loop back edges to a fixed point.
+Writes interfere with any value that must survive them, including when the
+write's own result is unused. An array, tuple or record keeps contiguous
+lanes, and live snapshots keep independent storage. Once the last possible
+read of a value has passed, another logical local can reuse the lanes.
+
+Console literals live in a read-only image section for the application's
+lifetime. The stack planner includes the firmware entry bridge and outgoing
+console arguments in the generated frame bound. See [the UEFI target
+contract](native-uefi.md).
+
+After a successful UEFI kernel handoff, generated Scarp frames use a
+dedicated stack. The image retains a separate read-only view of the firmware
+memory map and an aligned writable page for checked atomics. Raw effects
+take offsets into that page, so the bounds and alignment checks protect the
+stack, map and exception table. See the [kernel contract](native-uefi-kernel.md).

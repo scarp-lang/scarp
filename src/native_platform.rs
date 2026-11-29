@@ -1,0 +1,156 @@
+//! Source-visible capabilities of each native execution environment.
+
+use crate::value::ValueType;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeProfile {
+    Scalar,
+    Firmware,
+    Kernel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeStatement {
+    Pause,
+    Fence,
+    Breakpoint,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MapField {
+    Type,
+    Physical,
+    Virtual,
+    Pages,
+    Attributes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegionWidth {
+    Byte,
+    Word,
+    Dword,
+    Qword,
+}
+
+impl RegionWidth {
+    pub(crate) const fn bytes(self) -> u32 {
+        match self {
+            Self::Byte => 1,
+            Self::Word => 2,
+            Self::Dword => 4,
+            Self::Qword => 8,
+        }
+    }
+
+    const fn value_type(self) -> ValueType {
+        match self {
+            Self::Byte => ValueType::U8,
+            Self::Word => ValueType::U16,
+            Self::Dword => ValueType::U32,
+            Self::Qword => ValueType::U64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeValueOp {
+    Load64,
+    Exchange64,
+    CompareExchange64,
+    VolatileLoad(RegionWidth),
+    VolatileStore(RegionWidth),
+    MoveBytes,
+    MapCount,
+    Map(MapField),
+    DebugByte,
+    CpuId,
+    Timestamp,
+    ReadCr3,
+}
+
+impl NativeValueOp {
+    pub(crate) const fn arity(self) -> usize {
+        match self {
+            Self::Load64 | Self::VolatileLoad(_) | Self::Map(_) | Self::DebugByte => 1,
+            Self::Exchange64 | Self::VolatileStore(_) => 2,
+            Self::CompareExchange64 | Self::MoveBytes | Self::CpuId => 3,
+            Self::MapCount | Self::Timestamp | Self::ReadCr3 => 0,
+        }
+    }
+
+    pub(crate) const fn parameter_type(self, index: usize) -> ValueType {
+        match self {
+            Self::VolatileStore(width) if index == 1 => width.value_type(),
+            Self::VolatileLoad(_) | Self::VolatileStore(_) | Self::MoveBytes => ValueType::Usize,
+            _ => ValueType::Integer,
+        }
+    }
+
+    pub(crate) const fn result_type(self) -> ValueType {
+        match self {
+            Self::VolatileLoad(width) => width.value_type(),
+            Self::MoveBytes => ValueType::Usize,
+            _ => ValueType::Integer,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeIntrinsic {
+    Statement(NativeStatement),
+    Value(NativeValueOp),
+}
+
+impl NativeIntrinsic {
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        use NativeIntrinsic::{Statement, Value};
+        use RegionWidth::{Byte, Dword, Qword, Word};
+        Some(match name {
+            "x86_pause" => Statement(NativeStatement::Pause),
+            "kernel_fence" => Statement(NativeStatement::Fence),
+            "x86_breakpoint" => Statement(NativeStatement::Breakpoint),
+            "qemu_debug_byte" => Value(NativeValueOp::DebugByte),
+            "kernel_load64" => Value(NativeValueOp::Load64),
+            "kernel_exchange64" => Value(NativeValueOp::Exchange64),
+            "kernel_compare_exchange64" => Value(NativeValueOp::CompareExchange64),
+            "kernel_volatile_load_u8" => Value(NativeValueOp::VolatileLoad(Byte)),
+            "kernel_volatile_load_u16" => Value(NativeValueOp::VolatileLoad(Word)),
+            "kernel_volatile_load_u32" => Value(NativeValueOp::VolatileLoad(Dword)),
+            "kernel_volatile_load_u64" => Value(NativeValueOp::VolatileLoad(Qword)),
+            "kernel_volatile_store_u8" => Value(NativeValueOp::VolatileStore(Byte)),
+            "kernel_volatile_store_u16" => Value(NativeValueOp::VolatileStore(Word)),
+            "kernel_volatile_store_u32" => Value(NativeValueOp::VolatileStore(Dword)),
+            "kernel_volatile_store_u64" => Value(NativeValueOp::VolatileStore(Qword)),
+            "kernel_move_bytes" => Value(NativeValueOp::MoveBytes),
+            "kernel_map_count" => Value(NativeValueOp::MapCount),
+            "kernel_map_type" => Value(NativeValueOp::Map(MapField::Type)),
+            "kernel_map_physical" => Value(NativeValueOp::Map(MapField::Physical)),
+            "kernel_map_virtual" => Value(NativeValueOp::Map(MapField::Virtual)),
+            "kernel_map_pages" => Value(NativeValueOp::Map(MapField::Pages)),
+            "kernel_map_attributes" => Value(NativeValueOp::Map(MapField::Attributes)),
+            "x86_cpuid" => Value(NativeValueOp::CpuId),
+            "x86_read_tsc" => Value(NativeValueOp::Timestamp),
+            "x86_read_cr3" => Value(NativeValueOp::ReadCr3),
+            _ => return None,
+        })
+    }
+
+    pub(crate) const fn available(self, profile: NativeProfile) -> bool {
+        matches!(profile, NativeProfile::Kernel)
+            || matches!(
+                (self, profile),
+                (
+                    Self::Statement(NativeStatement::Pause),
+                    NativeProfile::Firmware
+                )
+            )
+    }
+
+    pub(crate) const fn arity(self) -> usize {
+        match self {
+            Self::Statement(_) => 0,
+            Self::Value(operation) => operation.arity(),
+        }
+    }
+}

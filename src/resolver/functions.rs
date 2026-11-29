@@ -106,6 +106,7 @@ pub(super) fn resolve_function(
     resolver.scoped_statements(function.statements, function.span)?;
     Ok(ResolvedFunction {
         statements: resolver.statements,
+        retirement: None,
         slots: resolver.slot_types.len(),
         slot_types: resolver
             .slot_types

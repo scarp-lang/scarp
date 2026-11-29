@@ -484,3 +484,139 @@ fn partial_context_preserves_constraints_and_does_not_guess_missing_types() {
     let mismatch = check("bind items: list<integer> = keep(blank::<boolean>(), 2);");
     assert_eq!(mismatch.kind, Kind::TypeMismatch);
 }
+
+#[test]
+fn integer_constraints_specialize_remainders_and_bit_patterns() {
+    let source = r#"
+        pure funcra largest<T: Comparable>(a: T, b: T) -> T {
+            return if a < b { b } else { a };
+        }
+        pure funcra square<T: Numeric>(x: T) -> T { return x * x; }
+        pure funcra residue<T: Integral>(n: T, m: T) -> T {
+            var value = square(n);
+            value %= m;
+            return largest(value, n % m);
+        }
+        pure funcra low_bits<T: Bitwise>(n: T, mask: T, count: integer = 1) -> T {
+            var value = n;
+            value <<= count;
+            value ^= mask;
+            return ~(value | n) & ~mask;
+        }
+        pure funcra blend<T: Bitwise>(n: T, mask: T) -> T {
+            return low_bits(n, mask) | residue(n, mask);
+        }
+        print(residue(17, 5), residue(bigint("10000000000017"), bigint("5")));
+        print(low_bits(to_u8(5), to_u8(12)), low_bits(to_i128(3), to_i128(4)));
+        print(blend(5, 12), blend(to_u8(5), to_u8(12)));
+    "#;
+    assert_eq!(run(source), "4 4\n240 -8\n-11 245\n");
+}
+
+#[test]
+fn integral_and_bitwise_validate_arguments_and_generic_bodies_before_execution() {
+    let cases = [
+        (
+            "pure funcra f<T: Integral>(x: T, y: T) -> T { return x % y; } f(1.0, 2.0);",
+            Kind::GenericArguments,
+            "requires Integral",
+        ),
+        (
+            "pure funcra f<T: Bitwise>(x: T) -> T { return ~x; } f(bigint(\"12\"));",
+            Kind::GenericArguments,
+            "requires Bitwise",
+        ),
+        (
+            "pure funcra f<T: Numeric>(x: T, y: T) -> T { return x % y; }",
+            Kind::TypeMismatch,
+            "requires Integral",
+        ),
+        (
+            "pure funcra f<T: Integral>(x: T) -> T { return x >> 2; }",
+            Kind::TypeMismatch,
+            "requires Bitwise",
+        ),
+        (
+            "pure funcra f<T>(x: T) -> T { return ~x; }",
+            Kind::TypeMismatch,
+            "requires Bitwise",
+        ),
+        (
+            "pure funcra f<T: Bitwise>(x: T, n: T) -> T { return x >> n; }",
+            Kind::TypeMismatch,
+            "integer",
+        ),
+        (
+            "pure funcra f<T: Numeric>(x: T) -> T { var v = x; v &= x; return v; }",
+            Kind::TypeMismatch,
+            "requires Bitwise",
+        ),
+    ];
+    for (source, kind, message) in cases {
+        let error = scarp::compile(source).unwrap_err();
+        assert_eq!(error.kind, kind, "{source}: {error:?}");
+        assert!(error.message.contains(message), "{source}: {error:?}");
+    }
+}
+
+#[test]
+fn integral_and_bitwise_reuse_concrete_checked_failure_rules() {
+    for (source, kind, operator) in [
+        (
+            "pure funcra f<T: Integral>(x: T, y: T) -> T { return x % y; } print(f(bigint(\"3\"), bigint(\"0\")));",
+            Kind::DivisionByZero,
+            "%",
+        ),
+        (
+            "pure funcra f<T: Bitwise>(x: T, n: integer) -> T { return x >> n; } print(f(to_u8(1), 8));",
+            Kind::InvalidShift,
+            ">>",
+        ),
+        (
+            "pure funcra f<T: Bitwise>(x: T, n: integer) -> T { var v = x; v <<= n; return v; } print(f(to_i128(7), 128));",
+            Kind::InvalidShift,
+            "<<=",
+        ),
+    ] {
+        let error = scarp::check(source).unwrap_err();
+        assert_eq!(error.kind, kind, "{error:?}");
+        assert_eq!(&source[error.span.start..error.span.end], operator);
+    }
+}
+
+#[test]
+fn exported_integer_templates_specialize_through_module_linking() {
+    let mut loader = MemorySourceLoader::new();
+    loader
+        .insert(
+            "main.srp",
+            r#"
+        import "bits.srp" as bit;
+        pure funcra outer<T: Bitwise>(x: T, modulus: T) -> T {
+            return bit.step(x, modulus);
+        }
+        print(outer(9, 11), outer(to_u16(9), to_u16(11)));
+    "#,
+        )
+        .unwrap();
+    loader
+        .insert(
+            "bits.srp",
+            r#"
+        pure funcra remainder<T: Integral>(x: T, divisor: T) -> T { return x % divisor; }
+        pub pure funcra step<T: Bitwise>(value: T, modulus: T) -> T {
+            return remainder((value << 1) | value, modulus);
+        }
+    "#,
+        )
+        .unwrap();
+    let program =
+        modules::compile_with_loader("main.srp", &loader, ModuleLimits::default()).unwrap();
+    let mut output = Vec::new();
+    let mut errors = Vec::new();
+    program
+        .execute(&mut output, &mut errors, ExecutionOptions::default())
+        .unwrap();
+    assert_eq!(output, b"5 5\n");
+    assert!(errors.is_empty());
+}

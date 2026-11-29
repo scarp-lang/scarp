@@ -1,0 +1,89 @@
+// Word 8 is the atomic bump cursor. Words 0 and 4088 belong to the ABI test.
+funcra arena_allocate(length: integer, alignment: integer) -> integer {
+    if length <= 0 or alignment < 8 or alignment > 4096 { return -1; }
+    if (alignment & (alignment - 1)) != 0 { return -1; }
+    var old = kernel_load64(8);
+    repeat 32 as attempt {
+        var start = old;
+        if start < 16 { start = 16; }
+        if start > 4088 { return -1; }
+        bind aligned = (start + alignment - 1) & -alignment;
+        if aligned > 4088 or length > 4088 - aligned { return -1; }
+        bind observed = kernel_compare_exchange64(8, old, aligned + length);
+        if observed == old { return aligned; }
+        old = observed;
+    }
+    return -1;
+}
+
+funcra region_checks(first: integer, second: integer) -> integer {
+    bind a = to_usize(first);
+    bind b = to_usize(second);
+    bind middle = a + to_usize(2);
+    bind pattern = to_u64(506097522914230528); // bytes 00 01 02 03 04 05 06 07
+    kernel_volatile_store_u64(a, pattern);
+    if kernel_volatile_load_u8(a + to_usize(7)) != to_u8(7) { return 31; }
+    kernel_volatile_store_u8(middle, to_u8(170));
+    if kernel_volatile_load_u16(middle) != to_u16(938) { return 32; }
+    bind high = a + to_usize(4);
+    kernel_volatile_store_u16(high, to_u16(48879));
+    if kernel_volatile_load_u16(high) != to_u16(48879) { return 33; }
+    kernel_volatile_store_u32(high, to_u32(117835012));
+    if kernel_volatile_load_u32(high) != to_u32(117835012) { return 34; }
+
+    bind eight = to_usize(8);
+    if kernel_move_bytes(middle, a, eight) != eight { return 35; }
+    if kernel_volatile_load_u16(middle) != to_u16(256) { return 36; }
+    if kernel_move_bytes(a, middle, eight) != eight { return 37; }
+    bind changed = pattern | (to_u64(168) << 16);
+    if kernel_volatile_load_u64(a) != changed { return 38; }
+
+    kernel_move_bytes(b, a, eight);
+    if kernel_volatile_load_u64(b) != changed { return 39; }
+    kernel_volatile_store_u64(b, ~to_u64(0));
+    if kernel_volatile_load_u64(b) != ~to_u64(0) { return 40; }
+    bind end = to_usize(4096);
+    if kernel_move_bytes(end, end, to_usize(0)) != to_usize(0) { return 41; }
+    return 0;
+}
+
+funcra kernel() -> integer {
+    bind count = kernel_map_count();
+    var pages = 0;
+    repeat count as index {
+        pages += kernel_map_pages(index);
+    }
+    if count == 0 or pages <= 0 { return 1; }
+    if x86_cpuid(0, 0, 0) == 0 or (x86_read_cr3() & -4096) == 0 { return 4; }
+    bind begin = x86_read_tsc();
+
+    bind original = kernel_exchange64(0, 41);
+    bind wrong = kernel_compare_exchange64(0, 40, 0);
+    bind observed = kernel_compare_exchange64(0, 41, 42);
+    bind boundary = kernel_exchange64(4088, pages);
+    kernel_fence();
+    x86_pause();
+    if original != 0 or wrong != 41 or observed != 41 or boundary != 0 {
+        return 2;
+    }
+    bind answer = overflowing_add(to_u8(40), to_u8(2));
+    if answer[1] or kernel_load64(0) != to_integer(answer[0]) or kernel_load64(4088) != pages {
+        return 3;
+    }
+    if x86_read_tsc() < begin { return 5; }
+    bind first = arena_allocate(24, 16);
+    bind second = arena_allocate(8, 32);
+    if first != 16 or second != 64 or arena_allocate(4096, 8) != -1 {
+        return 6;
+    }
+    kernel_exchange64(first, 101);
+    kernel_exchange64(second, 202);
+    if kernel_load64(first) != 101 or kernel_load64(second) != 202 { return 7; }
+    bind memory_status = region_checks(first, second);
+    if memory_status != 0 { return memory_status; }
+
+    // SCARP KERNEL PASS followed by LF on the QEMU debug console.
+    bind message = [array: 83, 67, 65, 82, 80, 32, 75, 69, 82, 78, 69, 76, 32, 80, 65, 83, 83, 10];
+    repeat 18 as index { qemu_debug_byte(message[index]); }
+    return 0;
+}

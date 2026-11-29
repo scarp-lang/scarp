@@ -3,26 +3,52 @@
 
 mod calls;
 mod definite_slots;
+mod local_storage;
 
 #[cfg(test)]
 mod execute;
 
-use super::{aggregates, invalid, ScalarExpressionIr};
+use super::{aggregates, invalid, IntegerWidth, ScalarExpressionIr};
 use crate::{
     ast::{BinaryOperator, OutputTarget},
-    diagnostics::{Diagnostic, Span},
-    resolver::{ResolvedArgument, ResolvedProgram, ResolvedStatement},
+    diagnostics::{Diagnostic, DiagnosticKind, Span},
+    native_platform::{NativeIntrinsic, NativeProfile, NativeStatement},
+    resolver::{ResolvedArgument, ResolvedCall, ResolvedProgram, ResolvedStatement},
     types::TypeRegistry,
     value::ValueType,
 };
 use std::ops::Range;
 
-pub(super) use self::calls::ScalarCallGraph;
+pub(super) use self::calls::{ScalarCallGraph, StackBound};
+pub(super) use self::local_storage::LocalStorage;
 
 const MAX_PROGRAM_SLOTS: usize = 256;
 const MAX_PROGRAM_STEPS: usize = 4096;
 const MAX_LITERAL_BYTES: usize = 65536;
 const MAX_EXPRESSION_NODES: usize = 16384;
+const MAX_UEFI_LITERAL_CHARACTERS: usize = 1024;
+
+fn uefi_literal(text: &str, span: Span) -> Result<(), Diagnostic> {
+    if text.chars().take(MAX_UEFI_LITERAL_CHARACTERS + 1).count() > MAX_UEFI_LITERAL_CHARACTERS
+        || text.chars().any(|ch| {
+            ch > '\u{ffff}' || (ch.is_control() && !matches!(ch, '\r' | '\n' | '\t' | '\x08'))
+        })
+    {
+        return Err(Diagnostic::new(
+            DiagnosticKind::NativeUnsupported,
+            span,
+            "UEFI console output requires at most 1024 UCS-2 characters and no embedded NUL or unsupported control character",
+        ));
+    }
+    Ok(())
+}
+
+fn native_call(expression: &crate::resolver::ResolvedExpression) -> Option<NativeIntrinsic> {
+    match expression.calls.get(expression.syntax.root())? {
+        Some(ResolvedCall::Native(intrinsic)) => Some(*intrinsic),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::scalar_ir) struct ProgramStep {
@@ -81,9 +107,24 @@ pub(in crate::scalar_ir) enum ProgramOp {
     PrintLiteral {
         text: Vec<u8>,
     },
+    NativeStatement(NativeStatement),
+    Evaluate {
+        value: ScalarExpressionIr,
+    },
 }
 
 impl ProgramOp {
+    fn successors(&self, pc: usize) -> [Option<usize>; 2] {
+        match self {
+            Self::Return { .. } => [None, None],
+            Self::Jump { target } | Self::LoopControl { target, .. } => [Some(*target), None],
+            Self::JumpIfFalse { target, .. } | Self::RepeatGuard { target, .. } => {
+                [Some(pc + 1), Some(*target)]
+            }
+            _ => [Some(pc + 1), None],
+        }
+    }
+
     pub(super) fn expression(&self) -> Option<&ScalarExpressionIr> {
         match self {
             Self::Return { value }
@@ -93,7 +134,8 @@ impl ProgramOp {
             | Self::JumpIfFalse {
                 condition: value, ..
             }
-            | Self::PrintValue { value } => Some(value),
+            | Self::PrintValue { value }
+            | Self::Evaluate { value } => Some(value),
             _ => None,
         }
     }
@@ -107,6 +149,7 @@ pub(super) struct ScalarProgramIr {
     // None is a script; Some(0) is a genuine zero-argument function.
     function_parameters: Option<usize>,
     bounded: bool,
+    profile: NativeProfile,
 }
 
 impl ScalarProgramIr {
@@ -156,8 +199,14 @@ impl ScalarProgramIr {
     ) -> Result<Self, Diagnostic> {
         let signature = program.function_metadata(id);
         let function = &program.functions[id];
+        let profile = call_targets.map_or(NativeProfile::Scalar, |targets| targets.profile);
         let unsupported = |span| {
-            if call_targets.is_some() {
+            if profile == NativeProfile::Firmware {
+                invalid(span).with_help("UEFI supports bounded integer functions, static print literals and x86_pause()")
+            } else if profile == NativeProfile::Kernel {
+                invalid(span)
+                    .with_help("use bounded integer functions and supported kernel intrinsics")
+            } else if call_targets.is_some() {
                 invalid(span).with_help("use pure integer functions with required integer parameters, bounded locals and integer returns")
             } else {
                 unsupported_function(span)
@@ -169,7 +218,9 @@ impl ScalarProgramIr {
                 unsupported(signature.span).with_help("run generic functions in the interpreter")
             );
         }
-        if !signature.pure || signature.result != ValueType::Integer || parameters > max_parameters
+        if (profile == NativeProfile::Scalar && !signature.pure)
+            || signature.result != ValueType::Integer
+            || parameters > max_parameters
         {
             return Err(unsupported(signature.span));
         }
@@ -195,6 +246,14 @@ impl ScalarProgramIr {
                 ResolvedStatement::RepeatInit { .. } | ResolvedStatement::RepeatNext { .. }
                     if bounded => {}
                 ResolvedStatement::RepeatGuard { target, .. } if bounded && *target <= len => {}
+                ResolvedStatement::Output {
+                    arguments,
+                    target: OutputTarget::Stdout,
+                    newline: true,
+                } if profile == NativeProfile::Firmware
+                    && matches!(arguments.as_slice(), [ResolvedArgument::String(_)]) => {}
+                ResolvedStatement::Call { expression }
+                    if native_call(expression).is_some_and(|call| call.available(profile)) => {}
                 _ => return Err(unsupported(step.span)),
             }
         }
@@ -204,7 +263,9 @@ impl ScalarProgramIr {
         let mut ranges = Vec::new();
         for &kind in &function.slot_types {
             let start = slots.len();
-            if let Some(kind) = aggregates::scalar(kind) {
+            if let Some(kind) = aggregates::scalar(kind)
+                .filter(|kind| bounded || IntegerWidth::fixed(*kind).is_none())
+            {
                 slots.push(kind);
             } else if bounded {
                 slots.extend_from_slice(layouts.lanes(kind, signature.span)?);
@@ -240,6 +301,7 @@ impl ScalarProgramIr {
         let mut steps = Vec::with_capacity(operations.len());
         let mut total_nodes = 0usize;
         let mut literal_bytes = 0usize;
+        let profile = call_targets.map_or(NativeProfile::Scalar, |targets| targets.profile);
         let lower_expression =
             |value| ScalarExpressionIr::lower(value, &slots, call_targets, frame);
         for statement in operations {
@@ -331,6 +393,9 @@ impl ScalarProgramIr {
                         value: lower_expression(value)?,
                     },
                     ResolvedArgument::String(text) => {
+                        if profile == NativeProfile::Firmware {
+                            uefi_literal(text, statement.span)?;
+                        }
                         literal_bytes = literal_bytes
                             .checked_add(text.len())
                             .ok_or_else(|| invalid(statement.span))?;
@@ -341,6 +406,13 @@ impl ScalarProgramIr {
                             text: text.as_bytes().to_vec(),
                         }
                     }
+                },
+                ResolvedStatement::Call { expression } => match native_call(expression) {
+                    Some(NativeIntrinsic::Statement(op)) => ProgramOp::NativeStatement(op),
+                    Some(NativeIntrinsic::Value(_)) => ProgramOp::Evaluate {
+                        value: lower_expression(expression)?,
+                    },
+                    None => return Err(invalid(statement.span)),
                 },
                 _ => return Err(invalid(statement.span)),
             };
@@ -371,6 +443,7 @@ impl ScalarProgramIr {
             steps,
             function_parameters,
             bounded,
+            profile,
         };
         ir.verify_with_calls(call_targets.map(|targets| targets.arities.as_slice()))?;
         Ok(ir)
@@ -431,6 +504,10 @@ impl ScalarProgramIr {
         } else {
             Err(invalid(span))
         }
+    }
+
+    pub(super) fn slot_kind(&self, slot: usize) -> Option<ValueType> {
+        self.slots.get(slot).copied()
     }
 
     fn check_expression(
@@ -522,6 +599,10 @@ impl ScalarProgramIr {
                         if self.bounded && *index_slot >= parameters => {}
                     ProgramOp::Retire { slots } if slots.iter().all(|s| *s >= parameters) => {}
                     ProgramOp::Return { .. } => {}
+                    ProgramOp::PrintLiteral { .. } if self.profile == NativeProfile::Firmware => {}
+                    ProgramOp::NativeStatement(op)
+                        if NativeIntrinsic::Statement(*op).available(self.profile) => {}
+                    ProgramOp::Evaluate { .. } if self.profile == NativeProfile::Kernel => {}
                     _ => return Err(invalid(span)),
                 }
             }
@@ -554,8 +635,17 @@ impl ScalarProgramIr {
                     {
                         return Err(invalid(*operator_span));
                     }
-                    self.check_slot(*slot, ValueType::Integer, span)?;
-                    self.check_expression(value, Some(ValueType::Integer), span, call_arities)?;
+                    let kind = self
+                        .slot_kind(*slot)
+                        .filter(|&kind| IntegerWidth::of(kind).is_some())
+                        .ok_or_else(|| invalid(*operator_span))?;
+                    self.check_slot(*slot, kind, span)?;
+                    let rhs = if crate::value::fixed_integer::is_shift(*operator) {
+                        ValueType::Integer
+                    } else {
+                        kind
+                    };
+                    self.check_expression(value, Some(rhs), span, call_arities)?;
                     Some(value)
                 }
                 ProgramOp::RepeatInit {
@@ -620,10 +710,22 @@ impl ScalarProgramIr {
                     literal_bytes = literal_bytes
                         .checked_add(text.len())
                         .ok_or_else(|| invalid(span))?;
-                    if literal_bytes > MAX_LITERAL_BYTES || std::str::from_utf8(text).is_err() {
+                    if literal_bytes > MAX_LITERAL_BYTES {
                         return Err(invalid(span));
                     }
+                    let text = std::str::from_utf8(text).map_err(|_| invalid(span))?;
+                    if self.profile == NativeProfile::Firmware {
+                        uefi_literal(text, span)?;
+                    }
                     None
+                }
+                ProgramOp::NativeStatement(_) if function => None,
+                ProgramOp::Evaluate { value } if function && value.result_width == 1 => {
+                    self.check_expression(value, None, span, call_arities)?;
+                    Some(value)
+                }
+                ProgramOp::NativeStatement(_) | ProgramOp::Evaluate { .. } => {
+                    return Err(invalid(span));
                 }
             };
             if let Some(value) = expression {

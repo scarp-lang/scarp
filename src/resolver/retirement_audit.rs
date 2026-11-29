@@ -8,8 +8,8 @@
 //! never influences the program's memory semantics or execution budget.
 
 use super::{
-    DestructureStep, ResolvedArgument, ResolvedExpression, ResolvedOperation, ResolvedProgram,
-    ResolvedStatement,
+    retirement::RetirementPlan, DestructureStep, ResolvedArgument, ResolvedExpression,
+    ResolvedOperation, ResolvedProgram, ResolvedStatement,
 };
 use std::collections::VecDeque;
 
@@ -30,6 +30,17 @@ fn audit_frame(
     slot_count: usize,
     parameter_count: usize,
 ) -> Result<(), String> {
+    let required = (0..parameter_count).collect::<Vec<_>>();
+    audit_edges(operations, slot_count, parameter_count, &required, None)
+}
+
+pub(super) fn audit_edges(
+    operations: &[ResolvedOperation],
+    slot_count: usize,
+    parameter_count: usize,
+    required: &[usize],
+    schedule: Option<&RetirementPlan>,
+) -> Result<(), String> {
     if parameter_count > slot_count {
         return Err("parameter slots exceed frame slot count".into());
     }
@@ -37,13 +48,16 @@ fn audit_frame(
     for alive in entry.iter_mut().take(parameter_count) {
         *alive = true;
     }
+    if let Some(schedule) = schedule {
+        retire(&mut entry, schedule.on_entry())?;
+    }
     let mut at: Vec<Option<Vec<bool>>> = vec![None; operations.len() + 1];
     at[0] = Some(entry);
     let mut pending = VecDeque::from([0_usize]);
 
     while let Some(pc) = pending.pop_front() {
         if pc == operations.len() {
-            require_parameters(at[pc].as_ref().unwrap(), parameter_count)?;
+            require_parameters(at[pc].as_ref().unwrap(), required)?;
             continue;
         }
         let state = at[pc].as_ref().unwrap().clone();
@@ -54,7 +68,7 @@ fn audit_frame(
 
         match op {
             ResolvedStatement::Return { value } => {
-                require_parameters(&state, parameter_count)?;
+                require_parameters(&state, required)?;
                 if let Some(value) = value {
                     read_slots(value, &state)?;
                 }
@@ -130,6 +144,7 @@ fn audit_frame(
                 successors.push(pc + 1);
             }
             ResolvedStatement::Propagate { slot, value, .. } => {
+                require_parameters(&state, required)?;
                 read_slots(value, &state)?;
                 // Only the successful path continues to the next operation.
                 *state_out
@@ -180,14 +195,17 @@ fn audit_frame(
                 .iter()
                 .map(|target| (target.instruction, target.payload.as_ref())),
         ) {
+            let release = schedule.map_or(&[][..], |schedule| schedule.on_edge(pc, next));
             let mut branch;
-            let incoming = match payload {
-                Some(payload) => {
-                    branch = state_out.clone();
+            let incoming = if payload.is_some() || !release.is_empty() {
+                branch = state_out.clone();
+                if let Some(payload) = payload {
                     initialize_pattern(&mut branch, &payload.steps)?;
-                    &branch
                 }
-                None => &state_out,
+                retire(&mut branch, release)?;
+                &branch
+            } else {
+                &state_out
             };
             let previous = at
                 .get_mut(next)
@@ -227,8 +245,20 @@ fn initialize_pattern(state: &mut [bool], steps: &[DestructureStep]) -> Result<(
     Ok(())
 }
 
-fn require_parameters(state: &[bool], count: usize) -> Result<(), String> {
-    if state.iter().take(count).any(|alive| !alive) {
+fn retire(state: &mut [bool], slots: &[usize]) -> Result<(), String> {
+    for &slot in slots {
+        *state
+            .get_mut(slot)
+            .ok_or_else(|| format!("retirement targets out-of-range slot {slot}"))? = false;
+    }
+    Ok(())
+}
+
+fn require_parameters(state: &[bool], required: &[usize]) -> Result<(), String> {
+    if required
+        .iter()
+        .any(|&slot| !state.get(slot).copied().unwrap_or(false))
+    {
         return Err("function completion retires parameters needed by postconditions".into());
     }
     Ok(())

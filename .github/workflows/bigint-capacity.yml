@@ -7,6 +7,7 @@ on:
       - 'src/bigint/**'
       - 'src/numeric.rs'
       - 'src/numeric/bigints.rs'
+      - 'tests/bigint_encoding.rs'
       - 'tests/bigint_scalable.rs'
       - '.github/workflows/bigint-capacity.yml'
   workflow_dispatch:
@@ -30,3 +31,5 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Verify exact million-, ten-million- and billion-digit sparse outputs
         run: cargo test --release --locked --offline --test bigint_scalable -- --ignored --test-threads=1
+      - name: Verify dense disk encoding and decoding with a fixed buffer
+        run: cargo test --release --locked --offline --test bigint_encoding -- --ignored --test-threads=1

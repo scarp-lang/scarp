@@ -25,6 +25,9 @@ generic inference, and scalable and file-backed BigInt arithmetic.
 [Release notes](docs/releases/v0.0.7-alpha.4-publication.md) ·
 [Publication verification](docs/releases/v0.0.7-alpha.4-validation.md)
 
+The development branch targets **0.0.7-alpha.5** with source tensors,
+differentiation and optimizers, fixed-width integers, and Linux ELF64 executables.
+
 **0.0.7-alpha.3** adds generic functions, bounded string operators, and checked native
 array, tuple, and record locals. [Release notes](docs/releases/v0.0.7-alpha.3-publication.md) ·
 [Publication verification](docs/releases/v0.0.7-alpha.3-validation.md)
@@ -285,7 +288,13 @@ program statements. This was not available in alpha.4 packages.
 restricted checked integer/Boolean subset, including bounded counted-repeat
 loops. See [Proposal 0035](docs/proposals/0035-native-scalar-c11.md)
 for accepted syntax, validation, output contracts and deliberate exclusions.
-There is still **no** `scarp compile` command or native executable generation from arbitrary `.srp` sources.
+
+Development builds can emit bounded native executables with
+`scarp native-exe`. The [standalone Linux target](docs/native-linux-executable.md)
+emits ELF64. The [x86-64 UEFI target](docs/native-uefi.md) emits PE32+
+applications that run under firmware before an operating system starts.
+The [UEFI kernel target](docs/native-uefi-kernel.md) hands control from a Scarp
+loader to a separate Scarp kernel after firmware boot services exit.
 
 These routes preserve the current compiler's schema-version-1
 `--diagnostic-format=json` errors without executing unsupported features.
@@ -294,8 +303,7 @@ behavior and migration details. The old `run`, `check`, `tokens` and `modules`
 paths remain temporarily compatible; `check` evaluates selected program paths
 and should **not** be described as static-only verification. Static-only `verify` uses compiler parsing and resolution without executing runtime
 statements or contracts; it does not replace the old evaluating `check`.
-`compile` and native executable generation remain unsupported. `create` and
-`launch` are available in published alpha.4 packages, but not in
+`create` and `launch` are available in published alpha.4 packages, but not in
 alpha.3 packages. Alpha.1 and alpha.2 lack the Scarp-first command names.
 
 Use the [official learning path](https://scarp-lang.github.io/scarp-docs/guide/learning-path)
@@ -401,6 +409,9 @@ the CLI does not reject other filename extensions.
 ## What works now
 
 - `print("text");` statements, executed in source order.
+- [Source tensors, reverse-mode differentiation, and optimizers](docs/source-tensors.md).
+- [Fixed-width signed and unsigned integers](docs/fixed-width-integers.md).
+- [Bounded standalone Linux x86-64 executables](docs/native-linux-executable.md).
 - Multiple statements, empty strings, and empty or comment-only files.
 - Signed 64-bit integers with `+`, `-`, `*`, `/`, unary minus, and parentheses.
 - Operator precedence, left-associative binary operators, and checked arithmetic.

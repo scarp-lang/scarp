@@ -66,6 +66,46 @@ indicates an input, resource or filesystem failure. `--stats` writes JSON after
 the output has been published. Host applications can use `FileError` to inspect
 quota denials, invalid decimal byte offsets and underlying OS errors.
 
+## Streaming binary encoding
+
+```sh
+scarp bigint encode --max-buffer-bytes 4095 left.txt value.scbi
+scarp bigint decode --stats value.scbi round-trip.txt
+```
+
+The CLI and the host functions `scarp::bigint::file::convert` and
+`convert_with_progress` process one file at a time. The four byte budgets
+cover input length, output length, peak staged output and reusable codec
+buffers. The two codec buffers use between 13 bytes and 64 KiB under their
+configured budget. Disk conversion handles values beyond the in-memory
+digit cap. Both operations require a stable input, remove their temporary
+stage on failure or cancellation, and create the destination only after
+validation. The destination filesystem must support hard links.
+
+Version 1 encodes the magnitude in normalized base `10^9`. Multibyte
+fields are unsigned little-endian integers.
+
+| Byte offset | Field |
+| ---: | --- |
+| 0 | Eight ASCII bytes `SCBIGV01` |
+| 8 | One sign byte. Use 0 for zero and positive values, or 1 for negative values |
+| 9 | Seven zero bytes reserved for this version |
+| 16 | Eight-byte significant decimal digit count. Zero uses a count of 0 |
+| 24 | Four bytes per limb, most significant limb first, with one limb per group of up to nine decimal digits |
+| After limbs | Eight-byte FNV-1a checksum over the header and limb bytes |
+
+Every limb is in the range 0 through 999,999,999. For a nonzero value the
+first limb has exactly the width specified by the digit count. Decoding
+formats subsequent limbs as nine digits, including leading zeros. A zero
+frame has no limbs and decodes to the single digit `0`. The checksum
+detects accidental corruption. Decode rejects a short frame, trailing file
+bytes, unknown versions and noncanonical magnitude or sign.
+
+`BigInt::write_encoding` writes the same format to a Rust `Write`.
+`BigInt::read_encoding` reads one frame from a Rust `Read` and leaves any
+following bytes for the caller. Its `DecodeLimits` caps significant digits
+and decoded limb payload before allocating memory.
+
 ## Arithmetic and file lifecycle
 
 Addition, subtraction and multiplication use the following sequence.

@@ -8,11 +8,12 @@ mod generics;
 mod nominal;
 mod patterns;
 mod records;
+pub(crate) mod retirement;
 mod variants;
 pub(crate) use variants::MatchTarget;
 mod type_info;
 
-use crate::types::{SourceType, TypeId, TypeLimits, TypeRegistryBuilder};
+use crate::types::{SourceType, TypeConstraint, TypeId, TypeLimits, TypeRegistryBuilder};
 pub use callable::{
     CallableBindError, CallableCatalog, CallableSlot, CallableSlotError, CallableSlotInvokeError,
     HostArguments, NamedCallableRef,
@@ -28,6 +29,7 @@ use crate::{
         FunctionDeclaration, OutputTarget, PatternKind, PrintArgument, Program, Statement,
     },
     diagnostics::{Diagnostic, DiagnosticKind, Span},
+    native_platform::{NativeIntrinsic, NativeProfile},
     numeric::Builtin,
     parser::MAX_BLOCK_DEPTH,
     value::{type_mismatch, ValueType},
@@ -38,6 +40,7 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct ResolvedProgram {
     pub(crate) statements: Vec<ResolvedOperation>,
+    pub(crate) retirement: Option<std::sync::Arc<retirement::RetirementPlan>>,
     slot_types: Vec<SourceType>,
     statement_count: usize,
     pub(crate) functions: Vec<ResolvedFunction>,
@@ -328,17 +331,33 @@ pub(crate) enum ResolvedCall {
     BigIntDivMod,
     Array(ArrayIntrinsic),
     List(ListIntrinsic),
+    Tensor(crate::numeric::source_tensor::TensorCall),
+    TensorOptimizer(crate::numeric::source_optimizer::TensorOptimizer),
+    ScalarUnary(crate::numeric::autodiff::Unary),
+    FixedCast(ValueType),
+    FixedIntrinsic(crate::value::fixed_integer::intrinsics::Intrinsic),
+    ScalarGraph(std::sync::Arc<crate::numeric::source_autodiff::ScalarGraph>),
+    TensorGraph(std::sync::Arc<crate::numeric::tensor_graph::TensorGraph>),
     Map(MapIntrinsic),
     Io(crate::input::IoBuiltin),
+    Native(NativeIntrinsic),
 }
 
 pub(crate) fn is_builtin_name(name: &str) -> bool {
+    use crate::numeric::source_autodiff;
     name == "bigint_divmod"
+        || crate::value::fixed_integer::named_cast(name).is_some()
+        || crate::value::fixed_integer::intrinsics::Intrinsic::named(name).is_some()
+        || name == source_autodiff::VALUE_GRAD
+        || name == crate::numeric::tensor_graph::VALUE_GRAD
+        || crate::numeric::source_optimizer::TensorOptimizer::named(name).is_some()
+        || source_autodiff::named_unary(name).is_some()
         || ArrayIntrinsic::from_name(name).is_some()
         || ListIntrinsic::from_name(name).is_some()
         || MapIntrinsic::from_name(name).is_some()
         || crate::input::IoBuiltin::from_name(name).is_some()
         || Builtin::from_name(name).is_some()
+        || crate::numeric::source_tensor::TensorCall::named(name).is_some()
 }
 
 /// Static function signature and call-graph information. Spans are source bytes.
@@ -455,6 +474,7 @@ pub fn write_function_insight(
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedFunction {
     pub statements: Vec<ResolvedOperation>,
+    pub retirement: Option<std::sync::Arc<retirement::RetirementPlan>>,
     pub slots: usize,
     pub slot_types: Vec<TypeId>,
     pub defaults: Vec<Option<ResolvedExpression>>,
@@ -488,6 +508,23 @@ pub fn resolve(program: Program) -> Result<ResolvedProgram, Diagnostic> {
 pub fn resolve_with_type_limits(
     program: Program,
     limits: TypeLimits,
+) -> Result<ResolvedProgram, Diagnostic> {
+    let mut resolved = resolve_for_target(program, limits, NativeProfile::Scalar)?;
+    retirement::plan(&mut resolved);
+    Ok(resolved)
+}
+
+pub(crate) fn resolve_native(
+    program: Program,
+    profile: NativeProfile,
+) -> Result<ResolvedProgram, Diagnostic> {
+    resolve_for_target(program, TypeLimits::default(), profile)
+}
+
+fn resolve_for_target(
+    program: Program,
+    limits: TypeLimits,
+    profile: NativeProfile,
 ) -> Result<ResolvedProgram, Diagnostic> {
     let mut registry =
         TypeRegistryBuilder::new(limits).map_err(|e| type_info::failure(e, Span::default()))?;
@@ -597,6 +634,7 @@ pub fn resolve_with_type_limits(
     for (id, (declaration, bindings)) in declarations.iter_mut().zip(&generic_bindings).enumerate()
     {
         let mut resolver = Resolver::new(&metadata, &names, &layouts, &mut registry);
+        resolver.native_profile = profile;
         resolver.type_bindings = bindings;
         resolver.has_generics = has_generics;
         let function = if bindings.is_empty() {
@@ -609,6 +647,7 @@ pub fn resolve_with_type_limits(
     }
     let (entry, slot_types) = {
         let mut resolver = Resolver::new(&metadata, &names, &layouts, &mut registry);
+        resolver.native_profile = profile;
         resolver.instances = Some(&mut instances);
         resolver.has_generics = has_generics;
         resolver.statement_list(statements)?;
@@ -636,6 +675,7 @@ pub fn resolve_with_type_limits(
             )?;
         }
         let mut resolver = Resolver::new(&metadata, &names, &layouts, &mut registry);
+        resolver.native_profile = profile;
         resolver.type_bindings = &instance.bindings;
         resolver.has_generics = true;
         resolver.instances = Some(&mut instances);
@@ -661,6 +701,7 @@ pub fn resolve_with_type_limits(
         .count();
     let mut result = ResolvedProgram {
         statements: entry,
+        retirement: None,
         slot_types,
         statement_count,
         functions,
@@ -688,6 +729,7 @@ struct Resolver<'a> {
     layouts: &'a nominal::Layouts,
     result: Option<(SourceType, Span)>,
     pure: bool,
+    native_profile: NativeProfile,
     has_generics: bool,
     type_bindings: &'a [SourceType],
     instances: Option<&'a mut generics::Instances>,
@@ -718,6 +760,7 @@ impl<'a> Resolver<'a> {
             layouts,
             result: None,
             pure: false,
+            native_profile: NativeProfile::Scalar,
             has_generics: false,
             type_bindings: &[],
             instances: None,
@@ -1074,157 +1117,183 @@ impl<'a> Resolver<'a> {
             } => {
                 self.output(arguments, target, newline, span)?;
             }
-            Statement::Assign {
-                name,
-                name_span,
-                index,
-                operator,
-                operator_span,
-                value,
-                ..
-            } => {
-                if let AssignmentOperator::Compound(operator) = operator {
-                    if operator.is_comparison() {
-                        return Err(Diagnostic::new(
-                            DiagnosticKind::UnexpectedToken,
-                            operator_span,
-                            "compound assignment requires an arithmetic operator",
-                        ));
-                    }
-                }
-                check_name(&name, name_span)?;
-                let binding =
-                    lookup(&self.scopes, &name).ok_or_else(|| unknown_name(&name, name_span))?;
-                if !binding.mutable {
-                    return Err(Diagnostic::new(
-                            DiagnosticKind::ImmutableAssignment,
-                            name_span,
-                            format!("cannot assign to immutable binding {name:?}"),
-                        )
-                        .with_related(
-                            binding.declaration,
-                            "the immutable binding is declared here",
-                        )
-                        .with_help(if binding.repeat_index {
-                            "repeat indices are read-only; copy the index into a separate var variable to change a local value"
-                        } else if binding.parameter { "parameters are immutable; copy the parameter into a local var to change a local value" } else { "declare this binding with var to allow assignment" }));
-                }
-                let slot = binding.slot;
-                let expected_type = binding.kind.clone();
-                let declaration = binding.declaration;
-                if let Some(index_expression) = index {
-                    let index_span = index_expression.nodes()[index_expression.root()].span;
-                    let members = expected_type.tuple_elements().ok_or_else(|| {
-                        Diagnostic::new(
-                            DiagnosticKind::TypeMismatch,
-                            index_span,
-                            "indexed assignment currently supports tuple bindings only",
-                        )
-                        .with_help(
-                            "use var tuple = (...); or replace a non-tuple collection as a whole",
-                        )
-                    })?;
-                    let mut literal = index_expression.root();
-                    while let ExpressionKind::Group { expression } =
-                        index_expression.nodes()[literal].kind
-                    {
-                        literal = expression;
-                    }
-                    let element = match &index_expression.nodes()[literal].kind {
-                        ExpressionKind::Integer(n) if *n >= 0 => {
-                            usize::try_from(*n).ok().and_then(|n| members.get(n).map(|member| (n, member.clone())))
-                        }
-                        _ => None,
-                    }.ok_or_else(|| Diagnostic::new(
-                        DiagnosticKind::TupleIndex,
-                        index_span,
-                        "tuple assignment index must be a nonnegative integer literal within its arity",
-                    ).with_help("use tuple[0] = value; dynamic and computed indices are not supported"))?;
-                    let value = self.expression_with_expected(value, Some(&element.1))?;
-                    if value.kind != element.1 {
-                        let span = value.syntax.nodes()[value.syntax.root()].span;
-                        return Err(type_mismatch(span, element.1, value.kind)
-                            .with_related(declaration, "the tuple's type is established here"));
-                    }
-                    self.emit(
-                        ResolvedStatement::TupleSet {
-                            slot,
-                            index: element.0,
-                            value,
-                            index_span,
-                        },
-                        span,
-                    );
-                    return Ok(());
-                }
-                let value = self.expression_with_expected(value, Some(&expected_type))?;
-                match operator {
-                    AssignmentOperator::Compound(operator)
-                        if expected_type == ValueType::String
-                            && matches!(
-                                operator,
-                                BinaryOperator::Add | BinaryOperator::Multiply
-                            ) =>
-                    {
-                        let right_type = if operator == BinaryOperator::Add {
-                            ValueType::String
-                        } else {
-                            ValueType::Integer
-                        };
-                        require_type(&value.kind, right_type, operator_span).map_err(|error| {
-                            error.with_related(declaration, "the target binding is declared here")
-                        })?;
-                    }
-                    AssignmentOperator::Compound(operator)
-                        if operator.is_integer_only()
-                            && !(operator == BinaryOperator::Remainder
-                                && expected_type == ValueType::BigInt)
-                            && expected_type != ValueType::Integer =>
-                    {
-                        return Err(type_mismatch(
-                            operator_span,
-                            ValueType::Integer,
-                            expected_type,
-                        )
-                        .with_related(declaration, "the target binding is declared here"));
-                    }
-                    AssignmentOperator::Set if value.kind != expected_type => {
-                        let span = value.syntax.nodes()[value.syntax.root()].span;
-                        return Err(type_mismatch(span, expected_type, value.kind)
-                            .with_related(declaration, "the binding's type is established here"));
-                    }
-                    AssignmentOperator::Compound(_)
-                        if !expected_type.is_numeric() || value.kind != expected_type =>
-                    {
-                        let (expected, found) = if expected_type.is_numeric() {
-                            (expected_type, value.kind)
-                        } else {
-                            (ValueType::Integer.into(), expected_type)
-                        };
-                        return Err(type_mismatch(operator_span, expected, found)
-                            .with_related(declaration, "the target binding is declared here"));
-                    }
-                    _ => {}
-                }
-                self.emit(
-                    match operator {
-                        AssignmentOperator::Set => ResolvedStatement::Store { slot, value },
-                        AssignmentOperator::Compound(operator) => ResolvedStatement::Update {
-                            slot,
-                            operator,
-                            value,
-                            operator_span,
-                        },
-                    },
-                    span,
-                );
-            }
+            assignment @ Statement::Assign { .. } => self.lower_assignment(assignment)?,
             Statement::Match(_)
             | Statement::Block { .. }
             | Statement::Repeat { .. }
             | Statement::While { .. }
             | Statement::If { .. } => unreachable!("container statement"),
         }
+        Ok(())
+    }
+
+    // Compound expression and assignment temporaries should not enlarge the
+    // frame held by every leaf of a maximally nested block.
+    #[inline(never)]
+    fn lower_assignment(&mut self, statement: Statement) -> Result<(), Diagnostic> {
+        let Statement::Assign {
+            name,
+            name_span,
+            index,
+            operator,
+            operator_span,
+            value,
+            span,
+        } = statement
+        else {
+            unreachable!("assignment lowering requires an assignment");
+        };
+        if let AssignmentOperator::Compound(operator) = operator {
+            if operator.is_comparison() {
+                return Err(Diagnostic::new(
+                    DiagnosticKind::UnexpectedToken,
+                    operator_span,
+                    "compound assignment requires an arithmetic operator",
+                ));
+            }
+        }
+        check_name(&name, name_span)?;
+        let binding = lookup(&self.scopes, &name).ok_or_else(|| unknown_name(&name, name_span))?;
+        if !binding.mutable {
+            return Err(Diagnostic::new(
+                    DiagnosticKind::ImmutableAssignment,
+                    name_span,
+                    format!("cannot assign to immutable binding {name:?}"),
+                )
+                .with_related(
+                    binding.declaration,
+                    "the immutable binding is declared here",
+                )
+                .with_help(if binding.repeat_index {
+                    "repeat indices are read-only; copy the index into a separate var variable to change a local value"
+                } else if binding.parameter { "parameters are immutable; copy the parameter into a local var to change a local value" } else { "declare this binding with var to allow assignment" }));
+        }
+        let slot = binding.slot;
+        let expected_type = binding.kind.clone();
+        let declaration = binding.declaration;
+        if let Some(index_expression) = index {
+            let index_span = index_expression.nodes()[index_expression.root()].span;
+            let members = expected_type.tuple_elements().ok_or_else(|| {
+                Diagnostic::new(
+                    DiagnosticKind::TypeMismatch,
+                    index_span,
+                    "indexed assignment currently supports tuple bindings only",
+                )
+                .with_help("use var tuple = (...); or replace a non-tuple collection as a whole")
+            })?;
+            let mut literal = index_expression.root();
+            while let ExpressionKind::Group { expression } = index_expression.nodes()[literal].kind
+            {
+                literal = expression;
+            }
+            let element = match &index_expression.nodes()[literal].kind {
+                ExpressionKind::Integer(n) if *n >= 0 => usize::try_from(*n)
+                    .ok()
+                    .and_then(|n| members.get(n).map(|member| (n, member.clone()))),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    DiagnosticKind::TupleIndex,
+                    index_span,
+                    "tuple assignment index must be a nonnegative integer literal within its arity",
+                )
+                .with_help("use tuple[0] = value; dynamic and computed indices are not supported")
+            })?;
+            let value = self.expression_with_expected(value, Some(&element.1))?;
+            if value.kind != element.1 {
+                let span = value.syntax.nodes()[value.syntax.root()].span;
+                return Err(type_mismatch(span, element.1, value.kind)
+                    .with_related(declaration, "the tuple's type is established here"));
+            }
+            self.emit(
+                ResolvedStatement::TupleSet {
+                    slot,
+                    index: element.0,
+                    value,
+                    index_span,
+                },
+                span,
+            );
+            return Ok(());
+        }
+        let integer_count = matches!(operator, AssignmentOperator::Compound(op)
+            if uses_integer_count(&expected_type, op));
+        let rhs = if integer_count {
+            ValueType::Integer.into()
+        } else {
+            expected_type.clone()
+        };
+        let value = self.expression_with_expected(value, Some(&rhs))?;
+        match operator {
+            AssignmentOperator::Compound(_) if integer_count => {
+                require_type(&value.kind, ValueType::Integer, operator_span)?;
+            }
+            AssignmentOperator::Compound(op) if expected_type.as_tensor().is_some() => {
+                use crate::numeric::source_tensor::{tensor_shape, TensorCall};
+                let operation = TensorCall::operator(op).ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagnosticKind::TypeMismatch,
+                        operator_span,
+                        "unsupported tensor compound operator",
+                    )
+                })?;
+                let left = tensor_shape(&expected_type, operator_span)?;
+                let right =
+                    tensor_shape(&value.kind, value.syntax.nodes()[value.syntax.root()].span)?;
+                let result = operation.infer_binary(left, right, operator_span)?;
+                require_type(&result, &expected_type, operator_span)?;
+            }
+            AssignmentOperator::Compound(operator)
+                if expected_type == ValueType::String
+                    && matches!(operator, BinaryOperator::Add | BinaryOperator::Multiply) =>
+            {
+                let right_type = if operator == BinaryOperator::Add {
+                    ValueType::String
+                } else {
+                    ValueType::Integer
+                };
+                require_type(&value.kind, right_type, operator_span).map_err(|error| {
+                    error.with_related(declaration, "the target binding is declared here")
+                })?;
+            }
+            AssignmentOperator::Compound(operator) if operator.is_integer_only() => {
+                require_integer_operation(&expected_type, operator, operator_span)
+                    .and_then(|_| require_type(&value.kind, &expected_type, operator_span))
+                    .map_err(|error| {
+                        error.with_related(declaration, "the target binding is declared here")
+                    })?;
+            }
+            AssignmentOperator::Set if value.kind != expected_type => {
+                let span = value.syntax.nodes()[value.syntax.root()].span;
+                return Err(type_mismatch(span, expected_type, value.kind)
+                    .with_related(declaration, "the binding's type is established here"));
+            }
+            AssignmentOperator::Compound(_)
+                if !expected_type.is_numeric() || value.kind != expected_type =>
+            {
+                let (expected, found) = if expected_type.is_numeric() {
+                    (expected_type, value.kind)
+                } else {
+                    (ValueType::Integer.into(), expected_type)
+                };
+                return Err(type_mismatch(operator_span, expected, found)
+                    .with_related(declaration, "the target binding is declared here"));
+            }
+            _ => {}
+        }
+        self.emit(
+            match operator {
+                AssignmentOperator::Set => ResolvedStatement::Store { slot, value },
+                AssignmentOperator::Compound(operator) => ResolvedStatement::Update {
+                    slot,
+                    operator,
+                    value,
+                    operator_span,
+                },
+            },
+            span,
+        );
         Ok(())
     }
 
@@ -1490,6 +1559,188 @@ fn lookup<'a>(scopes: &'a [Scope], name: &str) -> Option<&'a Binding> {
     scopes.iter().rev().find_map(|scope| scope.get(name))
 }
 
+// Keep graph construction and shape dispatch out of ordinary expression
+// resolution, which can run under the maximum allowed block nesting.
+#[inline(never)]
+fn resolve_numeric_call(
+    name: &str,
+    span: Span,
+    syntax: &Expression,
+    arguments: &[crate::ast::CallArgument],
+    types: &[SourceType],
+    slots: &[Option<usize>],
+    calls: &[Option<ResolvedCall>],
+) -> Result<Option<(SourceType, ResolvedCall)>, Diagnostic> {
+    use crate::numeric::{
+        source_autodiff::{self, ScalarGraph},
+        source_optimizer::TensorOptimizer,
+        source_tensor::TensorCall,
+        tensor_graph::{self, TensorGraph},
+    };
+    use crate::value::fixed_integer;
+
+    let target = fixed_integer::named_cast(name).or_else(|| {
+        (name == "to_integer"
+            && arguments
+                .first()
+                .is_some_and(|arg| fixed_type(&types[arg.expression])))
+        .then_some(ValueType::Integer)
+    });
+    if let Some(target) = target {
+        if arguments.len() != 1 || arguments[0].label.is_some() {
+            return Err(Diagnostic::new(
+                DiagnosticKind::CallArguments,
+                span,
+                "integer conversion requires one positional argument",
+            ));
+        }
+        let input = arguments[0].expression;
+        if !fixed_integer::can_cast(target, &types[input]) {
+            return Err(Diagnostic::new(
+                DiagnosticKind::TypeMismatch,
+                syntax.nodes()[input].span,
+                format!(
+                    "cannot convert {} to {target}; supply an integer, fixed-width value or bigint",
+                    types[input]
+                ),
+            ));
+        }
+        return Ok(Some((target.into(), ResolvedCall::FixedCast(target))));
+    }
+    if let Some(operation) = fixed_integer::intrinsics::Intrinsic::named(name).filter(|op| {
+        !op.is_bit_operation()
+            || arguments
+                .first()
+                .is_some_and(|argument| fixed_type(&types[argument.expression]))
+    }) {
+        if arguments.len() != operation.arity() || arguments.iter().any(|arg| arg.label.is_some()) {
+            return Err(Diagnostic::new(
+                DiagnosticKind::CallArguments,
+                span,
+                format!("{name} requires {} positional arguments", operation.arity()),
+            ));
+        }
+        let first = arguments[0].expression;
+        let kind = types[first]
+            .as_primitive()
+            .filter(|kind| kind.fixed_integer_width().is_some())
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    DiagnosticKind::TypeMismatch,
+                    syntax.nodes()[first].span,
+                    format!("{name} requires an explicitly sized integer operand"),
+                )
+            })?;
+        if let Some(argument) = arguments.get(1) {
+            let expected = if operation.takes_count() {
+                ValueType::Integer
+            } else {
+                kind
+            };
+            require_type(
+                &types[argument.expression],
+                expected,
+                syntax.nodes()[argument.expression].span,
+            )?;
+        }
+        let result = if operation.reports_overflow() {
+            SourceType::tuple(vec![kind.into(), ValueType::Boolean.into()])
+                .expect("overflow tuple type")
+        } else if operation.returns_count() {
+            ValueType::Integer.into()
+        } else {
+            kind.into()
+        };
+        return Ok(Some((result, ResolvedCall::FixedIntrinsic(operation))));
+    }
+    if name == tensor_graph::VALUE_GRAD {
+        let (graph, kind) = TensorGraph::compile(syntax, arguments, types, slots, calls, span)?;
+        return Ok(Some((
+            kind,
+            ResolvedCall::TensorGraph(std::sync::Arc::new(graph)),
+        )));
+    }
+    let scalar = ValueType::Float;
+    if name == source_autodiff::VALUE_GRAD {
+        let graph = ScalarGraph::compile(syntax, arguments, types, slots, calls, span)?;
+        let pair = SourceType::tuple(vec![scalar.into(), scalar.into()]).expect("float pair type");
+        return Ok(Some((
+            pair,
+            ResolvedCall::ScalarGraph(std::sync::Arc::new(graph)),
+        )));
+    }
+    if let Some(operation) = source_autodiff::named_unary(name) {
+        match arguments {
+            [argument] if argument.label.is_none() => require_type(
+                &types[argument.expression],
+                scalar,
+                syntax.nodes()[argument.expression].span,
+            )?,
+            _ => {
+                return Err(Diagnostic::new(
+                    DiagnosticKind::CallArguments,
+                    span,
+                    "scalar activation requires one positional float argument",
+                ))
+            }
+        }
+        return Ok(Some((scalar.into(), ResolvedCall::ScalarUnary(operation))));
+    }
+    if let Some(optimizer) = TensorOptimizer::named(name) {
+        let kind = optimizer.infer(syntax, arguments, types, span)?;
+        return Ok(Some((kind, ResolvedCall::TensorOptimizer(optimizer))));
+    }
+    let operation = TensorCall::named(name).or_else(|| {
+        let uses_tensor = arguments
+            .iter()
+            .any(|arg| types[arg.expression].as_tensor().is_some());
+        if uses_tensor {
+            Builtin::from_name(name).and_then(TensorCall::overloaded)
+        } else {
+            None
+        }
+    });
+    operation
+        .map(|op| {
+            op.infer(syntax, arguments, types, span)
+                .map(|kind| (kind, ResolvedCall::Tensor(op)))
+        })
+        .transpose()
+}
+
+fn uses_integer_count(kind: &SourceType, operation: BinaryOperator) -> bool {
+    crate::value::fixed_integer::is_shift(operation)
+        && (fixed_type(kind) || kind.has_constraint(TypeConstraint::Bitwise))
+}
+
+fn integer_operator_requirement(
+    kind: &SourceType,
+    constraint: TypeConstraint,
+    supported: bool,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    if supported {
+        return Ok(());
+    }
+    match kind {
+        SourceType::Parameter(parameter) => Err(generics::operation(parameter, constraint, span)),
+        _ => Err(type_mismatch(span, ValueType::Integer, kind)),
+    }
+}
+
+fn require_integer_operation(
+    kind: &SourceType,
+    operation: BinaryOperator,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    let (bound, supported) = if operation == BinaryOperator::Remainder {
+        (TypeConstraint::Integral, kind.is_integral())
+    } else {
+        (TypeConstraint::Bitwise, kind.is_bitwise())
+    };
+    integer_operator_requirement(kind, bound, supported, span)
+}
+
 fn resolve_expression(
     mut syntax: Expression,
     resolver: &mut Resolver<'_>,
@@ -1717,6 +1968,23 @@ fn resolve_expression(
                 }
                 (SourceType::from(ValueType::Integers), None)
             }
+            ExpressionKind::Tensor { kind, elements } => {
+                if kind.as_tensor().map(|t| t.cell_count()) != Some(elements.len()) {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::TensorShape,
+                        node.span,
+                        "tensor literal payload does not match its shape",
+                    ));
+                }
+                for &element in elements {
+                    require_type(
+                        &types[element],
+                        ValueType::Float,
+                        syntax.nodes()[element].span,
+                    )?;
+                }
+                (kind.clone(), None)
+            }
             ExpressionKind::Vector { elements } => {
                 for &element in elements {
                     require_type(
@@ -1733,6 +2001,29 @@ fn resolve_expression(
                 operator_span,
                 source_literal,
             } => {
+                if let Some(tensor) = types[*vector].as_tensor() {
+                    require_type(
+                        &types[*index],
+                        ValueType::Integer,
+                        syntax.nodes()[*index].span,
+                    )?;
+                    let (_, inner) = tensor.dimensions().split_first().ok_or_else(|| {
+                        Diagnostic::new(
+                            DiagnosticKind::TensorIndex,
+                            *operator_span,
+                            "cannot index rank-zero tensor; use tensor_item",
+                        )
+                    })?;
+                    let kind = if inner.is_empty() {
+                        ValueType::Float.into()
+                    } else {
+                        crate::numeric::source_tensor::source_shape(inner, *operator_span)?
+                    };
+                    slots.push(None);
+                    calls.push(None);
+                    types.push(kind);
+                    continue;
+                }
                 if let Some(array) = types[*vector].as_array() {
                     require_type(
                         &types[*index],
@@ -1817,6 +2108,35 @@ fn resolve_expression(
                 let type_arguments = type_arguments
                     .as_ref()
                     .map_or(&[][..], |types| types.as_slice());
+                if !names.contains_key(name) {
+                    if let Some(intrinsic) = NativeIntrinsic::named(name) {
+                        check_native_intrinsic(
+                            intrinsic,
+                            resolver.native_profile,
+                            pure,
+                            *function_span,
+                            type_arguments.is_empty(),
+                            arguments,
+                        )?;
+                        let result = match intrinsic {
+                            NativeIntrinsic::Statement(_) => ValueType::Unit,
+                            NativeIntrinsic::Value(op) => {
+                                for (index, argument) in arguments.iter().enumerate() {
+                                    require_type(
+                                        &types[argument.expression],
+                                        op.parameter_type(index),
+                                        syntax.nodes()[argument.expression].span,
+                                    )?;
+                                }
+                                op.result_type()
+                            }
+                        };
+                        slots.push(None);
+                        calls.push(Some(ResolvedCall::Native(intrinsic)));
+                        types.push(result.into());
+                        continue;
+                    }
+                }
                 if let Some(argument) = type_arguments
                     .first()
                     .filter(|_| !names.contains_key(name) && is_builtin_name(name))
@@ -2097,6 +2417,22 @@ fn resolve_expression(
                     types.push(result);
                     continue;
                 }
+                if !names.contains_key(name) {
+                    if let Some((kind, operation)) = resolve_numeric_call(
+                        name,
+                        *function_span,
+                        &syntax,
+                        arguments,
+                        &types,
+                        &slots,
+                        &calls,
+                    )? {
+                        slots.push(None);
+                        calls.push(Some(operation));
+                        types.push(kind);
+                        continue;
+                    }
+                }
                 if let Some(builtin) =
                     Builtin::from_name(name).filter(|_| !names.contains_key(name))
                 {
@@ -2337,28 +2673,43 @@ fn resolve_expression(
                 operand,
                 operator_span,
             } => {
-                require_type(&types[*operand], ValueType::Integer, *operator_span)?;
-                (SourceType::from(ValueType::Integer), None)
+                let kind = &types[*operand];
+                integer_operator_requirement(
+                    kind,
+                    TypeConstraint::Bitwise,
+                    kind.is_bitwise(),
+                    *operator_span,
+                )?;
+                (kind.clone(), None)
             }
             ExpressionKind::Negate {
                 operand,
                 operator_span,
             } => {
-                if !types[*operand].is_numeric() {
-                    if let SourceType::Parameter(parameter) = &types[*operand] {
-                        return Err(generics::operation(
-                            parameter,
-                            crate::types::TypeConstraint::Numeric,
+                if types[*operand].as_tensor().is_some() {
+                    call = Some(ResolvedCall::Tensor(
+                        crate::numeric::source_tensor::TensorCall::Unary(
+                            crate::numeric::tensor::TensorUnary::Negate,
+                        ),
+                    ));
+                    (types[*operand].clone(), None)
+                } else {
+                    if !types[*operand].is_numeric() {
+                        if let SourceType::Parameter(parameter) = &types[*operand] {
+                            return Err(generics::operation(
+                                parameter,
+                                crate::types::TypeConstraint::Numeric,
+                                *operator_span,
+                            ));
+                        }
+                        return Err(type_mismatch(
                             *operator_span,
+                            ValueType::Integer,
+                            &types[*operand],
                         ));
                     }
-                    return Err(type_mismatch(
-                        *operator_span,
-                        ValueType::Integer,
-                        &types[*operand],
-                    ));
+                    (types[*operand].clone(), None)
                 }
-                (types[*operand].clone(), None)
             }
             ExpressionKind::Not {
                 operand,
@@ -2383,6 +2734,17 @@ fn resolve_expression(
                 operator,
                 operator_span,
             } => {
+                use crate::numeric::source_tensor::{tensor_shape, TensorCall};
+                if let Some(operation) = TensorCall::operator(*operator).filter(|_| {
+                    types[*left].as_tensor().is_some() || types[*right].as_tensor().is_some()
+                }) {
+                    let left = tensor_shape(&types[*left], syntax.nodes()[*left].span)?;
+                    let right = tensor_shape(&types[*right], syntax.nodes()[*right].span)?;
+                    types.push(operation.infer_binary(left, right, *operator_span)?);
+                    slots.push(None);
+                    calls.push(Some(ResolvedCall::Tensor(operation)));
+                    continue;
+                }
                 match operator {
                     BinaryOperator::Add | BinaryOperator::Multiply
                         if types[*left] == ValueType::String => {}
@@ -2407,12 +2769,8 @@ fn resolve_expression(
                         }
                     }
                     operator if operator.is_comparison() && types[*left].is_ordered() => {}
-                    operator
-                        if operator.is_integer_only()
-                            && !(*operator == BinaryOperator::Remainder
-                                && types[*left] == ValueType::BigInt) =>
-                    {
-                        require_type(&types[*left], ValueType::Integer, *operator_span)?;
+                    operator if operator.is_integer_only() => {
+                        require_integer_operation(&types[*left], *operator, *operator_span)?;
                     }
                     _ => {
                         if !types[*left].is_numeric() {
@@ -2436,12 +2794,14 @@ fn resolve_expression(
                         }
                     }
                 }
-                let right_type =
-                    if *operator == BinaryOperator::Multiply && types[*left] == ValueType::String {
-                        SourceType::from(ValueType::Integer)
-                    } else {
-                        types[*left].clone()
-                    };
+                let right_type = if (*operator == BinaryOperator::Multiply
+                    && types[*left] == ValueType::String)
+                    || uses_integer_count(&types[*left], *operator)
+                {
+                    SourceType::from(ValueType::Integer)
+                } else {
+                    types[*left].clone()
+                };
                 require_type(&types[*right], &right_type, *operator_span).map_err(|error| {
                     error
                         .with_related(
@@ -2517,6 +2877,52 @@ fn check_argument(
             format!("parameter {:?} is declared here", parameter.name),
         )
     })
+}
+
+#[inline(never)]
+fn check_native_intrinsic(
+    intrinsic: NativeIntrinsic,
+    profile: NativeProfile,
+    pure: bool,
+    span: Span,
+    has_no_type_arguments: bool,
+    arguments: &[crate::ast::CallArgument],
+) -> Result<(), Diagnostic> {
+    if !intrinsic.available(profile) {
+        return Err(Diagnostic::new(
+            DiagnosticKind::NativeUnsupported,
+            span,
+            "this intrinsic is unavailable in the selected execution environment",
+        )
+        .with_help("use a compatible x86-64 UEFI firmware or kernel target"));
+    }
+    if !has_no_type_arguments
+        || arguments.len() != intrinsic.arity()
+        || arguments.iter().any(|argument| argument.label.is_some())
+    {
+        return Err(Diagnostic::new(
+            DiagnosticKind::CallArguments,
+            span,
+            format!(
+                "expected {} positional arguments and no type arguments",
+                intrinsic.arity()
+            ),
+        ));
+    }
+    if pure {
+        return Err(Diagnostic::new(
+            DiagnosticKind::ImpureFunction,
+            span,
+            "pure functions cannot use native platform effects",
+        ));
+    }
+    Ok(())
+}
+
+fn fixed_type(kind: &SourceType) -> bool {
+    kind.as_primitive()
+        .and_then(ValueType::fixed_integer_width)
+        .is_some()
 }
 
 pub(crate) fn require_type(

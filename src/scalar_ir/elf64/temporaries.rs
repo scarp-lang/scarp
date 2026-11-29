@@ -110,12 +110,12 @@ impl TemporaryLayout {
                 }
                 Ok(())
             };
-            let (write, reads, arguments) = step.kind.register_accesses();
+            let (writes, reads, arguments) = step.kind.register_accesses();
             for register in reads
                 .into_iter()
                 .flatten()
                 .chain(arguments.iter().copied())
-                .chain(write)
+                .chain(writes.into_iter().flatten())
             {
                 touch(register)?;
             }
@@ -204,15 +204,17 @@ impl TemporaryLayout {
                 outgoing.union(live_at(target)?);
             }
 
-            let (write, reads, arguments) = step.kind.register_accesses();
+            let (writes, reads, arguments) = step.kind.register_accesses();
             let inputs = reads.into_iter().flatten().chain(arguments.iter().copied());
-            if let Some(dst) = write {
+            for dst in writes.into_iter().flatten() {
                 written.insert(dst);
                 outgoing.remove(dst);
+            }
+            for dst in writes.into_iter().flatten() {
                 // A store cannot overwrite anything still live after it.
-                // Keep same-instruction operands separate even at last use.
+                // Keep the two destinations and all operands separate at dispatch.
                 let mut neighbors = outgoing;
-                for src in inputs.clone() {
+                for src in inputs.clone().chain(writes.into_iter().flatten()) {
                     if src != dst {
                         neighbors.insert(src);
                     }
@@ -283,9 +285,12 @@ impl TemporaryLayout {
                 | Operation::Boolean { .. }
                 | Operation::Load { .. }
                 | Operation::Move { .. }
+                | Operation::FixedCast { .. }
+                | Operation::FixedIntrinsic { .. }
                 | Operation::Unary { .. }
                 | Operation::Binary { .. }
-                | Operation::Index { .. } => true,
+                | Operation::Index { .. }
+                | Operation::Native { .. } => true,
             });
     }
 

@@ -5,16 +5,19 @@
 
 mod aggregates;
 mod elf64;
+mod integer_width;
 mod optimize;
 mod program;
 
 use crate::{
     ast::{BinaryOperator, ExpressionKind, LogicalOperator, Statement},
     diagnostics::{Diagnostic, DiagnosticKind, Span},
+    native_platform::{NativeIntrinsic, NativeProfile, NativeValueOp},
     resolver::{ResolvedCall, ResolvedExpression, ResolvedProgram},
     types::TypeRegistry,
-    value::ValueType,
+    value::{fixed_integer::intrinsics::Intrinsic as FixedIntrinsic, ValueType},
 };
+use integer_width::IntegerWidth;
 use std::{borrow::Cow, ops::Range};
 
 const MAX_IR_REGISTERS: usize = 1024;
@@ -33,6 +36,7 @@ fn invalid(span: Span) -> Diagnostic {
 struct CallTargets {
     indices: Vec<Option<usize>>,
     arities: Vec<usize>,
+    profile: NativeProfile,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +73,17 @@ enum Operation {
         dst: usize,
         src: usize,
     },
+    FixedCast {
+        dst: usize,
+        src: usize,
+    },
+    FixedIntrinsic {
+        dst: usize,
+        overflow: Option<usize>,
+        left: usize,
+        right: Option<usize>,
+        op: FixedIntrinsic,
+    },
     Unary {
         dst: usize,
         src: usize,
@@ -92,6 +107,13 @@ enum Operation {
         callee: usize,
         arguments: Vec<usize>,
     },
+    /// An effectful, bounded platform primitive. Results stay unknown to
+    /// optimization even if every operand is a constant.
+    Native {
+        dst: usize,
+        op: NativeValueOp,
+        arguments: Vec<usize>,
+    },
     /// Both paths are conservatively considered possible by the verifier.
     /// The target must be forward and may point exactly past the last step.
     Branch {
@@ -106,27 +128,37 @@ enum Operation {
 }
 
 impl Operation {
-    fn register_accesses(&self) -> (Option<usize>, [Option<usize>; 2], &[usize]) {
+    fn register_accesses(&self) -> ([Option<usize>; 2], [Option<usize>; 2], &[usize]) {
         match *self {
-            Self::Work | Self::Jump { .. } => (None, [None, None], &[]),
+            Self::Work | Self::Jump { .. } => ([None, None], [None, None], &[]),
             Self::Integer { dst, .. } | Self::Boolean { dst, .. } | Self::Load { dst, .. } => {
-                (Some(dst), [None, None], &[])
+                ([Some(dst), None], [None, None], &[])
             }
-            Self::Move { dst, src } | Self::Unary { dst, src, .. } => {
-                (Some(dst), [Some(src), None], &[])
-            }
+            Self::Move { dst, src }
+            | Self::FixedCast { dst, src }
+            | Self::Unary { dst, src, .. } => ([Some(dst), None], [Some(src), None], &[]),
+            Self::FixedIntrinsic {
+                dst,
+                overflow,
+                left,
+                right,
+                ..
+            } => ([Some(dst), overflow], [Some(left), right], &[]),
             Self::Binary {
                 dst, left, right, ..
-            } => (Some(dst), [Some(left), Some(right)], &[]),
-            Self::Branch { condition, .. } => (None, [Some(condition), None], &[]),
+            } => ([Some(dst), None], [Some(left), Some(right)], &[]),
+            Self::Branch { condition, .. } => ([None, None], [Some(condition), None], &[]),
             Self::Index {
                 dst,
                 index,
                 ref elements,
-            } => (Some(dst), [Some(index), None], elements),
+            } => ([Some(dst), None], [Some(index), None], elements),
             Self::Call {
                 dst, ref arguments, ..
-            } => (Some(dst), [None, None], arguments),
+            }
+            | Self::Native {
+                dst, ref arguments, ..
+            } => ([Some(dst), None], [None, None], arguments),
         }
     }
 
@@ -152,6 +184,7 @@ enum Task {
     Visit(usize),
     Finish(usize),
     FinishCall(usize),
+    FinishCast(usize, usize),
     Logical(usize),
     CloseLogical {
         node: usize,
@@ -269,7 +302,9 @@ impl ScalarExpressionIr {
         let mut ranges = Vec::with_capacity(nodes.len());
         for (index, node) in nodes.iter().enumerate() {
             let kind = expression.types[index];
-            if let Some(scalar) = aggregates::scalar(kind) {
+            if let Some(scalar) = aggregates::scalar(kind)
+                .filter(|scalar| frame.is_some() || IntegerWidth::fixed(*scalar).is_none())
+            {
                 registers[index] = scalar;
                 ranges.push(index..index + 1);
             } else {
@@ -392,7 +427,27 @@ impl ScalarExpressionIr {
                             tasks.push(Task::Visit(*subscript));
                             tasks.push(Task::Visit(*vector));
                         }
-                        ExpressionKind::UserCall { arguments, .. } if call_targets.is_some() => {
+                        ExpressionKind::UserCall { arguments, .. }
+                            if frame.is_some()
+                                && matches!(
+                                    expression.calls[index],
+                                    Some(ResolvedCall::FixedCast(_))
+                                ) =>
+                        {
+                            let [argument] = arguments.as_slice() else {
+                                return Err(invalid(node.span));
+                            };
+                            tasks.push(Task::FinishCast(index, argument.expression));
+                            tasks.push(Task::Visit(argument.expression));
+                        }
+                        ExpressionKind::UserCall { arguments, .. }
+                            if call_targets.is_some()
+                                || (frame.is_some()
+                                    && matches!(
+                                        expression.calls[index],
+                                        Some(ResolvedCall::FixedIntrinsic(_))
+                                    )) =>
+                        {
                             tasks.push(Task::FinishCall(index));
                             for argument in arguments.iter().rev() {
                                 tasks.push(Task::Visit(argument.expression));
@@ -401,19 +456,67 @@ impl ScalarExpressionIr {
                         _ => return Err(invalid(node.span)),
                     }
                 }
+                Task::FinishCast(dst, src) => {
+                    let span = nodes[dst].span;
+                    ir.emit(span, Operation::Work)?;
+                    ir.emit(span, Operation::FixedCast { dst, src })?;
+                }
                 Task::FinishCall(index) => {
                     let node = &nodes[index];
-                    let (
-                        ExpressionKind::UserCall { arguments, .. },
-                        Some(ResolvedCall::User {
-                            function,
-                            parameters,
-                        }),
-                    ) = (&node.kind, &expression.calls[index])
+                    let ExpressionKind::UserCall { arguments, .. } = &node.kind else {
+                        return Err(invalid(node.span));
+                    };
+                    if let Some(ResolvedCall::FixedIntrinsic(op)) = expression.calls[index] {
+                        let destinations = ranges[index].clone();
+                        if arguments.len() != op.arity()
+                            || destinations.len() != 1 + usize::from(op.reports_overflow())
+                        {
+                            return Err(invalid(node.span));
+                        }
+                        ir.emit(node.span, Operation::Work)?;
+                        // Match the interpreter's work charge for both
+                        // tuple elements even though native lanes are inline.
+                        if op.reports_overflow() {
+                            ir.emit(node.span, Operation::Work)?;
+                            ir.emit(node.span, Operation::Work)?;
+                        }
+                        ir.emit(
+                            node.span,
+                            Operation::FixedIntrinsic {
+                                dst: destinations.start,
+                                overflow: op.reports_overflow().then_some(destinations.start + 1),
+                                left: arguments[0].expression,
+                                right: arguments.get(1).map(|arg| arg.expression),
+                                op,
+                            },
+                        )?;
+                        continue;
+                    }
+                    let targets = call_targets.ok_or_else(|| invalid(node.span))?;
+                    if let Some(ResolvedCall::Native(intrinsic @ NativeIntrinsic::Value(op))) =
+                        expression.calls[index]
+                    {
+                        if !intrinsic.available(targets.profile) || arguments.len() != op.arity() {
+                            return Err(invalid(node.span));
+                        }
+                        ir.emit(node.span, Operation::Work)?;
+                        ir.emit(
+                            node.span,
+                            Operation::Native {
+                                dst: index,
+                                op,
+                                arguments: arguments.iter().map(|arg| arg.expression).collect(),
+                            },
+                        )?;
+                        continue;
+                    }
+                    let Some(ResolvedCall::User {
+                        function,
+                        parameters,
+                    }) = &expression.calls[index]
                     else {
                         return Err(invalid(node.span));
                     };
-                    let targets = call_targets.ok_or_else(|| invalid(node.span))?;
                     let callee = targets
                         .indices
                         .get(*function)
@@ -673,7 +776,7 @@ impl ScalarExpressionIr {
                 .registers
                 .iter()
                 .chain(self.slots.iter())
-                .any(|kind| !matches!(kind, ValueType::Integer | ValueType::Boolean))
+                .any(|&kind| !integer_width::scalar(kind))
         {
             return Err(invalid(Span::default()));
         }
@@ -709,12 +812,57 @@ impl ScalarExpressionIr {
                     require_read(&initialized, types, *src, kind, span)?;
                     initialized[*dst] = true;
                 }
-                Operation::Unary { dst, src, op } => {
-                    let kind = if *op == Unary::Not {
-                        ValueType::Boolean
-                    } else {
+                Operation::FixedCast { dst, src } => {
+                    let from = *types.get(*src).ok_or_else(|| invalid(span))?;
+                    let to = *types.get(*dst).ok_or_else(|| invalid(span))?;
+                    if IntegerWidth::of(from).is_none() || IntegerWidth::of(to).is_none() {
+                        return Err(invalid(span));
+                    }
+                    require_read(&initialized, types, *src, from, span)?;
+                    initialized[*dst] = true;
+                }
+                Operation::FixedIntrinsic {
+                    dst,
+                    overflow,
+                    left,
+                    right,
+                    op,
+                } => {
+                    let kind = *types.get(*left).ok_or_else(|| invalid(span))?;
+                    if IntegerWidth::fixed(kind).is_none()
+                        || op.arity() != 1 + usize::from(right.is_some())
+                        || op.reports_overflow() != overflow.is_some()
+                    {
+                        return Err(invalid(span));
+                    }
+                    require_read(&initialized, types, *left, kind, span)?;
+                    if let Some(right) = *right {
+                        let expected = if op.takes_count() {
+                            ValueType::Integer
+                        } else {
+                            kind
+                        };
+                        require_read(&initialized, types, right, expected, span)?;
+                    }
+                    let result = if op.returns_count() {
                         ValueType::Integer
+                    } else {
+                        kind
                     };
+                    register_type(types, *dst, result, span)?;
+                    initialized[*dst] = true;
+                    if let Some(overflow) = *overflow {
+                        register_type(types, overflow, ValueType::Boolean, span)?;
+                        initialized[overflow] = true;
+                    }
+                }
+                Operation::Unary { dst, src, op } => {
+                    let kind = *types.get(*src).ok_or_else(|| invalid(span))?;
+                    if (*op == Unary::Not && kind != ValueType::Boolean)
+                        || (*op != Unary::Not && IntegerWidth::of(kind).is_none())
+                    {
+                        return Err(invalid(span));
+                    }
                     register_type(types, *dst, kind, span)?;
                     require_read(&initialized, types, *src, kind, span)?;
                     initialized[*dst] = true;
@@ -727,16 +875,21 @@ impl ScalarExpressionIr {
                 } => {
                     let kind = *types.get(*left).ok_or_else(|| invalid(span))?;
                     if !matches!(op, BinaryOperator::Equal | BinaryOperator::NotEqual)
-                        && kind != ValueType::Integer
+                        && IntegerWidth::of(kind).is_none()
                     {
                         return Err(invalid(span));
                     }
                     require_read(&initialized, types, *left, kind, span)?;
-                    require_read(&initialized, types, *right, kind, span)?;
+                    let right_kind = if crate::value::fixed_integer::is_shift(*op) {
+                        ValueType::Integer
+                    } else {
+                        kind
+                    };
+                    require_read(&initialized, types, *right, right_kind, span)?;
                     let result_kind = if op.is_comparison() {
                         ValueType::Boolean
                     } else {
-                        ValueType::Integer
+                        kind
                     };
                     register_type(types, *dst, result_kind, span)?;
                     initialized[*dst] = true;
@@ -772,6 +925,22 @@ impl ScalarExpressionIr {
                         require_read(&initialized, types, argument, ValueType::Integer, span)?;
                     }
                     register_type(types, *dst, ValueType::Integer, span)?;
+                    initialized[*dst] = true;
+                }
+                Operation::Native { dst, op, arguments } => {
+                    if arguments.len() != op.arity() {
+                        return Err(invalid(span));
+                    }
+                    for (index, &argument) in arguments.iter().enumerate() {
+                        require_read(
+                            &initialized,
+                            types,
+                            argument,
+                            op.parameter_type(index),
+                            span,
+                        )?;
+                    }
+                    register_type(types, *dst, op.result_type(), span)?;
                     initialized[*dst] = true;
                 }
             }
@@ -852,14 +1021,81 @@ pub(crate) fn emit_bounded_integer_entry(
     max_stack_bytes: u32,
     recursion_frames: Option<usize>,
 ) -> Result<crate::native_object::FreestandingEntry, Diagnostic> {
+    let ir = lower_entry(source, entry, recursion_frames)?;
+    elf64::emit_bounded_entry(&ir, max_work, max_stack_bytes)
+}
+
+pub(crate) fn emit_flat_entry(
+    source: &str,
+    entry: &str,
+    max_work: u32,
+    max_stack_bytes: u32,
+) -> Result<crate::native_object::FlatEntry, Diagnostic> {
+    let ir = lower_entry(source, entry, None)?;
+    elf64::emit_flat_entry(&ir, max_work, max_stack_bytes)
+}
+
+fn lower_entry(
+    source: &str,
+    entry: &str,
+    recursion_frames: Option<usize>,
+) -> Result<program::ScalarCallGraph, Diagnostic> {
     let resolved = crate::compile(source)?;
-    let ir = program::ScalarCallGraph::lower(
+    program::ScalarCallGraph::lower(
         &resolved,
         entry,
         elf64::MAX_INTEGER_ARGUMENTS,
         recursion_frames,
-    )?;
-    elf64::emit_bounded_entry(&ir, max_work, max_stack_bytes)
+    )
+}
+
+pub(crate) fn emit_linux_executable(
+    source: &str,
+    max_work: u32,
+    max_stack_bytes: u32,
+) -> Result<crate::native_object::LinuxExecutable, Diagnostic> {
+    let ir = lower_entry(source, "main", None)?;
+    elf64::emit_linux_executable(&ir, max_work, max_stack_bytes)
+}
+
+pub(crate) fn emit_uefi_application(
+    source: &str,
+    entry: &str,
+    max_work: u32,
+    max_stack_bytes: u32,
+) -> Result<crate::native_object::UefiApplication, Diagnostic> {
+    let ir = lower_platform(source, entry, NativeProfile::Firmware)?;
+    elf64::emit_uefi_application(&ir, max_work, max_stack_bytes)
+}
+
+fn lower_platform(
+    source: &str,
+    entry: &str,
+    profile: NativeProfile,
+) -> Result<program::ScalarCallGraph, Diagnostic> {
+    let resolved = crate::resolver::resolve_native(crate::parse(source)?, profile)?;
+    program::ScalarCallGraph::lower_platform(
+        &resolved,
+        entry,
+        elf64::MAX_INTEGER_ARGUMENTS,
+        profile,
+    )
+}
+
+pub(crate) fn emit_uefi_kernel(
+    loader: &str,
+    loader_entry: &str,
+    kernel: &str,
+    kernel_entry: &str,
+    max_work: u32,
+    max_stack_bytes: u32,
+) -> Result<crate::native_object::UefiKernel, crate::native_object::UefiKernelError> {
+    use crate::native_object::UefiKernelError;
+    let loader = lower_platform(loader, loader_entry, NativeProfile::Firmware)
+        .map_err(UefiKernelError::Loader)?;
+    let kernel = lower_platform(kernel, kernel_entry, NativeProfile::Kernel)
+        .map_err(UefiKernelError::Kernel)?;
+    elf64::emit_uefi_kernel(&loader, &kernel, max_work, max_stack_bytes)
 }
 
 fn lower_integer_kernel(source: &str) -> Result<program::ScalarProgramIr, Diagnostic> {
