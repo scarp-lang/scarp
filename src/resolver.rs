@@ -349,7 +349,7 @@ pub(crate) fn is_builtin_name(name: &str) -> bool {
         || crate::value::fixed_integer::named_cast(name).is_some()
         || crate::value::fixed_integer::intrinsics::Intrinsic::named(name).is_some()
         || name == source_autodiff::VALUE_GRAD
-        || name == crate::numeric::tensor_graph::VALUE_GRAD
+        || crate::numeric::tensor_graph::GradientCall::named(name).is_some()
         || crate::numeric::source_optimizer::TensorOptimizer::named(name).is_some()
         || source_autodiff::named_unary(name).is_some()
         || ArrayIntrinsic::from_name(name).is_some()
@@ -1575,7 +1575,7 @@ fn resolve_numeric_call(
         source_autodiff::{self, ScalarGraph},
         source_optimizer::TensorOptimizer,
         source_tensor::TensorCall,
-        tensor_graph::{self, TensorGraph},
+        tensor_graph::{GradientCall, TensorGraph},
     };
     use crate::value::fixed_integer;
 
@@ -1653,8 +1653,9 @@ fn resolve_numeric_call(
         };
         return Ok(Some((result, ResolvedCall::FixedIntrinsic(operation))));
     }
-    if name == tensor_graph::VALUE_GRAD {
-        let (graph, kind) = TensorGraph::compile(syntax, arguments, types, slots, calls, span)?;
+    if let Some(call) = GradientCall::named(name) {
+        let (graph, kind) =
+            TensorGraph::compile(call, syntax, arguments, types, slots, calls, span)?;
         return Ok(Some((
             kind,
             ResolvedCall::TensorGraph(std::sync::Arc::new(graph)),

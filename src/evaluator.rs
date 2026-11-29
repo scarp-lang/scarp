@@ -49,6 +49,7 @@ enum Task {
     BitNot(Span),
     Vector(usize, bool, Span),
     Numeric(NumericTask, Span),
+    TensorVjp(usize, Span),
     Tuple(usize, Span),
     Array(usize, Span),
     List(usize, Span),
@@ -191,6 +192,7 @@ impl Workspace {
                 Task::UserCall(_, _, span)
                 | Task::Tuple(_, span)
                 | Task::Numeric(_, span)
+                | Task::TensorVjp(_, span)
                 | Task::Array(_, span)
                 | Task::List(_, span)
                 | Task::Map(_, span)
@@ -226,12 +228,18 @@ impl Workspace {
                             }
                             if let Some(ResolvedCall::TensorGraph(graph)) = &expression.calls[index]
                             {
-                                values.push(graph.evaluate(
-                                    environment,
-                                    budget,
-                                    node.span,
-                                    tensor_tape.get_or_insert_with(Box::default),
-                                )?);
+                                if let Some(seed) = graph.seed_expression() {
+                                    tasks.push(Task::TensorVjp(index, node.span));
+                                    tasks.push(Task::Visit(seed));
+                                } else {
+                                    values.push(graph.evaluate(
+                                        environment,
+                                        budget,
+                                        node.span,
+                                        tensor_tape.get_or_insert_with(Box::default),
+                                        None,
+                                    )?);
+                                }
                                 continue;
                             }
                             tasks.push(match &expression.calls[index] {
@@ -495,6 +503,19 @@ impl Workspace {
                 Task::Tuple(count, span) => finish_tuple(values, count, budget, span)?,
                 Task::Numeric(operation, span) => {
                     finish_numeric(operation, expression, values, budget, span)?;
+                }
+                Task::TensorVjp(index, span) => {
+                    let Some(ResolvedCall::TensorGraph(graph)) = &expression.calls[index] else {
+                        unreachable!("resolved tensor graph");
+                    };
+                    let seed = values.last_mut().expect("evaluated upstream");
+                    *seed = graph.evaluate(
+                        environment,
+                        budget,
+                        span,
+                        tensor_tape.get_or_insert_with(Box::default),
+                        Some(seed),
+                    )?;
                 }
                 Task::Array(node, span) => {
                     let ExpressionKind::Array {
@@ -1583,8 +1604,21 @@ fn reserve_tuple(
     budget: &mut Budget,
     span: Span,
 ) -> Result<Vec<Value>, Diagnostic> {
-    budget.charge(values.len() as u64, span)?;
-    let bytes = TupleValue::allocation_bytes(values).ok_or_else(|| {
+    reserve_tuple_for_nodes(
+        values.iter().map(|value| value.kind().node_count()),
+        budget,
+        span,
+    )
+}
+
+pub(crate) fn reserve_tuple_for_nodes(
+    element_type_nodes: impl ExactSizeIterator<Item = usize>,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Vec<Value>, Diagnostic> {
+    let count = element_type_nodes.len();
+    budget.charge(count as u64, span)?;
+    let bytes = TupleValue::allocation_bytes_for_nodes(element_type_nodes).ok_or_else(|| {
         Diagnostic::new(
             DiagnosticKind::TupleAllocation,
             span,
@@ -1593,7 +1627,7 @@ fn reserve_tuple(
     })?;
     budget.charge_tuple_allocation(bytes, span)?;
     let mut elements = Vec::new();
-    elements.try_reserve_exact(values.len()).map_err(|_| {
+    elements.try_reserve_exact(count).map_err(|_| {
         Diagnostic::new(
             DiagnosticKind::TupleAllocation,
             span,
@@ -1603,7 +1637,7 @@ fn reserve_tuple(
     Ok(elements)
 }
 
-fn checked_tuple(elements: Vec<Value>, span: Span) -> Result<Value, Diagnostic> {
+pub(crate) fn checked_tuple(elements: Vec<Value>, span: Span) -> Result<Value, Diagnostic> {
     TupleValue::new(elements)
         .map(Value::Tuple)
         .ok_or_else(|| Diagnostic::new(DiagnosticKind::TupleLimit, span, "invalid tuple shape"))

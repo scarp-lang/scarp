@@ -82,12 +82,17 @@ impl TupleValue {
         self.0.capture
     }
     pub(crate) fn allocation_bytes(elements: &[Value]) -> Option<usize> {
-        let nodes = elements
-            .iter()
-            .try_fold(1usize, |n, v| n.checked_add(v.kind().node_count()))?;
+        Self::allocation_bytes_for_nodes(elements.iter().map(|element| element.kind().node_count()))
+    }
+
+    pub(crate) fn allocation_bytes_for_nodes(
+        mut element_type_nodes: impl ExactSizeIterator<Item = usize>,
+    ) -> Option<usize> {
+        let count = element_type_nodes.len();
+        let nodes = element_type_nodes.try_fold(1usize, usize::checked_add)?;
         nodes
             .checked_mul(std::mem::size_of::<SourceType>())?
-            .checked_add(elements.len().checked_mul(std::mem::size_of::<Value>())?)?
+            .checked_add(count.checked_mul(std::mem::size_of::<Value>())?)?
             .checked_add(std::mem::size_of::<TupleStorage>())
     }
 }

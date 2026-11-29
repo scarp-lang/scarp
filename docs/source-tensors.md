@@ -63,19 +63,47 @@ bind next = tensor_sgd(w, result[1], 0.1);
 print(result[0], next); // 13.0 tensor<float, 2> [1.6, 2.4]
 ```
 
-Both forms select one named binding and return a tuple of the loss and its
-derivative. Other named bindings are captured from the current frame each
-time the immutable graph is evaluated. The scalar graph accepts float
-literals, arithmetic, negation, and the `scalar_square`, `scalar_exp`,
-`scalar_log`, `scalar_relu`, `scalar_sigmoid` and `scalar_tanh` calls.
-Its expression limit is 4095 syntax nodes plus the parameter. The tensor
-graph accepts named tensors, arithmetic, matmul, activation, reshape,
-broadcast, transpose, concatenation and axis-sum nodes under `tensor_sum`.
-Bind a tensor literal before using it in the graph. Its limit is 1023 syntax nodes plus
-the parameter. Both forms reject custom calls and control flow within the
-differentiated expression. The tensor reverse pass uses the checked
-adjoints, accumulating repeated edges in deterministic order. For a binary
-operation it checks both local adjoints, even when one operand is inactive.
+The scalar form selects one named float binding and returns the loss and its
+derivative. Its graph accepts float literals, arithmetic, negation and the
+`scalar_square`, `scalar_exp`, `scalar_log`, `scalar_relu`,
+`scalar_sigmoid` and `scalar_tanh` calls. The limit is 4095 expression nodes
+plus the parameter.
+
+Pass a tuple of up to 32 distinct named tensor bindings to
+`tensor_value_grad` to compute several gradients in one forward and reverse
+pass. The second member of the result is then a tuple of input-shaped
+gradients in selection order. The single-binding form returns a tensor in
+that position. A selected binding disconnected from the output gets a
+zero tensor of its original shape.
+
+```scarp
+bind w: tensor<float, 2> = [2.0, 3.0];
+bind b = [tensor: <float> 1.0];
+bind (loss, (dw, db)) = tensor_value_grad((w, b), tensor_sum(tensor_square(w + b)));
+print(loss, dw, db); // 25.0 tensor<float, 2> [6.0, 8.0] tensor<float> [14.0]
+```
+
+For a tensor output, `tensor_vjp(parameters, expression, upstream)`
+returns the forward tensor and the vector–Jacobian product for each
+selected input. The upstream tensor must exactly match the output shape.
+Scarp evaluates the upstream argument once before running the graph and
+uses its cells as fixed weights for the reverse pass.
+
+```scarp
+bind w: tensor<float, 2> = [2.0, 3.0];
+bind upstream: tensor<float, 2> = [1.0, -2.0];
+bind (value, dw) = tensor_vjp(w, tensor_square(w), upstream);
+print(value, dw); // tensor<float, 2> [4.0, 9.0] tensor<float, 2> [4.0, -12.0]
+```
+
+Tensor graphs accept named tensors, arithmetic, matmul, activations,
+reshape, broadcast, transpose, concatenation and axis sums. Bind tensor
+literals and values from custom calls before using them in a graph. Write
+the operations to differentiate inside the graph expression. The expression
+and selected parameters share a limit of 1024 nodes. Each call captures
+current binding values and accumulates repeated edges in deterministic
+order. The graph checks both local adjoints of each active binary
+operation, including the adjoint for an inactive operand.
 
 Explicit tensor adjoints are also available. Use `tensor_add_backward`,
 `tensor_sub_backward`, `tensor_mul_backward`, `tensor_div_backward` or
@@ -100,8 +128,8 @@ Resume a run with the original configuration to preserve its bias correction.
 
 Run `scarp exec examples/tensor_or_network.srp` to train a two-layer
 network on the four inputs of Boolean OR. The example concatenates two
-feature batches, backpropagates the sum of squared errors and updates
-weights and biases from a single forward pass per iteration.
+feature batches, derives all four weight and bias gradients from a single
+pass through the loss graph each iteration, then applies the SGD updates.
 
 Numerical operations, tape scratch and output snapshots use the ordinary
 Scarp execution budgets. Tensor reshapes and slices share immutable cell
