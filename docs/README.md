@@ -6,6 +6,12 @@ Start with the [release-aware learning path](https://scarp-lang.github.io/scarp-
 The links below index compiler-specific references, implementation history and
 release evidence in this checkout.
 
+**0.0.7-alpha.5 prerelease** adds shaped source tensors, reverse-mode
+differentiation, fixed-width integers, bounded standalone Linux ELF64
+executables, and a streaming BigInt file format.
+[Release notes](releases/v0.0.7-alpha.5-publication.md) ·
+[Publication verification](releases/v0.0.7-alpha.5-validation.md)
+
 **0.0.7-alpha.4 prerelease** adds bounded ELF64 recursion, nested native
 aggregate locals, improved generic inference, and file-backed BigInt arithmetic.
 [Release notes](releases/v0.0.7-alpha.4-publication.md) ·
@@ -158,13 +164,13 @@ updated for the **0.0.6-alpha.6 published prerelease**, retaining
 [source modules](modules.md), numerical vectors/tiles, typed functions,
 contracts, loops and the Scarp-first CLI.
 The latest published prerelease is
-[0.0.7-alpha.4](https://github.com/scarp-lang/scarp/releases/tag/v0.0.7-alpha.4),
+[0.0.7-alpha.5](https://github.com/scarp-lang/scarp/releases/tag/v0.0.7-alpha.5),
 with native archives and checksums for Windows x64, Linux x64 and macOS Apple
 Silicon. [Alpha.1 preparation notes](releases/v0.0.5-alpha.1.md) preserve that
 earlier candidate contract. [Repository migration](migrations/scarp-lang-Scarp.md)
 records the verified maintainer transfer to scarp-lang/scarp. Historical release
-notes describe fixed snapshots. Tensors, general native executable compilation, a package manager and
-website deployment remain separate.
+notes describe fixed snapshots. See [source tensors](source-tensors.md) and
+[native Linux executables](native-linux-executable.md) for the alpha.5 scope.
 
 **Published tuple support:** [immutable heterogeneous tuples](tuples.md) are implemented
 in published alpha.6 and absent from alpha.5. Review the structural

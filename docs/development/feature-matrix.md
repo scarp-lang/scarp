@@ -1,5 +1,9 @@
 # Feature completeness and development roadmap
 
+Published `0.0.7-alpha.5` adds source tensors, reverse-mode differentiation,
+fixed-width integers, bounded Linux ELF64 executables, and BigInt file encoding.
+[Publication verification](../releases/v0.0.7-alpha.5-validation.md)
+
 Published `0.0.7-alpha.4` adds an opt-in Rust API for
 [bounded recursive ELF64 entries](../native-elf64.md#bounded-recursion-in-elf64-entry-objects),
 nested native stack aggregates, improved generic inference, and file-backed BigInt arithmetic.

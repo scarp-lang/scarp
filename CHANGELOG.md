@@ -1,6 +1,9 @@
 # Changelog
 
-## 0.0.7-alpha.5 — development
+## 0.0.7-alpha.5 — published GitHub prerelease, 2026-11-29
+
+Published from [`e36ad416`](https://github.com/scarp-lang/scarp/commit/e36ad4164244742bdfea65465783e274686dacda).
+[Release and downloads](https://github.com/scarp-lang/scarp/releases/tag/v0.0.7-alpha.5)
 
 - Add typed source tensors, broadcasting, batched matmul and checked gradients.
 - Train with scalar and tensor reverse-mode differentiation, SGD, Adam and AdamW.

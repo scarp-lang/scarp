@@ -1,9 +1,9 @@
 # Preparing a prerelease
 
 The latest published prerelease is
-[v0.0.7-alpha.4](https://github.com/scarp-lang/scarp/releases/tag/v0.0.7-alpha.4),
-published from exact source `e620bdcb512fbe909b08f1b4cc625865e4cdf339`.
-The [publication verification record](releases/v0.0.7-alpha.4-validation.md)
+[v0.0.7-alpha.5](https://github.com/scarp-lang/scarp/releases/tag/v0.0.7-alpha.5),
+published from exact source `e36ad4164244742bdfea65465783e274686dacda`.
+The [publication verification record](releases/v0.0.7-alpha.5-validation.md)
 links the tag, package checks and published asset digests.
 Future publication requires separate maintainer approval for its full source SHA.
 
