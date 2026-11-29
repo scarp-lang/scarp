@@ -349,6 +349,8 @@ fn checked_binding(
     let allowed = match parameter.constraint {
         Some(TypeConstraint::Numeric) => kind.is_numeric(),
         Some(TypeConstraint::Comparable) => kind.is_ordered(),
+        Some(TypeConstraint::Integral) => kind.is_integral(),
+        Some(TypeConstraint::Bitwise) => kind.is_bitwise(),
         None => kind != ValueType::Unit,
     };
     if allowed {

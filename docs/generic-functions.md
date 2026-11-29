@@ -69,15 +69,29 @@ use an explicit argument such as `outer(empty::<integer>())`.
 | Constraint | Accepted types | Operations |
 | --- | --- | --- |
 | Omitted | Any non-unit value type | Forwarding, equality, storage, and composition with compatible types |
-| `Numeric` | `integer`, `float`, `decimal`, `bigint` | Addition, subtraction, multiplication, division, unary negation, and ordering |
+| `Numeric` | `integer`, fixed-width integers, `float`, `decimal`, `bigint` | Addition, subtraction, multiplication, division, unary negation where the type supports it, and ordering |
 | `Comparable` | Numeric types and tuples whose members are recursively comparable | Ordering, including the existing lexicographic tuple ordering |
+| `Integral` | `integer`, fixed-width integers, and `bigint` | Numeric operations and remainder (`%`, `%=`) |
+| `Bitwise` | `integer` and fixed-width integers | Integral operations, `~`, `&`, `\|`, `^`, `<<`, `>>`, and their assignment forms |
 
 The body is checked against its declared constraints, including when it is
 unused. A `Comparable` parameter can be ordered but cannot be multiplied.
-Integer-only operations still require a concrete `integer` where the ordinary
-operator would require one. `Numeric` satisfies `Comparable`. Purity,
-argument order, defaults, contracts and lexical scopes follow ordinary
-[`funcra` rules](functions.md).
+`Bitwise` satisfies `Integral`, which satisfies `Numeric`, which satisfies
+`Comparable`. A shift count has type `integer`. After specialization,
+the operators use the concrete type's existing overflow, division-by-zero
+and shift-range rules. Purity, argument order, defaults, contracts and lexical
+scopes follow ordinary [`funcra` rules](functions.md).
+
+```scarp
+pure funcra residue<T: Integral>(value: T, modulus: T) -> T {
+    return value % modulus;
+}
+pure funcra low_bits<T: Bitwise>(value: T, mask: T) -> T {
+    return (value >> 1) & mask;
+}
+print(residue(bigint("10000000000017"), bigint("5")));
+print(low_bits(to_u8(86), to_u8(15)));
+```
 
 Explicit type arguments on an outer call can also determine the types
 of its arguments. For example, `size::<integer>(empty())` can infer the

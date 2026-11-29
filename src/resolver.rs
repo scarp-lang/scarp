@@ -8,11 +8,12 @@ mod generics;
 mod nominal;
 mod patterns;
 mod records;
+pub(crate) mod retirement;
 mod variants;
 pub(crate) use variants::MatchTarget;
 mod type_info;
 
-use crate::types::{SourceType, TypeId, TypeLimits, TypeRegistryBuilder};
+use crate::types::{SourceType, TypeConstraint, TypeId, TypeLimits, TypeRegistryBuilder};
 pub use callable::{
     CallableBindError, CallableCatalog, CallableSlot, CallableSlotError, CallableSlotInvokeError,
     HostArguments, NamedCallableRef,
@@ -39,6 +40,7 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct ResolvedProgram {
     pub(crate) statements: Vec<ResolvedOperation>,
+    pub(crate) retirement: Option<std::sync::Arc<retirement::RetirementPlan>>,
     slot_types: Vec<SourceType>,
     statement_count: usize,
     pub(crate) functions: Vec<ResolvedFunction>,
@@ -472,6 +474,7 @@ pub fn write_function_insight(
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedFunction {
     pub statements: Vec<ResolvedOperation>,
+    pub retirement: Option<std::sync::Arc<retirement::RetirementPlan>>,
     pub slots: usize,
     pub slot_types: Vec<TypeId>,
     pub defaults: Vec<Option<ResolvedExpression>>,
@@ -506,7 +509,9 @@ pub fn resolve_with_type_limits(
     program: Program,
     limits: TypeLimits,
 ) -> Result<ResolvedProgram, Diagnostic> {
-    resolve_for_target(program, limits, NativeProfile::Scalar)
+    let mut resolved = resolve_for_target(program, limits, NativeProfile::Scalar)?;
+    retirement::plan(&mut resolved);
+    Ok(resolved)
 }
 
 pub(crate) fn resolve_native(
@@ -696,6 +701,7 @@ fn resolve_for_target(
         .count();
     let mut result = ResolvedProgram {
         statements: entry,
+        retirement: None,
         slot_types,
         statement_count,
         functions,
@@ -1211,16 +1217,16 @@ impl<'a> Resolver<'a> {
             );
             return Ok(());
         }
-        let fixed_shift = matches!(operator, AssignmentOperator::Compound(op)
-            if fixed_type(&expected_type) && crate::value::fixed_integer::is_shift(op));
-        let rhs = if fixed_shift {
+        let integer_count = matches!(operator, AssignmentOperator::Compound(op)
+            if uses_integer_count(&expected_type, op));
+        let rhs = if integer_count {
             ValueType::Integer.into()
         } else {
             expected_type.clone()
         };
         let value = self.expression_with_expected(value, Some(&rhs))?;
         match operator {
-            AssignmentOperator::Compound(_) if fixed_shift => {
+            AssignmentOperator::Compound(_) if integer_count => {
                 require_type(&value.kind, ValueType::Integer, operator_span)?;
             }
             AssignmentOperator::Compound(op) if expected_type.as_tensor().is_some() => {
@@ -1251,17 +1257,12 @@ impl<'a> Resolver<'a> {
                     error.with_related(declaration, "the target binding is declared here")
                 })?;
             }
-            AssignmentOperator::Compound(operator)
-                if operator.is_integer_only()
-                    && !(operator == BinaryOperator::Remainder
-                        && expected_type == ValueType::BigInt)
-                    && expected_type != ValueType::Integer
-                    && !fixed_type(&expected_type) =>
-            {
-                return Err(
-                    type_mismatch(operator_span, ValueType::Integer, expected_type)
-                        .with_related(declaration, "the target binding is declared here"),
-                );
+            AssignmentOperator::Compound(operator) if operator.is_integer_only() => {
+                require_integer_operation(&expected_type, operator, operator_span)
+                    .and_then(|_| require_type(&value.kind, &expected_type, operator_span))
+                    .map_err(|error| {
+                        error.with_related(declaration, "the target binding is declared here")
+                    })?;
             }
             AssignmentOperator::Set if value.kind != expected_type => {
                 let span = value.syntax.nodes()[value.syntax.root()].span;
@@ -1705,6 +1706,39 @@ fn resolve_numeric_call(
                 .map(|kind| (kind, ResolvedCall::Tensor(op)))
         })
         .transpose()
+}
+
+fn uses_integer_count(kind: &SourceType, operation: BinaryOperator) -> bool {
+    crate::value::fixed_integer::is_shift(operation)
+        && (fixed_type(kind) || kind.has_constraint(TypeConstraint::Bitwise))
+}
+
+fn integer_operator_requirement(
+    kind: &SourceType,
+    constraint: TypeConstraint,
+    supported: bool,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    if supported {
+        return Ok(());
+    }
+    match kind {
+        SourceType::Parameter(parameter) => Err(generics::operation(parameter, constraint, span)),
+        _ => Err(type_mismatch(span, ValueType::Integer, kind)),
+    }
+}
+
+fn require_integer_operation(
+    kind: &SourceType,
+    operation: BinaryOperator,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    let (bound, supported) = if operation == BinaryOperator::Remainder {
+        (TypeConstraint::Integral, kind.is_integral())
+    } else {
+        (TypeConstraint::Bitwise, kind.is_bitwise())
+    };
+    integer_operator_requirement(kind, bound, supported, span)
 }
 
 fn resolve_expression(
@@ -2640,9 +2674,12 @@ fn resolve_expression(
                 operator_span,
             } => {
                 let kind = &types[*operand];
-                if !fixed_type(kind) {
-                    require_type(kind, ValueType::Integer, *operator_span)?;
-                }
+                integer_operator_requirement(
+                    kind,
+                    TypeConstraint::Bitwise,
+                    kind.is_bitwise(),
+                    *operator_span,
+                )?;
                 (kind.clone(), None)
             }
             ExpressionKind::Negate {
@@ -2732,13 +2769,8 @@ fn resolve_expression(
                         }
                     }
                     operator if operator.is_comparison() && types[*left].is_ordered() => {}
-                    operator if operator.is_integer_only() && fixed_type(&types[*left]) => {}
-                    operator
-                        if operator.is_integer_only()
-                            && !(*operator == BinaryOperator::Remainder
-                                && types[*left] == ValueType::BigInt) =>
-                    {
-                        require_type(&types[*left], ValueType::Integer, *operator_span)?;
+                    operator if operator.is_integer_only() => {
+                        require_integer_operation(&types[*left], *operator, *operator_span)?;
                     }
                     _ => {
                         if !types[*left].is_numeric() {
@@ -2764,8 +2796,7 @@ fn resolve_expression(
                 }
                 let right_type = if (*operator == BinaryOperator::Multiply
                     && types[*left] == ValueType::String)
-                    || (fixed_type(&types[*left])
-                        && crate::value::fixed_integer::is_shift(*operator))
+                    || uses_integer_count(&types[*left], *operator)
                 {
                     SourceType::from(ValueType::Integer)
                 } else {

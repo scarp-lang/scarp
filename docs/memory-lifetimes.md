@@ -44,6 +44,29 @@ retain their own references to shared backing storage. Retiring a source slot
 does not change those values. Shared storage is released when its final holder
 is dropped. A small window can retain a much larger original buffer.
 
+## Last-use retirement
+
+The resolver computes which heap-backed bindings can still be read at each
+point in an interpreter frame. It plans retirement separately for each
+outgoing edge of a branch, match or loop. A value used on only one branch can
+be released when execution takes the other branch. Pattern bindings become
+available on the matching edge, and a loop preserves values used in a later
+iteration.
+
+The interpreter applies the plan when it reaches the next resolved operation
+after finishing the previous operation and any pending output. Calls and
+expression evaluation keep their temporaries until that point. The function
+body can release an unused parameter after defaults and preconditions finish.
+Parameters read by a postcondition stay live until it runs. Returned values
+and output snapshots keep their references when a frame releases its own.
+
+Analysis and retained plan size have per-compilation bounds. A frame that
+exceeds them uses lexical retirement, which is also the schedule used by native
+targets. Path-sensitive retirement preserves the frame's slot count and
+all existing execution and payload charges. Regression tests observe storage
+release during a nested call and check output, diagnostics and execution
+charges across budget boundaries.
+
 ## Verification and limits
 
 Unit-test builds automatically audit resolver plans using a reachable-control-flow

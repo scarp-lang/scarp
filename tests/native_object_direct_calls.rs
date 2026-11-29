@@ -629,7 +629,79 @@ int main(int argc, char **argv) {{
         assert_eq!((row.1, row.2), (0, 0));
     }
 
+    check_integer_constraint_specializations(invoke);
     check_recursive_execution(invoke);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn check_integer_constraint_specializations(
+    invoke: impl Fn(&scarp::native_object::CheckedElf64Kernel, usize, &[i64]) -> Vec<(i64, u32, usize)>,
+) {
+    use scarp::native_object::{CHECKED_KERNEL_DIVISION_BY_ZERO, CHECKED_KERNEL_INVALID_SHIFT};
+
+    let generic = r#"
+        pure funcra residue<T: Integral>(x: T, y: T) -> T {
+            return x % y;
+        }
+        pure funcra mixed<T: Bitwise>(x: T, y: T, shift: integer) -> T {
+            return residue(~(x << shift) ^ x, y);
+        }
+        pure funcra entry(shift: integer, value: integer) -> integer {
+            return mixed(value, if shift == 2 { 0 } else { value }, shift);
+        }
+    "#;
+    let concrete = generic
+        .replace("<T: Integral>", "")
+        .replace("<T: Bitwise>", "")
+        .replace(": T", ": integer")
+        .replace("-> T", "-> integer");
+    let cases = [[0, 7], [1, -7], [2, 7], [-1, 7], [63, i64::MIN], [64, 7]];
+    let arguments = cases.into_iter().flatten().collect::<Vec<_>>();
+    for allowance in [0, 1, 3, 9, 16, 20, 28, 35, 1000] {
+        let specialized = emit_elf64_bounded_integer_entry(generic, "entry", allowance).unwrap();
+        let baseline = emit_elf64_bounded_integer_entry(&concrete, "entry", allowance).unwrap();
+        let rows = invoke(&specialized, 2, &arguments);
+        let explicit = invoke(&baseline, 2, &arguments);
+        for ((value, status, index), (expected, expected_status, expected_index)) in
+            rows.iter().copied().zip(explicit)
+        {
+            assert_eq!((value, status), (expected, expected_status), "{allowance}");
+            if status != 0 {
+                let left = specialized.failure_spans[index];
+                let right = baseline.failure_spans[expected_index];
+                assert_eq!(
+                    &generic[left.start..left.end],
+                    &concrete[right.start..right.end],
+                    "{allowance}"
+                );
+            }
+        }
+        if allowance != 1000 {
+            continue;
+        }
+        for ([shift, value], (actual, status, index)) in cases.into_iter().zip(rows) {
+            let mut output = Vec::new();
+            match scarp::run(
+                &format!("{generic}print(entry({shift}, {value}));"),
+                &mut output,
+            ) {
+                Ok(()) => {
+                    assert_eq!((status, index), (0, 0));
+                    assert_eq!(format!("{actual}\n").as_bytes(), output);
+                }
+                Err(scarp::RunError::Diagnostic(error)) => {
+                    let expected = match error.kind {
+                        DiagnosticKind::DivisionByZero => CHECKED_KERNEL_DIVISION_BY_ZERO,
+                        DiagnosticKind::InvalidShift => CHECKED_KERNEL_INVALID_SHIFT,
+                        _ => panic!("{error:?}"),
+                    };
+                    assert_eq!((actual, status), (0, expected));
+                    assert_eq!(specialized.failure_spans[index], error.span);
+                }
+                Err(error) => panic!("{error:?}"),
+            }
+        }
+    }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

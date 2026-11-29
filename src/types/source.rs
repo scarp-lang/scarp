@@ -802,13 +802,28 @@ impl SourceType {
             },
         }
     }
+    pub(crate) fn has_constraint(&self, required: TypeConstraint) -> bool {
+        matches!(self, Self::Parameter(p) if p.constraint.is_some_and(|bound| bound.implies(required)))
+    }
+
     pub(crate) fn is_numeric(&self) -> bool {
         self.as_primitive().is_some_and(PrimitiveType::is_numeric)
-            || matches!(self, Self::Parameter(p) if p.constraint == Some(TypeConstraint::Numeric))
+            || self.has_constraint(TypeConstraint::Numeric)
     }
+
+    pub(crate) fn is_integral(&self) -> bool {
+        self.as_primitive().is_some_and(PrimitiveType::is_integral)
+            || self.has_constraint(TypeConstraint::Integral)
+    }
+
+    pub(crate) fn is_bitwise(&self) -> bool {
+        self.as_primitive().is_some_and(PrimitiveType::is_bitwise)
+            || self.has_constraint(TypeConstraint::Bitwise)
+    }
+
     pub(crate) fn is_ordered(&self) -> bool {
         self.is_numeric()
-            || matches!(self, Self::Parameter(p) if p.constraint == Some(TypeConstraint::Comparable))
+            || self.has_constraint(TypeConstraint::Comparable)
             || self
                 .tuple_elements()
                 .is_some_and(|items| items.iter().all(Self::is_ordered))

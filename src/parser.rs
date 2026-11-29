@@ -1532,13 +1532,15 @@ impl Parser<'_> {
                 Some(match constraint.as_str() {
                     "Numeric" => TypeConstraint::Numeric,
                     "Comparable" => TypeConstraint::Comparable,
+                    "Integral" => TypeConstraint::Integral,
+                    "Bitwise" => TypeConstraint::Bitwise,
                     _ => {
                         return Err(ParseError::new(
                             DiagnosticKind::GenericDefinition,
                             span,
                             format!("unknown constraint {constraint:?}"),
                         )
-                        .with_help("use Numeric or Comparable"))
+                        .with_help("use Numeric, Comparable, Integral or Bitwise"))
                     }
                 })
             } else {

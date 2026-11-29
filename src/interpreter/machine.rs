@@ -7,8 +7,9 @@ use crate::{
     input::{InputState, IoBuiltin},
     limits::{Budget, ExecutionOptions, ExecutionUsage},
     resolver::{
-        DestructureStep, MatchTarget, PropagationPlan, ResolvedArgument, ResolvedCall,
-        ResolvedExpression, ResolvedOperation, ResolvedProgram, ResolvedStatement,
+        retirement::RetirementPlan, DestructureStep, MatchTarget, PropagationPlan,
+        ResolvedArgument, ResolvedCall, ResolvedExpression, ResolvedOperation, ResolvedProgram,
+        ResolvedStatement,
     },
     value::{TupleValue, Value},
 };
@@ -138,6 +139,8 @@ struct Frame<'a> {
     /// call site is stored separately to keep total diagnostics bounded.
     tail_sites: Vec<Span>,
     operations: &'a [ResolvedOperation],
+    retirement: Option<&'a RetirementPlan>,
+    previous_operation: Option<usize>,
     environment: Vec<Value>,
     supplied: Vec<bool>,
     pc: usize,
@@ -185,7 +188,27 @@ impl<'a> Frame<'a> {
         self.expression = Some(expression);
         self.completion = completion;
     }
+    fn enter_body(&mut self) {
+        self.stage = Stage::Body;
+        if let Some(plan) = self.retirement {
+            self.retire(plan.on_entry());
+        }
+    }
+
+    fn retire_previous_operation(&mut self) {
+        if let (Some(plan), Some(origin)) = (self.retirement, self.previous_operation.take()) {
+            self.retire(plan.on_edge(origin, self.pc));
+        }
+    }
+
+    fn retire(&mut self, slots: &[usize]) {
+        for &slot in slots {
+            self.environment[slot] = Value::Unit;
+        }
+    }
+
     fn finish(&mut self, program: &ResolvedProgram, value: Value) {
+        self.previous_operation = None;
         let Some(id) = self.function else {
             self.result = value;
             self.stage = Stage::Done;
@@ -360,6 +383,8 @@ fn run_plan<'a>(
             call_span: span,
             tail_sites: Vec::new(),
             operations: &function.statements,
+            retirement: function.retirement.as_deref(),
+            previous_operation: None,
             environment,
             supplied,
             pc: 0,
@@ -384,6 +409,8 @@ fn run_plan<'a>(
             call_span: Span::default(),
             tail_sites: Vec::new(),
             operations: &program.statements,
+            retirement: program.retirement.as_deref(),
+            previous_operation: None,
             environment: vec![Value::Unit; program.binding_count()],
             supplied: Vec::new(),
             pc: 0,
@@ -576,6 +603,8 @@ fn run_plan<'a>(
                             call_span: span,
                             tail_sites,
                             operations: &function.statements,
+                            retirement: function.retirement.as_deref(),
+                            previous_operation: None,
                             environment,
                             supplied,
                             pc: 0,
@@ -908,9 +937,16 @@ fn run_plan<'a>(
                             continue;
                         }
                     }
-                    frame.stage = if post { Stage::Done } else { Stage::Body };
+                    if post {
+                        frame.stage = Stage::Done;
+                    } else {
+                        frame.enter_body();
+                    }
                 }
                 Stage::Body => {
+                    // This is reached only after a suspended expression or
+                    // pending output finished. A branch has set its actual PC.
+                    frame.retire_previous_operation();
                     let Some(operation) = frame.operations.get(frame.pc) else {
                         frame.finish(program, Value::Unit);
                         continue;
@@ -919,6 +955,9 @@ fn run_plan<'a>(
                     // It leaves existing instruction/step budgets unchanged.
                     if !matches!(&operation.kind, ResolvedStatement::Retire { .. }) {
                         budget.charge(1, operation.span)?;
+                    }
+                    if frame.retirement.is_some() {
+                        frame.previous_operation = Some(frame.pc);
                     }
                     frame.pc += 1;
                     match &operation.kind {
@@ -958,15 +997,11 @@ fn run_plan<'a>(
                         }
                         ResolvedStatement::Jump { target } => frame.pc = *target,
                         ResolvedStatement::LoopControl { target, retire } => {
-                            for &slot in retire {
-                                frame.environment[slot] = Value::Unit;
-                            }
+                            frame.retire(retire);
                             frame.pc = *target;
                         }
                         ResolvedStatement::Retire { slots } => {
-                            for &slot in slots {
-                                frame.environment[slot] = Value::Unit;
-                            }
+                            frame.retire(slots);
                         }
                         ResolvedStatement::JumpIfFalse { condition, target } => {
                             frame.start(
@@ -1203,6 +1238,8 @@ mod retirement_runtime_tests {
             call_span: Span::default(),
             tail_sites: Vec::new(),
             operations: &[],
+            retirement: None,
+            previous_operation: None,
             environment: vec![Value::Tuple(tuple)],
             supplied: vec![true],
             pc: 0,
@@ -1242,6 +1279,8 @@ mod retirement_runtime_tests {
             call_span: Span::default(),
             tail_sites: Vec::new(),
             operations: &function.statements,
+            retirement: function.retirement.as_deref(),
+            previous_operation: None,
             environment,
             supplied: vec![true],
             pc: 0,
@@ -1286,6 +1325,8 @@ mod retirement_runtime_tests {
             call_span: Span::default(),
             tail_sites: Vec::new(),
             operations: &function.statements,
+            retirement: function.retirement.as_deref(),
+            previous_operation: None,
             environment: vec![Value::String(returned.clone()), Value::Unit],
             supplied: vec![true],
             pc: 0,
@@ -1304,5 +1345,214 @@ mod retirement_runtime_tests {
         let (slots, _, _) = frame.take_spare_storage().unwrap();
         assert_eq!(slots, [Value::Unit, Value::Unit]);
         assert_eq!(result.as_str(), Some(returned.as_ref()));
+    }
+}
+
+#[cfg(test)]
+mod last_use_runtime_tests {
+    use super::*;
+    use crate::InputLimits;
+    use std::{
+        io::{self, BufRead, Cursor, Read},
+        sync::{Arc, Weak},
+    };
+
+    struct Observer {
+        reader: Cursor<&'static [u8]>,
+        watched: Vec<Weak<str>>,
+        seen: Option<Vec<bool>>,
+    }
+
+    impl Read for Observer {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            let bytes = self.fill_buf()?;
+            let length = output.len().min(bytes.len());
+            output[..length].copy_from_slice(&bytes[..length]);
+            self.consume(length);
+            Ok(length)
+        }
+    }
+
+    impl BufRead for Observer {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            if self.seen.is_none() {
+                self.seen = Some(
+                    self.watched
+                        .iter()
+                        .map(|value| value.upgrade().is_some())
+                        .collect(),
+                );
+            }
+            self.reader.fill_buf()
+        }
+        fn consume(&mut self, amount: usize) {
+            self.reader.consume(amount);
+        }
+    }
+
+    fn without_plan(program: &ResolvedProgram) -> ResolvedProgram {
+        let mut program = program.clone();
+        program.retirement = None;
+        for function in &mut program.functions {
+            function.retirement = None;
+        }
+        program
+    }
+
+    #[test]
+    fn actual_buffers_are_released_before_a_nested_input_call_on_either_path() {
+        let source = r#"
+            funcra input() -> string { return read_line(); }
+            funcra f(payload: string, archived: string, selected: boolean) -> string
+                needs text_len(archived) > 0;
+                ensures result == archived;
+            {
+                if selected { assert(text_len(payload) > 0); }
+                return input();
+            }
+        "#;
+        let program = crate::compile(source).unwrap();
+        let lexical = without_plan(&program);
+        for selected in [true, false] {
+            for (candidate, expected) in [(&program, false), (&lexical, true)] {
+                let payload: Arc<str> = Arc::from("owned by the frame");
+                let archived: Arc<str> = Arc::from("yes");
+                let mut reader = Observer {
+                    reader: Cursor::new(b"yes\n"),
+                    watched: vec![Arc::downgrade(&payload), Arc::downgrade(&archived)],
+                    seen: None,
+                };
+                let (value, events) = prepare_named_call(
+                    candidate,
+                    1,
+                    vec![
+                        Some(Value::String(payload)),
+                        Some(Value::String(archived)),
+                        Some(Value::Boolean(selected)),
+                    ],
+                    true,
+                    ExecutionOptions::default(),
+                    &mut InputState::new(Some(&mut reader), InputLimits::default()),
+                )
+                .unwrap();
+                assert_eq!(reader.seen.as_deref(), Some([expected, true].as_slice()));
+                assert_eq!(value.as_str(), Some("yes"));
+                assert!(events.is_empty());
+                assert!(reader.watched.iter().all(|value| value.upgrade().is_none()));
+            }
+        }
+    }
+
+    #[test]
+    fn captured_output_keeps_an_independent_reference_to_a_retired_value() {
+        let program = crate::compile(
+            "funcra f(payload: string) -> string { print(payload); return read_line(); }",
+        )
+        .unwrap();
+        for capture in [false, true] {
+            let payload: Arc<str> = Arc::from("retained in the event");
+            let weak = Arc::downgrade(&payload);
+            let mut reader = Observer {
+                reader: Cursor::new(b"result\n"),
+                watched: vec![weak.clone()],
+                seen: None,
+            };
+            let (result, events) = prepare_named_call(
+                &program,
+                0,
+                vec![Some(Value::String(payload))],
+                capture,
+                ExecutionOptions::default(),
+                &mut InputState::new(Some(&mut reader), InputLimits::default()),
+            )
+            .unwrap();
+            assert_eq!(reader.seen.as_deref(), Some([capture].as_slice()));
+            assert_eq!(result.as_str(), Some("result"));
+            if capture {
+                let mut saved = Vec::new();
+                events[0].write_to(&mut saved).unwrap();
+                assert_eq!(saved, b"retained in the event\n");
+                assert!(weak.upgrade().is_some());
+            }
+            drop(events);
+            assert!(weak.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn last_use_and_lexical_execution_have_identical_usage_and_diagnostics() {
+        let source = r#"
+            pure funcra guarded(kind: option<string>, reference: string) -> option<string>
+                ensures text_len(reference) > 0;
+            {
+                bind keep = kind?;
+                return new option<string>::Some(keep);
+            }
+            pure funcra take<T>(value: T) -> T { return value; }
+            pure funcra again(count: integer, label: string, fallback: string = label) -> string {
+                if count == 0 { return fallback; }
+                return again(count - 1, label);
+            }
+            var runs = 0;
+            var pair = ("before", "second");
+            repeat 3 as i {
+                bind index = i;
+                if i == 1 { continue; }
+                pair[0] = "passed";
+                runs += index;
+            }
+            bind snapshot = take(pair);
+            bind sample = guarded(new option<string>::Some(snapshot[0]), snapshot[1]);
+            match on sample {
+                case Some(value) {
+                    match on value {
+                        case "passed" { print(runs, again(2, value)); }
+                        case _ { assert(false); }
+                    }
+                }
+                case None { assert(false); }
+            }
+            match on guarded(new option<string>::None(), "keep") {
+                case None { print("none"); }
+                case Some(unused) { assert(false); }
+            }
+        "#;
+        let optimized = crate::compile(source).unwrap();
+        let lexical = without_plan(&optimized);
+        let execute = |program: &ResolvedProgram, max_steps| {
+            let options = ExecutionOptions {
+                limits: crate::ExecutionLimits {
+                    max_steps,
+                    ..crate::ExecutionLimits::default()
+                },
+                ..ExecutionOptions::default()
+            };
+            let mut usage = ExecutionUsage::default();
+            let result = run_plan(
+                program,
+                None,
+                true,
+                options,
+                &mut InputState::new(None, InputLimits::default()),
+                &mut usage,
+            )
+            .map(|(_, events)| {
+                let mut output = Vec::new();
+                for event in events {
+                    event.write_to(&mut output).unwrap();
+                }
+                output
+            });
+            (result, usage)
+        };
+        let (expected, full) = execute(&lexical, u64::MAX);
+        assert_eq!(expected.unwrap(), b"2 passed\nnone\n");
+        for limit in 0..=full.steps + 1 {
+            assert_eq!(
+                execute(&optimized, limit),
+                execute(&lexical, limit),
+                "work limit {limit}"
+            );
+        }
     }
 }

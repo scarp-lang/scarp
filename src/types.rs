@@ -14,6 +14,8 @@ pub(crate) use source::{BuiltinVariant, NominalKind};
 pub enum TypeConstraint {
     Numeric,
     Comparable,
+    Integral,
+    Bitwise,
 }
 
 impl fmt::Display for TypeConstraint {
@@ -21,7 +23,23 @@ impl fmt::Display for TypeConstraint {
         f.write_str(match self {
             Self::Numeric => "Numeric",
             Self::Comparable => "Comparable",
+            Self::Integral => "Integral",
+            Self::Bitwise => "Bitwise",
         })
+    }
+}
+
+impl TypeConstraint {
+    pub(crate) const fn implies(self, required: Self) -> bool {
+        match self {
+            Self::Bitwise => matches!(
+                required,
+                Self::Comparable | Self::Numeric | Self::Integral | Self::Bitwise
+            ),
+            Self::Integral => matches!(required, Self::Comparable | Self::Numeric | Self::Integral),
+            Self::Numeric => matches!(required, Self::Numeric | Self::Comparable),
+            Self::Comparable => matches!(required, Self::Comparable),
+        }
     }
 }
 
@@ -117,10 +135,15 @@ impl PrimitiveType {
         })
     }
     pub(crate) fn is_numeric(self) -> bool {
-        matches!(
-            self,
-            Self::Integer | Self::Float | Self::BigInt | Self::Decimal
-        ) || self.fixed_integer_width().is_some()
+        self.is_integral() || matches!(self, Self::Float | Self::Decimal)
+    }
+
+    pub(crate) fn is_integral(self) -> bool {
+        self.is_bitwise() || matches!(self, Self::BigInt)
+    }
+
+    pub(crate) fn is_bitwise(self) -> bool {
+        matches!(self, Self::Integer) || self.fixed_integer_width().is_some()
     }
     /// Fixed-width integer layout in bits, with its signedness.
     pub const fn fixed_integer_width(self) -> Option<(u32, bool)> {
