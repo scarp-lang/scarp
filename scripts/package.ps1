@@ -320,6 +320,29 @@ try {
             throw 'Packaged file-backed BigInt division differs from the exact result'
         }
     }
+    if ($version -eq '0.0.7-alpha.5') {
+        $decimal = Join-Path $stagingRoot 'bigint-codec-input.txt'
+        $encoded = Join-Path $stagingRoot 'bigint-codec.scbi'
+        $decoded = Join-Path $stagingRoot 'bigint-codec-output.txt'
+        [IO.File]::WriteAllBytes($decimal, [Text.Encoding]::ASCII.GetBytes('-00018446744073709551615'))
+        $encode = Invoke-ScarpProcess -Executable $executable -Arguments @(
+            'bigint', 'encode', '--max-buffer-bytes', '13', $decimal, $encoded
+        )
+        if ($encode.ExitCode -ne 0 -or $encode.Stderr.Length -ne 0 -or $encode.Stdout.Length -ne 0) {
+            throw 'Packaged file-backed BigInt encoding failed'
+        }
+        $binary = [IO.File]::ReadAllBytes($encoded)
+        if ($binary.Length -ne 44 -or [Text.Encoding]::ASCII.GetString($binary, 0, 8) -cne 'SCBIGV01') {
+            throw 'Packaged file-backed BigInt encoding header differs'
+        }
+        $decode = Invoke-ScarpProcess -Executable $executable -Arguments @(
+            'bigint', 'decode', '--max-buffer-bytes', '13', $encoded, $decoded
+        )
+        if ($decode.ExitCode -ne 0 -or $decode.Stderr.Length -ne 0 -or $decode.Stdout.Length -ne 0 -or
+            [IO.File]::ReadAllText($decoded) -cne '-18446744073709551615') {
+            throw 'Packaged file-backed BigInt decoding differs from the exact result'
+        }
+    }
     foreach ($navigationMode in @('symbols', 'references')) {
         $navigationResult = Invoke-ScarpProcess -Executable $executable -Arguments @('inspect', $navigationMode, '--json', (Join-Path $extractedPackage 'examples/symbol_navigation.srp'))
         $symbolInventory = [System.Text.Encoding]::UTF8.GetString($navigationResult.Stdout) | ConvertFrom-Json -ErrorAction Stop

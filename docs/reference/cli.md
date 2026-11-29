@@ -45,13 +45,19 @@ The divisor must fit the `--max-buffer-bytes` workspace. Use
 remainder is part of the JSON record and wide division encodes it as a
 decimal string.
 
-Each input allows an optional sign and leading zeros. Use ASCII digits
-without whitespace or a trailing newline. The result file is canonical
-decimal and the destination must be a new filename on a filesystem that
-supports hard links.
+Use `scarp bigint encode DECIMAL BINARY` and
+`scarp bigint decode BINARY DECIMAL` to convert one value to or from the
+portable `SCBIGV01` binary format. Conversion accepts the input, output,
+temporary storage and buffer byte budgets. Decode validates the entire
+frame before publishing canonical decimal.
+
+Decimal inputs allow an optional sign and leading zeros. Use ASCII digits
+without whitespace or a trailing newline. The destination must be a new
+filename on a filesystem that supports hard links.
 
 Use `scarp guide bigint` for byte budgets and `--stats`. See the
-[file-backed BigInt design and examples](../development/bigint-file-arithmetic.md).
+[file-backed BigInt design and examples](../development/bigint-file-arithmetic.md)
+and the [binary encoding format](../development/bigint-file-arithmetic.md#streaming-binary-encoding).
 
 ## Project commands in v0.0.6-alpha.8
 

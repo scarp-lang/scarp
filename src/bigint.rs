@@ -14,6 +14,7 @@ use crate::{
 
 mod advanced;
 pub(crate) mod bitwise;
+pub mod encoding;
 /// Experimental file-backed decimal addition and subtraction for Rust hosts.
 pub mod file;
 mod modular;

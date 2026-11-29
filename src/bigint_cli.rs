@@ -1,6 +1,7 @@
 use crate::write_output;
 use scarp::bigint::file::{
-    calculate, divide, divide_wide, FileOperation, FileUsage, WideDivisionLimits, WideRemainder,
+    calculate, convert, divide, divide_wide, FileConversion, FileLimits, FileOperation, FileUsage,
+    WideDivisionLimits, WideRemainder,
 };
 use std::{
     ffi::OsString,
@@ -9,17 +10,19 @@ use std::{
 
 pub(super) const HELP: &str =
     "Usage: scarp bigint <add|sub|mul|div|div-wide> [options] [--] <left> <right> <new-output>
+       scarp bigint <encode|decode> [options] [--] <input> <new-output>
 
 Experimental exact arithmetic on seekable decimal files.
 Multiplication requires either operand to have magnitude at most 999999999.
 The div command requires a nonzero right operand with magnitude at most 999999999.
 The div-wide command supports a nonzero divisor that fits the limb workspace.
 The file receives the truncated quotient and stdout receives the signed remainder.
-Each input contains one optionally signed ASCII integer with no newline.
-Output is canonical decimal with no newline and must be at a new path.
+Decimal files contain one optionally signed ASCII integer with no newline.
+Encode writes a checksummed binary integer. Decode writes canonical decimal.
+The output file must be at a new path.
 
-  --max-input-bytes N   Combined operand file sizes (default 67108864)
-  --max-output-bytes N  Canonical decimal file size (default 33554432)
+  --max-input-bytes N   Total input file sizes (default 67108864)
+  --max-output-bytes N  Output file size (default 33554432)
   --max-temp-bytes N    Scratch and staged output together (default 67108864)
   --max-buffer-bytes N  Processing buffer payload (default 262144)
   --max-limb-steps N    Arithmetic work bound for div-wide (default 100000000)
@@ -43,6 +46,16 @@ enum Remainder {
 pub(super) fn run(args: &[OsString], output: &mut impl Write, errors: &mut impl Write) -> u8 {
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
         return write_output(output.write_all(HELP.as_bytes()), errors);
+    }
+    if let Some((operation, tail)) = args.split_first().and_then(|(first, tail)| {
+        let operation = match first.to_str()? {
+            "encode" => FileConversion::Encode,
+            "decode" => FileConversion::Decode,
+            _ => return None,
+        };
+        Some((operation, tail))
+    }) {
+        return convert_file(operation, tail, output, errors);
     }
     let (operation, limits, stats, paths) = match parse(args) {
         Ok(request) => request,
@@ -95,8 +108,51 @@ fn parse(
         _ => return Err("expected bigint add, sub, mul, div or div-wide".into()),
     };
     let mut limits = WideDivisionLimits::default();
+    let limb_steps =
+        matches!(operation, Operation::DivideWide).then_some(&mut limits.max_limb_steps);
+    let (file, stats, rest) = file_options(&args[1..], limb_steps)?;
+    limits.file = file;
+    let paths = rest
+        .try_into()
+        .map_err(|_| "expected left, right and output paths")?;
+    Ok((operation, limits, stats, paths))
+}
+
+fn convert_file(
+    operation: FileConversion,
+    args: &[OsString],
+    output: &mut impl Write,
+    errors: &mut impl Write,
+) -> u8 {
+    let parsed = file_options(args, None).and_then(|(limits, stats, paths)| {
+        let [input, destination] = paths else {
+            return Err("expected input and output paths".into());
+        };
+        Ok((limits, stats, input, destination))
+    });
+    let (limits, stats, input, destination) = match parsed {
+        Ok(request) => request,
+        Err(message) => {
+            let _ = writeln!(errors, "error: {message}\n\n{HELP}");
+            return 2;
+        }
+    };
+    match convert(operation, input, destination, limits) {
+        Ok(usage) if stats => write_output(write_stats(output, usage, None), errors),
+        Ok(_) => 0,
+        Err(error) => {
+            let _ = writeln!(errors, "error: {error}");
+            1
+        }
+    }
+}
+
+fn file_options<'a>(
+    mut rest: &'a [OsString],
+    mut limb_steps: Option<&mut u64>,
+) -> Result<(FileLimits, bool, &'a [OsString]), String> {
+    let mut limits = FileLimits::default();
     let mut stats = false;
-    let mut rest = &args[1..];
     while let Some((flag, tail)) = rest.split_first() {
         if flag == "--" {
             rest = tail;
@@ -112,12 +168,10 @@ fn parse(
         }
         let flag = flag.to_str().ok_or("expected a UTF-8 option name")?;
         let destination = match flag {
-            "--max-input-bytes" => Some(&mut limits.file.max_input_bytes),
-            "--max-output-bytes" => Some(&mut limits.file.max_output_bytes),
-            "--max-temp-bytes" => Some(&mut limits.file.max_temp_bytes),
-            "--max-limb-steps" if matches!(operation, Operation::DivideWide) => {
-                Some(&mut limits.max_limb_steps)
-            }
+            "--max-input-bytes" => Some(&mut limits.max_input_bytes),
+            "--max-output-bytes" => Some(&mut limits.max_output_bytes),
+            "--max-temp-bytes" => Some(&mut limits.max_temp_bytes),
+            "--max-limb-steps" if limb_steps.is_some() => limb_steps.as_deref_mut(),
             "--max-buffer-bytes" => None,
             _ => return Err(format!("unknown bigint option {flag}")),
         };
@@ -130,15 +184,12 @@ fn parse(
         if let Some(destination) = destination {
             *destination = value;
         } else {
-            limits.file.max_buffer_bytes = usize::try_from(value)
+            limits.max_buffer_bytes = usize::try_from(value)
                 .map_err(|_| format!("{flag} exceeds this platform's address range"))?;
         }
         rest = &tail[1..];
     }
-    let paths = rest
-        .try_into()
-        .map_err(|_| "expected left, right and output paths")?;
-    Ok((operation, limits, stats, paths))
+    Ok((limits, stats, rest))
 }
 
 fn write_stats(

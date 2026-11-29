@@ -7,9 +7,11 @@
 mod division;
 mod input;
 mod scratch;
+mod serialization;
 mod wide_division;
 
 pub use division::{divide, divide_with_progress, DivisionUsage};
+pub use serialization::{convert, convert_with_progress, FileConversion};
 pub use wide_division::{
     divide_wide, divide_wide_with_progress, WideDivisionLimits, WideDivisionUsage, WideRemainder,
 };
@@ -46,11 +48,11 @@ pub enum FileOperation {
 /// overhead are outside these limits. Limits never reserve disk space in advance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileLimits {
-    /// Combined byte lengths of both source files, including signs and zeros.
+    /// Combined byte length of the source files, including signs and zeros.
     pub max_input_bytes: u64,
-    /// Final decimal byte length including its sign, if present.
+    /// Final output byte length, including its decimal sign or binary framing.
     pub max_output_bytes: u64,
-    /// Peak combined byte length of the limb scratch and staged decimal files.
+    /// Peak combined byte length of the limb scratch and staged output files.
     pub max_temp_bytes: u64,
     /// Total payload of reusable processing buffers. Each I/O block is at most
     /// 1 MiB. Wide division also accounts for its in-memory limb workspace.
@@ -109,6 +111,7 @@ pub enum FileError {
     Allocation,
     ScratchIntegrity,
     Cancelled,
+    Encoding(super::encoding::EncodingError),
 }
 
 impl fmt::Display for FileError {
@@ -165,6 +168,7 @@ impl fmt::Display for FileError {
                 out.write_str("file arithmetic scratch failed its integrity check")
             }
             Self::Cancelled => out.write_str("file arithmetic cancelled"),
+            Self::Encoding(error) => error.fmt(out),
         }
     }
 }
@@ -173,8 +177,15 @@ impl error::Error for FileError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
+            Self::Encoding(error) => Some(error),
             _ => None,
         }
+    }
+}
+
+impl From<super::encoding::EncodingError> for FileError {
+    fn from(error: super::encoding::EncodingError) -> Self {
+        Self::Encoding(error)
     }
 }
 
