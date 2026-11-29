@@ -64,6 +64,7 @@ enum Operation {
     Reshape(usize),
     Broadcast(usize),
     Transpose(usize),
+    Concatenate(usize, usize, usize),
     SumAxis(usize, usize),
 }
 
@@ -78,6 +79,7 @@ impl Operation {
             Self::Reshape(a) => Self::Reshape(index(a)),
             Self::Broadcast(a) => Self::Broadcast(index(a)),
             Self::Transpose(a) => Self::Transpose(index(a)),
+            Self::Concatenate(a, b, axis) => Self::Concatenate(index(a), index(b), axis),
             Self::SumAxis(a, axis) => Self::SumAxis(index(a), axis),
         }
     }
@@ -163,6 +165,11 @@ impl TensorGraph {
                         TensorCall::Reshape => Operation::Reshape(first),
                         TensorCall::Broadcast => Operation::Broadcast(first),
                         TensorCall::Transpose => Operation::Transpose(first),
+                        TensorCall::Concatenate => Operation::Concatenate(
+                            first,
+                            arguments[1].expression,
+                            source_tensor::static_axis(syntax, arguments[2].expression)?,
+                        ),
                         TensorCall::SumAxis => Operation::SumAxis(
                             first,
                             source_tensor::static_axis(syntax, arguments[1].expression)?,
@@ -279,6 +286,9 @@ impl TensorGraph {
                 Operation::Transpose(a) => {
                     tensor::transpose_with_budget(input(a), budget, node.span)
                 }
+                Operation::Concatenate(a, b, axis) => {
+                    tensor::concatenate_with_budget(input(a), input(b), axis, budget)
+                }
                 Operation::SumAxis(a, axis) => {
                     tensor::sum_axis_with_budget(input(a), axis, false, budget)
                 }
@@ -349,7 +359,9 @@ impl TensorGraph {
         };
         match node.op {
             Operation::Input(_) => Ok(()),
-            Operation::Binary(_, a, b) | Operation::Matmul(a, b) => {
+            Operation::Binary(_, a, b)
+            | Operation::Matmul(a, b)
+            | Operation::Concatenate(a, b, _) => {
                 let (left, right) = match node.op {
                     Operation::Binary(op, _, _) => tensor::binary_backward_with_budget(
                         op,
@@ -358,7 +370,17 @@ impl TensorGraph {
                         upstream,
                         budget,
                     )?,
-                    _ => tensor::matmul_backward_with_budget(input(a), input(b), upstream, budget)?,
+                    Operation::Matmul(_, _) => {
+                        tensor::matmul_backward_with_budget(input(a), input(b), upstream, budget)?
+                    }
+                    Operation::Concatenate(_, _, axis) => tensor::concatenate_backward_with_budget(
+                        input(a).shape(),
+                        input(b).shape(),
+                        axis,
+                        upstream,
+                        budget,
+                    )?,
+                    _ => unreachable!("checked binary operation"),
                 };
                 add(gradients, a, left, budget)?;
                 add(gradients, b, right, budget)
@@ -432,7 +454,7 @@ fn arity(span: Span) -> Diagnostic {
 }
 
 fn unsupported(span: Span) -> Diagnostic {
-    error(span, "unsupported tensor gradient operation; use named tensors, arithmetic, matmul, unary activations, reshape, broadcast, transpose or tensor_sum_axis")
+    error(span, "unsupported tensor gradient operation; use named tensors, arithmetic, matmul, unary activations, reshape, broadcast, transpose, tensor_concat or tensor_sum_axis")
 }
 
 fn at(mut error: Diagnostic, span: Span) -> Diagnostic {

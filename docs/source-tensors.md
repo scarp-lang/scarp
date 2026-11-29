@@ -33,6 +33,7 @@ the visible cells. Reassigning a `var` preserves existing snapshots.
 | Immutable zero-copy reshape | `tensor_reshape(a, dim0, dim1, ...)` |
 | Explicit broadcast | `tensor_broadcast(a, dim0, dim1, ...)` |
 | Swap the final two axes | `tensor_transpose(a)` |
+| Join two tensors along one axis | `tensor_concat(a, b, axis)` |
 | Sum all cells to a float | `tensor_sum(a)` |
 | Sum and drop one axis | `tensor_sum_axis(a, axis)` |
 | Elementwise activations | `tensor_neg`, `tensor_square`, `tensor_exp`, `tensor_log`, `tensor_relu`, `tensor_sigmoid`, `tensor_tanh`, `tensor_softplus` |
@@ -42,6 +43,12 @@ can expand, including to length zero. Matrix multiplication uses the final two
 axes and broadcasts the leading axes. Shape arguments and reduction axes are
 nonnegative integer literals. Division by zero, an invalid logarithm and
 nonfinite intermediates fail at the source operation.
+
+Concatenation requires equal ranks and equal lengths on every axis except
+the selected one. The result type adds the two lengths on that axis. An
+empty input can share the other input's storage. Concatenating two nonempty
+inputs charges one work unit and eight bytes of new buffer payload per
+copied cell.
 
 ## Scalar and tensor gradients
 
@@ -63,8 +70,8 @@ literals, arithmetic, negation, and the `scalar_square`, `scalar_exp`,
 `scalar_log`, `scalar_relu`, `scalar_sigmoid` and `scalar_tanh` calls.
 Its expression limit is 4095 syntax nodes plus the parameter. The tensor
 graph accepts named tensors, arithmetic, matmul, activation, reshape,
-broadcast, transpose and axis-sum nodes under `tensor_sum`. Bind a tensor
-literal before using it in the graph. Its limit is 1023 syntax nodes plus
+broadcast, transpose, concatenation and axis-sum nodes under `tensor_sum`.
+Bind a tensor literal before using it in the graph. Its limit is 1023 syntax nodes plus
 the parameter. Both forms reject custom calls and control flow within the
 differentiated expression. The tensor reverse pass uses the checked
 adjoints, accumulating repeated edges in deterministic order. For a binary
@@ -76,6 +83,10 @@ Explicit tensor adjoints are also available. Use `tensor_add_backward`,
 input-shaped gradients. Unary builtins accept the suffix `_backward` and
 take `(input, upstream)`. `tensor_sum_axis_backward(input, axis, upstream)`
 restores the reduced shape.
+`tensor_concat_backward(left, right, axis, upstream)` splits a joined
+gradient back into its two input shapes. Contiguous slices share the
+upstream buffer. Other splits charge one work unit and eight bytes of
+new buffer payload per copied cell.
 
 ## Optimizers and resource limits
 
@@ -86,6 +97,11 @@ three configuration values. `tensor_adam(weights, gradient, state, rate)`
 and `tensor_adamw(weights, gradient, state, rate, decay)` return
 `(updated_weights, updated_state)`. Checkpoints are validated on each use.
 Resume a run with the original configuration to preserve its bias correction.
+
+Run `scarp exec examples/tensor_or_network.srp` to train a two-layer
+network on the four inputs of Boolean OR. The example concatenates two
+feature batches, backpropagates the sum of squared errors and updates
+weights and biases from a single forward pass per iteration.
 
 Numerical operations, tape scratch and output snapshots use the ordinary
 Scarp execution budgets. Tensor reshapes and slices share immutable cell

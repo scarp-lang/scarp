@@ -1,0 +1,39 @@
+// A two-layer network for the four inputs of Boolean OR.
+bind zero_rows: tensor<float, 2, 2> = [[0.0, 0.0], [0.0, 1.0]];
+bind one_rows: tensor<float, 2, 2> = [[1.0, 0.0], [1.0, 1.0]];
+bind features = tensor_concat(zero_rows, one_rows, 0);
+bind labels: tensor<float, 4, 1> = [[0.0], [1.0], [1.0], [1.0]];
+
+var hidden: tensor<float, 2, 2> = [[0.2, -0.3], [0.3, 0.5]];
+var hidden_bias: tensor<float, 1, 2> = [[0.0, -0.1]];
+var readout: tensor<float, 2, 1> = [[0.4], [0.1]];
+var readout_bias: tensor<float, 1, 1> = [[0.0]];
+bind step = 0.25;
+
+repeat 100 as epoch {
+    bind hidden_input = matmul(features, hidden) + hidden_bias;
+    bind active = tensor_tanh(hidden_input);
+    bind logits = matmul(active, readout) + readout_bias;
+    bind error = tensor_sigmoid(logits) - labels;
+
+    // Derivative of the sum of squared errors. Compute all four gradients
+    // using the original parameters before updating any of them.
+    bind logit_grad = tensor_sigmoid_backward(logits, error + error);
+    bind readout_grads = tensor_matmul_backward(active, readout, logit_grad);
+    bind hidden_grad = tensor_tanh_backward(hidden_input, readout_grads[0]);
+    bind hidden_grads = tensor_matmul_backward(features, hidden, hidden_grad);
+    bind hidden_bias_grad = tensor_reshape(tensor_sum_axis(hidden_grad, 0), 1, 2);
+    bind readout_bias_grad = tensor_reshape(tensor_sum_axis(logit_grad, 0), 1, 1);
+
+    hidden = tensor_sgd(hidden, hidden_grads[1], step);
+    hidden_bias = tensor_sgd(hidden_bias, hidden_bias_grad, step);
+    readout = tensor_sgd(readout, readout_grads[1], step);
+    readout_bias = tensor_sgd(readout_bias, readout_bias_grad, step);
+}
+
+bind active = tensor_tanh(matmul(features, hidden) + hidden_bias);
+bind prediction = tensor_sigmoid(matmul(active, readout) + readout_bias);
+bind loss = tensor_sum(tensor_square(prediction - labels));
+assert(loss < 0.03);
+print(prediction[0][0] > 0.5, prediction[1][0] > 0.5, prediction[2][0] > 0.5, prediction[3][0] > 0.5);
+print(loss < 0.03);

@@ -246,12 +246,16 @@ try {
             }
         }
     }
-    $tensorSource = Join-Path $extractedPackage 'examples/tensor_learning.srp'
-    $tensorOutput = [IO.File]::ReadAllBytes((Join-Path $extractedPackage 'examples/tensor_learning.stdout'))
-    $tensor = Invoke-ScarpProcess -Executable $executable -Arguments @('exec', $tensorSource)
-    if ($tensor.ExitCode -ne 0 -or $tensor.Stderr.Length -ne 0 -or
-        [Convert]::ToBase64String($tensor.Stdout) -cne [Convert]::ToBase64String($tensorOutput)) {
-        throw 'Packaged tensor training output differs'
+    $trainingExamples = @('tensor_learning')
+    if ($version -eq '0.0.7-alpha.5') { $trainingExamples += 'tensor_or_network' }
+    foreach ($example in $trainingExamples) {
+        $source = Join-Path $extractedPackage "examples/$example.srp"
+        $expectedOutput = [IO.File]::ReadAllBytes((Join-Path $extractedPackage "examples/$example.stdout"))
+        $result = Invoke-ScarpProcess -Executable $executable -Arguments @('exec', $source)
+        if ($result.ExitCode -ne 0 -or $result.Stderr.Length -ne 0 -or
+            [Convert]::ToBase64String($result.Stdout) -cne [Convert]::ToBase64String($expectedOutput)) {
+            throw "Packaged tensor training example $example differs from the expected output"
+        }
     }
     $linuxSource = Join-Path $extractedPackage 'examples/native_linux_exit.srp'
     $linuxExecutable = Join-Path $stagingRoot 'scarp-linux-exit'

@@ -6,6 +6,12 @@
 - Train with scalar and tensor reverse-mode differentiation, SGD, Adam and AdamW.
 - Add explicit fixed-width integer types and a standalone Linux x86-64 backend.
 - Reuse tensor differentiation workspace while retiring immutable snapshots.
+- Plan interpreter last-use retirement across control flow without changing
+  execution charges.
+- Specialize integer generics with `Integral` and `Bitwise` constraints.
+- Stream checksummed BigInt encodings through the CLI and the Rust host API.
+- Concatenate tensors along a static axis and propagate both input adjoints.
+  Include a runnable two-layer network example.
 
 ## 0.0.7-alpha.4 — published GitHub prerelease, 2026-11-28
 

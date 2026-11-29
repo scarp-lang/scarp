@@ -2,6 +2,13 @@
 //!
 //! Host calls and source evaluation share the same budgeted kernels.
 
+mod concatenate;
+
+pub use concatenate::{concatenate, concatenate_backward};
+pub(crate) use concatenate::{
+    concatenate_backward_with_budget, concatenate_shape, concatenate_with_budget,
+};
+
 use super::{buffer, compensated, domain, length_error};
 use crate::{
     diagnostics::{Diagnostic, DiagnosticKind, Span},

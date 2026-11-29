@@ -23,6 +23,8 @@ pub(crate) enum TensorCall {
     Reshape,
     Broadcast,
     Transpose,
+    Concatenate,
+    ConcatenateBackward,
     Sum,
     SumAxis,
     SumAxisBackward,
@@ -59,9 +61,11 @@ impl TensorCall {
             ("tensor_div", true) => Self::BinaryBackward(TensorBinary::Divide),
             ("tensor_matmul", true) => Self::MatmulBackward,
             ("tensor_sum_axis", true) => Self::SumAxisBackward,
+            ("tensor_concat", true) => Self::ConcatenateBackward,
             ("tensor_reshape", false) => Self::Reshape,
             ("tensor_broadcast", false) => Self::Broadcast,
             ("tensor_transpose", false) => Self::Transpose,
+            ("tensor_concat", false) => Self::Concatenate,
             ("tensor_sum", false) => Self::Sum,
             ("tensor_sum_axis", false) => Self::SumAxis,
             ("tensor_item", false) => Self::Item,
@@ -97,7 +101,11 @@ impl TensorCall {
             Self::Reshape | Self::Broadcast => 1..=1 + MAX_TENSOR_RANK,
             Self::Unary(_) | Self::Transpose | Self::Sum | Self::Item => 1..=1,
             Self::Binary(_) | Self::Matmul | Self::UnaryBackward(_) | Self::SumAxis => 2..=2,
-            Self::BinaryBackward(_) | Self::MatmulBackward | Self::SumAxisBackward => 3..=3,
+            Self::BinaryBackward(_)
+            | Self::MatmulBackward
+            | Self::SumAxisBackward
+            | Self::Concatenate => 3..=3,
+            Self::ConcatenateBackward => 4..=4,
         };
         if !exact.contains(&arguments.len()) || arguments.iter().any(|arg| arg.label.is_some()) {
             let min = exact.start();
@@ -150,6 +158,24 @@ impl TensorCall {
                     target[axis] = shape[from];
                 }
                 source_shape(&target[..shape.len()], span)
+            }
+            Self::Concatenate | Self::ConcatenateBackward => {
+                let other = operand(1)?;
+                let axis = static_axis(syntax, arguments[2].expression)?;
+                let mut target = [0; MAX_TENSOR_RANK];
+                tensor::concatenate_shape(shape, other, axis, &mut target)
+                    .map_err(|error| shape_error(span, error.message))?;
+                let target = &target[..shape.len()];
+                if matches!(self, Self::ConcatenateBackward) {
+                    same_shape(target, operand(3)?, span)?;
+                    Ok(SourceType::tuple(vec![
+                        types[arguments[0].expression].clone(),
+                        types[arguments[1].expression].clone(),
+                    ])
+                    .expect("two tensor types fit the source tuple limits"))
+                } else {
+                    source_shape(target, span)
+                }
             }
             Self::Reshape | Self::Broadcast => {
                 let mut target = [0; MAX_TENSOR_RANK];
@@ -230,6 +256,9 @@ impl TensorCall {
                 }
             }
             Self::Transpose => tensor::transpose_with_budget(input, budget, span)?,
+            Self::Concatenate => {
+                tensor::concatenate_with_budget(input, tensor_arg(1), axis_arg(2), budget)?
+            }
             Self::Sum => {
                 let scalar = tensor::sum_to_shape_with_budget(input, &[], budget)?;
                 return Ok(Value::Float(scalar.cells()[0]));
@@ -243,7 +272,7 @@ impl TensorCall {
                 tensor_arg(2),
                 budget,
             )?,
-            Self::BinaryBackward(_) | Self::MatmulBackward => {
+            Self::BinaryBackward(_) | Self::MatmulBackward | Self::ConcatenateBackward => {
                 let (left, right) = match self {
                     Self::BinaryBackward(op) => tensor::binary_backward_with_budget(
                         op,
@@ -252,12 +281,20 @@ impl TensorCall {
                         tensor_arg(2),
                         budget,
                     )?,
-                    _ => tensor::matmul_backward_with_budget(
+                    Self::MatmulBackward => tensor::matmul_backward_with_budget(
                         input,
                         tensor_arg(1),
                         tensor_arg(2),
                         budget,
                     )?,
+                    Self::ConcatenateBackward => tensor::concatenate_backward_with_budget(
+                        input.shape(),
+                        tensor_arg(1).shape(),
+                        axis_arg(2),
+                        tensor_arg(3),
+                        budget,
+                    )?,
+                    _ => unreachable!("checked tensor binary adjoint"),
                 };
                 return crate::evaluator::make_tuple([wrap(left), wrap(right)], budget, span);
             }
