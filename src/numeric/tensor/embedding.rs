@@ -268,8 +268,7 @@ pub(crate) fn embedding_bag_backward_with_budget(
         } else {
             1.0
         };
-        for selection in start..end {
-            let index = indices[selection];
+        for &index in &indices[start..end] {
             for cell in 0..row {
                 let destination = index * row + cell;
                 let contribution = upstream.cells()[bag * row + cell].get() * factor;

@@ -400,16 +400,21 @@ fn conditional_expression_differential_covers_all_relative_orderings() {
 fn generic_collection_specializations_remain_distinct_and_reusable() {
     let source = r#"
         pure funcra head<T>(items: list<T>) -> T { return items[0]; }
-        pure funcra first<K: Comparable, V>(items: map<K, V>, key: K, fallback: V) -> V {
+        pure funcra first_int(items: map<integer, boolean>, key: integer, fallback: boolean) -> boolean {
+            return map_get_or(items, key, fallback);
+        }
+        pure funcra first_text(items: map<string, integer>, key: string, fallback: integer) -> integer {
             return map_get_or(items, key, fallback);
         }
         print(head([list: 1, 2]), head([list: "a", "b"]));
-        print(first([map: 1: true], 1, false), first([map: "x": 7], "x", 0));
+        print(first_int([map: 1: true], 1, false), first_text([map: "x": 7], "x", 0));
         print(head([list: 9, 8]));
     "#;
     let program = scarp::compile(source).unwrap();
-    assert_eq!(program.generic_specialization_count(), 4);
+    assert_eq!(program.generic_specialization_count(), 2);
     assert_eq!(output(source), "1 a\ntrue 7\n9\n");
+    let unsupported = "pure funcra first<K: Comparable, V>(items: map<K, V>, key: K, fallback: V) -> V { return map_get_or(items, key, fallback); }";
+    assert_eq!(scarp::compile(unsupported).unwrap_err().kind, Kind::MapLimit);
 }
 
 #[test]

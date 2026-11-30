@@ -200,7 +200,7 @@ pub(crate) fn batch_norm_backward_with_budget(
     dx.resize(input.len(), zero);
     let mut dscale = buffer(features, budget, Span::default())?;
     let mut dbias = buffer(features, budget, Span::default())?;
-    for feature in 0..features {
+    for (feature, gamma_value) in gamma.iter().enumerate() {
         let (input_scale, mean, inv, physical_inv) =
             statistics(input, feature, features, rows, epsilon_value)?;
         let sum_g = compensated(
@@ -236,7 +236,7 @@ pub(crate) fn batch_norm_backward_with_budget(
             );
             let centered = finite_number(count * g - sum_g - xhat * sum_gx, Span::default())?.get();
             let factor =
-                finite_number(gamma[feature].get() * physical_inv / count, Span::default())?.get();
+                finite_number(gamma_value.get() * physical_inv / count, Span::default())?.get();
             dx[index] = finite_number(factor * centered, Span::default())?;
         }
     }

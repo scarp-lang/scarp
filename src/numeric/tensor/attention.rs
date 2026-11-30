@@ -239,7 +239,7 @@ pub(crate) fn scaled_dot_product_attention_backward_with_budget(
     for query_row in 0..queries {
         let active = probabilities(query, key, query_row, keys, depth, causal, &mut weights)?;
         dweights.clear();
-        for key_row in 0..active {
+        for (key_row, &weight) in weights.iter().take(active).enumerate() {
             let terms = (0..value_depth).map(|column| {
                 finite_number(
                     upstream.cells()[query_row * value_depth + column].get()
@@ -252,7 +252,7 @@ pub(crate) fn scaled_dot_product_attention_backward_with_budget(
             for column in 0..value_depth {
                 let index = key_row * value_depth + column;
                 let contribution = finite_number(
-                    weights[key_row] * upstream.cells()[query_row * value_depth + column].get(),
+                    weight * upstream.cells()[query_row * value_depth + column].get(),
                     Span::default(),
                 )?
                 .get();

@@ -112,7 +112,7 @@ pub(crate) fn segment_reduce_with_budget(
         .checked_mul(row_width)
         .ok_or_else(|| length_error(Span::default()))?;
     let counts = segment_counts(segment_ids, segments)?;
-    if operation == SegmentReduction::Maximum && counts.iter().any(|&count| count == 0) {
+    if operation == SegmentReduction::Maximum && counts.contains(&0) {
         return Err(domain(
             Span::default(),
             "segment maximum requires every output segment to contain at least one row",
@@ -147,8 +147,8 @@ pub(crate) fn segment_reduce_with_budget(
                     .expect("validated nonempty segment");
                 for cell in 0..row_width {
                     let mut best = input.cells()[first_row * row_width + cell].get();
-                    for row in first_row + 1..rows {
-                        if segment_ids[row] == segment {
+                    for (row, &id) in segment_ids.iter().enumerate().skip(first_row + 1) {
+                        if id == segment {
                             best = best.max(input.cells()[row * row_width + cell].get());
                         }
                     }
@@ -195,7 +195,7 @@ pub(crate) fn segment_reduce_backward_with_budget(
         ));
     }
     let counts = segment_counts(segment_ids, segments)?;
-    if operation == SegmentReduction::Maximum && counts.iter().any(|&count| count == 0) {
+    if operation == SegmentReduction::Maximum && counts.contains(&0) {
         return Err(domain(
             Span::default(),
             "segment maximum requires every output segment to contain at least one row",
@@ -233,8 +233,8 @@ pub(crate) fn segment_reduce_backward_with_budget(
                 for cell in 0..row_width {
                     let mut selected = first_row;
                     let mut best = input.cells()[first_row * row_width + cell].get();
-                    for row in first_row + 1..rows {
-                        if segment_ids[row] == segment {
+                    for (row, &id) in segment_ids.iter().enumerate().skip(first_row + 1) {
+                        if id == segment {
                             let value = input.cells()[row * row_width + cell].get();
                             if value > best {
                                 best = value;

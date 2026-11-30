@@ -123,7 +123,7 @@ impl TensorOptimizer {
             }
             Self::Adam | Self::AdamW => {
                 crate::resolver::require_type(kind(1), weights, at(1))?;
-                crate::resolver::require_type(kind(2), &adam_state_type(weights), at(2))?;
+                crate::resolver::require_type(kind(2), adam_state_type(weights), at(2))?;
                 require_float(kind(3), at(3))?;
                 if matches!(self, Self::AdamW) {
                     require_float(kind(4), at(4))?;
@@ -138,7 +138,7 @@ impl TensorOptimizer {
             }
             Self::Momentum => {
                 crate::resolver::require_type(kind(1), weights, at(1))?;
-                crate::resolver::require_type(kind(2), &momentum_state_type(weights), at(2))?;
+                crate::resolver::require_type(kind(2), momentum_state_type(weights), at(2))?;
                 require_float(kind(3), at(3))?;
                 update_type(weights, momentum_state_type(weights))
             }
@@ -148,7 +148,7 @@ impl TensorOptimizer {
             }
             Self::Adagrad => {
                 crate::resolver::require_type(kind(1), weights, at(1))?;
-                crate::resolver::require_type(kind(2), &adagrad_state_type(weights), at(2))?;
+                crate::resolver::require_type(kind(2), adagrad_state_type(weights), at(2))?;
                 require_float(kind(3), at(3))?;
                 update_type(weights, adagrad_state_type(weights))
             }
@@ -159,7 +159,7 @@ impl TensorOptimizer {
             }
             Self::RmsProp => {
                 crate::resolver::require_type(kind(1), weights, at(1))?;
-                crate::resolver::require_type(kind(2), &rmsprop_state_type(weights), at(2))?;
+                crate::resolver::require_type(kind(2), rmsprop_state_type(weights), at(2))?;
                 require_float(kind(3), at(3))?;
                 update_type(weights, rmsprop_state_type(weights))
             }
@@ -170,7 +170,7 @@ impl TensorOptimizer {
             }
             Self::Lion => {
                 crate::resolver::require_type(kind(1), weights, at(1))?;
-                crate::resolver::require_type(kind(2), &lion_state_type(weights), at(2))?;
+                crate::resolver::require_type(kind(2), lion_state_type(weights), at(2))?;
                 require_float(kind(3), at(3))?;
                 update_type(weights, lion_state_type(weights))
             }

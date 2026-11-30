@@ -251,6 +251,8 @@ pub(crate) fn conv1d_with_budget(
 /// Returns gradients matching the exact input and kernel shapes. Each gradient
 /// cell is accumulated directly from its contributing windows with compensated
 /// summation; no padded input or expanded patch matrix is built.
+// Explicit geometry and budget match the corresponding 2-D kernel API.
+#[allow(clippy::too_many_arguments)]
 pub fn conv1d_backward(
     input: &NumericTensor,
     kernel: &NumericTensor,
@@ -273,6 +275,8 @@ pub fn conv1d_backward(
     )
 }
 
+// Explicit geometry and budget match the corresponding 2-D kernel API.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn conv1d_backward_with_budget(
     input: &NumericTensor,
     kernel: &NumericTensor,
@@ -364,6 +368,8 @@ pub(crate) fn conv1d_backward_with_budget(
 /// This is the linear adjoint of `conv1d` with respect to its input when the
 /// supplied `input` is interpreted as an upstream cotangent. It is useful for
 /// decoder-style models and for checking convolution adjoint identities.
+// Explicit geometry and budget match the corresponding 2-D kernel API.
+#[allow(clippy::too_many_arguments)]
 pub fn conv_transpose1d(
     input: &NumericTensor,
     kernel: &NumericTensor,
@@ -386,6 +392,8 @@ pub fn conv_transpose1d(
     )
 }
 
+// Explicit geometry and budget match the corresponding 2-D kernel API.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn conv_transpose1d_with_budget(
     input: &NumericTensor,
     kernel: &NumericTensor,
