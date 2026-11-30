@@ -17,7 +17,7 @@ export RUSTDOCFLAGS="${RUSTDOCFLAGS-} -D warnings"
 
 cargo fmt --all -- --check
 rustfmt --edition 2021 --check scripts/benchmarks/compare.rs
-cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo clippy --keep-going --locked --all-targets --all-features -- -D warnings
 cargo test --locked
 cargo test --locked --release
 cargo build --locked

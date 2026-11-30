@@ -111,7 +111,7 @@ fn zero_padding_preserves_empty_shapes() {
     let x = t(&[], &[2, 0, 3]);
     assert_eq!(
         pad_axis(&x, 1, 1, 2, 7.0, LIMITS).unwrap(),
-        t(&vec![7.0; 18], &[2, 3, 3])
+        t(&[7.0; 18], &[2, 3, 3])
     );
     assert_eq!(
         pad_axis(&x, 0, 2, 1, 7.0, LIMITS).unwrap(),

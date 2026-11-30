@@ -22,7 +22,7 @@ try {
     Invoke-Cargo -CargoArguments @('fmt', '--all', '--', '--check')
     & rustfmt --edition 2021 --check scripts/benchmarks/compare.rs
     if ($LASTEXITCODE -ne 0) { throw 'Comparison harness formatting check failed' }
-    Invoke-Cargo -CargoArguments @('clippy', '--locked', '--all-targets', '--all-features', '--', '-D', 'warnings')
+    Invoke-Cargo -CargoArguments @('clippy', '--keep-going', '--locked', '--all-targets', '--all-features', '--', '-D', 'warnings')
     Invoke-Cargo -CargoArguments @('test', '--locked')
     Invoke-Cargo -CargoArguments @('test', '--locked', '--release')
     Invoke-Cargo -CargoArguments @('build', '--locked')
