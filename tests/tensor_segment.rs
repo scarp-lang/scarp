@@ -17,7 +17,11 @@ fn t(values: &[f64], shape: &[usize]) -> NumericTensor {
 }
 
 fn dot(a: &NumericTensor, b: &NumericTensor) -> f64 {
-    a.cells().iter().zip(b.cells()).map(|(x, y)| x.get() * y.get()).sum()
+    a.cells()
+        .iter()
+        .zip(b.cells())
+        .map(|(x, y)| x.get() * y.get())
+        .sum()
 }
 
 #[test]
@@ -119,7 +123,11 @@ fn all_reductions_satisfy_adjoint_identity_away_from_max_ties() {
     let x = t(&[1.0, -2.0, 3.0, 4.0, 0.5, 7.0, -1.0, 2.0], &[4, 2]);
     let ids = [0, 1, 0, 1];
     let upstream = t(&[0.5, -1.0, 2.0, 0.25], &[2, 2]);
-    for operation in [SegmentReduction::Sum, SegmentReduction::Mean, SegmentReduction::Maximum] {
+    for operation in [
+        SegmentReduction::Sum,
+        SegmentReduction::Mean,
+        SegmentReduction::Maximum,
+    ] {
         let y = segment_reduce(operation, &x, &ids, 2, LIMITS).unwrap();
         let dx = segment_reduce_backward(operation, &x, &ids, 2, &upstream, LIMITS).unwrap();
         if operation != SegmentReduction::Maximum {
@@ -133,7 +141,10 @@ fn all_reductions_satisfy_adjoint_identity_away_from_max_ties() {
 #[test]
 fn invalid_ids_and_counts_precede_budget() {
     let x = t(&[1.0, 2.0], &[2, 1]);
-    let zero = TensorLimits { max_steps: 0, max_vector_bytes: 0 };
+    let zero = TensorLimits {
+        max_steps: 0,
+        max_vector_bytes: 0,
+    };
     assert_eq!(
         segment_reduce(SegmentReduction::Sum, &x, &[0], 1, zero)
             .unwrap_err()
@@ -158,7 +169,10 @@ fn backward_requires_exact_segment_output_shape() {
             &[0, 1],
             2,
             &t(&[1.0], &[1]),
-            TensorLimits { max_steps: 0, max_vector_bytes: 0 }
+            TensorLimits {
+                max_steps: 0,
+                max_vector_bytes: 0
+            }
         )
         .unwrap_err()
         .kind,
@@ -171,12 +185,18 @@ fn generated_groupings_preserve_shapes_and_finite_values() {
     for rows in 1..7 {
         for width in 1..5 {
             let x = t(
-                &(0..rows * width).map(|i| i as f64 / 5.0 - 2.0).collect::<Vec<_>>(),
+                &(0..rows * width)
+                    .map(|i| i as f64 / 5.0 - 2.0)
+                    .collect::<Vec<_>>(),
                 &[rows, width],
             );
             let segments = rows.min(3);
             let ids: Vec<usize> = (0..rows).map(|row| row % segments).collect();
-            for operation in [SegmentReduction::Sum, SegmentReduction::Mean, SegmentReduction::Maximum] {
+            for operation in [
+                SegmentReduction::Sum,
+                SegmentReduction::Mean,
+                SegmentReduction::Maximum,
+            ] {
                 let y = segment_reduce(operation, &x, &ids, segments, LIMITS).unwrap();
                 assert_eq!(y.shape(), &[segments, width]);
                 assert!(y.cells().iter().all(|v| v.get().is_finite()));

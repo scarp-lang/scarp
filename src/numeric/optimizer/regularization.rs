@@ -59,7 +59,9 @@ pub(crate) fn gradient_l2_norm_with_budget(
     budget: &mut Budget,
 ) -> Result<f64, Diagnostic> {
     let cells = gradients.iter().try_fold(0usize, |count, gradient| {
-        count.checked_add(gradient.len()).ok_or_else(|| length_error(Span::default()))
+        count
+            .checked_add(gradient.len())
+            .ok_or_else(|| length_error(Span::default()))
     })?;
     budget.charge((5 * cells as u64).max(1), Span::default())?;
     let scale = gradients
@@ -70,12 +72,18 @@ pub(crate) fn gradient_l2_norm_with_budget(
     if scale == 0.0 {
         return Ok(0.0);
     }
-    let squares = gradients.iter().flat_map(|gradient| gradient.as_slice()).map(|value| {
-        let normalized = value.get() / scale;
-        Ok(normalized * normalized)
-    });
-    finite_number(scale * compensated(squares, Span::default())?.sqrt(), Span::default())
-        .map(crate::value::FiniteFloat::get)
+    let squares = gradients
+        .iter()
+        .flat_map(|gradient| gradient.as_slice())
+        .map(|value| {
+            let normalized = value.get() / scale;
+            Ok(normalized * normalized)
+        });
+    finite_number(
+        scale * compensated(squares, Span::default())?.sqrt(),
+        Span::default(),
+    )
+    .map(crate::value::FiniteFloat::get)
 }
 
 /// Clip a set of gradient vectors by their joint L2 norm. Unchanged vectors
@@ -95,17 +103,26 @@ pub(crate) fn clip_global_norm_with_budget(
     maximum: f64,
     budget: &mut Budget,
 ) -> Result<Vec<NumericVector>, Diagnostic> {
-    nonnegative(maximum, "global gradient norm bound must be finite and nonnegative")?;
+    nonnegative(
+        maximum,
+        "global gradient norm bound must be finite and nonnegative",
+    )?;
     let norm = gradient_l2_norm_with_budget(gradients, budget)?;
     if norm <= maximum || norm == 0.0 {
-        return Ok(gradients.iter().map(|gradient| (*gradient).clone()).collect());
+        return Ok(gradients
+            .iter()
+            .map(|gradient| (*gradient).clone())
+            .collect());
     }
     let factor = maximum / norm;
     let cells: usize = gradients.iter().map(|gradient| gradient.len()).sum();
     budget.charge((2 * cells as u64).max(1), Span::default())?;
     let mut result = Vec::new();
     result.try_reserve_exact(gradients.len()).map_err(|_| {
-        domain(Span::default(), "could not reserve global gradient result metadata")
+        domain(
+            Span::default(),
+            "could not reserve global gradient result metadata",
+        )
     })?;
     for gradient in gradients {
         let mut values = buffer(gradient.len(), budget, Span::default())?;

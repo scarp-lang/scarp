@@ -71,15 +71,14 @@ fn coordinates(flat: usize, shape: &[usize]) -> Vec<usize> {
     shape
         .iter()
         .zip(strides)
-        .map(|(&extent, stride)| if extent == 0 { 0 } else { (flat / stride) % extent })
+        .map(|(&extent, stride)| {
+            if extent == 0 {
+                0
+            } else {
+                (flat / stride) % extent
+            }
+        })
         .collect()
-}
-
-fn offset(coords: &[usize], shape: &[usize]) -> usize {
-    coords
-        .iter()
-        .zip(shape)
-        .fold(0, |flat, (&coord, &extent)| flat * extent + coord)
 }
 
 fn reduced_shape(shape: &[usize], axis: usize, keep: bool) -> Vec<usize> {
@@ -143,13 +142,20 @@ fn reference_rms(group: &[f64]) -> f64 {
 
 fn reference_lse(group: &[f64]) -> f64 {
     let maximum = group.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    maximum + group.iter().map(|value| (value - maximum).exp()).sum::<f64>().ln()
+    maximum
+        + group
+            .iter()
+            .map(|value| (value - maximum).exp())
+            .sum::<f64>()
+            .ln()
 }
 
 #[test]
 fn axis_reductions_match_reference_on_each_axis() {
     let input = t(
-        &(1..=24).map(|value| value as f64 - 12.5).collect::<Vec<_>>(),
+        &(1..=24)
+            .map(|value| value as f64 - 12.5)
+            .collect::<Vec<_>>(),
         &[2, 3, 4],
     );
     for axis in 0..3 {
@@ -181,12 +187,30 @@ fn axis_reductions_match_reference_on_each_axis() {
 #[test]
 fn reductions_keep_or_drop_exact_axis_shape() {
     let input = t(&[1.0; 24], &[2, 3, 4]);
-    assert_eq!(mean_axis(&input, 0, false, LIMITS).unwrap().shape(), &[3, 4]);
-    assert_eq!(mean_axis(&input, 1, false, LIMITS).unwrap().shape(), &[2, 4]);
-    assert_eq!(mean_axis(&input, 2, false, LIMITS).unwrap().shape(), &[2, 3]);
-    assert_eq!(mean_axis(&input, 0, true, LIMITS).unwrap().shape(), &[1, 3, 4]);
-    assert_eq!(mean_axis(&input, 1, true, LIMITS).unwrap().shape(), &[2, 1, 4]);
-    assert_eq!(mean_axis(&input, 2, true, LIMITS).unwrap().shape(), &[2, 3, 1]);
+    assert_eq!(
+        mean_axis(&input, 0, false, LIMITS).unwrap().shape(),
+        &[3, 4]
+    );
+    assert_eq!(
+        mean_axis(&input, 1, false, LIMITS).unwrap().shape(),
+        &[2, 4]
+    );
+    assert_eq!(
+        mean_axis(&input, 2, false, LIMITS).unwrap().shape(),
+        &[2, 3]
+    );
+    assert_eq!(
+        mean_axis(&input, 0, true, LIMITS).unwrap().shape(),
+        &[1, 3, 4]
+    );
+    assert_eq!(
+        mean_axis(&input, 1, true, LIMITS).unwrap().shape(),
+        &[2, 1, 4]
+    );
+    assert_eq!(
+        mean_axis(&input, 2, true, LIMITS).unwrap().shape(),
+        &[2, 3, 1]
+    );
 }
 
 #[test]
@@ -222,16 +246,28 @@ fn statistical_reductions_reject_empty_selected_axes() {
 #[test]
 fn empty_nonselected_axes_produce_empty_reductions() {
     let input = t(&[], &[0, 3, 4]);
-    assert_eq!(mean_axis(&input, 1, false, LIMITS).unwrap(), t(&[], &[0, 4]));
-    assert_eq!(variance_axis(&input, 2, true, LIMITS).unwrap(), t(&[], &[0, 3, 1]));
+    assert_eq!(
+        mean_axis(&input, 1, false, LIMITS).unwrap(),
+        t(&[], &[0, 4])
+    );
+    assert_eq!(
+        variance_axis(&input, 2, true, LIMITS).unwrap(),
+        t(&[], &[0, 3, 1])
+    );
     assert_eq!(rms_axis(&input, 1, false, LIMITS).unwrap(), t(&[], &[0, 4]));
-    assert_eq!(logsumexp_axis(&input, 2, false, LIMITS).unwrap(), t(&[], &[0, 3]));
+    assert_eq!(
+        logsumexp_axis(&input, 2, false, LIMITS).unwrap(),
+        t(&[], &[0, 3])
+    );
 }
 
 #[test]
 fn mean_retains_cancellation_residuals() {
     let input = t(&[1e16, 1.0, -1e16], &[3]);
-    assert_eq!(mean_axis(&input, 0, false, LIMITS).unwrap(), t(&[1.0 / 3.0], &[]));
+    assert_eq!(
+        mean_axis(&input, 0, false, LIMITS).unwrap(),
+        t(&[1.0 / 3.0], &[])
+    );
 }
 
 #[test]
@@ -270,11 +306,7 @@ fn logsumexp_is_stable_for_extreme_logits() {
     assert_eq!(result.cells()[0].get(), 1000.0);
 }
 
-fn centered_gradient(
-    point: &[f64],
-    objective: impl Fn(&[f64]) -> f64,
-    step: f64,
-) -> Vec<f64> {
+fn centered_gradient(point: &[f64], objective: impl Fn(&[f64]) -> f64, step: f64) -> Vec<f64> {
     (0..point.len())
         .map(|index| {
             let mut plus = point.to_vec();
@@ -293,7 +325,9 @@ fn mean_backward_matches_finite_differences() {
     for axis in 0..2 {
         let forward = mean_axis(&t(&point, &shape), axis, false, LIMITS).unwrap();
         let upstream = t(
-            &(0..forward.len()).map(|i| i as f64 + 1.0).collect::<Vec<_>>(),
+            &(0..forward.len())
+                .map(|i| i as f64 + 1.0)
+                .collect::<Vec<_>>(),
             forward.shape(),
         );
         let actual = mean_axis_backward(&shape, axis, false, &upstream, LIMITS).unwrap();
@@ -318,17 +352,13 @@ fn variance_backward_matches_finite_differences() {
     for axis in 0..2 {
         let forward = variance_axis(&t(&point, &shape), axis, false, LIMITS).unwrap();
         let upstream = t(
-            &(0..forward.len()).map(|i| 0.5 + i as f64).collect::<Vec<_>>(),
+            &(0..forward.len())
+                .map(|i| 0.5 + i as f64)
+                .collect::<Vec<_>>(),
             forward.shape(),
         );
-        let actual = variance_axis_backward(
-            &t(&point, &shape),
-            axis,
-            false,
-            &upstream,
-            LIMITS,
-        )
-        .unwrap();
+        let actual =
+            variance_axis_backward(&t(&point, &shape), axis, false, &upstream, LIMITS).unwrap();
         let expected = centered_gradient(
             &point,
             |candidate| {
@@ -364,11 +394,12 @@ fn rms_backward_matches_finite_differences_away_from_zero() {
     for axis in 0..2 {
         let forward = rms_axis(&t(&point, &shape), axis, false, LIMITS).unwrap();
         let upstream = t(
-            &(0..forward.len()).map(|i| 1.5 - i as f64 * 0.25).collect::<Vec<_>>(),
+            &(0..forward.len())
+                .map(|i| 1.5 - i as f64 * 0.25)
+                .collect::<Vec<_>>(),
             forward.shape(),
         );
-        let actual = rms_axis_backward(&t(&point, &shape), axis, false, &upstream, LIMITS)
-            .unwrap();
+        let actual = rms_axis_backward(&t(&point, &shape), axis, false, &upstream, LIMITS).unwrap();
         let expected = centered_gradient(
             &point,
             |candidate| {
@@ -400,17 +431,13 @@ fn logsumexp_backward_matches_finite_differences() {
     for axis in 0..2 {
         let forward = logsumexp_axis(&t(&point, &shape), axis, false, LIMITS).unwrap();
         let upstream = t(
-            &(0..forward.len()).map(|i| 1.0 + i as f64).collect::<Vec<_>>(),
+            &(0..forward.len())
+                .map(|i| 1.0 + i as f64)
+                .collect::<Vec<_>>(),
             forward.shape(),
         );
-        let actual = logsumexp_axis_backward(
-            &t(&point, &shape),
-            axis,
-            false,
-            &upstream,
-            LIMITS,
-        )
-        .unwrap();
+        let actual =
+            logsumexp_axis_backward(&t(&point, &shape), axis, false, &upstream, LIMITS).unwrap();
         let expected = centered_gradient(
             &point,
             |candidate| {
@@ -609,8 +636,7 @@ fn normalize_backward_matches_finite_differences() {
     let shape = [2, 3];
     let upstream = t(&[1.0, -2.0, 0.5, -0.25, 2.0, 1.5], &shape);
     for axis in 0..2 {
-        let actual =
-            normalize_axis_backward(&t(&point, &shape), axis, &upstream, LIMITS).unwrap();
+        let actual = normalize_axis_backward(&t(&point, &shape), axis, &upstream, LIMITS).unwrap();
         let expected = centered_gradient(
             &point,
             |candidate| {
@@ -657,10 +683,7 @@ fn shape_preserving_axis_ops_reject_empty_selected_axis_where_required() {
 
 #[test]
 fn reverse_axis_is_involution_on_every_axis() {
-    let input = t(
-        &(0..24).map(|i| i as f64).collect::<Vec<_>>(),
-        &[2, 3, 4],
-    );
+    let input = t(&(0..24).map(|i| i as f64).collect::<Vec<_>>(), &[2, 3, 4]);
     for axis in 0..3 {
         let reversed = reverse_axis(&input, axis, LIMITS).unwrap();
         assert_eq!(
@@ -686,10 +709,7 @@ fn reverse_axis_has_expected_row_major_layout() {
 
 #[test]
 fn slice_axis_matches_reference_layout() {
-    let input = t(
-        &(0..24).map(|i| i as f64).collect::<Vec<_>>(),
-        &[2, 3, 4],
-    );
+    let input = t(&(0..24).map(|i| i as f64).collect::<Vec<_>>(), &[2, 3, 4]);
     assert_eq!(
         slice_axis(&input, 0, 1, 2, LIMITS).unwrap(),
         t(&(12..24).map(|i| i as f64).collect::<Vec<_>>(), &[1, 3, 4])
@@ -697,13 +717,19 @@ fn slice_axis_matches_reference_layout() {
     assert_eq!(
         slice_axis(&input, 1, 1, 3, LIMITS).unwrap(),
         t(
-            &[4.0,5.0,6.0,7.0,8.0,9.0,10.0,11.0,16.0,17.0,18.0,19.0,20.0,21.0,22.0,23.0],
+            &[
+                4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0,
+                23.0
+            ],
             &[2, 2, 4],
         )
     );
     assert_eq!(
         slice_axis(&input, 2, 1, 3, LIMITS).unwrap(),
-        t(&[1.0,2.0,5.0,6.0,9.0,10.0,13.0,14.0,17.0,18.0,21.0,22.0], &[2,3,2])
+        t(
+            &[1.0, 2.0, 5.0, 6.0, 9.0, 10.0, 13.0, 14.0, 17.0, 18.0, 21.0, 22.0],
+            &[2, 3, 2]
+        )
     );
 }
 
@@ -734,7 +760,7 @@ fn slice_backward_scatter_has_zeros_outside_selected_range() {
     let upstream = t(&[10.0, 20.0, 30.0, 40.0], &[2, 2]);
     assert_eq!(
         slice_axis_backward(&[2, 4], 1, 1, 3, &upstream, LIMITS).unwrap(),
-        t(&[0.0,10.0,20.0,0.0,0.0,30.0,40.0,0.0], &[2,4])
+        t(&[0.0, 10.0, 20.0, 0.0, 0.0, 30.0, 40.0, 0.0], &[2, 4])
     );
 }
 
@@ -766,10 +792,7 @@ fn slice_forward_backward_satisfy_adjoint_identity() {
 
 #[test]
 fn permutations_have_expected_shapes_and_cells() {
-    let input = t(
-        &(0..24).map(|i| i as f64).collect::<Vec<_>>(),
-        &[2, 3, 4],
-    );
+    let input = t(&(0..24).map(|i| i as f64).collect::<Vec<_>>(), &[2, 3, 4]);
     let result = permute_axes(&input, &[1, 2, 0], LIMITS).unwrap();
     assert_eq!(result.shape(), &[3, 4, 2]);
     for flat in 0..result.len() {
@@ -814,7 +837,14 @@ fn permutation_backward_is_inverse_and_satisfies_adjoint_identity() {
         &(0..24).map(|i| i as f64 - 4.0).collect::<Vec<_>>(),
         &[2, 3, 4],
     );
-    for axes in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+    for axes in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
         let forward = permute_axes(&input, &axes, LIMITS).unwrap();
         let upstream = t(
             &(0..forward.len())
@@ -822,8 +852,7 @@ fn permutation_backward_is_inverse_and_satisfies_adjoint_identity() {
                 .collect::<Vec<_>>(),
             forward.shape(),
         );
-        let backward =
-            permute_axes_backward(input.shape(), &axes, &upstream, LIMITS).unwrap();
+        let backward = permute_axes_backward(input.shape(), &axes, &upstream, LIMITS).unwrap();
         close(dot(&forward, &upstream), dot(&input, &backward), 1e-12);
     }
 }
@@ -833,11 +862,11 @@ fn cumulative_sum_matches_simple_reference_on_each_axis() {
     let input = t(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]);
     assert_eq!(
         cumulative_sum_axis(&input, 0, LIMITS).unwrap(),
-        t(&[1.0,2.0,3.0,5.0,7.0,9.0], &[2,3])
+        t(&[1.0, 2.0, 3.0, 5.0, 7.0, 9.0], &[2, 3])
     );
     assert_eq!(
         cumulative_sum_axis(&input, 1, LIMITS).unwrap(),
-        t(&[1.0,3.0,6.0,4.0,9.0,15.0], &[2,3])
+        t(&[1.0, 3.0, 6.0, 4.0, 9.0, 15.0], &[2, 3])
     );
 }
 
@@ -853,7 +882,7 @@ fn cumulative_sum_backward_is_suffix_sum() {
     let upstream = t(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]);
     assert_eq!(
         cumulative_sum_axis_backward(&[2, 3], 1, &upstream, LIMITS).unwrap(),
-        t(&[6.0,5.0,3.0,15.0,11.0,6.0], &[2,3])
+        t(&[6.0, 5.0, 3.0, 15.0, 11.0, 6.0], &[2, 3])
     );
 }
 
@@ -874,8 +903,7 @@ fn cumulative_sum_forward_backward_satisfy_adjoint_identity() {
         );
         for axis in 0..3 {
             let forward = cumulative_sum_axis(&input, axis, LIMITS).unwrap();
-            let backward =
-                cumulative_sum_axis_backward(&shape, axis, &upstream, LIMITS).unwrap();
+            let backward = cumulative_sum_axis_backward(&shape, axis, &upstream, LIMITS).unwrap();
             close(dot(&forward, &upstream), dot(&input, &backward), 1e-12);
         }
     }
@@ -1025,9 +1053,7 @@ fn generated_small_shapes_preserve_reduction_reference() {
         for y in 1..=4 {
             for z in 1..=4 {
                 let shape = [x, y, z];
-                let data: Vec<f64> = (0..x * y * z)
-                    .map(|i| (i % 13) as f64 - 6.0)
-                    .collect();
+                let data: Vec<f64> = (0..x * y * z).map(|i| (i % 13) as f64 - 6.0).collect();
                 let input = t(&data, &shape);
                 for axis in 0..3 {
                     close_tensor(

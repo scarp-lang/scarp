@@ -203,7 +203,8 @@ fn extrema_vjp_satisfies_directional_derivative_away_from_ties() {
     let upstream = t(&[2.0, -1.0], &[2]);
     let h = 1e-6;
     for operation in [TensorReduction::Maximum, TensorReduction::Minimum] {
-        let gradient = reduce_axis_backward(operation, &input, 1, false, &upstream, LIMITS).unwrap();
+        let gradient =
+            reduce_axis_backward(operation, &input, 1, false, &upstream, LIMITS).unwrap();
         let plus: Vec<f64> = values
             .iter()
             .zip(direction)
@@ -230,28 +231,13 @@ fn retained_axis_backward_requires_exact_shape() {
     let input = t(&[1.0, 2.0, 3.0, 4.0], &[2, 2]);
     let wrong = t(&[1.0, 1.0], &[2]);
     assert_eq!(
-        reduce_axis_backward(
-            TensorReduction::Maximum,
-            &input,
-            1,
-            true,
-            &wrong,
-            LIMITS
-        )
-        .unwrap_err()
-        .kind,
+        reduce_axis_backward(TensorReduction::Maximum, &input, 1, true, &wrong, LIMITS)
+            .unwrap_err()
+            .kind,
         Kind::VectorLength
     );
     let right = t(&[1.0, 1.0], &[2, 1]);
-    reduce_axis_backward(
-        TensorReduction::Maximum,
-        &input,
-        1,
-        true,
-        &right,
-        LIMITS,
-    )
-    .unwrap();
+    reduce_axis_backward(TensorReduction::Maximum, &input, 1, true, &right, LIMITS).unwrap();
 }
 
 #[test]
@@ -339,15 +325,8 @@ fn window_backed_tensor_reduces_only_visible_cells() {
 fn backward_preserves_extreme_finite_upstream_when_derivative_is_unit() {
     let input = t(&[1.0, -2.0], &[2]);
     let upstream = t(&[f64::MAX], &[]);
-    let gradient = reduce_axis_backward(
-        TensorReduction::L1Norm,
-        &input,
-        0,
-        false,
-        &upstream,
-        LIMITS,
-    )
-    .unwrap();
+    let gradient =
+        reduce_axis_backward(TensorReduction::L1Norm, &input, 0, false, &upstream, LIMITS).unwrap();
     assert_eq!(gradient, t(&[f64::MAX, -f64::MAX], &[2]));
 }
 
@@ -355,26 +334,17 @@ fn backward_preserves_extreme_finite_upstream_when_derivative_is_unit() {
 fn generated_small_shapes_match_adjoint_identity_for_smooth_norms() {
     for a in 1..5 {
         for b in 1..5 {
-            let values: Vec<f64> = (0..a * b)
-                .map(|i| (i as f64 + 1.0) / 7.0)
-                .collect();
+            let values: Vec<f64> = (0..a * b).map(|i| (i as f64 + 1.0) / 7.0).collect();
             let x = t(&values, &[a, b]);
             for axis in 0..2 {
                 for operation in [TensorReduction::L1Norm, TensorReduction::L2Norm] {
                     let y = reduce_axis(operation, &x, axis, false, LIMITS).unwrap();
-                    let upstream_values: Vec<f64> = (0..y.len())
-                        .map(|i| 0.25 + i as f64 / 10.0)
-                        .collect();
+                    let upstream_values: Vec<f64> =
+                        (0..y.len()).map(|i| 0.25 + i as f64 / 10.0).collect();
                     let upstream = t(&upstream_values, y.shape());
-                    let gradient = reduce_axis_backward(
-                        operation,
-                        &x,
-                        axis,
-                        false,
-                        &upstream,
-                        LIMITS,
-                    )
-                    .unwrap();
+                    let gradient =
+                        reduce_axis_backward(operation, &x, axis, false, &upstream, LIMITS)
+                            .unwrap();
                     assert_eq!(gradient.shape(), x.shape());
                     assert!(gradient.cells().iter().all(|cell| cell.get().is_finite()));
                 }

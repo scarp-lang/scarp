@@ -29,7 +29,12 @@ fn dot(a: &NumericTensor, b: &NumericTensor) -> f64 {
         .sum()
 }
 
-fn reference_repeat(values: &[f64], shape: &[usize], axis: usize, repeats: usize) -> (Vec<f64>, Vec<usize>) {
+fn reference_repeat(
+    values: &[f64],
+    shape: &[usize],
+    axis: usize,
+    repeats: usize,
+) -> (Vec<f64>, Vec<usize>) {
     let inner: usize = shape[axis + 1..].iter().product();
     let outer: usize = shape[..axis].iter().product();
     let extent = shape[axis];
@@ -92,22 +97,14 @@ fn pad_matrix_rows_and_columns_preserves_row_major_layout() {
     assert_eq!(
         pad_axis(&input, 0, 1, 1, 0.0, LIMITS).unwrap(),
         t(
-            &[
-                0.0, 0.0, 0.0,
-                1.0, 2.0, 3.0,
-                4.0, 5.0, 6.0,
-                0.0, 0.0, 0.0,
-            ],
+            &[0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.0, 0.0, 0.0,],
             &[4, 3],
         )
     );
     assert_eq!(
         pad_axis(&input, 1, 2, 1, -2.0, LIMITS).unwrap(),
         t(
-            &[
-                -2.0, -2.0, 1.0, 2.0, 3.0, -2.0,
-                -2.0, -2.0, 4.0, 5.0, 6.0, -2.0,
-            ],
+            &[-2.0, -2.0, 1.0, 2.0, 3.0, -2.0, -2.0, -2.0, 4.0, 5.0, 6.0, -2.0,],
             &[2, 6],
         )
     );
@@ -121,14 +118,8 @@ fn pad_middle_axis_of_rank_three_keeps_outer_groups_separate() {
     assert_eq!(
         values(&result),
         vec![
-            -1.0, -1.0, -1.0,
-            1.0, 2.0, 3.0,
-            4.0, 5.0, 6.0,
-            -1.0, -1.0, -1.0,
-            -1.0, -1.0, -1.0,
-            7.0, 8.0, 9.0,
-            10.0, 11.0, 12.0,
-            -1.0, -1.0, -1.0,
+            -1.0, -1.0, -1.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0,
+            7.0, 8.0, 9.0, 10.0, 11.0, 12.0, -1.0, -1.0, -1.0,
         ]
     );
 }
@@ -200,13 +191,7 @@ fn nonfinite_padding_value_is_rejected_before_output_allocation() {
 #[test]
 fn pad_backward_selects_only_original_interval() {
     let upstream = t(
-        &[
-            100.0, 100.0,
-            1.0, 2.0,
-            3.0, 4.0,
-            200.0, 200.0,
-            200.0, 200.0,
-        ],
+        &[100.0, 100.0, 1.0, 2.0, 3.0, 4.0, 200.0, 200.0, 200.0, 200.0],
         &[5, 2],
     );
     assert_eq!(
@@ -248,10 +233,8 @@ fn padding_satisfies_the_linear_adjoint_identity() {
                                 .collect::<Vec<_>>(),
                             y.shape(),
                         );
-                        let dx = pad_axis_backward(
-                            x.shape(), axis, before, after, &g, LIMITS,
-                        )
-                        .unwrap();
+                        let dx =
+                            pad_axis_backward(x.shape(), axis, before, after, &g, LIMITS).unwrap();
                         assert_eq!(dot(&y, &g), dot(&x, &dx));
                     }
                 }
@@ -279,7 +262,7 @@ fn pad_shape_limits_and_axis_errors_precede_budget() {
     );
     let input = t(&[], &[0, MAX_VECTOR_LENGTH]);
     assert_eq!(
-        pad_axis(&input, 0, 1, 0, 0.0, zero).unwrap_err().kind,
+        pad_axis(&input, 0, 2, 0, 0.0, zero).unwrap_err().kind,
         Kind::VectorLength
     );
 }
@@ -358,7 +341,10 @@ fn repeat_rank_three_middle_axis_is_group_local() {
     let source: Vec<f64> = (1..=12).map(f64::from).collect();
     let input = t(&source, &[2, 2, 3]);
     let (expected, shape) = reference_repeat(&source, &[2, 2, 3], 1, 3);
-    assert_eq!(repeat_axis(&input, 1, 3, LIMITS).unwrap(), t(&expected, &shape));
+    assert_eq!(
+        repeat_axis(&input, 1, 3, LIMITS).unwrap(),
+        t(&expected, &shape)
+    );
 }
 
 #[test]
@@ -436,9 +422,7 @@ fn repeat_backward_rejects_wrong_shape_and_axis() {
 fn repeat_satisfies_adjoint_identity_for_small_rectangles() {
     for rows in 0..5 {
         for cols in 0..5 {
-            let source: Vec<f64> = (0..rows * cols)
-                .map(|i| (i % 7) as f64 - 3.0)
-                .collect();
+            let source: Vec<f64> = (0..rows * cols).map(|i| (i % 7) as f64 - 3.0).collect();
             let input = t(&source, &[rows, cols]);
             for axis in 0..2 {
                 for repeats in 0..4 {
@@ -449,10 +433,8 @@ fn repeat_satisfies_adjoint_identity_for_small_rectangles() {
                             .collect::<Vec<_>>(),
                         repeated.shape(),
                     );
-                    let backward = repeat_axis_backward(
-                        input.shape(), axis, repeats, &g, LIMITS,
-                    )
-                    .unwrap();
+                    let backward =
+                        repeat_axis_backward(input.shape(), axis, repeats, &g, LIMITS).unwrap();
                     assert_eq!(dot(&repeated, &g), dot(&input, &backward));
                 }
             }
@@ -523,7 +505,10 @@ fn roll_positive_negative_and_large_shifts_match_reference() {
     for axis in 0..2 {
         for shift in [-100, -7, -3, -1, 0, 1, 2, 3, 7, 100] {
             let expected = reference_roll(&source, &[2, 3], axis, shift);
-            assert_eq!(values(&roll_axis(&input, axis, shift, LIMITS).unwrap()), expected);
+            assert_eq!(
+                values(&roll_axis(&input, axis, shift, LIMITS).unwrap()),
+                expected
+            );
         }
     }
 }
@@ -569,7 +554,10 @@ fn roll_handles_i64_extremes_without_overflow() {
     let input = t(&[1.0, 2.0, 3.0, 4.0, 5.0], &[5]);
     for shift in [i64::MIN, i64::MAX] {
         let result = roll_axis(&input, 0, shift, LIMITS).unwrap();
-        assert_eq!(values(&result), reference_roll(&values(&input), &[5], 0, shift));
+        assert_eq!(
+            values(&result),
+            reference_roll(&values(&input), &[5], 0, shift)
+        );
         assert_eq!(
             roll_axis_backward(input.shape(), 0, shift, &result, LIMITS).unwrap(),
             input
@@ -595,9 +583,7 @@ fn roll_satisfies_adjoint_identity_for_all_small_shapes() {
         for y in 0..4 {
             for z in 0..4 {
                 let shape = [x, y, z];
-                let source: Vec<f64> = (0..x * y * z)
-                    .map(|i| (i % 13) as f64 - 6.0)
-                    .collect();
+                let source: Vec<f64> = (0..x * y * z).map(|i| (i % 13) as f64 - 6.0).collect();
                 let a = t(&source, &shape);
                 let g = t(
                     &(0..a.len())
@@ -639,9 +625,14 @@ fn roll_wrong_axis_and_backward_shape_fail_before_budget() {
         max_vector_bytes: 0,
     };
     let input = t(&[1.0, 2.0], &[2]);
-    assert_eq!(roll_axis(&input, 1, 1, zero).unwrap_err().kind, Kind::VectorLength);
     assert_eq!(
-        roll_axis_backward(&[3], 0, 1, &input, zero).unwrap_err().kind,
+        roll_axis(&input, 1, 1, zero).unwrap_err().kind,
+        Kind::VectorLength
+    );
+    assert_eq!(
+        roll_axis_backward(&[3], 0, 1, &input, zero)
+            .unwrap_err()
+            .kind,
         Kind::VectorLength
     );
 }
@@ -704,7 +695,10 @@ fn shape_transforms_support_window_backed_tensors() {
         roll_axis(&input, 1, 1, LIMITS).unwrap(),
         t(&[2.0, 1.0, 4.0, 3.0], &[2, 2])
     );
-    assert_eq!(backing, NumericVector::new(&[99.0, 1.0, 2.0, 3.0, 4.0, 99.0]).unwrap());
+    assert_eq!(
+        backing,
+        NumericVector::new(&[99.0, 1.0, 2.0, 3.0, 4.0, 99.0]).unwrap()
+    );
 }
 
 #[test]

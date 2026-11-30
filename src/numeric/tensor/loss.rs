@@ -86,8 +86,7 @@ fn stable_log_cosh(difference: f64, span: Span) -> Result<f64, Diagnostic> {
     // The exponential argument is never positive, so the intermediate cannot
     // overflow even when the final finite result is near f64::MAX.
     let correction = (-2.0 * magnitude).exp().ln_1p();
-    finite_number(magnitude + correction - std::f64::consts::LN_2, span)
-        .map(FiniteFloat::get)
+    finite_number(magnitude + correction - std::f64::consts::LN_2, span).map(FiniteFloat::get)
 }
 
 fn forward_cell(
@@ -198,7 +197,8 @@ pub(crate) fn loss_binary_with_budget(
     let coordinates = &mut coordinates[..rank];
     for flat in 0..output_count {
         decode(flat, shape, coordinates);
-        let prediction = prediction.cells()[projected_offset(prediction.shape(), coordinates)].get();
+        let prediction =
+            prediction.cells()[projected_offset(prediction.shape(), coordinates)].get();
         let target = target.cells()[projected_offset(target.shape(), coordinates)].get();
         output.push(finite_number(
             forward_cell(operation, prediction, target, span)?,
@@ -422,14 +422,9 @@ mod tests {
             TensorLoss::Huber,
             TensorLoss::LogCosh,
         ] {
-            let (dp, dy) = loss_binary_backward(
-                operation,
-                &t(&p, &[3]),
-                &t(&y, &[3]),
-                &upstream,
-                LIMITS,
-            )
-            .unwrap();
+            let (dp, dy) =
+                loss_binary_backward(operation, &t(&p, &[3]), &t(&y, &[3]), &upstream, LIMITS)
+                    .unwrap();
             let objective = |left: &[f64], right: &[f64]| {
                 loss_binary(operation, &t(left, &[3]), &t(right, &[3]), LIMITS)
                     .unwrap()
@@ -544,14 +539,9 @@ mod tests {
         let prediction = t(&[1.0], &[1]);
         let target = t(&[1.0], &[1]);
         for operation in [TensorLoss::AbsoluteError, TensorLoss::Huber] {
-            let (left, right) = loss_binary_backward(
-                operation,
-                &prediction,
-                &target,
-                &t(&[7.0], &[1]),
-                LIMITS,
-            )
-            .unwrap();
+            let (left, right) =
+                loss_binary_backward(operation, &prediction, &target, &t(&[7.0], &[1]), LIMITS)
+                    .unwrap();
             assert_eq!(left, t(&[0.0], &[1]));
             assert_eq!(right, t(&[0.0], &[1]));
         }
@@ -581,10 +571,8 @@ mod tests {
                 loss_binary(operation, &prediction, &target, zero).unwrap(),
                 prediction
             );
-            let (dp, dy) = loss_binary_backward(
-                operation, &prediction, &target, &upstream, backward,
-            )
-            .unwrap();
+            let (dp, dy) =
+                loss_binary_backward(operation, &prediction, &target, &upstream, backward).unwrap();
             assert_eq!(dp, prediction);
             assert_eq!(dy, t(&[0.0, 0.0, 0.0], &[3]));
         }

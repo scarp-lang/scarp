@@ -39,7 +39,9 @@ impl Conv1dPlan {
         checked_shape(input_shape)?;
         checked_shape(kernel_shape)?;
         if input_shape.is_empty() {
-            return Err(shape_error("tensor conv1d requires input rank at least one"));
+            return Err(shape_error(
+                "tensor conv1d requires input rank at least one",
+            ));
         }
         if kernel_shape.len() != 1 {
             return Err(shape_error("tensor conv1d requires a rank-one kernel"));
@@ -99,10 +101,7 @@ impl Conv1dPlan {
         &self.input_shape[..self.rank]
     }
 
-    fn output_shape(
-        &self,
-        output: &mut [usize; MAX_TENSOR_RANK],
-    ) -> Result<usize, Diagnostic> {
+    fn output_shape(&self, output: &mut [usize; MAX_TENSOR_RANK]) -> Result<usize, Diagnostic> {
         output[..self.rank].copy_from_slice(self.input_shape());
         output[self.rank - 1] = self.output_len;
         checked_shape(&output[..self.rank])?;
@@ -423,11 +422,7 @@ pub(crate) fn conv_transpose1d_with_budget(
     }
     let span = Span::default();
     let count = checked_shape(&original_shape[..input.rank()])?;
-    charge_product(
-        budget,
-        &[count, plan.kernel_len],
-        5 + plan.rank as u64,
-    )?;
+    charge_product(budget, &[count, plan.kernel_len], 5 + plan.rank as u64)?;
     let mut output = buffer(count, budget, span)?;
     for batch in 0..plan.batches {
         let upstream_base = batch * plan.output_len;
@@ -484,7 +479,9 @@ impl Conv2dPlan {
         checked_shape(input_shape)?;
         checked_shape(kernel_shape)?;
         if input_shape.len() < 2 {
-            return Err(shape_error("tensor conv2d requires input rank at least two"));
+            return Err(shape_error(
+                "tensor conv2d requires input rank at least two",
+            ));
         }
         if kernel_shape.len() != 2 {
             return Err(shape_error("tensor conv2d requires a rank-two kernel"));
@@ -565,10 +562,7 @@ impl Conv2dPlan {
         &self.input_shape[..self.rank]
     }
 
-    fn output_shape(
-        &self,
-        output: &mut [usize; MAX_TENSOR_RANK],
-    ) -> Result<usize, Diagnostic> {
+    fn output_shape(&self, output: &mut [usize; MAX_TENSOR_RANK]) -> Result<usize, Diagnostic> {
         output[..self.rank].copy_from_slice(self.input_shape());
         output[self.rank - 2] = self.output_height;
         output[self.rank - 1] = self.output_width;
@@ -834,10 +828,8 @@ pub(crate) fn conv2d_backward_with_budget(
             for input_x in 0..plan.input_width {
                 let terms = (0..plan.kernel_height).flat_map(|kernel_y| {
                     (0..plan.kernel_width).filter_map(move |kernel_x| {
-                        let output_y =
-                            plan.output_y_for_input_kernel(input_y, kernel_y)?;
-                        let output_x =
-                            plan.output_x_for_input_kernel(input_x, kernel_x)?;
+                        let output_y = plan.output_y_for_input_kernel(input_y, kernel_y)?;
+                        let output_x = plan.output_x_for_input_kernel(input_x, kernel_x)?;
                         let upstream_index =
                             upstream_base + output_y * plan.output_width + output_x;
                         let kernel_index = kernel_y * plan.kernel_width + kernel_x;
@@ -918,14 +910,7 @@ pub(crate) fn avg_pool1d_with_budget(
     pad_right: usize,
     budget: &mut Budget,
 ) -> Result<NumericTensor, Diagnostic> {
-    let plan = Conv1dPlan::new(
-        input.shape(),
-        &[window],
-        stride,
-        1,
-        pad_left,
-        pad_right,
-    )?;
+    let plan = Conv1dPlan::new(input.shape(), &[window], stride, 1, pad_left, pad_right)?;
     let mut shape = [0; MAX_TENSOR_RANK];
     let rank = plan.output_shape(&mut shape)?;
     let span = Span::default();
@@ -943,7 +928,10 @@ pub(crate) fn avg_pool1d_with_budget(
                 let source = plan.source_position(out, k)?;
                 Some(Ok(input.cells()[input_base + source].get()))
             });
-            output.push(finite_number(compensated(terms, span)? / denominator, span)?);
+            output.push(finite_number(
+                compensated(terms, span)? / denominator,
+                span,
+            )?);
         }
     }
     finish(output, &shape[..rank])
@@ -978,14 +966,7 @@ pub(crate) fn avg_pool1d_backward_with_budget(
     upstream: &NumericTensor,
     budget: &mut Budget,
 ) -> Result<NumericTensor, Diagnostic> {
-    let plan = Conv1dPlan::new(
-        original_shape,
-        &[window],
-        stride,
-        1,
-        pad_left,
-        pad_right,
-    )?;
+    let plan = Conv1dPlan::new(original_shape, &[window], stride, 1, pad_left, pad_right)?;
     let mut expected = [0; MAX_TENSOR_RANK];
     let rank = plan.output_shape(&mut expected)?;
     if upstream.shape() != &expected[..rank] {
@@ -995,11 +976,7 @@ pub(crate) fn avg_pool1d_backward_with_budget(
     }
     let span = Span::default();
     let count = checked_shape(original_shape)?;
-    charge_product(
-        budget,
-        &[count, window],
-        4 + plan.rank as u64,
-    )?;
+    charge_product(budget, &[count, window], 4 + plan.rank as u64)?;
     let denominator = window as f64;
     let mut output = buffer(count, budget, span)?;
     for batch in 0..plan.batches {
@@ -1036,11 +1013,7 @@ pub(crate) fn max_pool1d_with_budget(
     let mut shape = [0; MAX_TENSOR_RANK];
     let rank = plan.output_shape(&mut shape)?;
     let span = Span::default();
-    charge_product(
-        budget,
-        &[plan.output_count(), window],
-        3 + plan.rank as u64,
-    )?;
+    charge_product(budget, &[plan.output_count(), window], 3 + plan.rank as u64)?;
     let mut output = buffer(plan.output_count(), budget, span)?;
     for batch in 0..plan.batches {
         let input_base = batch * plan.input_len;
@@ -1090,11 +1063,7 @@ pub(crate) fn max_pool1d_backward_with_budget(
         ));
     }
     let span = Span::default();
-    charge_product(
-        budget,
-        &[plan.output_count(), window],
-        6 + plan.rank as u64,
-    )?;
+    charge_product(budget, &[plan.output_count(), window], 6 + plan.rank as u64)?;
     let mut output = buffer(input.len(), budget, span)?;
     output.resize(input.len(), finite_number(0.0, span)?);
     for batch in 0..plan.batches {
@@ -1194,10 +1163,15 @@ pub(crate) fn avg_pool2d_with_budget(
                     (0..window_width).filter_map(move |kx| {
                         let iy = plan.source_y(oy, ky)?;
                         let ix = plan.source_x(ox, kx)?;
-                        Some(Ok(input.cells()[input_base + iy * plan.input_width + ix].get()))
+                        Some(Ok(
+                            input.cells()[input_base + iy * plan.input_width + ix].get()
+                        ))
                     })
                 });
-                output.push(finite_number(compensated(terms, span)? / denominator, span)?);
+                output.push(finite_number(
+                    compensated(terms, span)? / denominator,
+                    span,
+                )?);
             }
         }
     }
@@ -1283,10 +1257,10 @@ pub(crate) fn avg_pool2d_backward_with_budget(
                     (0..window_width).filter_map(move |kx| {
                         let oy = plan.output_y_for_input_kernel(iy, ky)?;
                         let ox = plan.output_x_for_input_kernel(ix, kx)?;
-                        Some(Ok(
-                            upstream.cells()[upstream_base + oy * plan.output_width + ox].get()
-                                / denominator,
-                        ))
+                        Some(Ok(upstream.cells()
+                            [upstream_base + oy * plan.output_width + ox]
+                            .get()
+                            / denominator))
                     })
                 });
                 output.push(finite_number(compensated(terms, span)?, span)?);
@@ -1347,8 +1321,12 @@ pub(crate) fn max_pool2d_with_budget(
         let input_base = batch * plan.input_plane();
         for oy in 0..plan.output_height {
             for ox in 0..plan.output_width {
-                let first_y = plan.source_y(oy, 0).expect("valid no-padding max-pool window");
-                let first_x = plan.source_x(ox, 0).expect("valid no-padding max-pool window");
+                let first_y = plan
+                    .source_y(oy, 0)
+                    .expect("valid no-padding max-pool window");
+                let first_x = plan
+                    .source_x(ox, 0)
+                    .expect("valid no-padding max-pool window");
                 let mut maximum = input.cells()[input_base + first_y * plan.input_width + first_x];
                 for ky in 0..window_height {
                     for kx in 0..window_width {
@@ -1436,11 +1414,11 @@ pub(crate) fn max_pool2d_backward_with_budget(
                     for kx in 0..window_width {
                         let iy = plan.source_y(oy, ky).expect("valid max-pool row");
                         let ix = plan.source_x(ox, kx).expect("valid max-pool column");
-                        let candidate = input.cells()[input_base + iy * plan.input_width + ix].get();
-                        let winner = input.cells()[
-                            input_base + winner_y * plan.input_width + winner_x
-                        ]
-                        .get();
+                        let candidate =
+                            input.cells()[input_base + iy * plan.input_width + ix].get();
+                        let winner = input.cells()
+                            [input_base + winner_y * plan.input_width + winner_x]
+                            .get();
                         if candidate > winner {
                             winner_y = iy;
                             winner_x = ix;

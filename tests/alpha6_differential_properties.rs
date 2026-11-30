@@ -113,10 +113,7 @@ fn persistent_array_updates_match_a_rust_copy_on_write_oracle() {
                 print(original[{index}], changed[{index}], array_len(original), array_len(changed));
             "#
             );
-            let expected = format!(
-                "{} {} {} {}\n",
-                values[index], replacement, length, length
-            );
+            let expected = format!("{} {} {} {}\n", values[index], replacement, length, length);
             assert_eq!(output(&source), expected, "length={length} index={index}");
         }
     }
@@ -138,9 +135,8 @@ fn array_reverse_and_concat_match_vec_reference() {
                     .join(", ")
             )
         };
-        let source = format!(
-            "bind a={literal}; print(array_reverse(a)); print(array_concat(a,a));"
-        );
+        let source =
+            format!("bind a={literal}; print(array_reverse(a)); print(array_concat(a,a));");
         let lines = output_lines(&source);
         let mut reversed = values.clone();
         reversed.reverse();
@@ -287,7 +283,8 @@ fn record_variant_reducer_matches_integer_state_machine_oracle() {
             }
             "Reset" => {
                 oracle = 0;
-                source.push_str("state = reduce(state, new Event::Reset()); print(state->value);\n");
+                source
+                    .push_str("state = reduce(state, new Event::Reset()); print(state->value);\n");
             }
             _ => unreachable!(),
         }
@@ -346,9 +343,16 @@ fn exact_integer_float_roundtrips_match_binary64_representability() {
 
 #[test]
 fn inexact_integer_to_float_conversion_is_rejected_instead_of_rounded() {
-    for value in [9_007_199_254_740_993_i64, -9_007_199_254_740_993_i64, i64::MAX] {
+    for value in [
+        9_007_199_254_740_993_i64,
+        -9_007_199_254_740_993_i64,
+        i64::MAX,
+    ] {
         let source = format!("print(to_float({value}));");
-        assert_eq!(scarp::check(&source).unwrap_err().kind, Kind::NumericConversion);
+        assert_eq!(
+            scarp::check(&source).unwrap_err().kind,
+            Kind::NumericConversion
+        );
     }
 }
 
@@ -359,9 +363,7 @@ fn generated_boolean_composition_matches_rust_precedence_oracle() {
     for a in -3_i64..=3 {
         for b in -3_i64..=3 {
             for c in -1_i64..=1 {
-                source.push_str(&format!(
-                    "print({a} < {b} and {b} <= {c} or {a} == {c});\n"
-                ));
+                source.push_str(&format!("print({a} < {b} and {b} <= {c} or {a} == {c});\n"));
                 expected.push(((a < b) && (b <= c)) || (a == c));
             }
         }
@@ -382,7 +384,13 @@ fn conditional_expression_differential_covers_all_relative_orderings() {
             source.push_str(&format!(
                 "print(if {a} < {b} {{ -1 }} else {{ if {a} == {b} {{ 0 }} else {{ 1 }} }});\n"
             ));
-            expected.push(if a < b { -1 } else if a == b { 0 } else { 1 });
+            expected.push(if a < b {
+                -1
+            } else if a == b {
+                0
+            } else {
+                1
+            });
         }
     }
     assert_eq!(parse_i64_lines(&source), expected);
@@ -437,9 +445,7 @@ fn repeated_nested_aggregate_construction_is_semantically_stable() {
         }
         print(total);
     "#;
-    let expected: i64 = (0_i64..200)
-        .map(|i| i + (i + 1) + (i + 2))
-        .sum();
+    let expected: i64 = (0_i64..200).map(|i| i + (i + 1) + (i + 2)).sum();
     assert_eq!(output(source), format!("{expected}\n"));
 }
 
@@ -461,7 +467,10 @@ fn invalid_generic_nominal_and_collection_mixes_fail_before_execution() {
             print(same([map: "x": 1], [map: "x": 1.0]));
         "#,
     ] {
-        assert_eq!(scarp::compile(source).unwrap_err().kind, Kind::GenericArguments);
+        assert_eq!(
+            scarp::compile(source).unwrap_err().kind,
+            Kind::GenericArguments
+        );
     }
 }
 

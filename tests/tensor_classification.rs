@@ -21,7 +21,11 @@ fn close(a: f64, b: f64) {
 }
 
 fn dot(a: &NumericTensor, b: &NumericTensor) -> f64 {
-    a.cells().iter().zip(b.cells()).map(|(x, y)| x.get() * y.get()).sum()
+    a.cells()
+        .iter()
+        .zip(b.cells())
+        .map(|(x, y)| x.get() * y.get())
+        .sum()
 }
 
 #[test]
@@ -101,7 +105,10 @@ fn backward_matches_finite_differences_with_and_without_smoothing() {
 #[test]
 fn invalid_target_and_smoothing_precede_budget() {
     let logits = t(&[1.0, 2.0], &[1, 2]);
-    let zero = TensorLimits { max_steps: 0, max_vector_bytes: 0 };
+    let zero = TensorLimits {
+        max_steps: 0,
+        max_vector_bytes: 0,
+    };
     assert_eq!(
         softmax_cross_entropy(&logits, &[2], 0.0, zero)
             .unwrap_err()
@@ -120,7 +127,10 @@ fn invalid_target_and_smoothing_precede_budget() {
 
 #[test]
 fn empty_batch_is_valid_but_nonempty_zero_class_batch_is_not() {
-    let zero = TensorLimits { max_steps: 0, max_vector_bytes: 0 };
+    let zero = TensorLimits {
+        max_steps: 0,
+        max_vector_bytes: 0,
+    };
     assert_eq!(
         softmax_cross_entropy(&t(&[], &[0, 3]), &[], 0.0, zero).unwrap(),
         t(&[], &[0])
@@ -142,7 +152,10 @@ fn backward_requires_one_upstream_per_example() {
             &[0, 1],
             0.0,
             &t(&[1.0], &[1]),
-            TensorLimits { max_steps: 0, max_vector_bytes: 0 }
+            TensorLimits {
+                max_steps: 0,
+                max_vector_bytes: 0
+            }
         )
         .unwrap_err()
         .kind,

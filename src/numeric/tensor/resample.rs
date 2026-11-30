@@ -36,8 +36,7 @@ fn interpolation(input: usize, output: usize, index: usize, align_corners: bool)
     let coordinate = if align_corners {
         index as f64 * (input - 1) as f64 / (output - 1) as f64
     } else {
-        (((index as f64 + 0.5) * input as f64 / output as f64) - 0.5)
-            .clamp(0.0, (input - 1) as f64)
+        (((index as f64 + 0.5) * input as f64 / output as f64) - 0.5).clamp(0.0, (input - 1) as f64)
     };
     let low = coordinate.floor() as usize;
     let high = (low + 1).min(input - 1);
@@ -50,7 +49,9 @@ fn interpolation(input: usize, output: usize, index: usize, align_corners: bool)
 
 fn replaced_last(shape: &[usize], extent: usize) -> Result<Vec<usize>, Diagnostic> {
     if shape.is_empty() || extent > MAX_VECTOR_LENGTH {
-        return Err(shape_error("resampling requires a non-scalar tensor and bounded output axis"));
+        return Err(shape_error(
+            "resampling requires a non-scalar tensor and bounded output axis",
+        ));
     }
     let mut output = shape.to_vec();
     *output.last_mut().unwrap() = extent;
@@ -64,7 +65,9 @@ fn replaced_last_two(
     width: usize,
 ) -> Result<Vec<usize>, Diagnostic> {
     if shape.len() < 2 || height > MAX_VECTOR_LENGTH || width > MAX_VECTOR_LENGTH {
-        return Err(shape_error("bilinear resampling requires rank at least two"));
+        return Err(shape_error(
+            "bilinear resampling requires rank at least two",
+        ));
     }
     let mut output = shape.to_vec();
     let rank = output.len();
@@ -142,7 +145,9 @@ pub(crate) fn resize_linear_backward_with_budget(
 ) -> Result<NumericTensor, Diagnostic> {
     let expected = replaced_last(original_shape, output_length)?;
     if upstream.shape() != expected.as_slice() {
-        return Err(shape_error("linear resize backward requires exact forward output shape"));
+        return Err(shape_error(
+            "linear resize backward requires exact forward output shape",
+        ));
     }
     let input_length = *original_shape.last().unwrap();
     let planes = crate::value::tensor_element_count(&original_shape[..original_shape.len() - 1])
@@ -155,7 +160,10 @@ pub(crate) fn resize_linear_backward_with_budget(
     }
     let input_count = crate::value::tensor_element_count(original_shape)
         .ok_or_else(|| length_error(Span::default()))?;
-    budget.charge(upstream.len() as u64 * 10 + input_count as u64, Span::default())?;
+    budget.charge(
+        upstream.len() as u64 * 10 + input_count as u64,
+        Span::default(),
+    )?;
     let zero = finite_number(0.0, Span::default())?;
     let mut output = buffer(input_count, budget, Span::default())?;
     output.resize(input_count, zero);
@@ -271,7 +279,9 @@ pub(crate) fn resize_bilinear_backward_with_budget(
 ) -> Result<NumericTensor, Diagnostic> {
     let expected = replaced_last_two(original_shape, output_height, output_width)?;
     if upstream.shape() != expected.as_slice() {
-        return Err(shape_error("bilinear resize backward requires exact forward output shape"));
+        return Err(shape_error(
+            "bilinear resize backward requires exact forward output shape",
+        ));
     }
     let rank = original_shape.len();
     let input_height = original_shape[rank - 2];
@@ -290,7 +300,10 @@ pub(crate) fn resize_bilinear_backward_with_budget(
     }
     let input_count = crate::value::tensor_element_count(original_shape)
         .ok_or_else(|| length_error(Span::default()))?;
-    budget.charge(upstream.len() as u64 * 24 + input_count as u64, Span::default())?;
+    budget.charge(
+        upstream.len() as u64 * 24 + input_count as u64,
+        Span::default(),
+    )?;
     let zero = finite_number(0.0, Span::default())?;
     let mut output = buffer(input_count, budget, Span::default())?;
     output.resize(input_count, zero);

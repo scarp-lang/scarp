@@ -38,7 +38,9 @@ fn batch_norm_standardizes_each_feature() {
     let bias = t(&[0.0, 0.0], &[2]);
     let y = batch_norm(&x, &scale, &bias, 1e-12, LIMITS).unwrap();
     for feature in 0..2 {
-        let values: Vec<f64> = (0..3).map(|row| y.cells()[row * 2 + feature].get()).collect();
+        let values: Vec<f64> = (0..3)
+            .map(|row| y.cells()[row * 2 + feature].get())
+            .collect();
         close(values.iter().sum::<f64>() / 3.0, 0.0);
         close(values.iter().map(|x| x * x).sum::<f64>() / 3.0, 1.0);
     }
@@ -47,10 +49,27 @@ fn batch_norm_standardizes_each_feature() {
 #[test]
 fn batch_norm_applies_feature_scale_and_bias() {
     let x = t(&[1.0, 2.0, 3.0, 4.0], &[2, 2]);
-    let unit = batch_norm(&x, &t(&[1.0, 1.0], &[2]), &t(&[0.0, 0.0], &[2]), 1e-8, LIMITS).unwrap();
-    let transformed = batch_norm(&x, &t(&[2.0, -3.0], &[2]), &t(&[5.0, 7.0], &[2]), 1e-8, LIMITS).unwrap();
+    let unit = batch_norm(
+        &x,
+        &t(&[1.0, 1.0], &[2]),
+        &t(&[0.0, 0.0], &[2]),
+        1e-8,
+        LIMITS,
+    )
+    .unwrap();
+    let transformed = batch_norm(
+        &x,
+        &t(&[2.0, -3.0], &[2]),
+        &t(&[5.0, 7.0], &[2]),
+        1e-8,
+        LIMITS,
+    )
+    .unwrap();
     for row in 0..2 {
-        close(transformed.cells()[row * 2].get(), 2.0 * unit.cells()[row * 2].get() + 5.0);
+        close(
+            transformed.cells()[row * 2].get(),
+            2.0 * unit.cells()[row * 2].get() + 5.0,
+        );
         close(
             transformed.cells()[row * 2 + 1].get(),
             -3.0 * unit.cells()[row * 2 + 1].get() + 7.0,
@@ -61,18 +80,14 @@ fn batch_norm_applies_feature_scale_and_bias() {
 #[test]
 fn layer_norm_standardizes_each_row() {
     let x = t(&[1.0, 2.0, 3.0, 10.0, 14.0, 18.0], &[2, 3]);
-    let y = layer_norm(
-        &x,
-        &t(&[1.0; 3], &[3]),
-        &t(&[0.0; 3], &[3]),
-        1e-12,
-        LIMITS,
-    )
-    .unwrap();
+    let y = layer_norm(&x, &t(&[1.0; 3], &[3]), &t(&[0.0; 3], &[3]), 1e-12, LIMITS).unwrap();
     for row in 0..2 {
         let values = &y.cells()[row * 3..row * 3 + 3];
         close(values.iter().map(|x| x.get()).sum::<f64>() / 3.0, 0.0);
-        close(values.iter().map(|x| x.get() * x.get()).sum::<f64>() / 3.0, 1.0);
+        close(
+            values.iter().map(|x| x.get() * x.get()).sum::<f64>() / 3.0,
+            1.0,
+        );
     }
 }
 
@@ -81,8 +96,14 @@ fn constant_groups_use_epsilon_and_remain_finite() {
     let x = t(&[f64::MAX; 6], &[3, 2]);
     let scale = t(&[1.0, 1.0], &[2]);
     let bias = t(&[2.0, -3.0], &[2]);
-    assert_eq!(batch_norm(&x, &scale, &bias, 1e-5, LIMITS).unwrap(), t(&[2.0, -3.0, 2.0, -3.0, 2.0, -3.0], &[3, 2]));
-    assert_eq!(layer_norm(&x, &scale, &bias, 1e-5, LIMITS).unwrap(), t(&[2.0, -3.0, 2.0, -3.0, 2.0, -3.0], &[3, 2]));
+    assert_eq!(
+        batch_norm(&x, &scale, &bias, 1e-5, LIMITS).unwrap(),
+        t(&[2.0, -3.0, 2.0, -3.0, 2.0, -3.0], &[3, 2])
+    );
+    assert_eq!(
+        layer_norm(&x, &scale, &bias, 1e-5, LIMITS).unwrap(),
+        t(&[2.0, -3.0, 2.0, -3.0, 2.0, -3.0], &[3, 2])
+    );
 }
 
 #[test]
@@ -106,7 +127,8 @@ fn batch_norm_backward_matches_centered_finite_differences() {
     let x = t(&x_values, &[3, 2]);
     let scale = t(&scale_values, &[2]);
     let bias = t(&bias_values, &[2]);
-    let (dx, dscale, dbias) = batch_norm_backward(&x, &scale, &bias, 1e-4, &upstream, LIMITS).unwrap();
+    let (dx, dscale, dbias) =
+        batch_norm_backward(&x, &scale, &bias, 1e-4, &upstream, LIMITS).unwrap();
     let h = 1e-6;
     let objective = |xv: &[f64], sv: &[f64], bv: &[f64]| {
         dot(
@@ -159,7 +181,8 @@ fn layer_norm_backward_matches_centered_finite_differences() {
     let x = t(&x_values, &[2, 3]);
     let scale = t(&scale_values, &[3]);
     let bias = t(&bias_values, &[3]);
-    let (dx, dscale, dbias) = layer_norm_backward(&x, &scale, &bias, 1e-4, &upstream, LIMITS).unwrap();
+    let (dx, dscale, dbias) =
+        layer_norm_backward(&x, &scale, &bias, 1e-4, &upstream, LIMITS).unwrap();
     let h = 1e-6;
     let objective = |xv: &[f64], sv: &[f64], bv: &[f64]| {
         dot(
@@ -210,7 +233,8 @@ fn affine_gradients_match_closed_forms() {
     let bias = t(&[0.0, 0.0], &[2]);
     let upstream = t(&[1.0, 2.0, 3.0, 4.0], &[2, 2]);
     let normalized = batch_norm(&x, &scale, &bias, 1e-8, LIMITS).unwrap();
-    let (_, dscale, dbias) = batch_norm_backward(&x, &scale, &bias, 1e-8, &upstream, LIMITS).unwrap();
+    let (_, dscale, dbias) =
+        batch_norm_backward(&x, &scale, &bias, 1e-8, &upstream, LIMITS).unwrap();
     close(dbias.cells()[0].get(), 4.0);
     close(dbias.cells()[1].get(), 6.0);
     close(

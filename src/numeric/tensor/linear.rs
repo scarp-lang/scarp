@@ -19,7 +19,9 @@ fn shape_error(message: &str) -> Diagnostic {
 
 fn square_size(matrix: &NumericTensor) -> Result<usize, Diagnostic> {
     if matrix.rank() != 2 || matrix.shape()[0] != matrix.shape()[1] {
-        return Err(shape_error("matrix operation requires a square rank-two tensor"));
+        return Err(shape_error(
+            "matrix operation requires a square rank-two tensor",
+        ));
     }
     Ok(matrix.shape()[0])
 }
@@ -121,8 +123,7 @@ fn solve_scratch(
             }
             for column in 0..columns {
                 let product = finite(factor * rhs[k * columns + column])?;
-                rhs[row * columns + column] =
-                    finite(rhs[row * columns + column] - product)?;
+                rhs[row * columns + column] = finite(rhs[row * columns + column] - product)?;
             }
         }
     }
@@ -166,18 +167,11 @@ pub(crate) fn matrix_solve_with_budget(
     for value in solution {
         output.push(finite_number(value, Span::default())?);
     }
-    let shape = if vector {
-        vec![n]
-    } else {
-        vec![n, columns]
-    };
+    let shape = if vector { vec![n] } else { vec![n, columns] };
     finish(output, &shape)
 }
 
-pub fn matrix_determinant(
-    matrix: &NumericTensor,
-    limits: TensorLimits,
-) -> Result<f64, Diagnostic> {
+pub fn matrix_determinant(matrix: &NumericTensor, limits: TensorLimits) -> Result<f64, Diagnostic> {
     let mut budget = limits.budget();
     matrix_determinant_with_budget(matrix, &mut budget)
 }
@@ -238,9 +232,10 @@ pub(crate) fn matrix_inverse_with_budget(
     let n = square_size(matrix)?;
     budget.charge(work_for_solve(n, n)?, Span::default())?;
     let mut a = copy_f64(matrix.cells(), budget)?;
-    let cells = n.checked_mul(n).filter(|&v| v <= MAX_VECTOR_LENGTH).ok_or_else(|| {
-        length_error(Span::default())
-    })?;
+    let cells = n
+        .checked_mul(n)
+        .filter(|&v| v <= MAX_VECTOR_LENGTH)
+        .ok_or_else(|| length_error(Span::default()))?;
     let mut rhs = buffer(cells, budget, Span::default())?;
     rhs.resize(cells, 0.0_f64);
     for index in 0..n {
@@ -254,7 +249,10 @@ pub(crate) fn matrix_inverse_with_budget(
     finish(output, &[n, n])
 }
 
-fn transpose_square(matrix: &NumericTensor, budget: &mut Budget) -> Result<NumericTensor, Diagnostic> {
+fn transpose_square(
+    matrix: &NumericTensor,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
     let n = square_size(matrix)?;
     budget.charge((n * n) as u64 * 2, Span::default())?;
     let mut output = buffer(n * n, budget, Span::default())?;
@@ -285,7 +283,9 @@ pub(crate) fn matrix_solve_backward_with_budget(
     let n = square_size(matrix)?;
     let (columns, _) = rhs_shape(rhs, n)?;
     if upstream.shape() != rhs.shape() {
-        return Err(shape_error("matrix solve backward requires upstream matching the solution"));
+        return Err(shape_error(
+            "matrix solve backward requires upstream matching the solution",
+        ));
     }
     let solution = matrix_solve_with_budget(matrix, rhs, budget)?;
     let transpose = transpose_square(matrix, budget)?;

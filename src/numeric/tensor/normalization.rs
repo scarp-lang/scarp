@@ -8,7 +8,7 @@
 use crate::{
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     limits::Budget,
-    numeric::{buffer, compensated, domain, length_error},
+    numeric::{buffer, compensated, domain},
     value::{finite_number, FiniteFloat, NumericTensor},
 };
 
@@ -20,7 +20,9 @@ fn shape_error(message: &str) -> Diagnostic {
 
 fn rank2(input: &NumericTensor) -> Result<(usize, usize), Diagnostic> {
     if input.rank() != 2 {
-        return Err(shape_error("normalization requires a rank-two [rows, features] tensor"));
+        return Err(shape_error(
+            "normalization requires a rank-two [rows, features] tensor",
+        ));
     }
     Ok((input.shape()[0], input.shape()[1]))
 }
@@ -71,11 +73,8 @@ fn statistics(
     if input_scale == 0.0 {
         return Ok((0.0, 0.0, 0.0, 1.0 / epsilon.sqrt()));
     }
-    let scaled = || {
-        (0..count).map(|index| {
-            Ok(input.cells()[start + index * stride].get() / input_scale)
-        })
-    };
+    let scaled =
+        || (0..count).map(|index| Ok(input.cells()[start + index * stride].get() / input_scale));
     let mean = compensated(scaled(), Span::default())? / count as f64;
     let squares = scaled().map(|value| {
         let centered = value? - mean;
@@ -130,12 +129,16 @@ pub(crate) fn batch_norm_with_budget(
             "batch normalization requires at least one row",
         ));
     }
-    budget.charge(input.len() as u64 * 12 + features as u64 * 8, Span::default())?;
+    budget.charge(
+        input.len() as u64 * 12 + features as u64 * 8,
+        Span::default(),
+    )?;
     let zero = finite_number(0.0, Span::default())?;
     let mut output = buffer(input.len(), budget, Span::default())?;
     output.resize(input.len(), zero);
     for feature in 0..features {
-        let (input_scale, mean, inv, _physical_inv) = statistics(input, feature, features, rows, epsilon_value)?;
+        let (input_scale, mean, inv, _physical_inv) =
+            statistics(input, feature, features, rows, epsilon_value)?;
         for row in 0..rows {
             let index = row * features + feature;
             let xhat = normalized(
@@ -177,7 +180,9 @@ pub(crate) fn batch_norm_backward_with_budget(
     let (rows, features) = rank2(input)?;
     let (gamma, _) = affine(scale, bias, features)?;
     if upstream.shape() != input.shape() {
-        return Err(shape_error("batch normalization backward requires upstream matching input"));
+        return Err(shape_error(
+            "batch normalization backward requires upstream matching input",
+        ));
     }
     let epsilon_value = epsilon(epsilon_value)?;
     if rows == 0 && features != 0 {
@@ -186,14 +191,18 @@ pub(crate) fn batch_norm_backward_with_budget(
             "batch normalization requires at least one row",
         ));
     }
-    budget.charge(input.len() as u64 * 28 + features as u64 * 16, Span::default())?;
+    budget.charge(
+        input.len() as u64 * 28 + features as u64 * 16,
+        Span::default(),
+    )?;
     let zero = finite_number(0.0, Span::default())?;
     let mut dx = buffer(input.len(), budget, Span::default())?;
     dx.resize(input.len(), zero);
     let mut dscale = buffer(features, budget, Span::default())?;
     let mut dbias = buffer(features, budget, Span::default())?;
     for feature in 0..features {
-        let (input_scale, mean, inv, physical_inv) = statistics(input, feature, features, rows, epsilon_value)?;
+        let (input_scale, mean, inv, physical_inv) =
+            statistics(input, feature, features, rows, epsilon_value)?;
         let sum_g = compensated(
             (0..rows).map(|row| Ok(upstream.cells()[row * features + feature].get())),
             Span::default(),
@@ -226,7 +235,8 @@ pub(crate) fn batch_norm_backward_with_budget(
                 epsilon_value,
             );
             let centered = finite_number(count * g - sum_g - xhat * sum_gx, Span::default())?.get();
-            let factor = finite_number(gamma[feature].get() * physical_inv / count, Span::default())?.get();
+            let factor =
+                finite_number(gamma[feature].get() * physical_inv / count, Span::default())?.get();
             dx[index] = finite_number(factor * centered, Span::default())?;
         }
     }
@@ -268,7 +278,8 @@ pub(crate) fn layer_norm_with_budget(
     let mut output = buffer(input.len(), budget, Span::default())?;
     for row in 0..rows {
         let start = row * features;
-        let (input_scale, mean, inv, _physical_inv) = statistics(input, start, 1, features, epsilon_value)?;
+        let (input_scale, mean, inv, _physical_inv) =
+            statistics(input, start, 1, features, epsilon_value)?;
         for feature in 0..features {
             let xhat = normalized(
                 input.cells()[start + feature].get(),
@@ -309,7 +320,9 @@ pub(crate) fn layer_norm_backward_with_budget(
     let (rows, features) = rank2(input)?;
     let (gamma, _) = affine(scale, bias, features)?;
     if upstream.shape() != input.shape() {
-        return Err(shape_error("layer normalization backward requires upstream matching input"));
+        return Err(shape_error(
+            "layer normalization backward requires upstream matching input",
+        ));
     }
     let epsilon_value = epsilon(epsilon_value)?;
     if features == 0 && rows != 0 {
@@ -328,7 +341,8 @@ pub(crate) fn layer_norm_backward_with_budget(
     dbias.resize(features, zero);
     for row in 0..rows {
         let start = row * features;
-        let (input_scale, mean, inv, physical_inv) = statistics(input, start, 1, features, epsilon_value)?;
+        let (input_scale, mean, inv, physical_inv) =
+            statistics(input, start, 1, features, epsilon_value)?;
         let sum_g = compensated(
             (0..features).map(|feature| Ok(upstream.cells()[start + feature].get())),
             Span::default(),
@@ -360,7 +374,8 @@ pub(crate) fn layer_norm_backward_with_budget(
             dscale[feature] = finite_number(dscale[feature].get() + g * xhat, Span::default())?;
             dbias[feature] = finite_number(dbias[feature].get() + g, Span::default())?;
             let centered = finite_number(count * g - sum_g - xhat * sum_gx, Span::default())?.get();
-            let factor = finite_number(gamma[feature].get() * physical_inv / count, Span::default())?.get();
+            let factor =
+                finite_number(gamma[feature].get() * physical_inv / count, Span::default())?.get();
             dx[index] = finite_number(factor * centered, Span::default())?;
         }
     }
@@ -387,14 +402,7 @@ mod tests {
     #[test]
     fn layer_norm_zero_row_is_centered() {
         let x = t(&[1.0, 2.0, 3.0], &[1, 3]);
-        let y = layer_norm(
-            &x,
-            &t(&[1.0; 3], &[3]),
-            &t(&[0.0; 3], &[3]),
-            1e-5,
-            LIMITS,
-        )
-        .unwrap();
+        let y = layer_norm(&x, &t(&[1.0; 3], &[3]), &t(&[0.0; 3], &[3]), 1e-5, LIMITS).unwrap();
         let sum: f64 = y.cells().iter().map(|v| v.get()).sum();
         assert!(sum.abs() < 1e-12);
     }

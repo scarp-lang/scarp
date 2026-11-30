@@ -140,7 +140,9 @@ fn repeat_axis_interleaves_each_selected_slice() {
 fn repeat_backward_sums_copies_and_is_adjoint() {
     let x = t(&[1.0, 2.0, 3.0, 4.0], &[2, 2]);
     let upstream = t(
-        &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, -1.0, -2.0, -3.0, 1.0, 1.0, 1.0],
+        &[
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, -1.0, -2.0, -3.0, 1.0, 1.0, 1.0,
+        ],
         &[2, 6],
     );
     let backward = repeat_axis_backward(x.shape(), 1, 3, &upstream, LIMITS).unwrap();
@@ -164,13 +166,24 @@ fn repeat_zero_has_zero_gradient() {
 #[test]
 fn diagonal_extracts_main_upper_and_lower_offsets() {
     let matrix = t(
-        &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0],
+        &[
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+        ],
         &[3, 4],
     );
-    assert_eq!(diagonal(&matrix, 0, LIMITS).unwrap(), t(&[1.0, 6.0, 11.0], &[3]));
-    assert_eq!(diagonal(&matrix, 1, LIMITS).unwrap(), t(&[2.0, 7.0, 12.0], &[3]));
+    assert_eq!(
+        diagonal(&matrix, 0, LIMITS).unwrap(),
+        t(&[1.0, 6.0, 11.0], &[3])
+    );
+    assert_eq!(
+        diagonal(&matrix, 1, LIMITS).unwrap(),
+        t(&[2.0, 7.0, 12.0], &[3])
+    );
     assert_eq!(diagonal(&matrix, 2, LIMITS).unwrap(), t(&[3.0, 8.0], &[2]));
-    assert_eq!(diagonal(&matrix, -1, LIMITS).unwrap(), t(&[5.0, 10.0], &[2]));
+    assert_eq!(
+        diagonal(&matrix, -1, LIMITS).unwrap(),
+        t(&[5.0, 10.0], &[2])
+    );
     assert_eq!(diagonal(&matrix, 99, LIMITS).unwrap(), t(&[], &[0]));
 }
 
@@ -190,12 +203,15 @@ fn diagonal_backward_scatter_and_adjoint_identity() {
     let upstream = t(&[1.0, -2.0, 3.0, 4.0, 5.0, -6.0], &[2, 3]);
     let gradient = diagonal_backward(&shape, 0, &upstream, LIMITS).unwrap();
     let expected = [
-        1.0, 0.0, 0.0, 0.0, 0.0, -2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0,
-        4.0, 0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0, -6.0, 0.0,
+        1.0, 0.0, 0.0, 0.0, 0.0, -2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 5.0,
+        0.0, 0.0, 0.0, 0.0, -6.0, 0.0,
     ];
     assert_eq!(gradient, t(&expected, &shape));
     let x = t(&(1..=24).map(f64::from).collect::<Vec<_>>(), &shape);
-    assert_eq!(dot(&diagonal(&x, 0, LIMITS).unwrap(), &upstream), dot(&x, &gradient));
+    assert_eq!(
+        dot(&diagonal(&x, 0, LIMITS).unwrap(), &upstream),
+        dot(&x, &gradient)
+    );
 }
 
 #[test]
@@ -203,10 +219,7 @@ fn trace_is_compensated_and_preserves_batch_shape() {
     let x = t(&[1e16, 9.0, 2.0, 1.0, 3.0, -1e16], &[2, 3]);
     assert_eq!(trace(&x, 0, LIMITS).unwrap(), t(&[1e16 + 3.0], &[]));
 
-    let batched = t(
-        &[1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0],
-        &[2, 2, 2],
-    );
+    let batched = t(&[1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0], &[2, 2, 2]);
     assert_eq!(trace(&batched, 0, LIMITS).unwrap(), t(&[5.0, 50.0], &[2]));
 }
 
@@ -281,7 +294,10 @@ fn backward_shape_mismatches_are_rejected_before_budget() {
 fn visible_vector_window_is_respected_by_layout_kernels() {
     let storage = NumericVector::new(&[99.0, 1.0, 2.0, 3.0, 4.0, 99.0]).unwrap();
     let x = NumericTensor::from_vector(storage.window(1, 4).unwrap(), &[2, 2]).unwrap();
-    assert_eq!(take_axis(&x, 0, &[1], LIMITS).unwrap(), t(&[3.0, 4.0], &[1, 2]));
+    assert_eq!(
+        take_axis(&x, 0, &[1], LIMITS).unwrap(),
+        t(&[3.0, 4.0], &[1, 2])
+    );
     assert_eq!(diagonal(&x, 0, LIMITS).unwrap(), t(&[1.0, 4.0], &[2]));
     assert_eq!(trace(&x, 0, LIMITS).unwrap(), t(&[5.0], &[]));
 }
@@ -295,7 +311,9 @@ fn generated_take_and_repeat_adjoint_identities() {
             let indices: Vec<usize> = (0..columns).rev().chain(0..columns).collect();
             let taken = take_axis(&x, 1, &indices, LIMITS).unwrap();
             let gy = t(
-                &(0..taken.len()).map(|i| (i % 7) as f64 - 3.0).collect::<Vec<_>>(),
+                &(0..taken.len())
+                    .map(|i| (i % 7) as f64 - 3.0)
+                    .collect::<Vec<_>>(),
                 taken.shape(),
             );
             let gx = take_axis_backward(x.shape(), 1, &indices, &gy, LIMITS).unwrap();
@@ -303,7 +321,9 @@ fn generated_take_and_repeat_adjoint_identities() {
 
             let repeated = repeat_axis(&x, 1, 2, LIMITS).unwrap();
             let gy = t(
-                &(0..repeated.len()).map(|i| (i % 5) as f64 - 2.0).collect::<Vec<_>>(),
+                &(0..repeated.len())
+                    .map(|i| (i % 5) as f64 - 2.0)
+                    .collect::<Vec<_>>(),
                 repeated.shape(),
             );
             let gx = repeat_axis_backward(x.shape(), 1, 2, &gy, LIMITS).unwrap();

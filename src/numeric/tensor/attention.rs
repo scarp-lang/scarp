@@ -25,7 +25,9 @@ fn geometry(
     causal: bool,
 ) -> Result<(usize, usize, usize, usize), Diagnostic> {
     if query.rank() != 2 || key.rank() != 2 || value.rank() != 2 {
-        return Err(shape_error("attention requires rank-two query, key and value tensors"));
+        return Err(shape_error(
+            "attention requires rank-two query, key and value tensors",
+        ));
     }
     let queries = query.shape()[0];
     let keys = key.shape()[0];
@@ -92,7 +94,11 @@ fn probabilities(
     let sum = compensated(
         scratch.iter().map(|&value| {
             let shifted = value - maximum;
-            Ok(if shifted.is_finite() { shifted.exp() } else { 0.0 })
+            Ok(if shifted.is_finite() {
+                shifted.exp()
+            } else {
+                0.0
+            })
         }),
         Span::default(),
     )?;
@@ -149,9 +155,9 @@ pub(crate) fn scaled_dot_product_attention_with_budget(
 ) -> Result<NumericTensor, Diagnostic> {
     let (queries, keys, depth, value_depth) = geometry(query, key, value, causal)?;
     charge_forward(budget, queries, keys, depth, value_depth)?;
-    let output_count = queries.checked_mul(value_depth).ok_or_else(|| {
-        shape_error("attention output shape exceeds tensor bounds")
-    })?;
+    let output_count = queries
+        .checked_mul(value_depth)
+        .ok_or_else(|| shape_error("attention output shape exceeds tensor bounds"))?;
     let mut output = buffer(output_count, budget, Span::default())?;
     let mut weights = buffer(keys, budget, Span::default())?;
     if queries == 0 || value_depth == 0 {
@@ -167,7 +173,10 @@ pub(crate) fn scaled_dot_product_attention_with_budget(
                 )
                 .map(FiniteFloat::get)
             });
-            output.push(finite_number(compensated(terms, Span::default())?, Span::default())?);
+            output.push(finite_number(
+                compensated(terms, Span::default())?,
+                Span::default(),
+            )?);
         }
     }
     finish(output, &[queries, value_depth])
@@ -202,7 +211,9 @@ pub(crate) fn scaled_dot_product_attention_backward_with_budget(
 ) -> Result<(NumericTensor, NumericTensor, NumericTensor), Diagnostic> {
     let (queries, keys, depth, value_depth) = geometry(query, key, value, causal)?;
     if upstream.shape() != [queries, value_depth] {
-        return Err(shape_error("attention backward requires upstream matching forward output"));
+        return Err(shape_error(
+            "attention backward requires upstream matching forward output",
+        ));
     }
     charge_forward(budget, queries, keys, depth, value_depth)?;
     budget.charge(
@@ -220,7 +231,11 @@ pub(crate) fn scaled_dot_product_attention_backward_with_budget(
     dv.resize(value.len(), zero);
     let mut weights = buffer(keys, budget, Span::default())?;
     let mut dweights = buffer(keys, budget, Span::default())?;
-    let scale = if depth == 0 { 0.0 } else { 1.0 / (depth as f64).sqrt() };
+    let scale = if depth == 0 {
+        0.0
+    } else {
+        1.0 / (depth as f64).sqrt()
+    };
     for query_row in 0..queries {
         let active = probabilities(query, key, query_row, keys, depth, causal, &mut weights)?;
         dweights.clear();
@@ -237,8 +252,7 @@ pub(crate) fn scaled_dot_product_attention_backward_with_budget(
             for column in 0..value_depth {
                 let index = key_row * value_depth + column;
                 let contribution = finite_number(
-                    weights[key_row]
-                        * upstream.cells()[query_row * value_depth + column].get(),
+                    weights[key_row] * upstream.cells()[query_row * value_depth + column].get(),
                     Span::default(),
                 )?
                 .get();

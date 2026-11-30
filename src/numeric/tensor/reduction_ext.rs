@@ -32,7 +32,9 @@ fn output_shape(
     keep_dims: bool,
 ) -> Result<([usize; MAX_TENSOR_RANK], usize), Diagnostic> {
     if axis >= input.rank() {
-        return Err(shape_error("tensor reduction axis is outside the input rank"));
+        return Err(shape_error(
+            "tensor reduction axis is outside the input rank",
+        ));
     }
     let mut shape = [0; MAX_TENSOR_RANK];
     if keep_dims {
@@ -134,9 +136,8 @@ pub(crate) fn reduce_axis_with_budget(
                     best
                 }
                 TensorReduction::L1Norm => {
-                    let terms = (0..extent).map(|offset| {
-                        Ok(input.cells()[first + offset * inner].get().abs())
-                    });
+                    let terms = (0..extent)
+                        .map(|offset| Ok(input.cells()[first + offset * inner].get().abs()));
                     compensated(terms, Span::default())?
                 }
                 TensorReduction::L2Norm => stable_l2(input, first, inner, extent)?,

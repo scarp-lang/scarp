@@ -6,9 +6,8 @@ pub mod regularization;
 pub mod schedule;
 
 pub use extended::{
-    clip_value, AdagradConfig, AdagradState, AdagradUpdate, LionConfig, LionState,
-    LionUpdate, MomentumConfig, MomentumState, MomentumUpdate, RmsPropConfig,
-    RmsPropState, RmsPropUpdate,
+    clip_value, AdagradConfig, AdagradState, AdagradUpdate, LionConfig, LionState, LionUpdate,
+    MomentumConfig, MomentumState, MomentumUpdate, RmsPropConfig, RmsPropState, RmsPropUpdate,
 };
 
 use super::{buffer, compensated, domain, length_error};

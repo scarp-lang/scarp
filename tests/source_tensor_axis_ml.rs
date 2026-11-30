@@ -170,7 +170,11 @@ fn source_axes_and_slice_bounds_are_compile_time_literals() {
         "bind x: tensor<float,2>=[1.0,2.0]; bind end=1; print(tensor_slice_axis(x,0,0,end));",
         "bind x: tensor<float,1,2>=[[1.0,2.0]]; bind axis=0; print(tensor_permute(x,axis,1));",
     ] {
-        assert_eq!(scarp::compile(source).unwrap_err().kind, Kind::TensorShape, "{source}");
+        assert_eq!(
+            scarp::compile(source).unwrap_err().kind,
+            Kind::TensorShape,
+            "{source}"
+        );
     }
 }
 
@@ -186,7 +190,11 @@ fn source_invalid_axes_and_permutations_are_compile_time_errors() {
         "bind x: tensor<float,1,2>=[[1.0,2.0]]; print(tensor_permute(x,0,2));",
     ];
     for source in cases {
-        assert_eq!(scarp::compile(source).unwrap_err().kind, Kind::TensorShape, "{source}");
+        assert_eq!(
+            scarp::compile(source).unwrap_err().kind,
+            Kind::TensorShape,
+            "{source}"
+        );
     }
 }
 
@@ -201,9 +209,7 @@ fn source_empty_reduction_axis_is_rejected_statically() {
         "tensor_logsoftmax_axis",
         "tensor_normalize_axis",
     ] {
-        let source = format!(
-            "bind x: tensor<float,2,0>=[]; print({operation}(x,1));"
-        );
+        let source = format!("bind x: tensor<float,2,0>=[]; print({operation}(x,1));");
         assert_eq!(scarp::compile(&source).unwrap_err().kind, Kind::TensorShape);
     }
 }
@@ -324,7 +330,11 @@ fn explicit_backward_shapes_are_checked_at_compile_time() {
         "bind x:tensor<float,2,3>=[[0.0,0.0,0.0],[0.0,0.0,0.0]]; bind g:tensor<float,2,3>=[[1.0,2.0,3.0],[4.0,5.0,6.0]]; print(tensor_permute_backward(x,1,0,g));",
     ];
     for source in cases {
-        assert_eq!(scarp::compile(source).unwrap_err().kind, Kind::TensorShape, "{source}");
+        assert_eq!(
+            scarp::compile(source).unwrap_err().kind,
+            Kind::TensorShape,
+            "{source}"
+        );
     }
 }
 
@@ -337,13 +347,13 @@ fn tensor_value_grad_supports_mean_reduction() {
     let text = output(source);
     assert!(text.starts_with("(4.666666666666667, tensor<float, 3> ["));
     let values: Vec<f64> = text
-        .split(['[',']'])
+        .split(['[', ']'])
         .nth(1)
         .unwrap()
         .split(',')
         .map(|part| part.trim().parse().unwrap())
         .collect();
-    for (actual, expected) in values.iter().zip([2.0/3.0,4.0/3.0,2.0]) {
+    for (actual, expected) in values.iter().zip([2.0 / 3.0, 4.0 / 3.0, 2.0]) {
         assert!((actual - expected).abs() < 1e-12);
     }
 }
@@ -357,7 +367,7 @@ fn tensor_value_grad_supports_variance_reduction() {
         print(result[1][0]+result[1][1]+result[1][2]);
     "#;
     let actual = numbers(source);
-    assert!((actual[0] - 14.0/9.0).abs() < 1e-12);
+    assert!((actual[0] - 14.0 / 9.0).abs() < 1e-12);
     assert!(actual[1].abs() < 1e-12);
 }
 
@@ -409,10 +419,7 @@ fn tensor_value_grad_tracks_cumulative_sum() {
         bind result = tensor_value_grad(x, tensor_sum(tensor_cumsum_axis(x,0)));
         print(result[0],result[1]);
     "#;
-    assert_eq!(
-        output(source),
-        "10.0 tensor<float, 3> [3.0, 2.0, 1.0]\n"
-    );
+    assert_eq!(output(source), "10.0 tensor<float, 3> [3.0, 2.0, 1.0]\n");
 }
 
 #[test]
@@ -426,8 +433,8 @@ fn tensor_value_grad_tracks_normalization_with_weighted_objective() {
     let actual = numbers(source);
     assert!((actual[0] - 0.4).abs() < 1e-12);
     // y=[.6,.8], dot(y,g)=.4, dx=(g-y*.4)/5.
-    assert!((actual[1] - (2.0 - 0.24)/5.0).abs() < 1e-12);
-    assert!((actual[2] - (-1.0 - 0.32)/5.0).abs() < 1e-12);
+    assert!((actual[1] - (2.0 - 0.24) / 5.0).abs() < 1e-12);
+    assert!((actual[2] - (-1.0 - 0.32) / 5.0).abs() < 1e-12);
 }
 
 #[test]

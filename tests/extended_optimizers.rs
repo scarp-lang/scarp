@@ -105,9 +105,7 @@ fn nesterov_uses_updated_velocity_and_preserves_previous_state() {
     };
     let state = MomentumState::restore(config, v(&[2.0]), LIMITS).unwrap();
     let before = state.clone();
-    let update = state
-        .step(&v(&[10.0]), &v(&[4.0]), 0.25, LIMITS)
-        .unwrap();
+    let update = state.step(&v(&[10.0]), &v(&[4.0]), 0.25, LIMITS).unwrap();
     // v' = .5*2 + 4 = 5; direction = 4 + .5*5 = 6.5.
     assert_eq!(update.state.velocity(), &v(&[5.0]));
     assert_eq!(update.weights, v(&[8.375]));
@@ -260,8 +258,7 @@ fn adagrad_restore_validation_and_counter_exhaustion() {
             Kind::NumericDomain
         );
     }
-    let exhausted =
-        AdagradState::restore(adagrad_config(), u64::MAX, v(&[0.0]), LIMITS).unwrap();
+    let exhausted = AdagradState::restore(adagrad_config(), u64::MAX, v(&[0.0]), LIMITS).unwrap();
     assert_eq!(
         exhausted
             .step(&v(&[1.0]), &v(&[1.0]), 0.1, LIMITS)
@@ -393,10 +390,10 @@ fn rmsprop_weighted_square_avoids_unnecessary_overflow() {
         epsilon: 1.0,
     };
     let state = RmsPropState::new(1, config, LIMITS).unwrap();
-    let update = state
-        .step(&v(&[0.0]), &v(&[1e155]), 0.0, LIMITS)
-        .unwrap();
-    assert!(update.state.square_average().as_slice()[0].get().is_finite());
+    let update = state.step(&v(&[0.0]), &v(&[1e155]), 0.0, LIMITS).unwrap();
+    assert!(update.state.square_average().as_slice()[0]
+        .get()
+        .is_finite());
     assert_eq!(update.weights, v(&[0.0]));
 }
 
@@ -410,8 +407,7 @@ fn rmsprop_restore_validation_and_counter_exhaustion() {
             Kind::NumericDomain
         );
     }
-    let exhausted =
-        RmsPropState::restore(rmsprop_config(), u64::MAX, v(&[0.0]), LIMITS).unwrap();
+    let exhausted = RmsPropState::restore(rmsprop_config(), u64::MAX, v(&[0.0]), LIMITS).unwrap();
     assert_eq!(
         exhausted
             .step(&v(&[1.0]), &v(&[1.0]), 0.1, LIMITS)
@@ -849,8 +845,7 @@ fn maximum_length_states_remain_bounded() {
 
     let lion = LionState::new(MAX_VECTOR_LENGTH, lion_config(), init).unwrap();
     assert_eq!(
-        lion
-            .step(&weights, &gradients, 0.1, step)
+        lion.step(&weights, &gradients, 0.1, step)
             .unwrap()
             .weights
             .len(),
@@ -987,18 +982,12 @@ fn checkpoint_restore_continuation_is_deterministic_for_all_states() {
         .unwrap()
         .step(&w, &g1, 0.1, LIMITS)
         .unwrap();
-    let restored = MomentumState::restore(
-        first.state.config(),
-        first.state.velocity().clone(),
-        LIMITS,
-    )
-    .unwrap();
+    let restored =
+        MomentumState::restore(first.state.config(), first.state.velocity().clone(), LIMITS)
+            .unwrap();
     assert_eq!(
         restored.step(&first.weights, &g2, 0.1, LIMITS).unwrap(),
-        first
-            .state
-            .step(&first.weights, &g2, 0.1, LIMITS)
-            .unwrap()
+        first.state.step(&first.weights, &g2, 0.1, LIMITS).unwrap()
     );
 
     let first = AdagradState::new(2, adagrad_config(), LIMITS)
@@ -1014,10 +1003,7 @@ fn checkpoint_restore_continuation_is_deterministic_for_all_states() {
     .unwrap();
     assert_eq!(
         restored.step(&first.weights, &g2, 0.1, LIMITS).unwrap(),
-        first
-            .state
-            .step(&first.weights, &g2, 0.1, LIMITS)
-            .unwrap()
+        first.state.step(&first.weights, &g2, 0.1, LIMITS).unwrap()
     );
 
     let first = RmsPropState::new(2, rmsprop_config(), LIMITS)
@@ -1033,10 +1019,7 @@ fn checkpoint_restore_continuation_is_deterministic_for_all_states() {
     .unwrap();
     assert_eq!(
         restored.step(&first.weights, &g2, 0.1, LIMITS).unwrap(),
-        first
-            .state
-            .step(&first.weights, &g2, 0.1, LIMITS)
-            .unwrap()
+        first.state.step(&first.weights, &g2, 0.1, LIMITS).unwrap()
     );
 
     let first = LionState::new(2, lion_config(), LIMITS)
@@ -1052,10 +1035,7 @@ fn checkpoint_restore_continuation_is_deterministic_for_all_states() {
     .unwrap();
     assert_eq!(
         restored.step(&first.weights, &g2, 0.1, LIMITS).unwrap(),
-        first
-            .state
-            .step(&first.weights, &g2, 0.1, LIMITS)
-            .unwrap()
+        first.state.step(&first.weights, &g2, 0.1, LIMITS).unwrap()
     );
 }
 
@@ -1096,12 +1076,8 @@ fn diagnostic_paths_are_stable_across_repeated_failures() {
     let state = AdagradState::new(1, adagrad_config(), LIMITS).unwrap();
     let weights = v(&[1.0]);
     let gradient = v(&[f64::MAX]);
-    let first = state
-        .step(&weights, &gradient, 0.1, LIMITS)
-        .unwrap_err();
-    let second = state
-        .step(&weights, &gradient, 0.1, LIMITS)
-        .unwrap_err();
+    let first = state.step(&weights, &gradient, 0.1, LIMITS).unwrap_err();
+    let second = state.step(&weights, &gradient, 0.1, LIMITS).unwrap_err();
     assert_eq!(first.kind, second.kind);
     assert_eq!(first.message, second.message);
     assert_eq!(state.step_count(), 0);

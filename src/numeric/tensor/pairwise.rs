@@ -20,7 +20,10 @@ fn shape_error(message: &str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::VectorLength, Span::default(), message)
 }
 
-fn geometry(left: &NumericTensor, right: &NumericTensor) -> Result<(usize, usize, usize), Diagnostic> {
+fn geometry(
+    left: &NumericTensor,
+    right: &NumericTensor,
+) -> Result<(usize, usize, usize), Diagnostic> {
     if left.rank() != 2 || right.rank() != 2 || left.shape()[1] != right.shape()[1] {
         return Err(shape_error(
             "pairwise metrics require rank-two tensors with equal feature width",
@@ -106,10 +109,8 @@ fn pair_value(
             let (left_scale, left_norm) = cosine_components(left, left_row, width)?;
             let (right_scale, right_norm) = cosine_components(right, right_row, width)?;
             let terms = (0..width).map(|column| {
-                Ok(
-                    (left.cells()[left_row * width + column].get() / left_scale)
-                        * (right.cells()[right_row * width + column].get() / right_scale),
-                )
+                Ok((left.cells()[left_row * width + column].get() / left_scale)
+                    * (right.cells()[right_row * width + column].get() / right_scale))
             });
             let dot = compensated(terms, Span::default())?;
             finite_number(dot / (left_norm * right_norm), Span::default()).map(FiniteFloat::get)
@@ -134,13 +135,10 @@ pub(crate) fn pairwise_with_budget(
     budget: &mut Budget,
 ) -> Result<NumericTensor, Diagnostic> {
     let (rows_left, rows_right, width) = geometry(left, right)?;
-    let count = rows_left.checked_mul(rows_right).ok_or_else(|| {
-        shape_error("pairwise output exceeds tensor bounds")
-    })?;
-    budget.charge(
-        count as u64 * (width as u64 * 8 + 8),
-        Span::default(),
-    )?;
+    let count = rows_left
+        .checked_mul(rows_right)
+        .ok_or_else(|| shape_error("pairwise output exceeds tensor bounds"))?;
+    budget.charge(count as u64 * (width as u64 * 8 + 8), Span::default())?;
     let mut output = buffer(count, budget, Span::default())?;
     for left_row in 0..rows_left {
         for right_row in 0..rows_right {
@@ -173,11 +171,12 @@ pub(crate) fn pairwise_backward_with_budget(
 ) -> Result<(NumericTensor, NumericTensor), Diagnostic> {
     let (rows_left, rows_right, width) = geometry(left, right)?;
     if upstream.shape() != [rows_left, rows_right] {
-        return Err(shape_error("pairwise backward requires exact forward output shape"));
+        return Err(shape_error(
+            "pairwise backward requires exact forward output shape",
+        ));
     }
     budget.charge(
-        upstream.len() as u64 * (width as u64 * 14 + 12)
-            + (left.len() + right.len()) as u64,
+        upstream.len() as u64 * (width as u64 * 14 + 12) + (left.len() + right.len()) as u64,
         Span::default(),
     )?;
     let zero = finite_number(0.0, Span::default())?;
@@ -201,13 +200,17 @@ pub(crate) fn pairwise_backward_with_budget(
                             Span::default(),
                         )?
                         .get();
-                        let contribution = finite_number(2.0 * g * difference, Span::default())?.get();
-                        grad_left[li] = finite_number(grad_left[li].get() + contribution, Span::default())?;
-                        grad_right[ri] = finite_number(grad_right[ri].get() - contribution, Span::default())?;
+                        let contribution =
+                            finite_number(2.0 * g * difference, Span::default())?.get();
+                        grad_left[li] =
+                            finite_number(grad_left[li].get() + contribution, Span::default())?;
+                        grad_right[ri] =
+                            finite_number(grad_right[ri].get() - contribution, Span::default())?;
                     }
                 }
                 PairwiseMetric::Euclidean => {
-                    let (scale, sum) = distance_components(left, right, left_row, right_row, width)?;
+                    let (scale, sum) =
+                        distance_components(left, right, left_row, right_row, width)?;
                     if scale == 0.0 {
                         continue;
                     }
@@ -215,11 +218,14 @@ pub(crate) fn pairwise_backward_with_budget(
                     for column in 0..width {
                         let li = left_row * width + column;
                         let ri = right_row * width + column;
-                        let direction = ((left.cells()[li].get() - right.cells()[ri].get()) / scale)
+                        let direction = ((left.cells()[li].get() - right.cells()[ri].get())
+                            / scale)
                             / normalized_norm;
                         let contribution = finite_number(g * direction, Span::default())?.get();
-                        grad_left[li] = finite_number(grad_left[li].get() + contribution, Span::default())?;
-                        grad_right[ri] = finite_number(grad_right[ri].get() - contribution, Span::default())?;
+                        grad_left[li] =
+                            finite_number(grad_left[li].get() + contribution, Span::default())?;
+                        grad_right[ri] =
+                            finite_number(grad_right[ri].get() - contribution, Span::default())?;
                     }
                 }
                 PairwiseMetric::CosineSimilarity => {
@@ -246,5 +252,8 @@ pub(crate) fn pairwise_backward_with_budget(
             }
         }
     }
-    Ok((finish(grad_left, left.shape())?, finish(grad_right, right.shape())?))
+    Ok((
+        finish(grad_left, left.shape())?,
+        finish(grad_right, right.shape())?,
+    ))
 }

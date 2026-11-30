@@ -1,7 +1,9 @@
 use scarp::{
     diagnostics::DiagnosticKind as Kind,
     numeric::optimizer::{
-        regularization::{clip_global_norm, gradient_l2_norm, gradient_unit_vector, weight_decay_gradient},
+        regularization::{
+            clip_global_norm, gradient_l2_norm, gradient_unit_vector, weight_decay_gradient,
+        },
         OptimizerLimits,
     },
     value::NumericVector,
@@ -99,7 +101,10 @@ fn zero_gradient_unit_vector_is_stable() {
 
 #[test]
 fn invalid_domains_and_lengths_precede_work() {
-    let zero = OptimizerLimits { max_steps: 0, max_vector_bytes: 0 };
+    let zero = OptimizerLimits {
+        max_steps: 0,
+        max_vector_bytes: 0,
+    };
     assert_eq!(
         weight_decay_gradient(&v(&[1.0]), &v(&[]), 0.1, zero)
             .unwrap_err()
@@ -135,7 +140,10 @@ fn payload_and_work_budgets_are_independent() {
             &gradient,
             &weights,
             0.1,
-            OptimizerLimits { max_steps: 0, max_vector_bytes: 1000 }
+            OptimizerLimits {
+                max_steps: 0,
+                max_vector_bytes: 1000
+            }
         )
         .unwrap_err()
         .kind,
@@ -146,7 +154,10 @@ fn payload_and_work_budgets_are_independent() {
             &gradient,
             &weights,
             0.1,
-            OptimizerLimits { max_steps: 1000, max_vector_bytes: 0 }
+            OptimizerLimits {
+                max_steps: 1000,
+                max_vector_bytes: 0
+            }
         )
         .unwrap_err()
         .kind,
@@ -158,7 +169,11 @@ fn payload_and_work_budgets_are_independent() {
 fn generated_global_clips_respect_requested_bound() {
     for count in 1..8 {
         let vectors: Vec<NumericVector> = (0..count)
-            .map(|row| v(&(0..row + 1).map(|i| i as f64 - row as f64 / 2.0).collect::<Vec<_>>()))
+            .map(|row| {
+                v(&(0..row + 1)
+                    .map(|i| i as f64 - row as f64 / 2.0)
+                    .collect::<Vec<_>>())
+            })
             .collect();
         let refs: Vec<&NumericVector> = vectors.iter().collect();
         for maximum in [0.1, 1.0, 10.0] {

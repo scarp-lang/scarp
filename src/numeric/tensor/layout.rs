@@ -8,7 +8,7 @@ use crate::{
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     limits::Budget,
     numeric::{buffer, compensated, length_error},
-    value::{finite_number, FiniteFloat, NumericTensor, MAX_TENSOR_RANK, MAX_VECTOR_LENGTH},
+    value::{finite_number, NumericTensor, MAX_TENSOR_RANK, MAX_VECTOR_LENGTH},
 };
 
 use super::{finish, TensorLimits};
@@ -25,7 +25,11 @@ fn axis_parts(shape: &[usize], axis: usize) -> Result<(usize, usize, usize), Dia
     if axis >= shape.len() {
         return Err(shape_error("tensor axis is outside the input rank"));
     }
-    Ok((count(&shape[..axis])?, shape[axis], count(&shape[axis + 1..])?))
+    Ok((
+        count(&shape[..axis])?,
+        shape[axis],
+        count(&shape[axis + 1..])?,
+    ))
 }
 
 fn replaced_shape(
@@ -34,7 +38,9 @@ fn replaced_shape(
     extent: usize,
 ) -> Result<[usize; MAX_TENSOR_RANK], Diagnostic> {
     if axis >= shape.len() || extent > MAX_VECTOR_LENGTH {
-        return Err(shape_error("tensor axis or replacement extent exceeds its bound"));
+        return Err(shape_error(
+            "tensor axis or replacement extent exceeds its bound",
+        ));
     }
     let mut output = [0; MAX_TENSOR_RANK];
     output[..shape.len()].copy_from_slice(shape);
@@ -109,7 +115,9 @@ pub(crate) fn take_axis_backward_with_budget(
 ) -> Result<NumericTensor, Diagnostic> {
     let expected = replaced_shape(original_shape, axis, indices.len())?;
     if upstream.shape() != &expected[..original_shape.len()] {
-        return Err(shape_error("tensor take backward requires the exact forward output shape"));
+        return Err(shape_error(
+            "tensor take backward requires the exact forward output shape",
+        ));
     }
     let original_count = count(original_shape)?;
     let (outer, extent, inner) = axis_parts(original_shape, axis)?;
@@ -215,7 +223,9 @@ pub(crate) fn pad_axis_backward_with_budget(
         .ok_or_else(|| shape_error("padded tensor axis exceeds its bound"))?;
     let expected = replaced_shape(original_shape, axis, padded)?;
     if upstream.shape() != &expected[..original_shape.len()] {
-        return Err(shape_error("tensor pad backward requires the exact forward output shape"));
+        return Err(shape_error(
+            "tensor pad backward requires the exact forward output shape",
+        ));
     }
     let original_count = count(original_shape)?;
     budget.charge(original_count as u64 * 2, Span::default())?;
@@ -290,7 +300,9 @@ pub(crate) fn repeat_axis_backward_with_budget(
         .ok_or_else(|| shape_error("repeated tensor axis exceeds its bound"))?;
     let expected = replaced_shape(original_shape, axis, repeated)?;
     if upstream.shape() != &expected[..original_shape.len()] {
-        return Err(shape_error("tensor repeat backward requires the exact forward output shape"));
+        return Err(shape_error(
+            "tensor repeat backward requires the exact forward output shape",
+        ));
     }
     let original_count = count(original_shape)?;
     budget.charge(
@@ -302,11 +314,14 @@ pub(crate) fn repeat_axis_backward_with_budget(
         for index in 0..extent {
             for inner_index in 0..inner {
                 let terms = (0..repeats).map(|repeat| {
-                    let source = ((outer_index * repeated + index * repeats + repeat) * inner)
-                        + inner_index;
+                    let source =
+                        ((outer_index * repeated + index * repeats + repeat) * inner) + inner_index;
                     Ok(upstream.cells()[source].get())
                 });
-                output.push(finite_number(compensated(terms, Span::default())?, Span::default())?);
+                output.push(finite_number(
+                    compensated(terms, Span::default())?,
+                    Span::default(),
+                )?);
             }
         }
     }
@@ -322,7 +337,10 @@ fn diagonal_geometry(shape: &[usize], offset: i64) -> Result<(usize, usize, usiz
     let (row_start, column_start) = if offset >= 0 {
         (0usize, usize::try_from(offset).unwrap_or(usize::MAX))
     } else {
-        (usize::try_from(offset.unsigned_abs()).unwrap_or(usize::MAX), 0usize)
+        (
+            usize::try_from(offset.unsigned_abs()).unwrap_or(usize::MAX),
+            0usize,
+        )
     };
     let length = rows
         .saturating_sub(row_start)
@@ -366,9 +384,7 @@ pub(crate) fn diagonal_with_budget(
     for batch in 0..batches {
         let base = batch * matrix;
         for index in 0..length {
-            output.push(input.cells()[
-                base + (row_start + index) * columns + column_start + index
-            ]);
+            output.push(input.cells()[base + (row_start + index) * columns + column_start + index]);
         }
     }
     finish(output, &shape[..rank - 1])
@@ -393,10 +409,15 @@ pub(crate) fn diagonal_backward_with_budget(
     let (row_start, column_start, length) = diagonal_geometry(original_shape, offset)?;
     let expected = diagonal_shape(original_shape, length)?;
     if upstream.shape() != &expected[..original_shape.len() - 1] {
-        return Err(shape_error("tensor diagonal backward requires exact output shape"));
+        return Err(shape_error(
+            "tensor diagonal backward requires exact output shape",
+        ));
     }
     let original_count = count(original_shape)?;
-    budget.charge(original_count as u64 + upstream.len() as u64 * 2, Span::default())?;
+    budget.charge(
+        original_count as u64 + upstream.len() as u64 * 2,
+        Span::default(),
+    )?;
     let zero = finite_number(0.0, Span::default())?;
     let mut output = buffer(original_count, budget, Span::default())?;
     output.resize(original_count, zero);
@@ -446,7 +467,10 @@ pub(crate) fn trace_with_budget(
         let terms = (0..length).map(|index| {
             Ok(input.cells()[base + (row_start + index) * columns + column_start + index].get())
         });
-        output.push(finite_number(compensated(terms, Span::default())?, Span::default())?);
+        output.push(finite_number(
+            compensated(terms, Span::default())?,
+            Span::default(),
+        )?);
     }
     finish(output, output_shape)
 }
@@ -470,10 +494,15 @@ pub(crate) fn trace_backward_with_budget(
     let (row_start, column_start, length) = diagonal_geometry(original_shape, offset)?;
     let rank = original_shape.len();
     if upstream.shape() != &original_shape[..rank - 2] {
-        return Err(shape_error("tensor trace backward requires exact batch shape"));
+        return Err(shape_error(
+            "tensor trace backward requires exact batch shape",
+        ));
     }
     let original_count = count(original_shape)?;
-    budget.charge(original_count as u64 + upstream.len() as u64 * length as u64, Span::default())?;
+    budget.charge(
+        original_count as u64 + upstream.len() as u64 * length as u64,
+        Span::default(),
+    )?;
     let zero = finite_number(0.0, Span::default())?;
     let mut output = buffer(original_count, budget, Span::default())?;
     output.resize(original_count, zero);

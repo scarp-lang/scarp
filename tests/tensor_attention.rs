@@ -21,7 +21,11 @@ fn close(a: f64, b: f64) {
 }
 
 fn dot(a: &NumericTensor, b: &NumericTensor) -> f64 {
-    a.cells().iter().zip(b.cells()).map(|(x, y)| x.get() * y.get()).sum()
+    a.cells()
+        .iter()
+        .zip(b.cells())
+        .map(|(x, y)| x.get() * y.get())
+        .sum()
 }
 
 #[test]
@@ -78,7 +82,10 @@ fn zero_queries_are_valid_without_keys() {
 
 #[test]
 fn nonempty_queries_require_keys_and_positive_depth() {
-    let zero = TensorLimits { max_steps: 0, max_vector_bytes: 0 };
+    let zero = TensorLimits {
+        max_steps: 0,
+        max_vector_bytes: 0,
+    };
     assert_eq!(
         scaled_dot_product_attention(
             &t(&[], &[1, 0]),
@@ -107,7 +114,10 @@ fn nonempty_queries_require_keys_and_positive_depth() {
 
 #[test]
 fn shape_mismatches_are_rejected_before_work() {
-    let zero = TensorLimits { max_steps: 0, max_vector_bytes: 0 };
+    let zero = TensorLimits {
+        max_steps: 0,
+        max_vector_bytes: 0,
+    };
     let q = t(&[1.0, 2.0], &[1, 2]);
     let k = t(&[1.0, 2.0, 3.0], &[1, 3]);
     let v = t(&[1.0], &[1, 1]);
@@ -129,7 +139,10 @@ fn shape_mismatches_are_rejected_before_work() {
 
 #[test]
 fn causal_requires_square_sequence_geometry() {
-    let zero = TensorLimits { max_steps: 0, max_vector_bytes: 0 };
+    let zero = TensorLimits {
+        max_steps: 0,
+        max_vector_bytes: 0,
+    };
     assert_eq!(
         scaled_dot_product_attention(
             &t(&[1.0, 2.0], &[1, 2]),
@@ -189,8 +202,7 @@ fn backward_matches_finite_differences_for_query_key_and_value() {
         minus[index] -= h;
         close(
             dq.cells()[index].get(),
-            (objective(&plus, &k_values, &v_values)
-                - objective(&minus, &k_values, &v_values))
+            (objective(&plus, &k_values, &v_values) - objective(&minus, &k_values, &v_values))
                 / (2.0 * h),
         );
     }
@@ -201,8 +213,7 @@ fn backward_matches_finite_differences_for_query_key_and_value() {
         minus[index] -= h;
         close(
             dk.cells()[index].get(),
-            (objective(&q_values, &plus, &v_values)
-                - objective(&q_values, &minus, &v_values))
+            (objective(&q_values, &plus, &v_values) - objective(&q_values, &minus, &v_values))
                 / (2.0 * h),
         );
     }
@@ -213,8 +224,7 @@ fn backward_matches_finite_differences_for_query_key_and_value() {
         minus[index] -= h;
         close(
             dv.cells()[index].get(),
-            (objective(&q_values, &k_values, &plus)
-                - objective(&q_values, &k_values, &minus))
+            (objective(&q_values, &k_values, &plus) - objective(&q_values, &k_values, &minus))
                 / (2.0 * h),
         );
     }
@@ -239,14 +249,7 @@ fn causal_backward_matches_finite_differences() {
         minus[index] -= h;
         let objective = |qv: &[f64]| {
             dot(
-                &scaled_dot_product_attention(
-                    &t(qv, &[2, 2]),
-                    &k,
-                    &v,
-                    true,
-                    LIMITS,
-                )
-                .unwrap(),
+                &scaled_dot_product_attention(&t(qv, &[2, 2]), &k, &v, true, LIMITS).unwrap(),
                 &upstream,
             )
         };
@@ -283,7 +286,10 @@ fn backward_rejects_upstream_shape_before_budget() {
             &v,
             false,
             &wrong,
-            TensorLimits { max_steps: 0, max_vector_bytes: 0 },
+            TensorLimits {
+                max_steps: 0,
+                max_vector_bytes: 0
+            },
         )
         .unwrap_err()
         .kind,
@@ -302,7 +308,10 @@ fn execution_and_payload_limits_are_independent() {
             &k,
             &v,
             false,
-            TensorLimits { max_steps: 0, max_vector_bytes: 1_000 },
+            TensorLimits {
+                max_steps: 0,
+                max_vector_bytes: 1_000
+            },
         )
         .unwrap_err()
         .kind,
@@ -314,7 +323,10 @@ fn execution_and_payload_limits_are_independent() {
             &k,
             &v,
             false,
-            TensorLimits { max_steps: 1_000, max_vector_bytes: 0 },
+            TensorLimits {
+                max_steps: 1_000,
+                max_vector_bytes: 0
+            },
         )
         .unwrap_err()
         .kind,
@@ -328,15 +340,21 @@ fn generated_small_attention_cases_are_finite() {
         for keys in 1..5 {
             for depth in 1..4 {
                 let q = t(
-                    &(0..queries * depth).map(|i| (i % 7) as f64 / 5.0 - 0.5).collect::<Vec<_>>(),
+                    &(0..queries * depth)
+                        .map(|i| (i % 7) as f64 / 5.0 - 0.5)
+                        .collect::<Vec<_>>(),
                     &[queries, depth],
                 );
                 let k = t(
-                    &(0..keys * depth).map(|i| (i % 5) as f64 / 4.0 - 0.25).collect::<Vec<_>>(),
+                    &(0..keys * depth)
+                        .map(|i| (i % 5) as f64 / 4.0 - 0.25)
+                        .collect::<Vec<_>>(),
                     &[keys, depth],
                 );
                 let v = t(
-                    &(0..keys * 2).map(|i| i as f64 / 3.0 - 1.0).collect::<Vec<_>>(),
+                    &(0..keys * 2)
+                        .map(|i| i as f64 / 3.0 - 1.0)
+                        .collect::<Vec<_>>(),
                     &[keys, 2],
                 );
                 let y = scaled_dot_product_attention(&q, &k, &v, false, LIMITS).unwrap();

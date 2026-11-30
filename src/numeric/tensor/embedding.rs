@@ -47,7 +47,10 @@ fn validate_indices(indices: &[usize], vocabulary: usize) -> Result<(), Diagnost
     Ok(())
 }
 
-fn lookup_shape(table: &NumericTensor, count: usize) -> Result<[usize; MAX_TENSOR_RANK], Diagnostic> {
+fn lookup_shape(
+    table: &NumericTensor,
+    count: usize,
+) -> Result<[usize; MAX_TENSOR_RANK], Diagnostic> {
     let mut shape = [0; MAX_TENSOR_RANK];
     shape[0] = count;
     shape[1..table.rank()].copy_from_slice(&table.shape()[1..]);
@@ -73,7 +76,10 @@ pub(crate) fn embedding_lookup_with_budget(
     let (vocabulary, row) = row_geometry(table)?;
     validate_indices(indices, vocabulary)?;
     let shape = lookup_shape(table, indices.len())?;
-    let count = indices.len().checked_mul(row).ok_or_else(|| length_error(Span::default()))?;
+    let count = indices
+        .len()
+        .checked_mul(row)
+        .ok_or_else(|| length_error(Span::default()))?;
     budget.charge(count as u64 * 2 + indices.len() as u64, Span::default())?;
     let mut output = buffer(count, budget, Span::default())?;
     for &index in indices {
@@ -100,7 +106,9 @@ pub(crate) fn embedding_lookup_backward_with_budget(
     budget: &mut Budget,
 ) -> Result<NumericTensor, Diagnostic> {
     if table_shape.is_empty() || table_shape.len() > MAX_TENSOR_RANK {
-        return Err(shape_error("embedding table requires a bounded vocabulary axis"));
+        return Err(shape_error(
+            "embedding table requires a bounded vocabulary axis",
+        ));
     }
     let vocabulary = table_shape[0];
     let row = crate::value::tensor_element_count(&table_shape[1..])
@@ -113,11 +121,16 @@ pub(crate) fn embedding_lookup_backward_with_budget(
     expected[0] = indices.len();
     expected[1..table_shape.len()].copy_from_slice(&table_shape[1..]);
     if upstream.shape() != &expected[..table_shape.len()] {
-        return Err(shape_error("embedding lookup backward requires exact lookup output shape"));
+        return Err(shape_error(
+            "embedding lookup backward requires exact lookup output shape",
+        ));
     }
     let table_count = crate::value::tensor_element_count(table_shape)
         .ok_or_else(|| length_error(Span::default()))?;
-    budget.charge(upstream.len() as u64 * 4 + table_count as u64, Span::default())?;
+    budget.charge(
+        upstream.len() as u64 * 4 + table_count as u64,
+        Span::default(),
+    )?;
     let zero = finite_number(0.0, Span::default())?;
     let mut output = buffer(table_count, budget, Span::default())?;
     output.resize(table_count, zero);
@@ -173,7 +186,9 @@ pub(crate) fn embedding_bag_with_budget(
     validate_offsets(offsets, indices.len())?;
     let bags = offsets.len() - 1;
     let shape = bag_shape(table, bags)?;
-    let count = bags.checked_mul(row).ok_or_else(|| length_error(Span::default()))?;
+    let count = bags
+        .checked_mul(row)
+        .ok_or_else(|| length_error(Span::default()))?;
     budget.charge(
         indices.len() as u64 * (row as u64 * 3 + 1) + count as u64,
         Span::default(),
@@ -183,9 +198,9 @@ pub(crate) fn embedding_bag_with_budget(
         let range = offsets[bag]..offsets[bag + 1];
         let members = range.len();
         for cell in 0..row {
-            let terms = range.clone().map(|selection| {
-                Ok(table.cells()[indices[selection] * row + cell].get())
-            });
+            let terms = range
+                .clone()
+                .map(|selection| Ok(table.cells()[indices[selection] * row + cell].get()));
             let mut value = compensated(terms, Span::default())?;
             if mode == EmbeddingBagMode::Mean && members != 0 {
                 value /= members as f64;
@@ -205,14 +220,7 @@ pub fn embedding_bag_backward(
     limits: TensorLimits,
 ) -> Result<NumericTensor, Diagnostic> {
     let mut budget = limits.budget();
-    embedding_bag_backward_with_budget(
-        table_shape,
-        indices,
-        offsets,
-        mode,
-        upstream,
-        &mut budget,
-    )
+    embedding_bag_backward_with_budget(table_shape, indices, offsets, mode, upstream, &mut budget)
 }
 
 pub(crate) fn embedding_bag_backward_with_budget(
@@ -224,7 +232,9 @@ pub(crate) fn embedding_bag_backward_with_budget(
     budget: &mut Budget,
 ) -> Result<NumericTensor, Diagnostic> {
     if table_shape.is_empty() || table_shape.len() > MAX_TENSOR_RANK {
-        return Err(shape_error("embedding table requires a bounded vocabulary axis"));
+        return Err(shape_error(
+            "embedding table requires a bounded vocabulary axis",
+        ));
     }
     let vocabulary = table_shape[0];
     let row = crate::value::tensor_element_count(&table_shape[1..])
@@ -236,11 +246,16 @@ pub(crate) fn embedding_bag_backward_with_budget(
     expected[0] = bags;
     expected[1..table_shape.len()].copy_from_slice(&table_shape[1..]);
     if upstream.shape() != &expected[..table_shape.len()] {
-        return Err(shape_error("embedding bag backward requires exact bag output shape"));
+        return Err(shape_error(
+            "embedding bag backward requires exact bag output shape",
+        ));
     }
     let table_count = crate::value::tensor_element_count(table_shape)
         .ok_or_else(|| length_error(Span::default()))?;
-    budget.charge(indices.len() as u64 * (row as u64 * 4 + 1) + table_count as u64, Span::default())?;
+    budget.charge(
+        indices.len() as u64 * (row as u64 * 4 + 1) + table_count as u64,
+        Span::default(),
+    )?;
     let zero = finite_number(0.0, Span::default())?;
     let mut output = buffer(table_count, budget, Span::default())?;
     output.resize(table_count, zero);
@@ -258,10 +273,8 @@ pub(crate) fn embedding_bag_backward_with_budget(
             for cell in 0..row {
                 let destination = index * row + cell;
                 let contribution = upstream.cells()[bag * row + cell].get() * factor;
-                output[destination] = finite_number(
-                    output[destination].get() + contribution,
-                    Span::default(),
-                )?;
+                output[destination] =
+                    finite_number(output[destination].get() + contribution, Span::default())?;
             }
         }
     }

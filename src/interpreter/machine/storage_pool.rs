@@ -91,10 +91,7 @@ impl FrameStoragePool {
 }
 
 fn storage_size(storage: &FrameStorage) -> usize {
-    storage
-        .0
-        .capacity()
-        .saturating_add(storage.1.capacity())
+    storage.0.capacity().saturating_add(storage.1.capacity())
 }
 
 #[cfg(test)]
@@ -145,16 +142,10 @@ mod tests {
         assert_eq!(pool.len(), MAX_SPARE_FRAMES);
 
         pool.insert(storage(8, 4));
-        assert_eq!(
-            pool.capacities(),
-            vec![(8, 4), (16, 8), (32, 16), (48, 24)]
-        );
+        assert_eq!(pool.capacities(), vec![(8, 4), (16, 8), (32, 16), (48, 24)]);
 
         pool.insert(storage(96, 48));
-        assert_eq!(
-            pool.capacities(),
-            vec![(8, 4), (16, 8), (32, 16), (48, 24)]
-        );
+        assert_eq!(pool.capacities(), vec![(8, 4), (16, 8), (32, 16), (48, 24)]);
     }
 
     #[test]

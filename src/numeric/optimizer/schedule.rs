@@ -17,11 +17,7 @@ pub enum LearningRateSchedule {
     /// Keep one nonnegative finite rate for every step.
     Constant { rate: f64 },
     /// Interpolate from `start` at step zero to `end` at `steps`, then hold.
-    LinearWarmup {
-        start: f64,
-        end: f64,
-        steps: u64,
-    },
+    LinearWarmup { start: f64, end: f64, steps: u64 },
     /// `initial * gamma^step`, with gamma restricted to [0, 1].
     Exponential { initial: f64, gamma: f64 },
     /// `initial / (1 + decay * step)`.
@@ -96,20 +92,25 @@ fn unit_interval(value: f64, message: &str) -> Result<(), Diagnostic> {
 }
 
 fn rate(value: f64) -> Result<f64, Diagnostic> {
-    finite_number(value, Span::default()).map(FiniteFloat::get).and_then(|value| {
-        if value >= 0.0 {
-            Ok(value)
-        } else {
-            Err(domain("learning-rate schedule produced a negative rate"))
-        }
-    })
+    finite_number(value, Span::default())
+        .map(FiniteFloat::get)
+        .and_then(|value| {
+            if value >= 0.0 {
+                Ok(value)
+            } else {
+                Err(domain("learning-rate schedule produced a negative rate"))
+            }
+        })
 }
 
 impl LearningRateSchedule {
     pub fn validate(self) -> Result<Self, Diagnostic> {
         match self {
             Self::Constant { rate } => {
-                nonnegative(rate, "constant learning rate must be finite and nonnegative")?;
+                nonnegative(
+                    rate,
+                    "constant learning rate must be finite and nonnegative",
+                )?;
             }
             Self::LinearWarmup { start, end, steps } => {
                 nonnegative(start, "warmup start rate must be finite and nonnegative")?;
@@ -119,11 +120,17 @@ impl LearningRateSchedule {
                 }
             }
             Self::Exponential { initial, gamma } => {
-                nonnegative(initial, "exponential initial rate must be finite and nonnegative")?;
+                nonnegative(
+                    initial,
+                    "exponential initial rate must be finite and nonnegative",
+                )?;
                 unit_interval(gamma, "exponential gamma must be finite and in [0, 1]")?;
             }
             Self::InverseTime { initial, decay } => {
-                nonnegative(initial, "inverse-time initial rate must be finite and nonnegative")?;
+                nonnegative(
+                    initial,
+                    "inverse-time initial rate must be finite and nonnegative",
+                )?;
                 nonnegative(decay, "inverse-time decay must be finite and nonnegative")?;
             }
             Self::StepDecay {
@@ -131,7 +138,10 @@ impl LearningRateSchedule {
                 gamma,
                 interval,
             } => {
-                nonnegative(initial, "step-decay initial rate must be finite and nonnegative")?;
+                nonnegative(
+                    initial,
+                    "step-decay initial rate must be finite and nonnegative",
+                )?;
                 unit_interval(gamma, "step-decay gamma must be finite and in [0, 1]")?;
                 if interval == 0 {
                     return Err(domain("step decay interval must be positive"));
@@ -184,7 +194,10 @@ impl LearningRateSchedule {
             } => {
                 nonnegative(start, "warmup-cosine start must be finite and nonnegative")?;
                 nonnegative(peak, "warmup-cosine peak must be finite and nonnegative")?;
-                nonnegative(minimum, "warmup-cosine minimum must be finite and nonnegative")?;
+                nonnegative(
+                    minimum,
+                    "warmup-cosine minimum must be finite and nonnegative",
+                )?;
                 if minimum > peak {
                     return Err(domain("warmup-cosine minimum cannot exceed its peak"));
                 }
@@ -203,11 +216,7 @@ impl LearningRateSchedule {
         self.at_with_budget(step, &mut budget)
     }
 
-    pub(crate) fn at_with_budget(
-        self,
-        step: u64,
-        budget: &mut Budget,
-    ) -> Result<f64, Diagnostic> {
+    pub(crate) fn at_with_budget(self, step: u64, budget: &mut Budget) -> Result<f64, Diagnostic> {
         self.validate()?;
         let span = Span::default();
         // Validation is constant-time. Restart lookup may cross logarithmically
@@ -292,10 +301,18 @@ impl LearningRateSchedule {
 }
 
 fn validate_range(initial: f64, minimum: f64, name: &str) -> Result<(), Diagnostic> {
-    nonnegative(initial, &format!("{name} initial rate must be finite and nonnegative"))?;
-    nonnegative(minimum, &format!("{name} minimum rate must be finite and nonnegative"))?;
+    nonnegative(
+        initial,
+        &format!("{name} initial rate must be finite and nonnegative"),
+    )?;
+    nonnegative(
+        minimum,
+        &format!("{name} minimum rate must be finite and nonnegative"),
+    )?;
     if minimum > initial {
-        return Err(domain(&format!("{name} minimum cannot exceed its initial rate")));
+        return Err(domain(&format!(
+            "{name} minimum cannot exceed its initial rate"
+        )));
     }
     Ok(())
 }

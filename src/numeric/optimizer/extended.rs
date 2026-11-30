@@ -8,7 +8,7 @@ use crate::{
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     limits::Budget,
     numeric::{buffer, domain, length_error},
-    value::{finite_number, FiniteFloat, NumericVector, MAX_VECTOR_LENGTH},
+    value::{finite_number, NumericVector, MAX_VECTOR_LENGTH},
 };
 
 use super::{checked, finish, nonnegative, OptimizerLimits};
@@ -42,7 +42,11 @@ fn zero_vector(length: usize, budget: &mut Budget) -> Result<NumericVector, Diag
 fn finite_unit_interval(value: f64, inclusive_one: bool, message: &str) -> Result<(), Diagnostic> {
     let valid = value.is_finite()
         && value >= 0.0
-        && if inclusive_one { value <= 1.0 } else { value < 1.0 };
+        && if inclusive_one {
+            value <= 1.0
+        } else {
+            value < 1.0
+        };
     if valid {
         Ok(())
     } else {
@@ -170,7 +174,10 @@ impl MomentumState {
         budget: &mut Budget,
     ) -> Result<MomentumUpdate, Diagnostic> {
         let n = same_lengths(&[weights, gradient, &self.velocity])?;
-        nonnegative(rate, "momentum learning rate must be finite and nonnegative")?;
+        nonnegative(
+            rate,
+            "momentum learning rate must be finite and nonnegative",
+        )?;
         let span = Span::default();
         budget.charge(16 * n as u64 + 4, span)?;
         let mut next_weights = buffer(n, budget, span)?;
@@ -296,7 +303,12 @@ impl AdagradState {
                 "Adagrad accumulated squares must be nonnegative",
             ));
         }
-        if step == 0 && sum_squares.as_slice().iter().any(|value| value.get() != 0.0) {
+        if step == 0
+            && sum_squares
+                .as_slice()
+                .iter()
+                .any(|value| value.get() != 0.0)
+        {
             return Err(domain(
                 Span::default(),
                 "Adagrad step-zero checkpoint must contain zero accumulated squares",
@@ -468,13 +480,22 @@ impl RmsPropState {
         config.validate()?;
         validate_length(square_average.len())?;
         budget.charge((square_average.len() as u64).max(1), Span::default())?;
-        if square_average.as_slice().iter().any(|value| value.get() < 0.0) {
+        if square_average
+            .as_slice()
+            .iter()
+            .any(|value| value.get() < 0.0)
+        {
             return Err(domain(
                 Span::default(),
                 "RMSProp square averages must be nonnegative",
             ));
         }
-        if step == 0 && square_average.as_slice().iter().any(|value| value.get() != 0.0) {
+        if step == 0
+            && square_average
+                .as_slice()
+                .iter()
+                .any(|value| value.get() != 0.0)
+        {
             return Err(domain(
                 Span::default(),
                 "RMSProp step-zero checkpoint must contain zero square averages",

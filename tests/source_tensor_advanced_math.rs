@@ -48,16 +48,15 @@ fn source_activation_like_math_has_expected_exact_branches() {
         print(tensor_softsign([tensor: <float, 3> [-1.0, 0.0, 1.0]]));
     "#;
     let text = output(source);
-    assert!(text.starts_with(
-        "tensor<float, 5> [-0.1, -0.02, 0.0, 2.0, 10.0]\n"
-    ));
+    assert!(text.starts_with("tensor<float, 5> [-0.1, -0.02, 0.0, 2.0, 10.0]\n"));
     assert!(text.contains("tensor<float, 2> [0.0, 10.0]"));
     assert!(text.ends_with("tensor<float, 3> [-0.5, 0.0, 0.5]\n"));
 }
 
 #[test]
 fn source_trigonometric_and_inverse_functions_match_rust_references() {
-    let values = numbers(r#"
+    let values = numbers(
+        r#"
         bind x: tensor<float, 1> = [0.75];
         print(tensor_item(tensor_sin(x)));
         print(tensor_item(tensor_cos(x)));
@@ -67,7 +66,8 @@ fn source_trigonometric_and_inverse_functions_match_rust_references() {
         print(tensor_item(tensor_ln1p(x)));
         print(tensor_item(tensor_log2([tensor: <float, 1> [8.0]])));
         print(tensor_item(tensor_log10([tensor: <float, 1> [1000.0]])));
-    "#);
+    "#,
+    );
     let x = 0.75_f64;
     let expected = [
         x.sin(),
@@ -267,10 +267,7 @@ fn empty_tensors_flow_through_all_new_math_calls() {
         print(tensor_reciprocal(empty));
         print(tensor_gelu(empty));
     "#;
-    assert_eq!(
-        output(source),
-        "tensor<float, 0> []\n".repeat(5)
-    );
+    assert_eq!(output(source), "tensor<float, 0> []\n".repeat(5));
 }
 
 #[test]

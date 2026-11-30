@@ -20,7 +20,11 @@ fn t(values: &[f64], shape: &[usize]) -> NumericTensor {
 }
 
 fn dot(a: &NumericTensor, b: &NumericTensor) -> f64 {
-    a.cells().iter().zip(b.cells()).map(|(x, y)| x.get() * y.get()).sum()
+    a.cells()
+        .iter()
+        .zip(b.cells())
+        .map(|(x, y)| x.get() * y.get())
+        .sum()
 }
 
 #[test]
@@ -30,7 +34,10 @@ fn lookup_preserves_index_order_and_repetitions() {
         embedding_lookup(&table, &[2, 0, 2], LIMITS).unwrap(),
         t(&[5.0, 6.0, 1.0, 2.0, 5.0, 6.0], &[3, 2])
     );
-    assert_eq!(embedding_lookup(&table, &[], LIMITS).unwrap(), t(&[], &[0, 2]));
+    assert_eq!(
+        embedding_lookup(&table, &[], LIMITS).unwrap(),
+        t(&[], &[0, 2])
+    );
 }
 
 #[test]
@@ -58,7 +65,9 @@ fn lookup_forward_backward_are_adjoint() {
     let indices = [2, 0, 2, 1];
     let selected = embedding_lookup(&table, &indices, LIMITS).unwrap();
     let upstream = t(
-        &(0..selected.len()).map(|i| (i % 5) as f64 - 2.0).collect::<Vec<_>>(),
+        &(0..selected.len())
+            .map(|i| (i % 5) as f64 - 2.0)
+            .collect::<Vec<_>>(),
         selected.shape(),
     );
     let gradient = embedding_lookup_backward(table.shape(), &indices, &upstream, LIMITS).unwrap();
@@ -72,7 +81,10 @@ fn invalid_lookup_index_precedes_budget() {
         embedding_lookup(
             &table,
             &[2],
-            TensorLimits { max_steps: 0, max_vector_bytes: 0 }
+            TensorLimits {
+                max_steps: 0,
+                max_vector_bytes: 0
+            }
         )
         .unwrap_err()
         .kind,
@@ -139,15 +151,9 @@ fn embedding_bag_forward_backward_are_adjoint() {
     for mode in [EmbeddingBagMode::Sum, EmbeddingBagMode::Mean] {
         let bags = embedding_bag(&table, &indices, &offsets, mode, LIMITS).unwrap();
         let upstream = t(&[0.5, -1.0, 2.0, 0.25], &[2, 2]);
-        let gradient = embedding_bag_backward(
-            table.shape(),
-            &indices,
-            &offsets,
-            mode,
-            &upstream,
-            LIMITS,
-        )
-        .unwrap();
+        let gradient =
+            embedding_bag_backward(table.shape(), &indices, &offsets, mode, &upstream, LIMITS)
+                .unwrap();
         assert_eq!(dot(&bags, &upstream), dot(&table, &gradient));
     }
 }
@@ -155,7 +161,10 @@ fn embedding_bag_forward_backward_are_adjoint() {
 #[test]
 fn invalid_offsets_are_rejected_before_work() {
     let table = t(&[1.0, 2.0], &[2, 1]);
-    let zero = TensorLimits { max_steps: 0, max_vector_bytes: 0 };
+    let zero = TensorLimits {
+        max_steps: 0,
+        max_vector_bytes: 0,
+    };
     for offsets in [&[1, 1][..], &[0, 1][..], &[0, 2, 1][..]] {
         assert_eq!(
             embedding_bag(&table, &[0], offsets, EmbeddingBagMode::Sum, zero)
@@ -168,7 +177,10 @@ fn invalid_offsets_are_rejected_before_work() {
 
 #[test]
 fn bag_backward_requires_exact_output_shape() {
-    let zero = TensorLimits { max_steps: 0, max_vector_bytes: 0 };
+    let zero = TensorLimits {
+        max_steps: 0,
+        max_vector_bytes: 0,
+    };
     assert_eq!(
         embedding_bag_backward(
             &[3, 2],
@@ -202,7 +214,8 @@ fn generated_lookup_adjoint_cases_cover_repeated_indices() {
                     .collect::<Vec<_>>(),
                 selected.shape(),
             );
-            let gradient = embedding_lookup_backward(table.shape(), &indices, &upstream, LIMITS).unwrap();
+            let gradient =
+                embedding_lookup_backward(table.shape(), &indices, &upstream, LIMITS).unwrap();
             assert_eq!(dot(&selected, &upstream), dot(&table, &gradient));
         }
     }

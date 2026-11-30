@@ -132,17 +132,13 @@ fn stable_mean(
     span: Span,
 ) -> Result<f64, Diagnostic> {
     let denominator = plan.extent as f64;
-    let values = || {
-        (0..plan.extent).map(|axis| Ok(cells[plan.input_index(group, axis)].get()))
-    };
+    let values = || (0..plan.extent).map(|axis| Ok(cells[plan.input_index(group, axis)].get()));
     if let Ok(sum) = compensated(values(), span) {
         return Ok(sum / denominator);
     }
     charge_work(budget, plan.extent, 2)?;
     if let Ok(average) = compensated(
-        (0..plan.extent).map(|axis| {
-            Ok(cells[plan.input_index(group, axis)].get() / denominator)
-        }),
+        (0..plan.extent).map(|axis| Ok(cells[plan.input_index(group, axis)].get() / denominator)),
         span,
     ) {
         return Ok(average);
@@ -155,13 +151,10 @@ fn stable_mean(
         return Ok(0.0);
     }
     let normalized = compensated(
-        (0..plan.extent).map(|axis| {
-            Ok(cells[plan.input_index(group, axis)].get() / scale)
-        }),
+        (0..plan.extent).map(|axis| Ok(cells[plan.input_index(group, axis)].get() / scale)),
         span,
     )?;
-    finite_number((normalized / denominator).clamp(-1.0, 1.0) * scale, span)
-        .map(FiniteFloat::get)
+    finite_number((normalized / denominator).clamp(-1.0, 1.0) * scale, span).map(FiniteFloat::get)
 }
 
 fn stable_l2_group(
@@ -289,7 +282,11 @@ pub(crate) fn mean_axis_backward_with_budget(
         upstream,
         "tensor mean backward requires the exact reduced shape",
     )?;
-    charge_work(budget, original_shape.iter().product(), (3 + plan.rank) as u64)?;
+    charge_work(
+        budget,
+        original_shape.iter().product(),
+        (3 + plan.rank) as u64,
+    )?;
     let span = Span::default();
     let count = original_shape.iter().product();
     let mut output = buffer(count, budget, span)?;
@@ -337,8 +334,7 @@ pub(crate) fn variance_axis_with_budget(
             0.0
         } else {
             let squares = (0..plan.extent).map(|axis| {
-                let difference =
-                    input.cells()[plan.input_index(group, axis)].get() - mean;
+                let difference = input.cells()[plan.input_index(group, axis)].get() - mean;
                 let normalized = difference / scale;
                 Ok(normalized * normalized)
             });
@@ -390,9 +386,13 @@ pub(crate) fn variance_axis_backward_with_budget(
     let factor = 2.0 / plan.extent as f64;
     for flat in 0..input.len() {
         let reduced = plan.reduced_offset_from_input(flat);
-        let difference = finite_number(input.cells()[flat].get() - means[reduced].get(), span)?.get();
+        let difference =
+            finite_number(input.cells()[flat].get() - means[reduced].get(), span)?.get();
         let scaled = finite_number(difference * factor, span)?.get();
-        output.push(finite_number(upstream.cells()[reduced].get() * scaled, span)?);
+        output.push(finite_number(
+            upstream.cells()[reduced].get() * scaled,
+            span,
+        )?);
     }
     finish(output, input.shape())
 }
@@ -626,8 +626,7 @@ pub(crate) fn softmax_axis_backward_with_budget(
         let dot = dot_group(softmax.cells(), upstream.cells(), plan, group, span)?;
         for axis_index in 0..plan.extent {
             let index = plan.input_index(group, axis_index);
-            let value = softmax.cells()[index].get()
-                * (upstream.cells()[index].get() - dot);
+            let value = softmax.cells()[index].get() * (upstream.cells()[index].get() - dot);
             output[index] = finite_number(value, span)?;
         }
     }
@@ -694,18 +693,14 @@ pub(crate) fn log_softmax_axis_backward_with_budget(
     output.resize(input.len(), finite_number(0.0, span)?);
     for group in 0..plan.groups {
         let sum = compensated(
-            (0..plan.extent).map(|axis_index| {
-                Ok(upstream.cells()[plan.input_index(group, axis_index)].get())
-            }),
+            (0..plan.extent)
+                .map(|axis_index| Ok(upstream.cells()[plan.input_index(group, axis_index)].get())),
             span,
         )?;
         for axis_index in 0..plan.extent {
             let index = plan.input_index(group, axis_index);
             let probability = log_softmax.cells()[index].get().exp();
-            output[index] = finite_number(
-                upstream.cells()[index].get() - probability * sum,
-                span,
-            )?;
+            output[index] = finite_number(upstream.cells()[index].get() - probability * sum, span)?;
         }
     }
     finish(output, input.shape())
@@ -992,20 +987,13 @@ pub(crate) fn permute_axes_with_budget(
 ) -> Result<NumericTensor, Diagnostic> {
     validate_permutation(input.rank(), axes)?;
     let span = Span::default();
-    charge_work(
-        budget,
-        input.len(),
-        (1 + 2 * input.rank()) as u64,
-    )?;
+    charge_work(budget, input.len(), (1 + 2 * input.rank()) as u64)?;
     if input.is_empty() || axes.iter().copied().eq(0..input.rank()) {
         return Ok(input
             .permute(axes)
             .expect("validated tensor identity/empty permutation"));
     }
-    budget.charge_vector_allocation(
-        input.len() * std::mem::size_of::<FiniteFloat>(),
-        span,
-    )?;
+    budget.charge_vector_allocation(input.len() * std::mem::size_of::<FiniteFloat>(), span)?;
     input.permute(axes).ok_or_else(|| {
         crate::diagnostics::Diagnostic::new(
             crate::diagnostics::DiagnosticKind::VectorAllocation,
@@ -1022,12 +1010,7 @@ pub fn permute_axes_backward(
     upstream: &NumericTensor,
     limits: TensorLimits,
 ) -> Result<NumericTensor, Diagnostic> {
-    permute_axes_backward_with_budget(
-        original_shape,
-        axes,
-        upstream,
-        &mut limits.budget(),
-    )
+    permute_axes_backward_with_budget(original_shape, axes, upstream, &mut limits.budget())
 }
 
 pub(crate) fn permute_axes_backward_with_budget(
@@ -1101,12 +1084,7 @@ pub fn cumulative_sum_axis_backward(
     upstream: &NumericTensor,
     limits: TensorLimits,
 ) -> Result<NumericTensor, Diagnostic> {
-    cumulative_sum_axis_backward_with_budget(
-        original_shape,
-        axis,
-        upstream,
-        &mut limits.budget(),
-    )
+    cumulative_sum_axis_backward_with_budget(original_shape, axis, upstream, &mut limits.budget())
 }
 
 pub(crate) fn cumulative_sum_axis_backward_with_budget(

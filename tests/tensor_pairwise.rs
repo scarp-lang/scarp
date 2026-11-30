@@ -21,7 +21,11 @@ fn close(a: f64, b: f64) {
 }
 
 fn dot(a: &NumericTensor, b: &NumericTensor) -> f64 {
-    a.cells().iter().zip(b.cells()).map(|(x, y)| x.get() * y.get()).sum()
+    a.cells()
+        .iter()
+        .zip(b.cells())
+        .map(|(x, y)| x.get() * y.get())
+        .sum()
 }
 
 #[test]
@@ -64,7 +68,10 @@ fn cosine_rejects_zero_rows() {
 fn euclidean_handles_extreme_equal_values_without_square_overflow() {
     let a = t(&[f64::MAX, f64::MAX], &[1, 2]);
     let b = t(&[f64::MAX, f64::MAX], &[1, 2]);
-    assert_eq!(pairwise(PairwiseMetric::Euclidean, &a, &b, LIMITS).unwrap(), t(&[0.0], &[1, 1]));
+    assert_eq!(
+        pairwise(PairwiseMetric::Euclidean, &a, &b, LIMITS).unwrap(),
+        t(&[0.0], &[1, 1])
+    );
 }
 
 #[test]
@@ -117,21 +124,30 @@ fn all_smooth_metrics_match_centered_finite_differences() {
         let b = t(&b_values, &[3, 2]);
         let (ga, gb) = pairwise_backward(metric, &a, &b, &upstream, LIMITS).unwrap();
         let objective = |av: &[f64], bv: &[f64]| {
-            dot(&pairwise(metric, &t(av, &[2, 2]), &t(bv, &[3, 2]), LIMITS).unwrap(), &upstream)
+            dot(
+                &pairwise(metric, &t(av, &[2, 2]), &t(bv, &[3, 2]), LIMITS).unwrap(),
+                &upstream,
+            )
         };
         for index in 0..a_values.len() {
             let mut plus = a_values;
             let mut minus = a_values;
             plus[index] += h;
             minus[index] -= h;
-            close(ga.cells()[index].get(), (objective(&plus, &b_values) - objective(&minus, &b_values)) / (2.0 * h));
+            close(
+                ga.cells()[index].get(),
+                (objective(&plus, &b_values) - objective(&minus, &b_values)) / (2.0 * h),
+            );
         }
         for index in 0..b_values.len() {
             let mut plus = b_values;
             let mut minus = b_values;
             plus[index] += h;
             minus[index] -= h;
-            close(gb.cells()[index].get(), (objective(&a_values, &plus) - objective(&a_values, &minus)) / (2.0 * h));
+            close(
+                gb.cells()[index].get(),
+                (objective(&a_values, &plus) - objective(&a_values, &minus)) / (2.0 * h),
+            );
         }
     }
 }
@@ -147,7 +163,10 @@ fn upstream_shape_mismatch_precedes_budget() {
             &a,
             &b,
             &wrong,
-            TensorLimits { max_steps: 0, max_vector_bytes: 0 }
+            TensorLimits {
+                max_steps: 0,
+                max_vector_bytes: 0
+            }
         )
         .unwrap_err()
         .kind,
@@ -159,9 +178,22 @@ fn upstream_shape_mismatch_precedes_budget() {
 fn empty_row_sets_produce_bounded_empty_outputs() {
     let a = t(&[], &[0, 3]);
     let b = t(&[1.0, 2.0, 3.0], &[1, 3]);
-    for metric in [PairwiseMetric::SquaredEuclidean, PairwiseMetric::Euclidean, PairwiseMetric::CosineSimilarity] {
+    for metric in [
+        PairwiseMetric::SquaredEuclidean,
+        PairwiseMetric::Euclidean,
+        PairwiseMetric::CosineSimilarity,
+    ] {
         assert_eq!(
-            pairwise(metric, &a, &b, TensorLimits { max_steps: 0, max_vector_bytes: 0 }).unwrap(),
+            pairwise(
+                metric,
+                &a,
+                &b,
+                TensorLimits {
+                    max_steps: 0,
+                    max_vector_bytes: 0
+                }
+            )
+            .unwrap(),
             t(&[], &[0, 1])
         );
     }
@@ -172,14 +204,22 @@ fn generated_metric_outputs_are_finite() {
     for left_rows in 1..5 {
         for right_rows in 1..5 {
             let a = t(
-                &(0..left_rows * 3).map(|i| i as f64 / 7.0 + 0.25).collect::<Vec<_>>(),
+                &(0..left_rows * 3)
+                    .map(|i| i as f64 / 7.0 + 0.25)
+                    .collect::<Vec<_>>(),
                 &[left_rows, 3],
             );
             let b = t(
-                &(0..right_rows * 3).map(|i| i as f64 / 5.0 + 0.5).collect::<Vec<_>>(),
+                &(0..right_rows * 3)
+                    .map(|i| i as f64 / 5.0 + 0.5)
+                    .collect::<Vec<_>>(),
                 &[right_rows, 3],
             );
-            for metric in [PairwiseMetric::SquaredEuclidean, PairwiseMetric::Euclidean, PairwiseMetric::CosineSimilarity] {
+            for metric in [
+                PairwiseMetric::SquaredEuclidean,
+                PairwiseMetric::Euclidean,
+                PairwiseMetric::CosineSimilarity,
+            ] {
                 let result = pairwise(metric, &a, &b, LIMITS).unwrap();
                 assert_eq!(result.shape(), &[left_rows, right_rows]);
                 assert!(result.cells().iter().all(|v| v.get().is_finite()));

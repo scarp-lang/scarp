@@ -24,7 +24,9 @@ fn checked_shape(shape: &[usize]) -> Result<usize, Diagnostic> {
 
 fn checked_axis(shape: &[usize], axis: usize) -> Result<(), Diagnostic> {
     if axis >= shape.len() {
-        Err(shape_error("tensor shape transform axis is outside the input rank"))
+        Err(shape_error(
+            "tensor shape transform axis is outside the input rank",
+        ))
     } else {
         Ok(())
     }
@@ -405,13 +407,7 @@ pub fn roll_axis_backward(
     upstream: &NumericTensor,
     limits: TensorLimits,
 ) -> Result<NumericTensor, Diagnostic> {
-    roll_axis_backward_with_budget(
-        original_shape,
-        axis,
-        shift,
-        upstream,
-        &mut limits.budget(),
-    )
+    roll_axis_backward_with_budget(original_shape, axis, shift, upstream, &mut limits.budget())
 }
 
 pub(crate) fn roll_axis_backward_with_budget(

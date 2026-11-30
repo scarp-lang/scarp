@@ -93,16 +93,16 @@ fn source_pad_fill_is_float_typed_without_implicit_integer_coercion() {
         bind x: tensor<float, 1> = [2.0];
         print(tensor_pad_axis(x, 0, 1, 1, 0.5));
     "#;
-    assert_eq!(
-        output(accepted),
-        "tensor<float, 3> [0.5, 2.0, 0.5]\n"
-    );
+    assert_eq!(output(accepted), "tensor<float, 3> [0.5, 2.0, 0.5]\n");
 
     let rejected = r#"
         bind x: tensor<float, 1> = [2.0];
         print(tensor_pad_axis(x, 0, 1, 1, 0));
     "#;
-    assert_eq!(scarp::compile(rejected).unwrap_err().kind, Kind::TypeMismatch);
+    assert_eq!(
+        scarp::compile(rejected).unwrap_err().kind,
+        Kind::TypeMismatch
+    );
 }
 
 #[test]

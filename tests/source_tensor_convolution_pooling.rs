@@ -64,10 +64,7 @@ fn source_transposed_conv1d_is_forward_input_adjoint() {
         bind k: tensor<float, 2> = [2.0, -1.0];
         print(tensor_conv_transpose1d(g, k, 3, 1, 1, 0, 0));
     "#;
-    assert_eq!(
-        output(source),
-        "tensor<float, 3> [8.0, 6.0, -5.0]\n"
-    );
+    assert_eq!(output(source), "tensor<float, 3> [8.0, 6.0, -5.0]\n");
 }
 
 #[test]
@@ -278,10 +275,7 @@ fn tensor_value_grad_differentiates_conv1d_shared_kernel() {
             tensor_sum(tensor_square(tensor_conv1d(x,k,1,1,0,0)))
         ));
     "#;
-    assert_eq!(
-        output(source),
-        "(56.0, tensor<float, 1> [56.0])\n"
-    );
+    assert_eq!(output(source), "(56.0, tensor<float, 1> [56.0])\n");
 }
 
 #[test]
@@ -294,10 +288,7 @@ fn tensor_value_grad_differentiates_conv2d_kernel() {
             tensor_sum(tensor_square(tensor_conv2d(x,k,1,1,1,1,0,0,0,0)))
         ));
     "#;
-    assert_eq!(
-        output(source),
-        "(120.0, tensor<float, 1, 1> [120.0])\n"
-    );
+    assert_eq!(output(source), "(120.0, tensor<float, 1, 1> [120.0])\n");
 }
 
 #[test]
@@ -309,10 +300,7 @@ fn tensor_value_grad_differentiates_average_pooling() {
             tensor_sum(tensor_square(tensor_avg_pool1d(x,2,1,0,0)))
         ));
     "#;
-    assert_eq!(
-        output(source),
-        "(20.0, tensor<float, 3> [2.0, 6.0, 4.0])\n"
-    );
+    assert_eq!(output(source), "(20.0, tensor<float, 3> [2.0, 6.0, 4.0])\n");
 }
 
 #[test]
@@ -360,10 +348,7 @@ fn convolution_results_survive_generic_identity_specialization() {
         bind k: tensor<float, 1> = [2.0];
         print(identity::<tensor<float,3>>(tensor_conv1d(x,k,1,1,0,0)));
     "#;
-    assert_eq!(
-        output(source),
-        "tensor<float, 3> [2.0, 4.0, 6.0]\n"
-    );
+    assert_eq!(output(source), "tensor<float, 3> [2.0, 4.0, 6.0]\n");
 }
 
 #[test]

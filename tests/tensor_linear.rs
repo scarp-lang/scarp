@@ -86,14 +86,23 @@ fn solve_multiple_rhs_columns_in_one_factorization() {
 fn singular_matrix_is_rejected() {
     let a = t(&[1.0, 2.0, 2.0, 4.0], &[2, 2]);
     let b = t(&[1.0, 2.0], &[2]);
-    assert_eq!(matrix_solve(&a, &b, LIMITS).unwrap_err().kind, Kind::NumericDomain);
-    assert_eq!(matrix_inverse(&a, LIMITS).unwrap_err().kind, Kind::NumericDomain);
+    assert_eq!(
+        matrix_solve(&a, &b, LIMITS).unwrap_err().kind,
+        Kind::NumericDomain
+    );
+    assert_eq!(
+        matrix_inverse(&a, LIMITS).unwrap_err().kind,
+        Kind::NumericDomain
+    );
 }
 
 #[test]
 fn determinant_matches_closed_forms() {
     assert_eq!(matrix_determinant(&t(&[], &[0, 0]), LIMITS).unwrap(), 1.0);
-    assert_eq!(matrix_determinant(&t(&[7.0], &[1, 1]), LIMITS).unwrap(), 7.0);
+    assert_eq!(
+        matrix_determinant(&t(&[7.0], &[1, 1]), LIMITS).unwrap(),
+        7.0
+    );
     close(
         matrix_determinant(&t(&[3.0, 1.0, 1.0, 2.0], &[2, 2]), LIMITS).unwrap(),
         5.0,
@@ -166,7 +175,8 @@ fn solve_backward_matches_finite_differences_for_matrix_and_rhs() {
         let mut minus = rhs_values;
         plus[index] += h;
         minus[index] -= h;
-        let expected = (objective(&matrix_values, &plus) - objective(&matrix_values, &minus)) / (2.0 * h);
+        let expected =
+            (objective(&matrix_values, &plus) - objective(&matrix_values, &minus)) / (2.0 * h);
         close(gb.cells()[index].get(), expected);
     }
 }
@@ -212,7 +222,10 @@ fn invalid_matrix_and_rhs_shapes_precede_budget() {
         Kind::VectorLength
     );
     let nonsquare = t(&[1.0; 6], &[2, 3]);
-    assert_eq!(matrix_inverse(&nonsquare, zero).unwrap_err().kind, Kind::VectorLength);
+    assert_eq!(
+        matrix_inverse(&nonsquare, zero).unwrap_err().kind,
+        Kind::VectorLength
+    );
     let a = t(&[1.0, 0.0, 0.0, 1.0], &[2, 2]);
     assert_eq!(
         matrix_solve(&a, &t(&[1.0; 3], &[3]), zero)
@@ -273,7 +286,10 @@ fn inverse_of_generated_diagonally_dominant_matrices_is_stable() {
         let product = matmul(&matrix, &inverse);
         for row in 0..n {
             for column in 0..n {
-                close(product[row * n + column], if row == column { 1.0 } else { 0.0 });
+                close(
+                    product[row * n + column],
+                    if row == column { 1.0 } else { 0.0 },
+                );
             }
         }
     }

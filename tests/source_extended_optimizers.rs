@@ -68,12 +68,10 @@ fn momentum_source_matches_multistep_reference() {
             weights[i] -= 0.05 * velocity[i];
         }
         let row = &actual[step * 4..step * 4 + 4];
-        for (actual, expected) in row.iter().zip([
-            weights[0],
-            weights[1],
-            velocity[0],
-            velocity[1],
-        ]) {
+        for (actual, expected) in row
+            .iter()
+            .zip([weights[0], weights[1], velocity[0], velocity[1]])
+        {
             assert!((actual - expected).abs() < 1e-12);
         }
     }
@@ -96,9 +94,7 @@ fn source_nesterov_uses_checked_configuration() {
         "tensor_momentum_init(w, 1.0, 0.0, false)",
         "tensor_momentum_init(w, 0.5, -0.1, false)",
     ] {
-        let program = format!(
-            "bind w: tensor<float, 1> = [1.0]; print(1); print({call});"
-        );
+        let program = format!("bind w: tensor<float, 1> = [1.0]; print(1); print({call});");
         atomic_failure(&program, Kind::NumericDomain);
     }
 }
@@ -126,13 +122,10 @@ fn adagrad_source_matches_independent_reference() {
             weights[i] -= 0.2 * gradient / (squares[i].sqrt() + 0.125);
         }
         let row = &actual[(step - 1) * 5..step * 5];
-        for (actual, expected) in row.iter().zip([
-            weights[0],
-            weights[1],
-            squares[0],
-            squares[1],
-            step as f64,
-        ]) {
+        for (actual, expected) in
+            row.iter()
+                .zip([weights[0], weights[1], squares[0], squares[1], step as f64])
+        {
             assert!((actual - expected).abs() < 1e-12);
         }
     }
@@ -161,13 +154,10 @@ fn rmsprop_source_matches_independent_reference() {
             weights[i] -= 0.1 * gradient / (average[i].sqrt() + 0.125);
         }
         let row = &actual[(step - 1) * 5..step * 5];
-        for (actual, expected) in row.iter().zip([
-            weights[0],
-            weights[1],
-            average[0],
-            average[1],
-            step as f64,
-        ]) {
+        for (actual, expected) in
+            row.iter()
+                .zip([weights[0], weights[1], average[0], average[1], step as f64])
+        {
             assert!((actual - expected).abs() < 1e-12);
         }
     }
@@ -310,7 +300,10 @@ fn negative_learning_rates_are_runtime_domain_errors() {
         "tensor_rmsprop(w,g,r,-0.1)",
         "tensor_lion(w,g,l,-0.1)",
     ] {
-        atomic_failure(&format!("{source} print(1); print({expression});"), Kind::NumericDomain);
+        atomic_failure(
+            &format!("{source} print(1); print({expression});"),
+            Kind::NumericDomain,
+        );
     }
 }
 
@@ -406,10 +399,7 @@ fn optimizer_states_pass_through_generic_identity_without_shape_loss() {
         );
         print(state[0], state[1], state[2]);
     "#;
-    assert_eq!(
-        output(source),
-        "tensor<float, 2> [0.0, 0.0] 0 0.1\n"
-    );
+    assert_eq!(output(source), "tensor<float, 2> [0.0, 0.0] 0 0.1\n");
 }
 
 #[test]
@@ -547,7 +537,10 @@ fn nonfinite_updates_discard_all_queued_output() {
     ] {
         let source = format!("{common} print({expression});");
         let error = scarp::check(&source).unwrap_err();
-        assert!(matches!(error.kind, Kind::NonFiniteNumber | Kind::NumericDomain));
+        assert!(matches!(
+            error.kind,
+            Kind::NonFiniteNumber | Kind::NumericDomain
+        ));
         let mut out = Vec::new();
         assert!(scarp::run(&source, &mut out).is_err());
         assert!(out.is_empty());

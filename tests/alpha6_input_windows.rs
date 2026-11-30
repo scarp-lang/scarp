@@ -436,7 +436,8 @@ fn typed_input_handles_crlf_and_unterminated_final_values() {
     let mut reader = FragmentedReader::one_byte(
         b"-42\r\ntrue\r\n1.25e1\r\n0.125\r\n999999999999999999999999".as_slice(),
     );
-    let (stdout, stderr) = run_interactive_reader(source, &mut reader, InputLimits::default()).unwrap();
+    let (stdout, stderr) =
+        run_interactive_reader(source, &mut reader, InputLimits::default()).unwrap();
     assert_eq!(
         stdout,
         b"i> b> f> d> n> -42 true 12.5 0.125 999999999999999999999999\n"
@@ -545,10 +546,8 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
-        let directory = std::env::temp_dir().join(format!(
-            "scarp-alpha6-input-{}-{id}",
-            std::process::id()
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("scarp-alpha6-input-{}-{id}", std::process::id()));
         fs::create_dir_all(&directory).unwrap();
         Self { directory }
     }
@@ -620,10 +619,7 @@ fn run_reads_redirected_stdin_without_requiring_interactive_mode() {
 #[test]
 fn exec_enables_prompts_for_piped_stdin_without_an_extra_flag() {
     let fixture = Fixture::new();
-    let source = fixture.file(
-        "prompt.srp",
-        "bind name = input(\"Name> \" ); print(name);",
-    );
+    let source = fixture.file("prompt.srp", "bind name = input(\"Name> \" ); print(name);");
     let mut process = command();
     process.arg("exec").arg(&source);
     let result = piped(process, b"Ada\r\n");
@@ -646,10 +642,7 @@ fn explicit_interactive_flag_remains_compatible_with_exec() {
 #[test]
 fn input_file_bypasses_stdin_and_handles_windows_line_endings() {
     let fixture = Fixture::new();
-    let source = fixture.file(
-        "input-file.srp",
-        "print(read_line()); print(read_line());",
-    );
+    let source = fixture.file("input-file.srp", "print(read_line()); print(read_line());");
     let input = fixture.file("payload.txt", b"from-file\r\nsecond\r\n");
     let mut process = command();
     process
@@ -682,10 +675,7 @@ fn exec_input_file_supports_prompts_and_does_not_touch_stdin() {
 #[test]
 fn invalid_utf8_input_file_reports_input_encoding_without_partial_output() {
     let fixture = Fixture::new();
-    let source = fixture.file(
-        "invalid.srp",
-        "print(\"buffered\"); print(read_line());",
-    );
+    let source = fixture.file("invalid.srp", "print(\"buffered\"); print(read_line());");
     let input = fixture.file("invalid.bin", [0xff, b'\n']);
     let result = command()
         .arg("run")
@@ -710,7 +700,10 @@ fn check_never_consumes_redirected_stdin_for_input_programs() {
     assert_eq!(result.status.code(), Some(1));
     assert!(result.stdout.is_empty());
     let error = stderr(&result);
-    assert!(error.contains("input") || error.contains("Input"), "{error}");
+    assert!(
+        error.contains("input") || error.contains("Input"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -799,7 +792,12 @@ fn input_file_option_is_rejected_for_nonexecution_commands() {
             .arg(&source)
             .output()
             .unwrap();
-        assert_eq!(result.status.code(), Some(2), "{command_name}: {}", stderr(&result));
+        assert_eq!(
+            result.status.code(),
+            Some(2),
+            "{command_name}: {}",
+            stderr(&result)
+        );
     }
 }
 

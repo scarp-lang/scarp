@@ -380,7 +380,10 @@ impl TensorCall {
                         | Self::LogSumExpAxisBackward
                 ) && shape[axis] == 0
                 {
-                    return Err(shape_error(span, "tensor reduction requires a nonempty axis"));
+                    return Err(shape_error(
+                        span,
+                        "tensor reduction requires a nonempty axis",
+                    ));
                 }
                 let result = source_shape(&target[..shape.len() - 1], span)?;
                 if matches!(
@@ -421,7 +424,10 @@ impl TensorCall {
                         | Self::NormalizeAxisBackward
                 ) && shape[axis] == 0
                 {
-                    return Err(shape_error(span, "tensor axis operation requires a nonempty axis"));
+                    return Err(shape_error(
+                        span,
+                        "tensor axis operation requires a nonempty axis",
+                    ));
                 }
                 if matches!(
                     self,
@@ -457,7 +463,11 @@ impl TensorCall {
                     return Err(Diagnostic::new(
                         DiagnosticKind::CallArguments,
                         span,
-                        format!("tensor permutation for rank {} requires {} axis arguments", shape.len(), shape.len()),
+                        format!(
+                            "tensor permutation for rank {} requires {} axis arguments",
+                            shape.len(),
+                            shape.len()
+                        ),
                     ));
                 }
                 let mut axes = [0; MAX_TENSOR_RANK];
@@ -516,7 +526,10 @@ impl TensorCall {
             Self::RollAxis | Self::RollAxisBackward => {
                 let axis = static_axis(syntax, arguments[1].expression)?;
                 if axis >= shape.len() {
-                    return Err(shape_error(span, "tensor roll axis is outside the input rank"));
+                    return Err(shape_error(
+                        span,
+                        "tensor roll axis is outside the input rank",
+                    ));
                 }
                 static_integer(syntax, arguments[2].expression)?;
                 if matches!(self, Self::RollAxisBackward) {
@@ -532,7 +545,13 @@ impl TensorCall {
                 let pad_right = static_axis(syntax, arguments[5].expression)?;
                 let mut target = [0; MAX_TENSOR_RANK];
                 let rank = tensor::conv1d_shape(
-                    shape, kernel, stride, dilation, pad_left, pad_right, &mut target,
+                    shape,
+                    kernel,
+                    stride,
+                    dilation,
+                    pad_left,
+                    pad_right,
+                    &mut target,
                 )
                 .map_err(|error| shape_error(span, error.message))?;
                 let result = source_shape(&target[..rank], span)?;
@@ -550,7 +569,10 @@ impl TensorCall {
             Self::ConvTranspose1d => {
                 let kernel = operand(1)?;
                 if shape.is_empty() {
-                    return Err(shape_error(span, "tensor transposed conv1d requires rank at least one"));
+                    return Err(shape_error(
+                        span,
+                        "tensor transposed conv1d requires rank at least one",
+                    ));
                 }
                 let output_len = static_axis(syntax, arguments[2].expression)?;
                 let stride = static_axis(syntax, arguments[3].expression)?;
@@ -619,7 +641,13 @@ impl TensorCall {
                 let pad_right = static_axis(syntax, arguments[4].expression)?;
                 let mut target = [0; MAX_TENSOR_RANK];
                 let rank = tensor::conv1d_shape(
-                    shape, &[window], stride, 1, pad_left, pad_right, &mut target,
+                    shape,
+                    &[window],
+                    stride,
+                    1,
+                    pad_left,
+                    pad_right,
+                    &mut target,
                 )
                 .map_err(|error| shape_error(span, error.message))?;
                 let result = source_shape(&target[..rank], span)?;
@@ -740,12 +768,14 @@ impl TensorCall {
             Self::MathUnaryBackward(op) => {
                 tensor::math_unary_backward_with_budget(op, input, tensor_arg(1), budget)?
             }
-            Self::Loss(op) => {
-                tensor::loss_binary_with_budget(op, input, tensor_arg(1), budget)?
-            }
+            Self::Loss(op) => tensor::loss_binary_with_budget(op, input, tensor_arg(1), budget)?,
             Self::LossBackward(op) => {
                 let (left, right) = tensor::loss_binary_backward_with_budget(
-                    op, input, tensor_arg(1), tensor_arg(2), budget,
+                    op,
+                    input,
+                    tensor_arg(1),
+                    tensor_arg(2),
+                    budget,
                 )?;
                 return crate::evaluator::make_tuple([wrap(left), wrap(right)], budget, span);
             }
@@ -772,14 +802,22 @@ impl TensorCall {
             Self::Item => return Ok(Value::Float(input.cells()[0])),
             Self::SumAxis => tensor::sum_axis_with_budget(input, axis_arg(1), false, budget)?,
             Self::MeanAxis => tensor::mean_axis_with_budget(input, axis_arg(1), false, budget)?,
-            Self::VarianceAxis => tensor::variance_axis_with_budget(input, axis_arg(1), false, budget)?,
+            Self::VarianceAxis => {
+                tensor::variance_axis_with_budget(input, axis_arg(1), false, budget)?
+            }
             Self::RmsAxis => tensor::rms_axis_with_budget(input, axis_arg(1), false, budget)?,
-            Self::LogSumExpAxis => tensor::logsumexp_axis_with_budget(input, axis_arg(1), false, budget)?,
+            Self::LogSumExpAxis => {
+                tensor::logsumexp_axis_with_budget(input, axis_arg(1), false, budget)?
+            }
             Self::SoftmaxAxis => tensor::softmax_axis_with_budget(input, axis_arg(1), budget)?,
-            Self::LogSoftmaxAxis => tensor::log_softmax_axis_with_budget(input, axis_arg(1), budget)?,
+            Self::LogSoftmaxAxis => {
+                tensor::log_softmax_axis_with_budget(input, axis_arg(1), budget)?
+            }
             Self::NormalizeAxis => tensor::normalize_axis_with_budget(input, axis_arg(1), budget)?,
             Self::ReverseAxis => tensor::reverse_axis_with_budget(input, axis_arg(1), budget)?,
-            Self::CumulativeSumAxis => tensor::cumulative_sum_axis_with_budget(input, axis_arg(1), budget)?,
+            Self::CumulativeSumAxis => {
+                tensor::cumulative_sum_axis_with_budget(input, axis_arg(1), budget)?
+            }
             Self::SliceAxis => tensor::slice_axis_with_budget(
                 input,
                 axis_arg(1),
@@ -896,14 +934,21 @@ impl TensorCall {
                 tensor_arg(4),
                 budget,
             )?,
-            Self::RepeatAxis => tensor::repeat_axis_with_budget(
-                input, axis_arg(1), axis_arg(2), budget,
-            )?,
+            Self::RepeatAxis => {
+                tensor::repeat_axis_with_budget(input, axis_arg(1), axis_arg(2), budget)?
+            }
             Self::RepeatAxisBackward => tensor::repeat_axis_backward_with_budget(
-                input.shape(), axis_arg(1), axis_arg(2), tensor_arg(3), budget,
+                input.shape(),
+                axis_arg(1),
+                axis_arg(2),
+                tensor_arg(3),
+                budget,
             )?,
             Self::RollAxis => tensor::roll_axis_with_budget(
-                input, axis_arg(1), args[2].require_integer(span)?, budget,
+                input,
+                axis_arg(1),
+                args[2].require_integer(span)?,
+                budget,
             )?,
             Self::RollAxisBackward => tensor::roll_axis_backward_with_budget(
                 input.shape(),
@@ -945,7 +990,12 @@ impl TensorCall {
                 budget,
             )?,
             Self::AveragePool1d => tensor::avg_pool1d_with_budget(
-                input, axis_arg(1), axis_arg(2), axis_arg(3), axis_arg(4), budget,
+                input,
+                axis_arg(1),
+                axis_arg(2),
+                axis_arg(3),
+                axis_arg(4),
+                budget,
             )?,
             Self::AveragePool1dBackward => tensor::avg_pool1d_backward_with_budget(
                 input.shape(),
@@ -960,7 +1010,11 @@ impl TensorCall {
                 tensor::max_pool1d_with_budget(input, axis_arg(1), axis_arg(2), budget)?
             }
             Self::MaxPool1dBackward => tensor::max_pool1d_backward_with_budget(
-                input, axis_arg(1), axis_arg(2), tensor_arg(3), budget,
+                input,
+                axis_arg(1),
+                axis_arg(2),
+                tensor_arg(3),
+                budget,
             )?,
             Self::AveragePool2d => tensor::avg_pool2d_with_budget(
                 input,
@@ -988,7 +1042,12 @@ impl TensorCall {
                 budget,
             )?,
             Self::MaxPool2d => tensor::max_pool2d_with_budget(
-                input, axis_arg(1), axis_arg(2), axis_arg(3), axis_arg(4), budget,
+                input,
+                axis_arg(1),
+                axis_arg(2),
+                axis_arg(3),
+                axis_arg(4),
+                budget,
             )?,
             Self::MaxPool2dBackward => tensor::max_pool2d_backward_with_budget(
                 input,

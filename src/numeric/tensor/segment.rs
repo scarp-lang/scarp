@@ -31,11 +31,15 @@ fn geometry(
     segments: usize,
 ) -> Result<(usize, usize), Diagnostic> {
     if input.rank() == 0 {
-        return Err(shape_error("segment reduction requires a leading tensor axis"));
+        return Err(shape_error(
+            "segment reduction requires a leading tensor axis",
+        ));
     }
     let rows = input.shape()[0];
     if segment_ids.len() != rows {
-        return Err(shape_error("segment id count must match the leading tensor axis"));
+        return Err(shape_error(
+            "segment id count must match the leading tensor axis",
+        ));
     }
     if segments > MAX_VECTOR_LENGTH {
         return Err(shape_error("segment count exceeds its bound"));
@@ -72,7 +76,10 @@ fn segment_counts(segment_ids: &[usize], segments: usize) -> Result<Vec<usize>, 
     Ok(counts)
 }
 
-fn output_shape(input: &NumericTensor, segments: usize) -> Result<[usize; MAX_TENSOR_RANK], Diagnostic> {
+fn output_shape(
+    input: &NumericTensor,
+    segments: usize,
+) -> Result<[usize; MAX_TENSOR_RANK], Diagnostic> {
     let mut shape = [0; MAX_TENSOR_RANK];
     shape[..input.rank()].copy_from_slice(input.shape());
     shape[0] = segments;
@@ -101,7 +108,9 @@ pub(crate) fn segment_reduce_with_budget(
 ) -> Result<NumericTensor, Diagnostic> {
     let (rows, row_width) = geometry(input, segment_ids, segments)?;
     let shape = output_shape(input, segments)?;
-    let output_count = segments.checked_mul(row_width).ok_or_else(|| length_error(Span::default()))?;
+    let output_count = segments
+        .checked_mul(row_width)
+        .ok_or_else(|| length_error(Span::default()))?;
     let counts = segment_counts(segment_ids, segments)?;
     if operation == SegmentReduction::Maximum && counts.iter().any(|&count| count == 0) {
         return Err(domain(
@@ -181,7 +190,9 @@ pub(crate) fn segment_reduce_backward_with_budget(
     let (rows, row_width) = geometry(input, segment_ids, segments)?;
     let expected = output_shape(input, segments)?;
     if upstream.shape() != &expected[..input.rank()] {
-        return Err(shape_error("segment backward requires exact forward output shape"));
+        return Err(shape_error(
+            "segment backward requires exact forward output shape",
+        ));
     }
     let counts = segment_counts(segment_ids, segments)?;
     if operation == SegmentReduction::Maximum && counts.iter().any(|&count| count == 0) {
@@ -190,7 +201,10 @@ pub(crate) fn segment_reduce_backward_with_budget(
             "segment maximum requires every output segment to contain at least one row",
         ));
     }
-    budget.charge(input.len() as u64 * 6 + upstream.len() as u64 * 2, Span::default())?;
+    budget.charge(
+        input.len() as u64 * 6 + upstream.len() as u64 * 2,
+        Span::default(),
+    )?;
     let zero = finite_number(0.0, Span::default())?;
     let mut output = buffer(input.len(), budget, Span::default())?;
     output.resize(input.len(), zero);

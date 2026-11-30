@@ -2,7 +2,6 @@
 
 mod storage_pool;
 
-use storage_pool::{FrameStoragePool, MAX_SPARE_BUFFER_ITEMS};
 use super::{OutputEvent, PrintValue};
 use crate::{
     ast::{BinaryOperator, MatchLiteral, OutputTarget},
@@ -17,6 +16,7 @@ use crate::{
     },
     value::{TupleValue, Value},
 };
+use storage_pool::{FrameStoragePool, MAX_SPARE_BUFFER_ITEMS};
 
 enum Stage {
     Defaults(usize),

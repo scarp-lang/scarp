@@ -8,7 +8,7 @@ use crate::{
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     limits::Budget,
     numeric::{buffer, compensated, domain},
-    value::{finite_number, FiniteFloat, NumericTensor},
+    value::{finite_number, NumericTensor},
 };
 
 use super::{finish, TensorLimits};
@@ -19,12 +19,16 @@ fn shape_error(message: &str) -> Diagnostic {
 
 fn geometry(logits: &NumericTensor, targets: &[usize]) -> Result<(usize, usize), Diagnostic> {
     if logits.rank() != 2 {
-        return Err(shape_error("cross entropy logits must be rank two [batch, classes]"));
+        return Err(shape_error(
+            "cross entropy logits must be rank two [batch, classes]",
+        ));
     }
     let batch = logits.shape()[0];
     let classes = logits.shape()[1];
     if targets.len() != batch {
-        return Err(shape_error("cross entropy target count must match the logits batch"));
+        return Err(shape_error(
+            "cross entropy target count must match the logits batch",
+        ));
     }
     if batch != 0 && classes == 0 {
         return Err(domain(
@@ -53,7 +57,11 @@ fn smoothing(value: f64) -> Result<f64, Diagnostic> {
     }
 }
 
-fn row_partition(logits: &NumericTensor, row: usize, classes: usize) -> Result<(f64, f64), Diagnostic> {
+fn row_partition(
+    logits: &NumericTensor,
+    row: usize,
+    classes: usize,
+) -> Result<(f64, f64), Diagnostic> {
     let start = row * classes;
     let maximum = logits.cells()[start..start + classes]
         .iter()
@@ -62,7 +70,11 @@ fn row_partition(logits: &NumericTensor, row: usize, classes: usize) -> Result<(
     let sum = compensated(
         logits.cells()[start..start + classes].iter().map(|value| {
             let shifted = value.get() - maximum;
-            Ok(if shifted.is_finite() { shifted.exp() } else { 0.0 })
+            Ok(if shifted.is_finite() {
+                shifted.exp()
+            } else {
+                0.0
+            })
         }),
         Span::default(),
     )?;
@@ -87,10 +99,7 @@ pub(crate) fn softmax_cross_entropy_with_budget(
 ) -> Result<NumericTensor, Diagnostic> {
     let (batch, classes) = geometry(logits, targets)?;
     let smooth = smoothing(label_smoothing)?;
-    budget.charge(
-        logits.len() as u64 * 8 + batch as u64 * 6,
-        Span::default(),
-    )?;
+    budget.charge(logits.len() as u64 * 8 + batch as u64 * 6, Span::default())?;
     let mut output = buffer(batch, budget, Span::default())?;
     for (row, &target) in targets.iter().enumerate() {
         let (maximum, log_sum) = row_partition(logits, row, classes)?;
@@ -107,7 +116,10 @@ pub(crate) fn softmax_cross_entropy_with_budget(
             )?
         };
         let expected_logit = (1.0 - smooth) * target_logit + smooth * mean_logit;
-        output.push(finite_number(log_partition - expected_logit, Span::default())?);
+        output.push(finite_number(
+            log_partition - expected_logit,
+            Span::default(),
+        )?);
     }
     finish(output, &[batch])
 }
@@ -139,12 +151,11 @@ pub(crate) fn softmax_cross_entropy_backward_with_budget(
     let (batch, classes) = geometry(logits, targets)?;
     let smooth = smoothing(label_smoothing)?;
     if upstream.shape() != [batch] {
-        return Err(shape_error("cross entropy backward requires one upstream value per row"));
+        return Err(shape_error(
+            "cross entropy backward requires one upstream value per row",
+        ));
     }
-    budget.charge(
-        logits.len() as u64 * 12 + batch as u64 * 8,
-        Span::default(),
-    )?;
+    budget.charge(logits.len() as u64 * 12 + batch as u64 * 8, Span::default())?;
     let mut output = buffer(logits.len(), budget, Span::default())?;
     for (row, &target) in targets.iter().enumerate() {
         let start = row * classes;
@@ -159,7 +170,10 @@ pub(crate) fn softmax_cross_entropy_backward_with_budget(
                 0.0
             };
             let target_weight = uniform + if class == target { 1.0 - smooth } else { 0.0 };
-            output.push(finite_number(g * (probability - target_weight), Span::default())?);
+            output.push(finite_number(
+                g * (probability - target_weight),
+                Span::default(),
+            )?);
         }
     }
     finish(output, logits.shape())

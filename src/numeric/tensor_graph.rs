@@ -327,7 +327,8 @@ impl TensorGraph {
                         TensorCall::PermuteAxes => {
                             let mut axes = [0; crate::value::MAX_TENSOR_RANK];
                             for (slot, argument) in arguments[1..].iter().enumerate() {
-                                axes[slot] = source_tensor::static_axis(syntax, argument.expression)?;
+                                axes[slot] =
+                                    source_tensor::static_axis(syntax, argument.expression)?;
                             }
                             Operation::PermuteAxes(first, axes, arguments.len() - 1)
                         }
@@ -748,7 +749,11 @@ impl TensorGraph {
                         )?
                     }
                     Operation::Loss(op, _, _) => tensor::loss_binary_backward_with_budget(
-                        op, input(a), input(b), upstream, budget,
+                        op,
+                        input(a),
+                        input(b),
+                        upstream,
+                        budget,
                     )?,
                     Operation::Conv2d(
                         _,
@@ -820,43 +825,101 @@ impl TensorGraph {
                         budget,
                     )?,
                     Operation::MeanAxis(_, axis) => tensor::mean_axis_backward_with_budget(
-                        input(a).shape(), axis, false, upstream, budget,
+                        input(a).shape(),
+                        axis,
+                        false,
+                        upstream,
+                        budget,
                     )?,
                     Operation::VarianceAxis(_, axis) => tensor::variance_axis_backward_with_budget(
-                        input(a), axis, false, upstream, budget,
+                        input(a),
+                        axis,
+                        false,
+                        upstream,
+                        budget,
                     )?,
                     Operation::RmsAxis(_, axis) => tensor::rms_axis_backward_with_budget(
-                        input(a), axis, false, upstream, budget,
+                        input(a),
+                        axis,
+                        false,
+                        upstream,
+                        budget,
                     )?,
-                    Operation::LogSumExpAxis(_, axis) => tensor::logsumexp_axis_backward_with_budget(
-                        input(a), axis, false, upstream, budget,
-                    )?,
-                    Operation::SoftmaxAxis(_, axis) => tensor::softmax_axis_backward_with_budget(
-                        input(a), axis, upstream, budget,
-                    )?,
-                    Operation::LogSoftmaxAxis(_, axis) => tensor::log_softmax_axis_backward_with_budget(
-                        input(a), axis, upstream, budget,
-                    )?,
-                    Operation::NormalizeAxis(_, axis) => tensor::normalize_axis_backward_with_budget(
-                        input(a), axis, upstream, budget,
-                    )?,
+                    Operation::LogSumExpAxis(_, axis) => {
+                        tensor::logsumexp_axis_backward_with_budget(
+                            input(a),
+                            axis,
+                            false,
+                            upstream,
+                            budget,
+                        )?
+                    }
+                    Operation::SoftmaxAxis(_, axis) => {
+                        tensor::softmax_axis_backward_with_budget(input(a), axis, upstream, budget)?
+                    }
+                    Operation::LogSoftmaxAxis(_, axis) => {
+                        tensor::log_softmax_axis_backward_with_budget(
+                            input(a),
+                            axis,
+                            upstream,
+                            budget,
+                        )?
+                    }
+                    Operation::NormalizeAxis(_, axis) => {
+                        tensor::normalize_axis_backward_with_budget(
+                            input(a),
+                            axis,
+                            upstream,
+                            budget,
+                        )?
+                    }
                     Operation::ReverseAxis(_, axis) => tensor::reverse_axis_backward_with_budget(
-                        input(a).shape(), axis, upstream, budget,
+                        input(a).shape(),
+                        axis,
+                        upstream,
+                        budget,
                     )?,
-                    Operation::SliceAxis(_, axis, start, end) => tensor::slice_axis_backward_with_budget(
-                        input(a).shape(), axis, start, end, upstream, budget,
-                    )?,
-                    Operation::PermuteAxes(_, axes, rank) => tensor::permute_axes_backward_with_budget(
-                        input(a).shape(), &axes[..rank], upstream, budget,
-                    )?,
-                    Operation::CumulativeSumAxis(_, axis) => tensor::cumulative_sum_axis_backward_with_budget(
-                        input(a).shape(), axis, upstream, budget,
-                    )?,
-                    Operation::RepeatAxis(_, axis, repeats) => tensor::repeat_axis_backward_with_budget(
-                        input(a).shape(), axis, repeats, upstream, budget,
-                    )?,
+                    Operation::SliceAxis(_, axis, start, end) => {
+                        tensor::slice_axis_backward_with_budget(
+                            input(a).shape(),
+                            axis,
+                            start,
+                            end,
+                            upstream,
+                            budget,
+                        )?
+                    }
+                    Operation::PermuteAxes(_, axes, rank) => {
+                        tensor::permute_axes_backward_with_budget(
+                            input(a).shape(),
+                            &axes[..rank],
+                            upstream,
+                            budget,
+                        )?
+                    }
+                    Operation::CumulativeSumAxis(_, axis) => {
+                        tensor::cumulative_sum_axis_backward_with_budget(
+                            input(a).shape(),
+                            axis,
+                            upstream,
+                            budget,
+                        )?
+                    }
+                    Operation::RepeatAxis(_, axis, repeats) => {
+                        tensor::repeat_axis_backward_with_budget(
+                            input(a).shape(),
+                            axis,
+                            repeats,
+                            upstream,
+                            budget,
+                        )?
+                    }
                     Operation::RollAxis(_, axis, shift) => tensor::roll_axis_backward_with_budget(
-                        input(a).shape(), axis, shift, upstream, budget,
+                        input(a).shape(),
+                        axis,
+                        shift,
+                        upstream,
+                        budget,
                     )?,
                     Operation::AveragePool1d(_, [window, stride, pad_left, pad_right]) => {
                         tensor::avg_pool1d_backward_with_budget(
@@ -871,7 +934,11 @@ impl TensorGraph {
                     }
                     Operation::MaxPool1d(_, [window, stride]) => {
                         tensor::max_pool1d_backward_with_budget(
-                            input(a), window, stride, upstream, budget,
+                            input(a),
+                            window,
+                            stride,
+                            upstream,
+                            budget,
                         )?
                     }
                     Operation::AveragePool2d(

@@ -6,8 +6,8 @@
 
 use super::{
     optimizer::{
-        AdagradConfig, AdagradState, AdamConfig, AdamState, LionConfig, LionState,
-        MomentumConfig, MomentumState, RmsPropConfig, RmsPropState,
+        AdagradConfig, AdagradState, AdamConfig, AdamState, LionConfig, LionState, MomentumConfig,
+        MomentumState, RmsPropConfig, RmsPropState,
     },
     source_tensor::{self, tensor_shape},
     training,
@@ -230,13 +230,8 @@ impl TensorOptimizer {
                 } else {
                     0.0
                 };
-                let update = state.adamw_with_budget(
-                    weights.as_vector(),
-                    &gradient,
-                    rate,
-                    decay,
-                    budget,
-                )?;
+                let update =
+                    state.adamw_with_budget(weights.as_vector(), &gradient, rate, decay, budget)?;
                 let state = encode_adam_state(&update.state, wrap, budget, span)?;
                 make_tuple([wrap(update.weights), state], budget, span)
             }
@@ -253,7 +248,8 @@ impl TensorOptimizer {
                 let gradient = tensor_vector(&args[1]);
                 let state = decode_momentum_state(&args[2], budget, span)?;
                 let rate = args[3].require_float(span)?;
-                let update = state.step_with_budget(weights.as_vector(), &gradient, rate, budget)?;
+                let update =
+                    state.step_with_budget(weights.as_vector(), &gradient, rate, budget)?;
                 let state = encode_momentum_state(&update.state, wrap, budget, span)?;
                 make_tuple([wrap(update.weights), state], budget, span)
             }
@@ -268,7 +264,8 @@ impl TensorOptimizer {
                 let gradient = tensor_vector(&args[1]);
                 let state = decode_adagrad_state(&args[2], budget, span)?;
                 let rate = args[3].require_float(span)?;
-                let update = state.step_with_budget(weights.as_vector(), &gradient, rate, budget)?;
+                let update =
+                    state.step_with_budget(weights.as_vector(), &gradient, rate, budget)?;
                 let state = encode_adagrad_state(&update.state, wrap, budget, span)?;
                 make_tuple([wrap(update.weights), state], budget, span)
             }
@@ -284,7 +281,8 @@ impl TensorOptimizer {
                 let gradient = tensor_vector(&args[1]);
                 let state = decode_rmsprop_state(&args[2], budget, span)?;
                 let rate = args[3].require_float(span)?;
-                let update = state.step_with_budget(weights.as_vector(), &gradient, rate, budget)?;
+                let update =
+                    state.step_with_budget(weights.as_vector(), &gradient, rate, budget)?;
                 let state = encode_rmsprop_state(&update.state, wrap, budget, span)?;
                 make_tuple([wrap(update.weights), state], budget, span)
             }
@@ -300,7 +298,8 @@ impl TensorOptimizer {
                 let gradient = tensor_vector(&args[1]);
                 let state = decode_lion_state(&args[2], budget, span)?;
                 let rate = args[3].require_float(span)?;
-                let update = state.step_with_budget(weights.as_vector(), &gradient, rate, budget)?;
+                let update =
+                    state.step_with_budget(weights.as_vector(), &gradient, rate, budget)?;
                 let state = encode_lion_state(&update.state, wrap, budget, span)?;
                 make_tuple([wrap(update.weights), state], budget, span)
             }
@@ -337,7 +336,10 @@ fn checked_source_step(value: &Value, span: Span, optimizer: &str) -> Result<u64
 }
 
 fn tuple_elements(value: &Value) -> &[Value] {
-    value.as_tuple().expect("typed optimizer checkpoint").elements()
+    value
+        .as_tuple()
+        .expect("typed optimizer checkpoint")
+        .elements()
 }
 
 fn adam_state_type(tensor: &SourceType) -> SourceType {

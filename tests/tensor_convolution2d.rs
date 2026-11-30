@@ -120,7 +120,7 @@ fn basic_2d_cross_correlation_matches_hand_calculation() {
 }
 
 #[test]
-fn 2d_padding_uses_zeros() {
+fn conv2d_padding_uses_zeros() {
     let input = t(&[1.0,2.0,3.0,4.0], &[2,2]);
     let kernel = t(&[1.0;9], &[3,3]);
     assert_eq!(

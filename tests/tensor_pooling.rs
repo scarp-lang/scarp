@@ -54,9 +54,7 @@ fn average_pool1d_uses_fixed_window_denominator_with_padding() {
 fn average_pool1d_preserves_leading_batch_axes() {
     let input = t(
         &[
-            1.0, 2.0, 3.0, 4.0,
-            10.0, 20.0, 30.0, 40.0,
-            -1.0, -2.0, -3.0, -4.0,
+            1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0, -1.0, -2.0, -3.0, -4.0,
         ],
         &[3, 4],
     );
@@ -86,25 +84,16 @@ fn average_pool1d_satisfies_transpose_identity() {
     for length in 1..8 {
         for window in 1..=length + 2 {
             for stride in 1..=3 {
-                let input_values: Vec<f64> = (0..length)
-                    .map(|i| (i as f64 - 2.0) * 0.75)
-                    .collect();
+                let input_values: Vec<f64> = (0..length).map(|i| (i as f64 - 2.0) * 0.75).collect();
                 let input = t(&input_values, &[length]);
                 for padding in 0..=2 {
-                    let forward = match avg_pool1d(
-                        &input,
-                        window,
-                        stride,
-                        padding,
-                        padding,
-                        LIMITS,
-                    ) {
+                    let forward = match avg_pool1d(&input, window, stride, padding, padding, LIMITS)
+                    {
                         Ok(value) => value,
                         Err(_) => continue,
                     };
-                    let upstream_values: Vec<f64> = (0..forward.len())
-                        .map(|i| (i as f64 % 5.0) - 2.0)
-                        .collect();
+                    let upstream_values: Vec<f64> =
+                        (0..forward.len()).map(|i| (i as f64 % 5.0) - 2.0).collect();
                     let upstream = t(&upstream_values, forward.shape());
                     let backward = avg_pool1d_backward(
                         input.shape(),
@@ -230,26 +219,13 @@ fn pool1d_can_produce_empty_outputs_without_allocating_cells() {
         max_steps: 0,
         max_vector_bytes: 0,
     };
-    assert_eq!(
-        avg_pool1d(&input, 4, 1, 0, 0, zero).unwrap(),
-        t(&[], &[0])
-    );
-    assert_eq!(
-        max_pool1d(&input, 4, 1, zero).unwrap(),
-        t(&[], &[0])
-    );
+    assert_eq!(avg_pool1d(&input, 4, 1, 0, 0, zero).unwrap(), t(&[], &[0]));
+    assert_eq!(max_pool1d(&input, 4, 1, zero).unwrap(), t(&[], &[0]));
 }
 
 #[test]
 fn average_pool2d_matches_hand_computed_windows() {
-    let input = t(
-        &[
-            1.0, 2.0, 3.0,
-            4.0, 5.0, 6.0,
-            7.0, 8.0, 9.0,
-        ],
-        &[3, 3],
-    );
+    let input = t(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0], &[3, 3]);
     assert_eq!(
         avg_pool2d(&input, 2, 2, 1, 1, 0, 0, 0, 0, LIMITS).unwrap(),
         t(&[3.0, 4.0, 6.0, 7.0], &[2, 2])
@@ -275,13 +251,7 @@ fn average_pool2d_matches_hand_computed_windows() {
 
 #[test]
 fn average_pool2d_preserves_leading_batches() {
-    let input = t(
-        &[
-            1.0, 2.0, 3.0, 4.0,
-            10.0, 20.0, 30.0, 40.0,
-        ],
-        &[2, 2, 2],
-    );
+    let input = t(&[1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0], &[2, 2, 2]);
     assert_eq!(
         avg_pool2d(&input, 2, 2, 1, 1, 0, 0, 0, 0, LIMITS).unwrap(),
         t(&[2.5, 25.0], &[2, 1, 1])
@@ -292,18 +262,8 @@ fn average_pool2d_preserves_leading_batches() {
 fn average_pool2d_backward_matches_overlap_pattern() {
     let upstream = t(&[4.0, 8.0, 12.0, 16.0], &[2, 2]);
     assert_eq!(
-        avg_pool2d_backward(
-            &[3, 3], 2, 2, 1, 1, 0, 0, 0, 0, &upstream, LIMITS,
-        )
-        .unwrap(),
-        t(
-            &[
-                1.0, 3.0, 2.0,
-                4.0, 10.0, 6.0,
-                3.0, 7.0, 4.0,
-            ],
-            &[3, 3],
-        )
+        avg_pool2d_backward(&[3, 3], 2, 2, 1, 1, 0, 0, 0, 0, &upstream, LIMITS,).unwrap(),
+        t(&[1.0, 3.0, 2.0, 4.0, 10.0, 6.0, 3.0, 7.0, 4.0,], &[3, 3],)
     );
 }
 
@@ -317,15 +277,12 @@ fn average_pool2d_satisfies_transpose_identity() {
             let input = t(&values, &[height, width]);
             for (wh, ww) in [(1, 1), (2, 2), (2, 3), (3, 2)] {
                 for (sy, sx) in [(1, 1), (2, 1), (1, 2)] {
-                    let forward = match avg_pool2d(
-                        &input, wh, ww, sy, sx, 1, 1, 1, 1, LIMITS,
-                    ) {
+                    let forward = match avg_pool2d(&input, wh, ww, sy, sx, 1, 1, 1, 1, LIMITS) {
                         Ok(value) => value,
                         Err(_) => continue,
                     };
-                    let upstream_values: Vec<f64> = (0..forward.len())
-                        .map(|i| (i as f64 % 5.0) - 2.0)
-                        .collect();
+                    let upstream_values: Vec<f64> =
+                        (0..forward.len()).map(|i| (i as f64 % 5.0) - 2.0).collect();
                     let upstream = t(&upstream_values, forward.shape());
                     let backward = avg_pool2d_backward(
                         input.shape(),
@@ -352,24 +309,9 @@ fn average_pool2d_satisfies_transpose_identity() {
 fn average_pool2d_backward_matches_finite_differences() {
     let point = [0.2, -0.5, 1.0, 2.0, -1.5, 0.75];
     let upstream = t(&[1.0, -2.0, 0.5, 3.0], &[2, 2]);
-    let gradient = avg_pool2d_backward(
-        &[2, 3], 2, 2, 1, 1, 0, 1, 0, 0, &upstream, LIMITS,
-    )
-    .unwrap();
+    let gradient = avg_pool2d_backward(&[2, 3], 2, 2, 1, 1, 0, 1, 0, 0, &upstream, LIMITS).unwrap();
     let objective = |values: &[f64]| {
-        let forward = avg_pool2d(
-            &t(values, &[2, 3]),
-            2,
-            2,
-            1,
-            1,
-            0,
-            1,
-            0,
-            0,
-            LIMITS,
-        )
-        .unwrap();
+        let forward = avg_pool2d(&t(values, &[2, 3]), 2, 2, 1, 1, 0, 1, 0, 0, LIMITS).unwrap();
         dot(&forward, &upstream)
     };
     let h = 1e-6;
@@ -388,14 +330,7 @@ fn average_pool2d_backward_matches_finite_differences() {
 
 #[test]
 fn max_pool2d_selects_source_order_tie_and_accumulates_overlap() {
-    let input = t(
-        &[
-            5.0, 5.0, 1.0,
-            2.0, 4.0, 8.0,
-            3.0, 8.0, 8.0,
-        ],
-        &[3, 3],
-    );
+    let input = t(&[5.0, 5.0, 1.0, 2.0, 4.0, 8.0, 3.0, 8.0, 8.0], &[3, 3]);
     assert_eq!(
         max_pool2d(&input, 2, 2, 1, 1, LIMITS).unwrap(),
         t(&[5.0, 8.0, 8.0, 8.0], &[2, 2])
@@ -412,24 +347,13 @@ fn max_pool2d_selects_source_order_tie_and_accumulates_overlap() {
     .unwrap();
     assert_eq!(
         gradient,
-        t(
-            &[
-                1.0, 0.0, 0.0,
-                0.0, 0.0, 2.0,
-                0.0, 7.0, 0.0,
-            ],
-            &[3, 3],
-        )
+        t(&[1.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 7.0, 0.0,], &[3, 3],)
     );
 }
 
 #[test]
 fn max_pool2d_backward_matches_finite_difference_away_from_ties() {
-    let point = [
-        -3.0, 1.0, 5.0,
-        2.0, 8.0, -2.0,
-        0.0, 4.0, 7.0,
-    ];
+    let point = [-3.0, 1.0, 5.0, 2.0, 8.0, -2.0, 0.0, 4.0, 7.0];
     let input = t(&point, &[3, 3]);
     let upstream = t(&[1.0, -2.0, 0.5, 3.0], &[2, 2]);
     let gradient = max_pool2d_backward(&input, 2, 2, 1, 1, &upstream, LIMITS).unwrap();
@@ -479,21 +403,9 @@ fn pool2d_rejects_bad_window_stride_rank_and_upstream_shape() {
         Kind::VectorLength
     );
     assert_eq!(
-        avg_pool2d_backward(
-            &[2, 2],
-            2,
-            2,
-            1,
-            1,
-            0,
-            0,
-            0,
-            0,
-            &t(&[1.0], &[1]),
-            zero,
-        )
-        .unwrap_err()
-        .kind,
+        avg_pool2d_backward(&[2, 2], 2, 2, 1, 1, 0, 0, 0, 0, &t(&[1.0], &[1]), zero,)
+            .unwrap_err()
+            .kind,
         Kind::VectorLength
     );
     assert_eq!(
@@ -553,10 +465,7 @@ fn average_pool_handles_extreme_finite_cancellation() {
     let result = avg_pool1d(&input, 3, 1, 0, 0, LIMITS).unwrap();
     assert_eq!(result, t(&[1.0 / 3.0], &[1]));
 
-    let matrix = t(
-        &[f64::MAX, -f64::MAX, 1.0, 0.0],
-        &[2, 2],
-    );
+    let matrix = t(&[f64::MAX, -f64::MAX, 1.0, 0.0], &[2, 2]);
     let result = avg_pool2d(&matrix, 2, 2, 1, 1, 0, 0, 0, 0, LIMITS).unwrap();
     assert_eq!(result, t(&[0.25], &[1, 1]));
 }
@@ -565,10 +474,7 @@ fn average_pool_handles_extreme_finite_cancellation() {
 fn maximum_vector_length_identity_pool_is_bounded() {
     let values = vec![2.0; MAX_VECTOR_LENGTH];
     let input = t(&values, &[MAX_VECTOR_LENGTH]);
-    assert_eq!(
-        avg_pool1d(&input, 1, 1, 0, 0, LIMITS).unwrap(),
-        input
-    );
+    assert_eq!(avg_pool1d(&input, 1, 1, 0, 0, LIMITS).unwrap(), input);
     assert_eq!(max_pool1d(&input, 1, 1, LIMITS).unwrap(), input);
 }
 
@@ -620,10 +526,7 @@ fn generated_average_pool2d_matches_independent_reference_without_padding() {
             let input = t(&values, &[height, width]);
             for wh in 1..=height {
                 for ww in 1..=width {
-                    let output = avg_pool2d(
-                        &input, wh, ww, 1, 1, 0, 0, 0, 0, LIMITS,
-                    )
-                    .unwrap();
+                    let output = avg_pool2d(&input, wh, ww, 1, 1, 0, 0, 0, 0, LIMITS).unwrap();
                     let oh = height - wh + 1;
                     let ow = width - ww + 1;
                     assert_eq!(output.shape(), &[oh, ow]);

@@ -174,7 +174,10 @@ fn fixed_period_restarts_use_modulo_not_linear_iteration() {
         max_steps: 5,
         max_vector_bytes: 0,
     };
-    close(schedule.at(1_000_003, small).unwrap(), schedule.at(3, LIMITS).unwrap());
+    close(
+        schedule.at(1_000_003, small).unwrap(),
+        schedule.at(3, LIMITS).unwrap(),
+    );
 }
 
 #[test]
@@ -344,7 +347,10 @@ fn state_checkpoint_restore_replays_exact_sequence() {
         let a = state.advance(LIMITS).unwrap();
         let b = restored
             .schedule()
-            .at(restored.step_count() + (state.step_count() - restored.step_count()), LIMITS)
+            .at(
+                restored.step_count() + (state.step_count() - restored.step_count()),
+                LIMITS,
+            )
             .unwrap();
         assert_eq!(a.rate, b);
         state = a.state;

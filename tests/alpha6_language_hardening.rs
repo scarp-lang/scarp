@@ -244,7 +244,10 @@ fn generic_functions_accept_nested_dynamic_collections() {
         print(nested);
         print(map_get_or(nested, "a", [list: <integer>])[1]);
     "#;
-    assert_eq!(output(source), "[map: \"a\": [list: 1, 2], \"b\": [list: 3]]\n2\n");
+    assert_eq!(
+        output(source),
+        "[map: \"a\": [list: 1, 2], \"b\": [list: 3]]\n2\n"
+    );
 }
 
 #[test]
@@ -307,13 +310,19 @@ fn selected_logical_rhs_still_reports_input_unavailable() {
         "print(true and read_line() == \"x\");",
         "print(false or read_line() == \"x\");",
     ] {
-        assert_eq!(scarp::check(source).unwrap_err().kind, Kind::InputUnavailable);
+        assert_eq!(
+            scarp::check(source).unwrap_err().kind,
+            Kind::InputUnavailable
+        );
     }
 }
 
 #[test]
 fn logical_words_do_not_alias_bitwise_integer_operators() {
-    assert_eq!(output("print(true and false, true or false); print(6 & 3, 4 | 1, 7 ^ 3);"), "false true\n2 5 4\n");
+    assert_eq!(
+        output("print(true and false, true or false); print(6 & 3, 4 | 1, 7 ^ 3);"),
+        "false true\n2 5 4\n"
+    );
     assert_eq!(
         scarp::compile("print(1 and 2);").unwrap_err().kind,
         Kind::TypeMismatch
@@ -350,7 +359,10 @@ fn incompatible_nominal_records_do_not_unify_through_generics() {
         pure funcra same<T>(a: T, b: T) -> T { return a; }
         print(same(new Left { value: 1 }, new Right { value: 1 }));
     "#;
-    assert_eq!(scarp::compile(source).unwrap_err().kind, Kind::GenericArguments);
+    assert_eq!(
+        scarp::compile(source).unwrap_err().kind,
+        Kind::GenericArguments
+    );
 }
 
 #[test]
@@ -359,7 +371,10 @@ fn collection_element_types_are_invariant_under_generic_calls() {
         pure funcra same<T>(a: T, b: T) -> T { return a; }
         print(same([list: 1], [list: 2.0]));
     "#;
-    assert_eq!(scarp::compile(source).unwrap_err().kind, Kind::GenericArguments);
+    assert_eq!(
+        scarp::compile(source).unwrap_err().kind,
+        Kind::GenericArguments
+    );
 }
 
 #[test]

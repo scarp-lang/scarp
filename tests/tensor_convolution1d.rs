@@ -134,15 +134,17 @@ fn stride_and_dilation_follow_standard_geometry() {
 #[test]
 fn leading_axes_are_independent_batches() {
     let input = t(
-        &[1.0,2.0,3.0,4.0, 10.0,20.0,30.0,40.0, -1.0,-2.0,-3.0,-4.0, 2.0,4.0,6.0,8.0],
+        &[
+            1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0, -1.0, -2.0, -3.0, -4.0, 2.0, 4.0, 6.0, 8.0,
+        ],
         &[2, 2, 4],
     );
     let kernel = t(&[1.0, 1.0], &[2]);
     assert_eq!(
         conv1d(&input, &kernel, 1, 1, 0, 0, LIMITS).unwrap(),
         t(
-            &[3.0,5.0,7.0, 30.0,50.0,70.0, -3.0,-5.0,-7.0, 6.0,10.0,14.0],
-            &[2,2,3],
+            &[3.0, 5.0, 7.0, 30.0, 50.0, 70.0, -3.0, -5.0, -7.0, 6.0, 10.0, 14.0],
+            &[2, 2, 3],
         )
     );
 }
@@ -197,15 +199,11 @@ fn shape_and_parameter_validation_precede_budget() {
     let scalar = t(&[1.0], &[]);
     let matrix = t(&[1.0; 4], &[2, 2]);
     assert_eq!(
-        conv1d(&scalar, &vector, 1, 1, 0, 0, zero)
-            .unwrap_err()
-            .kind,
+        conv1d(&scalar, &vector, 1, 1, 0, 0, zero).unwrap_err().kind,
         Kind::VectorLength
     );
     assert_eq!(
-        conv1d(&vector, &matrix, 1, 1, 0, 0, zero)
-            .unwrap_err()
-            .kind,
+        conv1d(&vector, &matrix, 1, 1, 0, 0, zero).unwrap_err().kind,
         Kind::VectorLength
     );
     assert_eq!(
@@ -215,15 +213,11 @@ fn shape_and_parameter_validation_precede_budget() {
         Kind::VectorLength
     );
     assert_eq!(
-        conv1d(&vector, &vector, 0, 1, 0, 0, zero)
-            .unwrap_err()
-            .kind,
+        conv1d(&vector, &vector, 0, 1, 0, 0, zero).unwrap_err().kind,
         Kind::VectorLength
     );
     assert_eq!(
-        conv1d(&vector, &vector, 1, 0, 0, 0, zero)
-            .unwrap_err()
-            .kind,
+        conv1d(&vector, &vector, 1, 0, 0, 0, zero).unwrap_err().kind,
         Kind::VectorLength
     );
 }
@@ -260,11 +254,7 @@ fn output_shape_bound_is_enforced_after_padding() {
     );
 }
 
-fn centered_gradient(
-    point: &[f64],
-    objective: impl Fn(&[f64]) -> f64,
-    h: f64,
-) -> Vec<f64> {
+fn centered_gradient(point: &[f64], objective: impl Fn(&[f64]) -> f64, h: f64) -> Vec<f64> {
     (0..point.len())
         .map(|index| {
             let mut plus = point.to_vec();
@@ -295,16 +285,7 @@ fn backward_input_and_kernel_match_finite_differences() {
     let expected_input = centered_gradient(
         &input_values,
         |candidate| {
-            let forward = conv1d(
-                &t(candidate, &[2, 3]),
-                &kernel,
-                1,
-                1,
-                1,
-                1,
-                LIMITS,
-            )
-            .unwrap();
+            let forward = conv1d(&t(candidate, &[2, 3]), &kernel, 1, 1, 1, 1, LIMITS).unwrap();
             dot(&forward, &upstream)
         },
         1e-6,
@@ -316,16 +297,7 @@ fn backward_input_and_kernel_match_finite_differences() {
     let expected_kernel = centered_gradient(
         &kernel_values,
         |candidate| {
-            let forward = conv1d(
-                &input,
-                &t(candidate, &[3]),
-                1,
-                1,
-                1,
-                1,
-                LIMITS,
-            )
-            .unwrap();
+            let forward = conv1d(&input, &t(candidate, &[3]), 1, 1, 1, 1, LIMITS).unwrap();
             dot(&forward, &upstream)
         },
         1e-6,
@@ -343,7 +315,9 @@ fn backward_matches_finite_differences_with_stride_and_dilation() {
     let kernel = t(&kernel_values, &[3]);
     let forward = conv1d(&input, &kernel, 2, 2, 1, 2, LIMITS).unwrap();
     let upstream = t(
-        &(0..forward.len()).map(|i| 1.0 + i as f64).collect::<Vec<_>>(),
+        &(0..forward.len())
+            .map(|i| 1.0 + i as f64)
+            .collect::<Vec<_>>(),
         forward.shape(),
     );
     let (actual_input, actual_kernel) =
@@ -353,16 +327,7 @@ fn backward_matches_finite_differences_with_stride_and_dilation() {
         &input_values,
         |candidate| {
             dot(
-                &conv1d(
-                    &t(candidate, &[7]),
-                    &kernel,
-                    2,
-                    2,
-                    1,
-                    2,
-                    LIMITS,
-                )
-                .unwrap(),
+                &conv1d(&t(candidate, &[7]), &kernel, 2, 2, 1, 2, LIMITS).unwrap(),
                 &upstream,
             )
         },
@@ -376,16 +341,7 @@ fn backward_matches_finite_differences_with_stride_and_dilation() {
         &kernel_values,
         |candidate| {
             dot(
-                &conv1d(
-                    &input,
-                    &t(candidate, &[3]),
-                    2,
-                    2,
-                    1,
-                    2,
-                    LIMITS,
-                )
-                .unwrap(),
+                &conv1d(&input, &t(candidate, &[3]), 2, 2, 1, 2, LIMITS).unwrap(),
                 &upstream,
             )
         },
@@ -411,27 +367,11 @@ fn backward_validates_exact_upstream_shape() {
 
 #[test]
 fn transposed_convolution_is_input_adjoint() {
-    let input = t(
-        &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
-        &[2, 4],
-    );
+    let input = t(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], &[2, 4]);
     let kernel = t(&[0.5, -1.0, 2.0], &[3]);
-    for (stride, dilation, left, right) in [
-        (1, 1, 0, 0),
-        (1, 1, 1, 1),
-        (2, 1, 2, 1),
-        (1, 2, 1, 2),
-    ] {
-        let forward = conv1d(
-            &input,
-            &kernel,
-            stride,
-            dilation,
-            left,
-            right,
-            LIMITS,
-        )
-        .unwrap();
+    for (stride, dilation, left, right) in [(1, 1, 0, 0), (1, 1, 1, 1), (2, 1, 2, 1), (1, 2, 1, 2)]
+    {
+        let forward = conv1d(&input, &kernel, stride, dilation, left, right, LIMITS).unwrap();
         let upstream = t(
             &(0..forward.len())
                 .map(|i| (i % 7) as f64 - 3.0)
@@ -450,14 +390,7 @@ fn transposed_convolution_is_input_adjoint() {
         )
         .unwrap();
         let (input_gradient, _) = conv1d_backward(
-            &input,
-            &kernel,
-            stride,
-            dilation,
-            left,
-            right,
-            &upstream,
-            LIMITS,
+            &input, &kernel, stride, dilation, left, right, &upstream, LIMITS,
         )
         .unwrap();
         assert_eq!(transposed, input_gradient);
@@ -484,8 +417,7 @@ fn backward_of_empty_forward_has_zero_gradients() {
     let forward = conv1d(&input, &kernel, 1, 2, 0, 0, LIMITS).unwrap();
     assert_eq!(forward.shape(), &[0]);
     let upstream = t(&[], &[0]);
-    let (dx, dk) =
-        conv1d_backward(&input, &kernel, 1, 2, 0, 0, &upstream, LIMITS).unwrap();
+    let (dx, dk) = conv1d_backward(&input, &kernel, 1, 2, 0, 0, &upstream, LIMITS).unwrap();
     assert_eq!(dx, t(&[0.0, 0.0], &[2]));
     assert_eq!(dk, t(&[0.0, 0.0, 0.0], &[3]));
 }
@@ -496,8 +428,7 @@ fn kernel_gradient_sums_across_batches() {
     let kernel = t(&[1.0, 1.0], &[2]);
     let forward = conv1d(&input, &kernel, 1, 1, 0, 0, LIMITS).unwrap();
     let upstream = t(&[1.0; 4], forward.shape());
-    let (_, dk) =
-        conv1d_backward(&input, &kernel, 1, 1, 0, 0, &upstream, LIMITS).unwrap();
+    let (_, dk) = conv1d_backward(&input, &kernel, 1, 1, 0, 0, &upstream, LIMITS).unwrap();
     // k0 sees 1+2 + 10+20, k1 sees 2+3 + 20+30.
     assert_eq!(dk, t(&[33.0, 55.0], &[2]));
 }
@@ -507,8 +438,7 @@ fn backward_uses_compensated_accumulation() {
     let input = t(&[1.0, 1.0, 1.0], &[3]);
     let kernel = t(&[1e16, 1.0, -1e16], &[3]);
     let upstream = t(&[1.0, 1.0, 1.0], &[3]);
-    let (dx, _) =
-        conv1d_backward(&input, &kernel, 1, 1, 1, 1, &upstream, LIMITS).unwrap();
+    let (dx, _) = conv1d_backward(&input, &kernel, 1, 1, 1, 1, &upstream, LIMITS).unwrap();
     // Center input receives all three kernel contributions.
     assert_eq!(dx.cells()[1].get(), 1.0);
 }
@@ -655,24 +585,15 @@ fn generated_small_cases_match_independent_reference() {
                 for dilation in 1..=2 {
                     for left in 0..=2 {
                         for right in 0..=2 {
-                            let input_values: Vec<f64> = (0..input_len)
-                                .map(|i| (i % 7) as f64 - 3.0)
-                                .collect();
-                            let kernel_values: Vec<f64> = (0..kernel_len)
-                                .map(|i| 2.0 - i as f64)
-                                .collect();
+                            let input_values: Vec<f64> =
+                                (0..input_len).map(|i| (i % 7) as f64 - 3.0).collect();
+                            let kernel_values: Vec<f64> =
+                                (0..kernel_len).map(|i| 2.0 - i as f64).collect();
                             let input = t(&input_values, &[input_len]);
                             let kernel = t(&kernel_values, &[kernel_len]);
-                            let actual = conv1d(
-                                &input,
-                                &kernel,
-                                stride,
-                                dilation,
-                                left,
-                                right,
-                                LIMITS,
-                            )
-                            .unwrap();
+                            let actual =
+                                conv1d(&input, &kernel, stride, dilation, left, right, LIMITS)
+                                    .unwrap();
                             let (expected, shape) = reference_conv(
                                 &input_values,
                                 &[input_len],

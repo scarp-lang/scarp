@@ -23,7 +23,11 @@ fn close(a: f64, b: f64) {
 }
 
 fn dot(a: &NumericTensor, b: &NumericTensor) -> f64 {
-    a.cells().iter().zip(b.cells()).map(|(x, y)| x.get() * y.get()).sum()
+    a.cells()
+        .iter()
+        .zip(b.cells())
+        .map(|(x, y)| x.get() * y.get())
+        .sum()
 }
 
 #[test]
@@ -58,7 +62,10 @@ fn resize_linear_handles_multiple_leading_planes() {
 fn resize_to_one_uses_first_source_coordinate() {
     let x = t(&[2.0, 4.0, 8.0], &[3]);
     assert_eq!(resize_linear(&x, 1, true, LIMITS).unwrap(), t(&[2.0], &[1]));
-    assert_eq!(resize_linear(&x, 1, false, LIMITS).unwrap(), t(&[2.0], &[1]));
+    assert_eq!(
+        resize_linear(&x, 1, false, LIMITS).unwrap(),
+        t(&[2.0], &[1])
+    );
 }
 
 #[test]
@@ -69,7 +76,10 @@ fn zero_output_extent_is_empty_and_zero_cost_payload() {
             &x,
             0,
             false,
-            TensorLimits { max_steps: 0, max_vector_bytes: 0 }
+            TensorLimits {
+                max_steps: 0,
+                max_vector_bytes: 0
+            }
         )
         .unwrap(),
         t(&[], &[0])
@@ -78,7 +88,10 @@ fn zero_output_extent_is_empty_and_zero_cost_payload() {
 
 #[test]
 fn nonempty_output_from_empty_source_is_rejected() {
-    let zero = TensorLimits { max_steps: 0, max_vector_bytes: 0 };
+    let zero = TensorLimits {
+        max_steps: 0,
+        max_vector_bytes: 0,
+    };
     assert_eq!(
         resize_linear(&t(&[], &[0]), 1, false, zero)
             .unwrap_err()
@@ -114,9 +127,15 @@ fn linear_backward_matches_finite_differences() {
             plus[index] += h;
             minus[index] -= h;
             let objective = |cells: &[f64]| {
-                dot(&resize_linear(&t(cells, &[4]), 6, align, LIMITS).unwrap(), &upstream)
+                dot(
+                    &resize_linear(&t(cells, &[4]), 6, align, LIMITS).unwrap(),
+                    &upstream,
+                )
             };
-            close(dx.cells()[index].get(), (objective(&plus) - objective(&minus)) / (2.0 * h));
+            close(
+                dx.cells()[index].get(),
+                (objective(&plus) - objective(&minus)) / (2.0 * h),
+            );
         }
     }
 }
@@ -133,7 +152,10 @@ fn bilinear_align_corners_interpolates_four_corners() {
     let y = resize_bilinear(&x, 3, 3, true, LIMITS).unwrap();
     assert_eq!(
         y,
-        t(&[0.0, 5.0, 10.0, 10.0, 15.0, 20.0, 20.0, 25.0, 30.0], &[3, 3])
+        t(
+            &[0.0, 5.0, 10.0, 10.0, 15.0, 20.0, 20.0, 25.0, 30.0],
+            &[3, 3]
+        )
     );
 }
 
@@ -155,7 +177,9 @@ fn bilinear_backward_is_adjoint_for_both_coordinate_modes() {
     for align in [false, true] {
         let y = resize_bilinear(&x, 4, 3, align, LIMITS).unwrap();
         let g = t(
-            &(0..12).map(|i| (i % 7) as f64 / 4.0 - 0.5).collect::<Vec<_>>(),
+            &(0..12)
+                .map(|i| (i % 7) as f64 / 4.0 - 0.5)
+                .collect::<Vec<_>>(),
             &[4, 3],
         );
         let dx = resize_bilinear_backward(x.shape(), 4, 3, align, &g, LIMITS).unwrap();
@@ -167,7 +191,9 @@ fn bilinear_backward_is_adjoint_for_both_coordinate_modes() {
 fn bilinear_backward_matches_finite_differences() {
     let values = [1.0, -2.0, 3.5, 0.25, 4.0, -1.0];
     let upstream = t(
-        &(0..20).map(|i| (i % 9) as f64 / 5.0 - 0.8).collect::<Vec<_>>(),
+        &(0..20)
+            .map(|i| (i % 9) as f64 / 5.0 - 0.8)
+            .collect::<Vec<_>>(),
         &[4, 5],
     );
     let h = 1e-6;
@@ -184,14 +210,20 @@ fn bilinear_backward_matches_finite_differences() {
                     &upstream,
                 )
             };
-            close(dx.cells()[index].get(), (objective(&plus) - objective(&minus)) / (2.0 * h));
+            close(
+                dx.cells()[index].get(),
+                (objective(&plus) - objective(&minus)) / (2.0 * h),
+            );
         }
     }
 }
 
 #[test]
 fn bilinear_empty_spatial_geometry_is_checked() {
-    let zero = TensorLimits { max_steps: 0, max_vector_bytes: 0 };
+    let zero = TensorLimits {
+        max_steps: 0,
+        max_vector_bytes: 0,
+    };
     let x = t(&[], &[2, 0, 3]);
     assert_eq!(
         resize_bilinear(&x, 1, 1, false, zero).unwrap_err().kind,
@@ -205,7 +237,10 @@ fn bilinear_empty_spatial_geometry_is_checked() {
 
 #[test]
 fn backward_requires_exact_output_shape() {
-    let zero = TensorLimits { max_steps: 0, max_vector_bytes: 0 };
+    let zero = TensorLimits {
+        max_steps: 0,
+        max_vector_bytes: 0,
+    };
     assert_eq!(
         resize_linear_backward(&[3], 4, false, &t(&[1.0; 3], &[3]), zero)
             .unwrap_err()
@@ -228,7 +263,10 @@ fn resource_limits_cover_work_and_output_storage() {
             &x,
             4,
             false,
-            TensorLimits { max_steps: 0, max_vector_bytes: 1000 }
+            TensorLimits {
+                max_steps: 0,
+                max_vector_bytes: 1000
+            }
         )
         .unwrap_err()
         .kind,
@@ -239,7 +277,10 @@ fn resource_limits_cover_work_and_output_storage() {
             &x,
             4,
             false,
-            TensorLimits { max_steps: 1000, max_vector_bytes: 0 }
+            TensorLimits {
+                max_steps: 1000,
+                max_vector_bytes: 0
+            }
         )
         .unwrap_err()
         .kind,
@@ -250,7 +291,10 @@ fn resource_limits_cover_work_and_output_storage() {
 #[test]
 fn generated_small_linear_resizes_are_finite_and_shape_correct() {
     for length in 1..6 {
-        let x = t(&(0..length).map(|i| i as f64 - 2.0).collect::<Vec<_>>(), &[length]);
+        let x = t(
+            &(0..length).map(|i| i as f64 - 2.0).collect::<Vec<_>>(),
+            &[length],
+        );
         for output in 1..8 {
             for align in [false, true] {
                 let y = resize_linear(&x, output, align, LIMITS).unwrap();

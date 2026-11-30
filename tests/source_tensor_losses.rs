@@ -102,14 +102,16 @@ fn explicit_bce_backward_returns_prediction_and_target_gradients() {
 
 #[test]
 fn log_cosh_matches_stable_scalar_reference() {
-    let values = floats(r#"
+    let values = floats(
+        r#"
         bind p: tensor<float, 3> = [-20.0, 0.5, 20.0];
         bind y: tensor<float, 3> = [0.0,0.0,0.0];
         bind loss = tensor_log_cosh(p,y);
         print(tensor_item(loss[0]));
         print(tensor_item(loss[1]));
         print(tensor_item(loss[2]));
-    "#);
+    "#,
+    );
     let reference = |x: f64| x.abs() + (-2.0 * x.abs()).exp().ln_1p() - std::f64::consts::LN_2;
     for (actual, point) in values.into_iter().zip([-20.0_f64, 0.5, 20.0]) {
         close(actual, reference(point), 2e-14);
@@ -123,10 +125,7 @@ fn tensor_value_grad_differentiates_squared_error() {
         bind y: tensor<float, 3> = [0.0,1.0,2.0];
         print(tensor_value_grad(p, tensor_sum(tensor_squared_error(p,y))));
     "#;
-    assert_eq!(
-        output(source),
-        "(6.0, tensor<float, 3> [2.0, 2.0, 4.0])\n"
-    );
+    assert_eq!(output(source), "(6.0, tensor<float, 3> [2.0, 2.0, 4.0])\n");
 }
 
 #[test]
@@ -136,10 +135,7 @@ fn tensor_value_grad_accumulates_broadcast_target_gradient() {
         bind y: tensor<float, 2> = [0.0,1.0];
         print(tensor_value_grad(y, tensor_sum(tensor_squared_error(p,y))));
     "#;
-    assert_eq!(
-        output(source),
-        "(15.0, tensor<float, 2> [-8.0, -8.0])\n"
-    );
+    assert_eq!(output(source), "(15.0, tensor<float, 2> [-8.0, -8.0])\n");
 }
 
 #[test]

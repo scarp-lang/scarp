@@ -109,11 +109,7 @@ fn gelu_derivative(x: f64) -> f64 {
     0.5 * (1.0 + tanh) + 0.5 * x * sech2 * A * (1.0 + 3.0 * B * x2)
 }
 
-fn forward_cell(
-    operation: TensorMathUnary,
-    x: f64,
-    span: Span,
-) -> Result<FiniteFloat, Diagnostic> {
+fn forward_cell(operation: TensorMathUnary, x: f64, span: Span) -> Result<FiniteFloat, Diagnostic> {
     let value = match operation {
         TensorMathUnary::Abs => x.abs(),
         TensorMathUnary::Sqrt => {
@@ -197,19 +193,13 @@ fn derivative(
                 return Err(domain(span, "tensor sqrt requires nonnegative input"));
             }
             if x == 0.0 {
-                return Err(domain(
-                    span,
-                    "tensor sqrt derivative is not finite at zero",
-                ));
+                return Err(domain(span, "tensor sqrt derivative is not finite at zero"));
             }
             0.5 / forward
         }
         TensorMathUnary::Cbrt => {
             if x == 0.0 {
-                return Err(domain(
-                    span,
-                    "tensor cbrt derivative is not finite at zero",
-                ));
+                return Err(domain(span, "tensor cbrt derivative is not finite at zero"));
             }
             1.0 / (3.0 * forward * forward)
         }
@@ -447,14 +437,8 @@ mod tests {
                     .unwrap()
                     .cells()[0]
                     .get();
-                let plus = math_unary(operation, &t(&[x + h]), LIMITS)
-                    .unwrap()
-                    .cells()[0]
-                    .get();
-                let minus = math_unary(operation, &t(&[x - h]), LIMITS)
-                    .unwrap()
-                    .cells()[0]
-                    .get();
+                let plus = math_unary(operation, &t(&[x + h]), LIMITS).unwrap().cells()[0].get();
+                let minus = math_unary(operation, &t(&[x - h]), LIMITS).unwrap().cells()[0].get();
                 close(gradient, (plus - minus) / (2.0 * h));
             }
         }
@@ -475,14 +459,8 @@ mod tests {
                     .unwrap()
                     .cells()[0]
                     .get();
-                let plus = math_unary(operation, &t(&[x + h]), LIMITS)
-                    .unwrap()
-                    .cells()[0]
-                    .get();
-                let minus = math_unary(operation, &t(&[x - h]), LIMITS)
-                    .unwrap()
-                    .cells()[0]
-                    .get();
+                let plus = math_unary(operation, &t(&[x + h]), LIMITS).unwrap().cells()[0].get();
+                let minus = math_unary(operation, &t(&[x - h]), LIMITS).unwrap().cells()[0].get();
                 close(gradient, (plus - minus) / (2.0 * h));
             }
         }
@@ -491,15 +469,10 @@ mod tests {
     #[test]
     fn ln1p_matches_finite_difference_on_its_domain() {
         for x in [-0.75, -0.2, 0.0, 1.0, 10.0] {
-            let actual = math_unary_backward(
-                TensorMathUnary::Ln1p,
-                &t(&[x]),
-                &t(&[1.0]),
-                LIMITS,
-            )
-            .unwrap()
-            .cells()[0]
-            .get();
+            let actual = math_unary_backward(TensorMathUnary::Ln1p, &t(&[x]), &t(&[1.0]), LIMITS)
+                .unwrap()
+                .cells()[0]
+                .get();
             close(actual, 1.0 / (1.0 + x));
         }
     }
