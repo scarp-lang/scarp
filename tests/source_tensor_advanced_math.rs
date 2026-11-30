@@ -69,14 +69,14 @@ fn source_trigonometric_and_inverse_functions_match_rust_references() {
     let values = numbers(
         r#"
         bind x: tensor<float, 1> = [0.75];
-        print(tensor_item(tensor_sin(x)));
-        print(tensor_item(tensor_cos(x)));
-        print(tensor_item(tensor_atan(x)));
-        print(tensor_item(tensor_asinh(x)));
-        print(tensor_item(tensor_expm1(x)));
-        print(tensor_item(tensor_ln1p(x)));
-        print(tensor_item(tensor_log2([tensor: <float, 1> [8.0]])));
-        print(tensor_item(tensor_log10([tensor: <float, 1> [1000.0]])));
+        print(tensor_sin(x)[0]);
+        print(tensor_cos(x)[0]);
+        print(tensor_atan(x)[0]);
+        print(tensor_asinh(x)[0]);
+        print(tensor_expm1(x)[0]);
+        print(tensor_ln1p(x)[0]);
+        print(tensor_log2([tensor: <float, 1> [8.0]])[0]);
+        print(tensor_log10([tensor: <float, 1> [1000.0]])[0]);
     "#,
     );
     let x = 0.75_f64;
@@ -156,9 +156,9 @@ fn tensor_value_grad_uses_advanced_math_vjps() {
         bind x: tensor<float, 3> = [0.0, 0.5, 1.0];
         bind result = tensor_value_grad(x, tensor_sum(tensor_sin(x)));
         print(result[0]);
-        print(tensor_item(result[1][0]));
-        print(tensor_item(result[1][1]));
-        print(tensor_item(result[1][2]));
+        print(result[1][0]);
+        print(result[1][1]);
+        print(result[1][2]);
     "#;
     let values = numbers(source);
     let x = [0.0_f64, 0.5, 1.0];
@@ -177,8 +177,8 @@ fn tensor_value_grad_composes_multiple_advanced_operations() {
             tensor_sum(tensor_ln1p(tensor_sqrt(tensor_abs(x))))
         );
         print(result[0]);
-        print(tensor_item(result[1][0]));
-        print(tensor_item(result[1][1]));
+        print(result[1][0]);
+        print(result[1][1]);
     "#;
     let values = numbers(source);
     let reference = |x: f64| x.abs().sqrt().ln_1p();

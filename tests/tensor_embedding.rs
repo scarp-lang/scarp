@@ -219,8 +219,8 @@ fn generated_lookup_adjoint_cases_cover_repeated_indices() {
             let gradient =
                 embedding_lookup_backward(table.shape(), &indices, &upstream, LIMITS).unwrap();
             let primal = dot(&selected, &upstream);
-    let adjoint = dot(&table, &gradient);
-    assert!((primal - adjoint).abs() <= 1e-12 * primal.abs().max(adjoint.abs()).max(1.0));
+            let adjoint = dot(&table, &gradient);
+            assert!((primal - adjoint).abs() <= 1e-12 * primal.abs().max(adjoint.abs()).max(1.0));
         }
     }
 }
