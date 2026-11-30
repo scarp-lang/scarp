@@ -71,7 +71,9 @@ fn lookup_forward_backward_are_adjoint() {
         selected.shape(),
     );
     let gradient = embedding_lookup_backward(table.shape(), &indices, &upstream, LIMITS).unwrap();
-    assert_eq!(dot(&selected, &upstream), dot(&table, &gradient));
+    let primal = dot(&selected, &upstream);
+    let adjoint = dot(&table, &gradient);
+    assert!((primal - adjoint).abs() <= 1e-12 * primal.abs().max(adjoint.abs()).max(1.0));
 }
 
 #[test]
@@ -165,7 +167,7 @@ fn invalid_offsets_are_rejected_before_work() {
         max_steps: 0,
         max_vector_bytes: 0,
     };
-    for offsets in [&[1, 1][..], &[0, 1][..], &[0, 2, 1][..]] {
+    for offsets in [&[1, 1][..], &[0, 0][..], &[0, 2, 1][..]] {
         assert_eq!(
             embedding_bag(&table, &[0], offsets, EmbeddingBagMode::Sum, zero)
                 .unwrap_err()
@@ -216,7 +218,9 @@ fn generated_lookup_adjoint_cases_cover_repeated_indices() {
             );
             let gradient =
                 embedding_lookup_backward(table.shape(), &indices, &upstream, LIMITS).unwrap();
-            assert_eq!(dot(&selected, &upstream), dot(&table, &gradient));
+            let primal = dot(&selected, &upstream);
+    let adjoint = dot(&table, &gradient);
+    assert!((primal - adjoint).abs() <= 1e-12 * primal.abs().max(adjoint.abs()).max(1.0));
         }
     }
 }

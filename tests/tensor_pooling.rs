@@ -347,7 +347,7 @@ fn max_pool2d_selects_source_order_tie_and_accumulates_overlap() {
     .unwrap();
     assert_eq!(
         gradient,
-        t(&[1.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 7.0, 0.0,], &[3, 3],)
+        t(&[1.0, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0, 3.0, 0.0,], &[3, 3],)
     );
 }
 

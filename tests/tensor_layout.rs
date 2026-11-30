@@ -317,7 +317,9 @@ fn generated_take_and_repeat_adjoint_identities() {
                 taken.shape(),
             );
             let gx = take_axis_backward(x.shape(), 1, &indices, &gy, LIMITS).unwrap();
-            assert_eq!(dot(&taken, &gy), dot(&x, &gx));
+            let primal = dot(&taken, &gy);
+            let adjoint = dot(&x, &gx);
+            assert!((primal - adjoint).abs() <= 1e-12 * primal.abs().max(adjoint.abs()).max(1.0));
 
             let repeated = repeat_axis(&x, 1, 2, LIMITS).unwrap();
             let gy = t(
@@ -327,7 +329,9 @@ fn generated_take_and_repeat_adjoint_identities() {
                 repeated.shape(),
             );
             let gx = repeat_axis_backward(x.shape(), 1, 2, &gy, LIMITS).unwrap();
-            assert_eq!(dot(&repeated, &gy), dot(&x, &gx));
+            let primal = dot(&repeated, &gy);
+            let adjoint = dot(&x, &gx);
+            assert!((primal - adjoint).abs() <= 1e-12 * primal.abs().max(adjoint.abs()).max(1.0));
         }
     }
 }

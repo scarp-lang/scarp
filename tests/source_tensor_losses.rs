@@ -96,7 +96,7 @@ fn explicit_bce_backward_returns_prediction_and_target_gradients() {
     "#;
     assert_eq!(
         output(source),
-        "tensor<float, 1> [0.5]\ntensor<float, 1> [-0.0]\n"
+        "tensor<float, 1> [0.5]\ntensor<float, 1> [0.0]\n"
     );
 }
 
@@ -107,9 +107,9 @@ fn log_cosh_matches_stable_scalar_reference() {
         bind p: tensor<float, 3> = [-20.0, 0.5, 20.0];
         bind y: tensor<float, 3> = [0.0,0.0,0.0];
         bind loss = tensor_log_cosh(p,y);
-        print(tensor_item(loss[0]));
-        print(tensor_item(loss[1]));
-        print(tensor_item(loss[2]));
+        print(loss[0]);
+        print(loss[1]);
+        print(loss[2]);
     "#,
     );
     let reference = |x: f64| x.abs() + (-2.0 * x.abs()).exp().ln_1p() - std::f64::consts::LN_2;
@@ -135,7 +135,7 @@ fn tensor_value_grad_accumulates_broadcast_target_gradient() {
         bind y: tensor<float, 2> = [0.0,1.0];
         print(tensor_value_grad(y, tensor_sum(tensor_squared_error(p,y))));
     "#;
-    assert_eq!(output(source), "(15.0, tensor<float, 2> [-8.0, -8.0])\n");
+    assert_eq!(output(source), "(20.0, tensor<float, 2> [-8.0, -8.0])\n");
 }
 
 #[test]

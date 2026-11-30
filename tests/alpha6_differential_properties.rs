@@ -104,7 +104,7 @@ fn persistent_array_updates_match_a_rust_copy_on_write_oracle() {
             .map(i64::to_string)
             .collect::<Vec<_>>()
             .join(", ");
-        for index in 0..length {
+        for (index, &original) in values.iter().enumerate() {
             let replacement = 1000_i64 + index as i64;
             let source = format!(
                 r#"
@@ -113,7 +113,7 @@ fn persistent_array_updates_match_a_rust_copy_on_write_oracle() {
                 print(original[{index}], changed[{index}], array_len(original), array_len(changed));
             "#
             );
-            let expected = format!("{} {} {} {}\n", values[index], replacement, length, length);
+            let expected = format!("{original} {replacement} {length} {length}\n");
             assert_eq!(output(&source), expected, "length={length} index={index}");
         }
     }

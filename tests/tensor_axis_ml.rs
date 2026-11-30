@@ -111,6 +111,9 @@ fn reference_reduce(
             for source_axis in 0..input.rank() {
                 if source_axis == axis {
                     source.push(selected);
+                    if keep {
+                        cursor += 1;
+                    }
                 } else {
                     source.push(reduced[cursor]);
                     cursor += 1;

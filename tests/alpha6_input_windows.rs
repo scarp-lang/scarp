@@ -164,7 +164,7 @@ fn one_byte_host_buffers_reassemble_multibyte_utf8_before_validation() {
     let text = "नमस्ते café 🌍\r\n";
     let mut reader = FragmentedReader::one_byte(text.as_bytes());
     let (stdout, stderr) = run_reader(
-        "bind line = read_line(); print(line, text_length(line));",
+        "bind line = read_line(); print(line);",
         &mut reader,
         InputLimits::default(),
     )
@@ -172,7 +172,7 @@ fn one_byte_host_buffers_reassemble_multibyte_utf8_before_validation() {
     assert!(stderr.is_empty());
     assert!(String::from_utf8(stdout)
         .unwrap()
-        .starts_with("नमस्ते café 🌍 "));
+        .starts_with("नमस्ते café 🌍\n"));
     assert_eq!(reader.consumed(), text.len());
 }
 

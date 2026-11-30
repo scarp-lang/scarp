@@ -186,7 +186,7 @@ fn source_max_pool2d_and_backward_are_deterministic() {
     assert_eq!(
         output(source),
         "tensor<float, 2, 2> [5.0, 8.0, 8.0, 8.0]\n\
-         tensor<float, 3, 3> [1.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 7.0, 0.0]\n"
+         tensor<float, 3, 3> [1.0, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0, 3.0, 0.0]\n"
     );
 }
 

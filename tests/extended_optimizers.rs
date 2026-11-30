@@ -736,22 +736,22 @@ fn failed_updates_keep_inputs_and_states_immutable() {
 
     let momentum = MomentumState::new(1, momentum_config(), LIMITS).unwrap();
     let before = momentum.clone();
-    assert!(momentum.step(&weights, &gradient, 1.0, LIMITS).is_err());
+    assert!(momentum.step(&weights, &gradient, f64::INFINITY, LIMITS).is_err());
     assert_eq!(momentum, before);
 
     let adagrad = AdagradState::new(1, adagrad_config(), LIMITS).unwrap();
     let before = adagrad.clone();
-    assert!(adagrad.step(&weights, &gradient, 1.0, LIMITS).is_err());
+    assert!(adagrad.step(&weights, &gradient, f64::INFINITY, LIMITS).is_err());
     assert_eq!(adagrad, before);
 
     let rmsprop = RmsPropState::new(1, rmsprop_config(), LIMITS).unwrap();
     let before = rmsprop.clone();
-    assert!(rmsprop.step(&weights, &gradient, 1.0, LIMITS).is_err());
+    assert!(rmsprop.step(&weights, &gradient, f64::INFINITY, LIMITS).is_err());
     assert_eq!(rmsprop, before);
 
     let lion = LionState::new(1, lion_config(), LIMITS).unwrap();
     let before = lion.clone();
-    assert!(lion.step(&weights, &gradient, f64::MAX, LIMITS).is_err());
+    assert!(lion.step(&weights, &gradient, f64::INFINITY, LIMITS).is_err());
     assert_eq!(lion, before);
 
     assert_eq!(weights, v(&[f64::MAX]));

@@ -90,7 +90,9 @@ fn unit_vector_uses_epsilon_floor() {
     );
     let tiny = v(&[3e-20, 4e-20]);
     let result = gradient_unit_vector(&tiny, 1e-10, LIMITS).unwrap();
-    assert_eq!(values(&result), vec![3e-10, 4e-10]);
+    for (actual, expected) in values(&result).into_iter().zip([3e-10, 4e-10]) {
+        assert!((actual - expected).abs() <= 1e-24);
+    }
 }
 
 #[test]

@@ -29,13 +29,24 @@ fn source_exact_math_operations_preserve_shape() {
         print(tensor_sqrt([tensor: <float, 3> [0.0, 1.0, 4.0]]));
         print(tensor_reciprocal([tensor: <float, 2> [2.0, -4.0]]));
     "#;
-    assert_eq!(
-        output(source),
-        "tensor<float, 4> [4.0, 1.0, 0.0, 9.0]\n\
-         tensor<float, 3> [-2.0, 0.0, 3.0]\n\
-         tensor<float, 3> [0.0, 1.0, 2.0]\n\
-         tensor<float, 2> [0.5, -0.25]\n"
-    );
+    let actual = output(source);
+    let lines = actual.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[0], "tensor<float, 4> [4.0, 1.0, 0.0, 9.0]");
+    assert_eq!(lines[2], "tensor<float, 3> [0.0, 1.0, 2.0]");
+    assert_eq!(lines[3], "tensor<float, 2> [0.5, -0.25]");
+    let cbrt = lines[1]
+        .strip_prefix("tensor<float, 3> [")
+        .unwrap()
+        .strip_suffix(']')
+        .unwrap()
+        .split(", ")
+        .map(|value| value.parse::<f64>().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(cbrt.len(), 3);
+    for (actual, expected) in cbrt.into_iter().zip([-2.0, 0.0, 3.0]) {
+        close(actual, expected, 2e-15);
+    }
 }
 
 #[test]

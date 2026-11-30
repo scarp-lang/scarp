@@ -272,12 +272,12 @@ fn tampered_source_checkpoints_are_runtime_diagnostics_and_atomic() {
         print(99);
     "#;
     for expression in [
-        "tensor_adagrad(w,g,([1.0],0,0.1),0.1)",
-        "tensor_rmsprop(w,g,([1.0],0,0.9,0.1),0.1)",
-        "tensor_lion(w,g,([1.0],0,0.9,0.99),0.1)",
-        "tensor_adagrad(w,g,([0.0],9223372036854775807,0.1),0.1)",
-        "tensor_rmsprop(w,g,([0.0],9223372036854775807,0.9,0.1),0.1)",
-        "tensor_lion(w,g,([0.0],9223372036854775807,0.9,0.99),0.1)",
+        "tensor_adagrad(w,g,([tensor: <float, 1> [1.0]],0,0.1),0.1)",
+        "tensor_rmsprop(w,g,([tensor: <float, 1> [1.0]],0,0.9,0.1),0.1)",
+        "tensor_lion(w,g,([tensor: <float, 1> [1.0]],0,0.9,0.99),0.1)",
+        "tensor_adagrad(w,g,([tensor: <float, 1> [0.0]],9223372036854775807,0.1),0.1)",
+        "tensor_rmsprop(w,g,([tensor: <float, 1> [0.0]],9223372036854775807,0.9,0.1),0.1)",
+        "tensor_lion(w,g,([tensor: <float, 1> [0.0]],9223372036854775807,0.9,0.99),0.1)",
     ] {
         let source = format!("{prefix} print({expression});");
         atomic_failure(&source, Kind::NumericDomain);
@@ -526,13 +526,13 @@ fn representable_large_values_do_not_create_nonfinite_state() {
 #[test]
 fn nonfinite_updates_discard_all_queued_output() {
     let common = r#"
-        bind w: tensor<float, 1> = [1e308];
+        bind w: tensor<float, 1> = [-1e308];
         bind g: tensor<float, 1> = [1e308];
         print(123);
     "#;
     for expression in [
         "tensor_momentum(w,g,tensor_momentum_init(w,0.9,0.0,false),1e308)",
-        "tensor_adagrad(w,g,tensor_adagrad_init(w,0.1),0.1)",
+        "tensor_adagrad(w,g,tensor_adagrad_init(w,0.1),1e308)",
         "tensor_lion(w,g,tensor_lion_init(w,0.9,0.99),1e308)",
     ] {
         let source = format!("{common} print({expression});");

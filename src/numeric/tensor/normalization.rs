@@ -344,7 +344,13 @@ pub(crate) fn layer_norm_backward_with_budget(
         let (input_scale, mean, inv, physical_inv) =
             statistics(input, start, 1, features, epsilon_value)?;
         let sum_g = compensated(
-            (0..features).map(|feature| Ok(upstream.cells()[start + feature].get())),
+            (0..features).map(|feature| {
+                finite_number(
+                    upstream.cells()[start + feature].get() * gamma[feature].get(),
+                    Span::default(),
+                )
+                .map(FiniteFloat::get)
+            }),
             Span::default(),
         )?;
         let sum_gx = compensated(
@@ -356,7 +362,11 @@ pub(crate) fn layer_norm_backward_with_budget(
                     inv,
                     epsilon_value,
                 );
-                Ok(upstream.cells()[start + feature].get() * xhat)
+                finite_number(
+                    upstream.cells()[start + feature].get() * gamma[feature].get() * xhat,
+                    Span::default(),
+                )
+                .map(FiniteFloat::get)
             }),
             Span::default(),
         )?;
@@ -373,9 +383,10 @@ pub(crate) fn layer_norm_backward_with_budget(
             );
             dscale[feature] = finite_number(dscale[feature].get() + g * xhat, Span::default())?;
             dbias[feature] = finite_number(dbias[feature].get() + g, Span::default())?;
-            let centered = finite_number(count * g - sum_g - xhat * sum_gx, Span::default())?.get();
-            let factor =
-                finite_number(gamma[feature].get() * physical_inv / count, Span::default())?.get();
+            let weighted = finite_number(g * gamma[feature].get(), Span::default())?.get();
+            let centered =
+                finite_number(count * weighted - sum_g - xhat * sum_gx, Span::default())?.get();
+            let factor = physical_inv / count;
             dx[index] = finite_number(factor * centered, Span::default())?;
         }
     }
