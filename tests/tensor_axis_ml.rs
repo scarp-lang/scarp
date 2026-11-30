@@ -102,7 +102,7 @@ fn reference_reduce(
     let target = reduced_shape(input.shape(), axis, keep);
     let count = product(&target);
     let mut output = vec![0.0; count];
-    for flat in 0..count {
+    for (flat, result) in output.iter_mut().enumerate() {
         let reduced = coordinates(flat, &target);
         let mut group = Vec::with_capacity(input.shape()[axis]);
         for selected in 0..input.shape()[axis] {
@@ -121,7 +121,7 @@ fn reference_reduce(
             }
             group.push(input.get(&source).unwrap().get());
         }
-        output[flat] = operation(&group);
+        *result = operation(&group);
     }
     t(&output, &target)
 }
