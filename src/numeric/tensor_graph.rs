@@ -9,14 +9,30 @@ use super::{
 use crate::{
     ast::{CallArgument, Expression, ExpressionKind},
     diagnostics::{Diagnostic, DiagnosticKind, Span},
+    evaluator::{checked_tuple, make_tuple, reserve_tuple_for_nodes},
     limits::Budget,
     resolver::ResolvedCall,
     types::SourceType,
     value::{FiniteFloat, NumericTensor, Value, ValueType},
 };
 
-pub(crate) const VALUE_GRAD: &str = "tensor_value_grad";
 const MAX_GRAPH_NODES: usize = 1024;
+
+#[derive(Clone, Copy)]
+pub(crate) enum GradientCall {
+    ValueGrad,
+    Vjp,
+}
+
+impl GradientCall {
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        match name {
+            "tensor_value_grad" => Some(Self::ValueGrad),
+            "tensor_vjp" => Some(Self::Vjp),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct TapeWorkspace {
@@ -43,7 +59,9 @@ impl TapeWorkspace {
 pub(crate) struct TensorGraph {
     nodes: Box<[Node]>,
     output: usize,
-    parameter: usize,
+    seed_expression: Option<usize>,
+    parameter_count: usize,
+    parameter_tuple: bool,
 }
 
 #[derive(Debug)]
@@ -87,6 +105,7 @@ impl Operation {
 
 impl TensorGraph {
     pub(crate) fn compile(
+        call: GradientCall,
         syntax: &Expression,
         arguments: &[CallArgument],
         types: &[SourceType],
@@ -94,34 +113,83 @@ impl TensorGraph {
         calls: &[Option<ResolvedCall>],
         span: Span,
     ) -> Result<(Self, SourceType), Diagnostic> {
-        let positional = arguments.iter().all(|arg| arg.label.is_none());
-        let [parameter, loss] = arguments else {
-            return Err(arity(span));
+        let (arity, usage) = match call {
+            GradientCall::ValueGrad => (2, "tensor_value_grad(parameters, tensor_sum(expression))"),
+            GradientCall::Vjp => (3, "tensor_vjp(parameters, expression, upstream)"),
         };
-        if !positional {
-            return Err(arity(span));
+        if arguments.len() != arity || arguments.iter().any(|arg| arg.label.is_some()) {
+            return Err(Diagnostic::new(
+                DiagnosticKind::CallArguments,
+                span,
+                format!("use {usage} with positional arguments"),
+            ));
         }
-        let parameter = parameter.expression;
-        let parameter_slot = slots[parameter]
-            .filter(|_| types[parameter].as_tensor().is_some())
-            .ok_or_else(|| {
-                error(
-                    syntax.nodes()[parameter].span,
-                    "first argument must be a named tensor binding",
-                )
-            })?;
-        let loss = ungrouped(syntax, loss.expression);
-        let loss_node = &syntax.nodes()[loss];
-        let root = match (&calls[loss], &loss_node.kind) {
-            (
-                Some(ResolvedCall::Tensor(TensorCall::Sum)),
-                ExpressionKind::UserCall { arguments, .. },
-            ) => arguments[0].expression,
-            _ => {
-                return Err(error(
-                    loss_node.span,
-                    "tensor loss must be written as tensor_sum(expression)",
-                ))
+
+        let selector = ungrouped(syntax, arguments[0].expression);
+        let (parameters, parameter_tuple) = match &syntax.nodes()[selector].kind {
+            ExpressionKind::Tuple { elements } => (elements.as_slice(), true),
+            _ => (std::slice::from_ref(&selector), false),
+        };
+        let parameter_count = parameters.len();
+        // Selected inputs occupy the first tape slots in the requested order.
+        // Keep a slot even for a parameter disconnected from the output.
+        let mut nodes: Vec<Node> = Vec::with_capacity(parameter_count);
+        let mut bindings = BTreeMap::<usize, usize>::new();
+        for &parameter in parameters {
+            let parameter = ungrouped(syntax, parameter);
+            let kind = &types[parameter];
+            let parameter_span = syntax.nodes()[parameter].span;
+            let slot = slots[parameter]
+                .filter(|_| kind.as_tensor().is_some())
+                .ok_or_else(|| {
+                    error(
+                        parameter_span,
+                        "select a named tensor binding or a tuple of named tensor bindings",
+                    )
+                })?;
+            if let Some(&previous) = bindings.get(&slot) {
+                return Err(error(parameter_span, "tensor parameter is selected twice")
+                    .with_related(nodes[previous].span, "first selection is here"));
+            }
+            bindings.insert(slot, nodes.len());
+            nodes.push(Node {
+                op: Operation::Input(slot),
+                span: parameter_span,
+                kind: kind.clone(),
+                active: true,
+            });
+        }
+
+        let output = arguments[1].expression;
+        let (root, seed_expression, primal_type) = match call {
+            GradientCall::ValueGrad => (
+                sum_operand(syntax, calls, output)?,
+                None,
+                ValueType::Float.into(),
+            ),
+            GradientCall::Vjp => {
+                let seed = arguments[2].expression;
+                let kind = &types[output];
+                if kind.as_tensor().is_none() {
+                    return Err(error(
+                        syntax.nodes()[output].span,
+                        "tensor_vjp requires a tensor expression",
+                    ));
+                }
+                if &types[seed] != kind {
+                    let diagnostic = if types[seed].as_tensor().is_some() {
+                        DiagnosticKind::TensorShape
+                    } else {
+                        DiagnosticKind::TypeMismatch
+                    };
+                    return Err(Diagnostic::new(
+                        diagnostic,
+                        syntax.nodes()[seed].span,
+                        format!("upstream must have type {kind}, found {}", types[seed]),
+                    )
+                    .with_related(syntax.nodes()[output].span, "tensor output is here"));
+                }
+                (output, Some(seed), kind.clone())
             }
         };
 
@@ -133,10 +201,10 @@ impl TensorGraph {
                 continue;
             }
             let node = &syntax.nodes()[index];
-            if checked.len() >= MAX_GRAPH_NODES {
+            if checked.len() + parameter_count > MAX_GRAPH_NODES {
                 return Err(error(
                     node.span,
-                    "tensor gradient graph exceeds 1024 syntax nodes",
+                    "tensor gradient graph exceeds 1024 expression nodes and parameters combined",
                 ));
             }
             let op = match &node.kind {
@@ -185,15 +253,7 @@ impl TensorGraph {
             });
             operations.insert(index, op);
         }
-        // Intern each binding once, so two edges to the same value accumulate
-        // in the same adjoint. The parameter also has an entry if disconnected.
-        let mut nodes = vec![Node {
-            op: Operation::Input(parameter_slot),
-            span: syntax.nodes()[parameter].span,
-            kind: types[parameter].clone(),
-            active: true,
-        }];
-        let mut bindings = BTreeMap::from([(parameter_slot, 0)]);
+        // Intern each binding once so repeated edges accumulate in one adjoint.
         let mut indices = BTreeMap::new();
         for (index, op) in operations {
             let id = match op {
@@ -230,11 +290,17 @@ impl TensorGraph {
         let graph = Self {
             nodes: nodes.into(),
             output: indices[&root],
-            parameter: 0,
+            seed_expression,
+            parameter_count,
+            parameter_tuple,
         };
-        let pair = SourceType::tuple(vec![ValueType::Float.into(), types[parameter].clone()])
-            .expect("float and tensor pair type");
+        let pair = SourceType::tuple(vec![primal_type, types[selector].clone()])
+            .expect("bounded tensor gradient result type");
         Ok((graph, pair))
+    }
+
+    pub(crate) fn seed_expression(&self) -> Option<usize> {
+        self.seed_expression
     }
 
     pub(crate) fn evaluate(
@@ -243,8 +309,10 @@ impl TensorGraph {
         budget: &mut Budget,
         span: Span,
         workspace: &mut TapeWorkspace,
+        seed: Option<&Value>,
     ) -> Result<Value, Diagnostic> {
-        let result = self.evaluate_tape(environment, budget, span, workspace);
+        debug_assert_eq!(self.seed_expression.is_some(), seed.is_some());
+        let result = self.evaluate_tape(environment, budget, span, workspace, seed);
         workspace.clear();
         result
     }
@@ -255,6 +323,7 @@ impl TensorGraph {
         budget: &mut Budget,
         span: Span,
         workspace: &mut TapeWorkspace,
+        seed: Option<&Value>,
     ) -> Result<Value, Diagnostic> {
         let count = self.nodes.len();
         budget.charge(4 * count as u64, span)?;
@@ -298,15 +367,26 @@ impl TensorGraph {
             values.push(Some(value));
         }
         let output = values[self.output].as_ref().expect("graph output");
-        let loss =
-            tensor::sum_to_shape_with_budget(output, &[], budget).map_err(|err| at(err, span))?;
+        let primal = if seed.is_some() {
+            source_tensor::wrap(output.clone())
+        } else {
+            let loss = tensor::sum_to_shape_with_budget(output, &[], budget)
+                .map_err(|err| at(err, span))?;
+            Value::Float(loss.cells()[0])
+        };
         if self.nodes[self.output].active {
-            gradients[self.output] = Some(fill(output, 1.0, budget, span)?);
+            gradients[self.output] = Some(match seed {
+                Some(seed) => seed.as_tensor().expect("typed upstream").clone(),
+                None => fill(output, 1.0, budget, span)?,
+            });
         }
-        for (id, node) in self.nodes.iter().enumerate().rev() {
-            if id == self.parameter {
-                continue;
-            }
+        for (id, node) in self
+            .nodes
+            .iter()
+            .enumerate()
+            .skip(self.parameter_count)
+            .rev()
+        {
             if let Some(upstream) = gradients[id].take() {
                 self.backward(node, &upstream, values, gradients, budget)
                     .map_err(|err| at(err, node.span))?;
@@ -315,20 +395,34 @@ impl TensorGraph {
             // Release references while retaining earlier primals for their VJPs.
             values[id] = None;
         }
-        let gradient = match gradients[self.parameter].take() {
-            Some(value) => value,
-            None => fill(
-                values[self.parameter].as_ref().expect("graph parameter"),
-                0.0,
+        let mut gradient_at = |id: usize, budget: &mut Budget| -> Result<Value, Diagnostic> {
+            let gradient = match gradients[id].take() {
+                Some(value) => value,
+                None => fill(
+                    values[id].as_ref().expect("graph parameter"),
+                    0.0,
+                    budget,
+                    span,
+                )?,
+            };
+            Ok(source_tensor::wrap(gradient))
+        };
+        let gradient = if self.parameter_tuple {
+            let mut members = reserve_tuple_for_nodes(
+                self.nodes[..self.parameter_count]
+                    .iter()
+                    .map(|node| node.kind.node_count()),
                 budget,
                 span,
-            )?,
+            )?;
+            for id in 0..self.parameter_count {
+                members.push(gradient_at(id, budget)?);
+            }
+            checked_tuple(members, span)?
+        } else {
+            gradient_at(0, budget)?
         };
-        crate::evaluator::make_tuple(
-            [Value::Float(loss.cells()[0]), source_tensor::wrap(gradient)],
-            budget,
-            span,
-        )
+        make_tuple([primal, gradient], budget, span)
     }
 
     fn backward(
@@ -445,12 +539,23 @@ fn error(span: Span, message: &str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::AutoDiffExpression, span, message)
 }
 
-fn arity(span: Span) -> Diagnostic {
-    Diagnostic::new(
-        DiagnosticKind::CallArguments,
-        span,
-        "tensor_value_grad requires a named tensor and a scalar tensor_sum loss",
-    )
+fn sum_operand(
+    syntax: &Expression,
+    calls: &[Option<ResolvedCall>],
+    loss: usize,
+) -> Result<usize, Diagnostic> {
+    let loss = ungrouped(syntax, loss);
+    let node = &syntax.nodes()[loss];
+    match (&calls[loss], &node.kind) {
+        (
+            Some(ResolvedCall::Tensor(TensorCall::Sum)),
+            ExpressionKind::UserCall { arguments, .. },
+        ) => Ok(arguments[0].expression),
+        _ => Err(error(
+            node.span,
+            "tensor loss must be written as tensor_sum(expression)",
+        )),
+    }
 }
 
 fn unsupported(span: Span) -> Diagnostic {
