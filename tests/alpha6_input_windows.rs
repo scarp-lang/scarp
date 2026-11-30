@@ -39,11 +39,16 @@ fn run_reader(
     }
 }
 
+#[derive(Debug)]
+struct InteractiveRunFailure(Diagnostic, Vec<u8>, Vec<u8>);
+
+type InteractiveReaderResult = Result<(Vec<u8>, Vec<u8>), Box<InteractiveRunFailure>>;
+
 fn run_interactive_reader(
     source: &str,
     reader: &mut impl BufRead,
     limits: InputLimits,
-) -> Result<(Vec<u8>, Vec<u8>), (Diagnostic, Vec<u8>, Vec<u8>)> {
+) -> InteractiveReaderResult {
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     match scarp::run_with_interactive_input_and_options(
         source,
@@ -54,7 +59,11 @@ fn run_interactive_reader(
         limits,
     ) {
         Ok(()) => Ok((stdout, stderr)),
-        Err(error) => Err((diagnostic(error), stdout, stderr)),
+        Err(error) => Err(Box::new(InteractiveRunFailure(
+            diagnostic(error),
+            stdout,
+            stderr,
+        ))),
     }
 }
 
@@ -411,7 +420,7 @@ fn ask_or_publishes_prompt_then_uses_fallback_only_for_eof() {
 #[test]
 fn interactive_prompt_is_visible_even_when_later_typed_conversion_fails() {
     let mut reader = Cursor::new(b"private value\n".as_slice());
-    let (error, stdout, stderr) = run_interactive_reader(
+    let InteractiveRunFailure(error, stdout, stderr) = *run_interactive_reader(
         "print(\"buffered\"); print(input_integer(\"Number> \"));",
         &mut reader,
         InputLimits::default(),
