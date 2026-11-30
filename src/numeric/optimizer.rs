@@ -1,6 +1,15 @@
 //! Experimental immutable, budgeted optimizers for hosts and source calls.
 //! Optimizer updates never change their input weights or moment buffers.
 
+mod extended;
+pub mod regularization;
+pub mod schedule;
+
+pub use extended::{
+    clip_value, AdagradConfig, AdagradState, AdagradUpdate, LionConfig, LionState, LionUpdate,
+    MomentumConfig, MomentumState, MomentumUpdate, RmsPropConfig, RmsPropState, RmsPropUpdate,
+};
+
 use super::{buffer, compensated, domain, length_error};
 use crate::{
     diagnostics::{Diagnostic, DiagnosticKind, Span},

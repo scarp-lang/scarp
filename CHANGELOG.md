@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.7-alpha.6 — candidate under validation
+
+- Extend tensor differentiation to multiple selected parameters and seeded vector-Jacobian products.
+- Expand checked tensor reductions, shape transforms, numerical operations, training kernels and optimizer APIs.
+- Add bounded runtime frame reuse and input-allocation accounting, with regression tests.
+- Preserve existing package verification requirements across all three native targets.
+
 ## 0.0.7-alpha.5 — published GitHub prerelease, 2026-11-29
 
 Published from [`e36ad416`](https://github.com/scarp-lang/scarp/commit/e36ad4164244742bdfea65465783e274686dacda).

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     source_tensor::{self, TensorCall},
-    tensor::{self, TensorBinary, TensorUnary},
+    tensor::{self, TensorBinary, TensorLoss, TensorMathUnary, TensorUnary},
 };
 use crate::{
     ast::{CallArgument, Expression, ExpressionKind},
@@ -79,11 +79,32 @@ enum Operation {
     Binary(TensorBinary, usize, usize),
     Matmul(usize, usize),
     Unary(TensorUnary, usize),
+    MathUnary(TensorMathUnary, usize),
+    Loss(TensorLoss, usize, usize),
     Reshape(usize),
     Broadcast(usize),
     Transpose(usize),
     Concatenate(usize, usize, usize),
     SumAxis(usize, usize),
+    MeanAxis(usize, usize),
+    VarianceAxis(usize, usize),
+    RmsAxis(usize, usize),
+    LogSumExpAxis(usize, usize),
+    SoftmaxAxis(usize, usize),
+    LogSoftmaxAxis(usize, usize),
+    NormalizeAxis(usize, usize),
+    ReverseAxis(usize, usize),
+    SliceAxis(usize, usize, usize, usize),
+    PermuteAxes(usize, [usize; crate::value::MAX_TENSOR_RANK], usize),
+    CumulativeSumAxis(usize, usize),
+    RepeatAxis(usize, usize, usize),
+    RollAxis(usize, usize, i64),
+    Conv1d(usize, usize, [usize; 4]),
+    Conv2d(usize, usize, [usize; 8]),
+    AveragePool1d(usize, [usize; 4]),
+    MaxPool1d(usize, [usize; 2]),
+    AveragePool2d(usize, [usize; 8]),
+    MaxPool2d(usize, [usize; 4]),
 }
 
 impl Operation {
@@ -94,11 +115,32 @@ impl Operation {
             Self::Binary(op, a, b) => Self::Binary(op, index(a), index(b)),
             Self::Matmul(a, b) => Self::Matmul(index(a), index(b)),
             Self::Unary(op, a) => Self::Unary(op, index(a)),
+            Self::MathUnary(op, a) => Self::MathUnary(op, index(a)),
+            Self::Loss(op, a, b) => Self::Loss(op, index(a), index(b)),
             Self::Reshape(a) => Self::Reshape(index(a)),
             Self::Broadcast(a) => Self::Broadcast(index(a)),
             Self::Transpose(a) => Self::Transpose(index(a)),
             Self::Concatenate(a, b, axis) => Self::Concatenate(index(a), index(b), axis),
             Self::SumAxis(a, axis) => Self::SumAxis(index(a), axis),
+            Self::MeanAxis(a, axis) => Self::MeanAxis(index(a), axis),
+            Self::VarianceAxis(a, axis) => Self::VarianceAxis(index(a), axis),
+            Self::RmsAxis(a, axis) => Self::RmsAxis(index(a), axis),
+            Self::LogSumExpAxis(a, axis) => Self::LogSumExpAxis(index(a), axis),
+            Self::SoftmaxAxis(a, axis) => Self::SoftmaxAxis(index(a), axis),
+            Self::LogSoftmaxAxis(a, axis) => Self::LogSoftmaxAxis(index(a), axis),
+            Self::NormalizeAxis(a, axis) => Self::NormalizeAxis(index(a), axis),
+            Self::ReverseAxis(a, axis) => Self::ReverseAxis(index(a), axis),
+            Self::SliceAxis(a, axis, start, end) => Self::SliceAxis(index(a), axis, start, end),
+            Self::PermuteAxes(a, axes, rank) => Self::PermuteAxes(index(a), axes, rank),
+            Self::CumulativeSumAxis(a, axis) => Self::CumulativeSumAxis(index(a), axis),
+            Self::RepeatAxis(a, axis, repeats) => Self::RepeatAxis(index(a), axis, repeats),
+            Self::RollAxis(a, axis, shift) => Self::RollAxis(index(a), axis, shift),
+            Self::Conv1d(a, b, geometry) => Self::Conv1d(index(a), index(b), geometry),
+            Self::Conv2d(a, b, geometry) => Self::Conv2d(index(a), index(b), geometry),
+            Self::AveragePool1d(a, geometry) => Self::AveragePool1d(index(a), geometry),
+            Self::MaxPool1d(a, geometry) => Self::MaxPool1d(index(a), geometry),
+            Self::AveragePool2d(a, geometry) => Self::AveragePool2d(index(a), geometry),
+            Self::MaxPool2d(a, geometry) => Self::MaxPool2d(index(a), geometry),
         }
     }
 }
@@ -230,6 +272,8 @@ impl TensorGraph {
                     match operation {
                         TensorCall::Matmul => Operation::Matmul(first, arguments[1].expression),
                         TensorCall::Unary(op) => Operation::Unary(op, first),
+                        TensorCall::MathUnary(op) => Operation::MathUnary(op, first),
+                        TensorCall::Loss(op) => Operation::Loss(op, first, arguments[1].expression),
                         TensorCall::Reshape => Operation::Reshape(first),
                         TensorCall::Broadcast => Operation::Broadcast(first),
                         TensorCall::Transpose => Operation::Transpose(first),
@@ -241,6 +285,128 @@ impl TensorGraph {
                         TensorCall::SumAxis => Operation::SumAxis(
                             first,
                             source_tensor::static_axis(syntax, arguments[1].expression)?,
+                        ),
+                        TensorCall::MeanAxis => Operation::MeanAxis(
+                            first,
+                            source_tensor::static_axis(syntax, arguments[1].expression)?,
+                        ),
+                        TensorCall::VarianceAxis => Operation::VarianceAxis(
+                            first,
+                            source_tensor::static_axis(syntax, arguments[1].expression)?,
+                        ),
+                        TensorCall::RmsAxis => Operation::RmsAxis(
+                            first,
+                            source_tensor::static_axis(syntax, arguments[1].expression)?,
+                        ),
+                        TensorCall::LogSumExpAxis => Operation::LogSumExpAxis(
+                            first,
+                            source_tensor::static_axis(syntax, arguments[1].expression)?,
+                        ),
+                        TensorCall::SoftmaxAxis => Operation::SoftmaxAxis(
+                            first,
+                            source_tensor::static_axis(syntax, arguments[1].expression)?,
+                        ),
+                        TensorCall::LogSoftmaxAxis => Operation::LogSoftmaxAxis(
+                            first,
+                            source_tensor::static_axis(syntax, arguments[1].expression)?,
+                        ),
+                        TensorCall::NormalizeAxis => Operation::NormalizeAxis(
+                            first,
+                            source_tensor::static_axis(syntax, arguments[1].expression)?,
+                        ),
+                        TensorCall::ReverseAxis => Operation::ReverseAxis(
+                            first,
+                            source_tensor::static_axis(syntax, arguments[1].expression)?,
+                        ),
+                        TensorCall::SliceAxis => Operation::SliceAxis(
+                            first,
+                            source_tensor::static_axis(syntax, arguments[1].expression)?,
+                            source_tensor::static_axis(syntax, arguments[2].expression)?,
+                            source_tensor::static_axis(syntax, arguments[3].expression)?,
+                        ),
+                        TensorCall::PermuteAxes => {
+                            let mut axes = [0; crate::value::MAX_TENSOR_RANK];
+                            for (slot, argument) in arguments[1..].iter().enumerate() {
+                                axes[slot] =
+                                    source_tensor::static_axis(syntax, argument.expression)?;
+                            }
+                            Operation::PermuteAxes(first, axes, arguments.len() - 1)
+                        }
+                        TensorCall::CumulativeSumAxis => Operation::CumulativeSumAxis(
+                            first,
+                            source_tensor::static_axis(syntax, arguments[1].expression)?,
+                        ),
+                        TensorCall::RepeatAxis => Operation::RepeatAxis(
+                            first,
+                            source_tensor::static_axis(syntax, arguments[1].expression)?,
+                            source_tensor::static_axis(syntax, arguments[2].expression)?,
+                        ),
+                        TensorCall::RollAxis => Operation::RollAxis(
+                            first,
+                            source_tensor::static_axis(syntax, arguments[1].expression)?,
+                            source_tensor::static_integer(syntax, arguments[2].expression)?,
+                        ),
+                        TensorCall::Conv1d => Operation::Conv1d(
+                            first,
+                            arguments[1].expression,
+                            [
+                                source_tensor::static_axis(syntax, arguments[2].expression)?,
+                                source_tensor::static_axis(syntax, arguments[3].expression)?,
+                                source_tensor::static_axis(syntax, arguments[4].expression)?,
+                                source_tensor::static_axis(syntax, arguments[5].expression)?,
+                            ],
+                        ),
+                        TensorCall::Conv2d => Operation::Conv2d(
+                            first,
+                            arguments[1].expression,
+                            [
+                                source_tensor::static_axis(syntax, arguments[2].expression)?,
+                                source_tensor::static_axis(syntax, arguments[3].expression)?,
+                                source_tensor::static_axis(syntax, arguments[4].expression)?,
+                                source_tensor::static_axis(syntax, arguments[5].expression)?,
+                                source_tensor::static_axis(syntax, arguments[6].expression)?,
+                                source_tensor::static_axis(syntax, arguments[7].expression)?,
+                                source_tensor::static_axis(syntax, arguments[8].expression)?,
+                                source_tensor::static_axis(syntax, arguments[9].expression)?,
+                            ],
+                        ),
+                        TensorCall::AveragePool1d => Operation::AveragePool1d(
+                            first,
+                            [
+                                source_tensor::static_axis(syntax, arguments[1].expression)?,
+                                source_tensor::static_axis(syntax, arguments[2].expression)?,
+                                source_tensor::static_axis(syntax, arguments[3].expression)?,
+                                source_tensor::static_axis(syntax, arguments[4].expression)?,
+                            ],
+                        ),
+                        TensorCall::MaxPool1d => Operation::MaxPool1d(
+                            first,
+                            [
+                                source_tensor::static_axis(syntax, arguments[1].expression)?,
+                                source_tensor::static_axis(syntax, arguments[2].expression)?,
+                            ],
+                        ),
+                        TensorCall::AveragePool2d => Operation::AveragePool2d(
+                            first,
+                            [
+                                source_tensor::static_axis(syntax, arguments[1].expression)?,
+                                source_tensor::static_axis(syntax, arguments[2].expression)?,
+                                source_tensor::static_axis(syntax, arguments[3].expression)?,
+                                source_tensor::static_axis(syntax, arguments[4].expression)?,
+                                source_tensor::static_axis(syntax, arguments[5].expression)?,
+                                source_tensor::static_axis(syntax, arguments[6].expression)?,
+                                source_tensor::static_axis(syntax, arguments[7].expression)?,
+                                source_tensor::static_axis(syntax, arguments[8].expression)?,
+                            ],
+                        ),
+                        TensorCall::MaxPool2d => Operation::MaxPool2d(
+                            first,
+                            [
+                                source_tensor::static_axis(syntax, arguments[1].expression)?,
+                                source_tensor::static_axis(syntax, arguments[2].expression)?,
+                                source_tensor::static_axis(syntax, arguments[3].expression)?,
+                                source_tensor::static_axis(syntax, arguments[4].expression)?,
+                            ],
                         ),
                         _ => return Err(unsupported(node.span)),
                     }
@@ -348,6 +514,10 @@ impl TensorGraph {
                 }
                 Operation::Matmul(a, b) => tensor::matmul_with_budget(input(a), input(b), budget),
                 Operation::Unary(op, a) => tensor::unary_with_budget(op, input(a), budget),
+                Operation::MathUnary(op, a) => tensor::math_unary_with_budget(op, input(a), budget),
+                Operation::Loss(op, a, b) => {
+                    tensor::loss_binary_with_budget(op, input(a), input(b), budget)
+                }
                 Operation::Reshape(a) => Ok(input(a).reshape(shape).expect("checked reshape")),
                 Operation::Broadcast(a) => {
                     tensor::broadcast_to_with_budget(input(a), shape, budget)
@@ -360,6 +530,95 @@ impl TensorGraph {
                 }
                 Operation::SumAxis(a, axis) => {
                     tensor::sum_axis_with_budget(input(a), axis, false, budget)
+                }
+                Operation::MeanAxis(a, axis) => {
+                    tensor::mean_axis_with_budget(input(a), axis, false, budget)
+                }
+                Operation::VarianceAxis(a, axis) => {
+                    tensor::variance_axis_with_budget(input(a), axis, false, budget)
+                }
+                Operation::RmsAxis(a, axis) => {
+                    tensor::rms_axis_with_budget(input(a), axis, false, budget)
+                }
+                Operation::LogSumExpAxis(a, axis) => {
+                    tensor::logsumexp_axis_with_budget(input(a), axis, false, budget)
+                }
+                Operation::SoftmaxAxis(a, axis) => {
+                    tensor::softmax_axis_with_budget(input(a), axis, budget)
+                }
+                Operation::LogSoftmaxAxis(a, axis) => {
+                    tensor::log_softmax_axis_with_budget(input(a), axis, budget)
+                }
+                Operation::NormalizeAxis(a, axis) => {
+                    tensor::normalize_axis_with_budget(input(a), axis, budget)
+                }
+                Operation::ReverseAxis(a, axis) => {
+                    tensor::reverse_axis_with_budget(input(a), axis, budget)
+                }
+                Operation::SliceAxis(a, axis, start, end) => {
+                    tensor::slice_axis_with_budget(input(a), axis, start, end, budget)
+                }
+                Operation::PermuteAxes(a, axes, rank) => {
+                    tensor::permute_axes_with_budget(input(a), &axes[..rank], budget)
+                }
+                Operation::CumulativeSumAxis(a, axis) => {
+                    tensor::cumulative_sum_axis_with_budget(input(a), axis, budget)
+                }
+                Operation::RepeatAxis(a, axis, repeats) => {
+                    tensor::repeat_axis_with_budget(input(a), axis, repeats, budget)
+                }
+                Operation::RollAxis(a, axis, shift) => {
+                    tensor::roll_axis_with_budget(input(a), axis, shift, budget)
+                }
+                Operation::Conv1d(a, b, [stride, dilation, pad_left, pad_right]) => {
+                    tensor::conv1d_with_budget(
+                        input(a), input(b), stride, dilation, pad_left, pad_right, budget,
+                    )
+                }
+                Operation::Conv2d(
+                    a,
+                    b,
+                    [stride_y, stride_x, dilation_y, dilation_x, pad_top, pad_bottom, pad_left, pad_right],
+                ) => tensor::conv2d_with_budget(
+                    input(a),
+                    input(b),
+                    stride_y,
+                    stride_x,
+                    dilation_y,
+                    dilation_x,
+                    pad_top,
+                    pad_bottom,
+                    pad_left,
+                    pad_right,
+                    budget,
+                ),
+                Operation::AveragePool1d(a, [window, stride, pad_left, pad_right]) => {
+                    tensor::avg_pool1d_with_budget(
+                        input(a), window, stride, pad_left, pad_right, budget,
+                    )
+                }
+                Operation::MaxPool1d(a, [window, stride]) => {
+                    tensor::max_pool1d_with_budget(input(a), window, stride, budget)
+                }
+                Operation::AveragePool2d(
+                    a,
+                    [window_y, window_x, stride_y, stride_x, pad_top, pad_bottom, pad_left, pad_right],
+                ) => tensor::avg_pool2d_with_budget(
+                    input(a),
+                    window_y,
+                    window_x,
+                    stride_y,
+                    stride_x,
+                    pad_top,
+                    pad_bottom,
+                    pad_left,
+                    pad_right,
+                    budget,
+                ),
+                Operation::MaxPool2d(a, [window_y, window_x, stride_y, stride_x]) => {
+                    tensor::max_pool2d_with_budget(
+                        input(a), window_y, window_x, stride_y, stride_x, budget,
+                    )
                 }
                 Operation::Alias(_) => unreachable!("aliases share an existing node"),
             }
@@ -455,7 +714,10 @@ impl TensorGraph {
             Operation::Input(_) => Ok(()),
             Operation::Binary(_, a, b)
             | Operation::Matmul(a, b)
-            | Operation::Concatenate(a, b, _) => {
+            | Operation::Concatenate(a, b, _)
+            | Operation::Conv1d(a, b, _)
+            | Operation::Conv2d(a, b, _)
+            | Operation::Loss(_, a, b) => {
                 let (left, right) = match node.op {
                     Operation::Binary(op, _, _) => tensor::binary_backward_with_budget(
                         op,
@@ -474,19 +736,77 @@ impl TensorGraph {
                         upstream,
                         budget,
                     )?,
+                    Operation::Conv1d(_, _, [stride, dilation, pad_left, pad_right]) => {
+                        tensor::conv1d_backward_with_budget(
+                            input(a),
+                            input(b),
+                            stride,
+                            dilation,
+                            pad_left,
+                            pad_right,
+                            upstream,
+                            budget,
+                        )?
+                    }
+                    Operation::Loss(op, _, _) => tensor::loss_binary_backward_with_budget(
+                        op,
+                        input(a),
+                        input(b),
+                        upstream,
+                        budget,
+                    )?,
+                    Operation::Conv2d(
+                        _,
+                        _,
+                        [stride_y, stride_x, dilation_y, dilation_x, pad_top, pad_bottom, pad_left, pad_right],
+                    ) => tensor::conv2d_backward_with_budget(
+                        input(a),
+                        input(b),
+                        stride_y,
+                        stride_x,
+                        dilation_y,
+                        dilation_x,
+                        pad_top,
+                        pad_bottom,
+                        pad_left,
+                        pad_right,
+                        upstream,
+                        budget,
+                    )?,
                     _ => unreachable!("checked binary operation"),
                 };
                 add(gradients, a, left, budget)?;
                 add(gradients, b, right, budget)
             }
             Operation::Unary(_, a)
+            | Operation::MathUnary(_, a)
             | Operation::Reshape(a)
             | Operation::Broadcast(a)
             | Operation::Transpose(a)
-            | Operation::SumAxis(a, _) => {
+            | Operation::SumAxis(a, _)
+            | Operation::MeanAxis(a, _)
+            | Operation::VarianceAxis(a, _)
+            | Operation::RmsAxis(a, _)
+            | Operation::LogSumExpAxis(a, _)
+            | Operation::SoftmaxAxis(a, _)
+            | Operation::LogSoftmaxAxis(a, _)
+            | Operation::NormalizeAxis(a, _)
+            | Operation::ReverseAxis(a, _)
+            | Operation::SliceAxis(a, _, _, _)
+            | Operation::PermuteAxes(a, _, _)
+            | Operation::CumulativeSumAxis(a, _)
+            | Operation::RepeatAxis(a, _, _)
+            | Operation::RollAxis(a, _, _)
+            | Operation::AveragePool1d(a, _)
+            | Operation::MaxPool1d(a, _)
+            | Operation::AveragePool2d(a, _)
+            | Operation::MaxPool2d(a, _) => {
                 let contribution = match node.op {
                     Operation::Unary(op, _) => {
                         tensor::unary_backward_with_budget(op, input(a), upstream, budget)?
+                    }
+                    Operation::MathUnary(op, _) => {
+                        tensor::math_unary_backward_with_budget(op, input(a), upstream, budget)?
                     }
                     Operation::Reshape(_) => upstream
                         .reshape(input(a).shape())
@@ -504,6 +824,150 @@ impl TensorGraph {
                         upstream,
                         budget,
                     )?,
+                    Operation::MeanAxis(_, axis) => tensor::mean_axis_backward_with_budget(
+                        input(a).shape(),
+                        axis,
+                        false,
+                        upstream,
+                        budget,
+                    )?,
+                    Operation::VarianceAxis(_, axis) => tensor::variance_axis_backward_with_budget(
+                        input(a),
+                        axis,
+                        false,
+                        upstream,
+                        budget,
+                    )?,
+                    Operation::RmsAxis(_, axis) => tensor::rms_axis_backward_with_budget(
+                        input(a),
+                        axis,
+                        false,
+                        upstream,
+                        budget,
+                    )?,
+                    Operation::LogSumExpAxis(_, axis) => {
+                        tensor::logsumexp_axis_backward_with_budget(
+                            input(a),
+                            axis,
+                            false,
+                            upstream,
+                            budget,
+                        )?
+                    }
+                    Operation::SoftmaxAxis(_, axis) => {
+                        tensor::softmax_axis_backward_with_budget(input(a), axis, upstream, budget)?
+                    }
+                    Operation::LogSoftmaxAxis(_, axis) => {
+                        tensor::log_softmax_axis_backward_with_budget(
+                            input(a),
+                            axis,
+                            upstream,
+                            budget,
+                        )?
+                    }
+                    Operation::NormalizeAxis(_, axis) => {
+                        tensor::normalize_axis_backward_with_budget(
+                            input(a),
+                            axis,
+                            upstream,
+                            budget,
+                        )?
+                    }
+                    Operation::ReverseAxis(_, axis) => tensor::reverse_axis_backward_with_budget(
+                        input(a).shape(),
+                        axis,
+                        upstream,
+                        budget,
+                    )?,
+                    Operation::SliceAxis(_, axis, start, end) => {
+                        tensor::slice_axis_backward_with_budget(
+                            input(a).shape(),
+                            axis,
+                            start,
+                            end,
+                            upstream,
+                            budget,
+                        )?
+                    }
+                    Operation::PermuteAxes(_, axes, rank) => {
+                        tensor::permute_axes_backward_with_budget(
+                            input(a).shape(),
+                            &axes[..rank],
+                            upstream,
+                            budget,
+                        )?
+                    }
+                    Operation::CumulativeSumAxis(_, axis) => {
+                        tensor::cumulative_sum_axis_backward_with_budget(
+                            input(a).shape(),
+                            axis,
+                            upstream,
+                            budget,
+                        )?
+                    }
+                    Operation::RepeatAxis(_, axis, repeats) => {
+                        tensor::repeat_axis_backward_with_budget(
+                            input(a).shape(),
+                            axis,
+                            repeats,
+                            upstream,
+                            budget,
+                        )?
+                    }
+                    Operation::RollAxis(_, axis, shift) => tensor::roll_axis_backward_with_budget(
+                        input(a).shape(),
+                        axis,
+                        shift,
+                        upstream,
+                        budget,
+                    )?,
+                    Operation::AveragePool1d(_, [window, stride, pad_left, pad_right]) => {
+                        tensor::avg_pool1d_backward_with_budget(
+                            input(a).shape(),
+                            window,
+                            stride,
+                            pad_left,
+                            pad_right,
+                            upstream,
+                            budget,
+                        )?
+                    }
+                    Operation::MaxPool1d(_, [window, stride]) => {
+                        tensor::max_pool1d_backward_with_budget(
+                            input(a),
+                            window,
+                            stride,
+                            upstream,
+                            budget,
+                        )?
+                    }
+                    Operation::AveragePool2d(
+                        _,
+                        [window_y, window_x, stride_y, stride_x, pad_top, pad_bottom, pad_left, pad_right],
+                    ) => tensor::avg_pool2d_backward_with_budget(
+                        input(a).shape(),
+                        window_y,
+                        window_x,
+                        stride_y,
+                        stride_x,
+                        pad_top,
+                        pad_bottom,
+                        pad_left,
+                        pad_right,
+                        upstream,
+                        budget,
+                    )?,
+                    Operation::MaxPool2d(_, [window_y, window_x, stride_y, stride_x]) => {
+                        tensor::max_pool2d_backward_with_budget(
+                            input(a),
+                            window_y,
+                            window_x,
+                            stride_y,
+                            stride_x,
+                            upstream,
+                            budget,
+                        )?
+                    }
                     _ => unreachable!("checked unary operation"),
                 };
                 add(gradients, a, contribution, budget)
@@ -559,7 +1023,7 @@ fn sum_operand(
 }
 
 fn unsupported(span: Span) -> Diagnostic {
-    error(span, "unsupported tensor gradient operation; use named tensors, arithmetic, matmul, unary activations, reshape, broadcast, transpose, tensor_concat or tensor_sum_axis")
+    error(span, "unsupported tensor gradient operation; use named tensors, arithmetic, matmul, unary activations, reshape, broadcast, transpose, tensor_concat, reductions, normalization, slicing, permutation, reverse, cumulative-sum, convolution or pooling tensor operations")
 }
 
 fn at(mut error: Diagnostic, span: Span) -> Diagnostic {

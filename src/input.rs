@@ -329,9 +329,9 @@ impl<'a> InputState<'a> {
                 }
                 break;
             }
-            let allowance = (line_limit - bytes.len())
-                .min(self.limits.max_total_bytes - self.consumed)
-                .min(4096);
+            let remaining_line = line_limit - bytes.len();
+            let remaining_total = self.limits.max_total_bytes - self.consumed;
+            let allowance = remaining_line.min(remaining_total).min(4096);
             if allowance == 0 {
                 return Err(limit(span, "input line or cumulative byte quota exceeded"));
             }
@@ -354,10 +354,12 @@ impl<'a> InputState<'a> {
             if needed > bytes.capacity() {
                 // Bounded geometric growth avoids quadratic reallocation with
                 // readers that expose only one byte at a time.
+                let remaining_total = self.limits.max_total_bytes - self.consumed;
+                let maximum = bytes.len().saturating_add(remaining_total).min(line_limit);
                 let capacity = needed
                     .max(bytes.capacity().saturating_mul(2))
-                    .max(64)
-                    .min(line_limit);
+                    .max(64.min(maximum))
+                    .min(maximum);
                 budget.charge(bytes.len() as u64, span)?;
                 bytes
                     .try_reserve_exact(capacity - bytes.len())

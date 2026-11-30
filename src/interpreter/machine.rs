@@ -1,4 +1,7 @@
 //! Resumable expressions and isolated call frames; no host recursion.
+
+mod storage_pool;
+
 use super::{OutputEvent, PrintValue};
 use crate::{
     ast::{BinaryOperator, MatchLiteral, OutputTarget},
@@ -13,6 +16,7 @@ use crate::{
     },
     value::{TupleValue, Value},
 };
+use storage_pool::{FrameStoragePool, MAX_SPARE_BUFFER_ITEMS};
 
 enum Stage {
     Defaults(usize),
@@ -153,8 +157,6 @@ struct Frame<'a> {
 }
 
 type FrameStorage = (Vec<Value>, Vec<bool>, Workspace);
-// One spare per execution. Larger frames release their buffers immediately.
-const MAX_SPARE_BUFFER_ITEMS: usize = 128;
 
 impl<'a> Frame<'a> {
     fn take_storage(&mut self) -> FrameStorage {
@@ -424,7 +426,7 @@ fn run_plan<'a>(
     };
     let mut live_slots = initial.environment.len();
     let mut frames = vec![initial];
-    let mut spare: Option<FrameStorage> = None;
+    let mut spares = FrameStoragePool::default();
     let mut events: Vec<OutputEvent> = Vec::new();
     let mut calls = u64::from(is_host_call);
     let mut prints = 0;
@@ -569,10 +571,7 @@ fn run_plan<'a>(
                         let (mut environment, mut supplied, workspace) = if terminal {
                             frame.recycle_storage()
                         } else if let Some((mut environment, mut supplied, workspace)) =
-                            spare.take().filter(|(environment, supplied, _)| {
-                                environment.capacity() >= function.slots
-                                    && supplied.capacity() >= function.defaults.len()
-                            })
+                            spares.take(function.slots, function.defaults.len())
                         {
                             environment.resize(function.slots, Value::Unit);
                             supplied.resize(function.defaults.len(), false);
@@ -1094,7 +1093,7 @@ fn run_plan<'a>(
                     let result = finished.take_result(program);
                     if let Some(caller) = frames.last_mut() {
                         if let Some(storage) = finished.take_spare_storage() {
-                            spare = Some(storage);
+                            spares.insert(storage);
                         }
                         caller.workspace.accept(result);
                     } else {

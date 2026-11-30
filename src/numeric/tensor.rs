@@ -2,11 +2,69 @@
 //!
 //! Host calls and source evaluation share the same budgeted kernels.
 
+mod advanced_math;
+pub mod attention;
+mod axis;
+pub mod classification;
 mod concatenate;
+mod convolution;
+pub mod embedding;
+pub mod layout;
+pub mod linear;
+mod loss;
+pub mod normalization;
+pub mod pairwise;
+pub mod reduction_ext;
+pub mod resample;
+pub mod segment;
+mod shape_ops;
 
+pub use axis::{
+    cumulative_sum_axis, cumulative_sum_axis_backward, log_softmax_axis, log_softmax_axis_backward,
+    logsumexp_axis, logsumexp_axis_backward, mean_axis, mean_axis_backward, normalize_axis,
+    normalize_axis_backward, permute_axes, permute_axes_backward, reverse_axis, rms_axis,
+    rms_axis_backward, slice_axis, slice_axis_backward, softmax_axis, softmax_axis_backward,
+    variance_axis, variance_axis_backward,
+};
+pub(crate) use axis::{
+    cumulative_sum_axis_backward_with_budget, cumulative_sum_axis_with_budget,
+    log_softmax_axis_backward_with_budget, log_softmax_axis_with_budget,
+    logsumexp_axis_backward_with_budget, logsumexp_axis_with_budget,
+    mean_axis_backward_with_budget, mean_axis_with_budget, normalize_axis_backward_with_budget,
+    normalize_axis_with_budget, permute_axes_backward_with_budget, permute_axes_with_budget,
+    permute_shape, reverse_axis_backward_with_budget, reverse_axis_with_budget,
+    rms_axis_backward_with_budget, rms_axis_with_budget, slice_axis_backward_with_budget,
+    slice_axis_with_budget, slice_shape, softmax_axis_backward_with_budget,
+    softmax_axis_with_budget, variance_axis_backward_with_budget, variance_axis_with_budget,
+};
+
+pub use advanced_math::{math_unary, math_unary_backward, TensorMathUnary};
+pub(crate) use advanced_math::{math_unary_backward_with_budget, math_unary_with_budget};
 pub use concatenate::{concatenate, concatenate_backward};
 pub(crate) use concatenate::{
     concatenate_backward_with_budget, concatenate_shape, concatenate_with_budget,
+};
+pub use convolution::{
+    avg_pool1d, avg_pool1d_backward, avg_pool2d, avg_pool2d_backward, conv1d, conv1d_backward,
+    conv2d, conv2d_backward, conv_transpose1d, max_pool1d, max_pool1d_backward, max_pool2d,
+    max_pool2d_backward,
+};
+pub(crate) use convolution::{
+    avg_pool1d_backward_with_budget, avg_pool1d_with_budget, avg_pool2d_backward_with_budget,
+    avg_pool2d_with_budget, conv1d_backward_with_budget, conv1d_shape, conv1d_with_budget,
+    conv2d_backward_with_budget, conv2d_shape, conv2d_with_budget, conv_transpose1d_with_budget,
+    max_pool1d_backward_with_budget, max_pool1d_with_budget, max_pool2d_backward_with_budget,
+    max_pool2d_with_budget,
+};
+pub use loss::{loss_binary, loss_binary_backward, TensorLoss};
+pub(crate) use loss::{loss_binary_backward_with_budget, loss_binary_with_budget};
+pub use shape_ops::{
+    pad_axis, pad_axis_backward, repeat_axis, repeat_axis_backward, roll_axis, roll_axis_backward,
+};
+pub(crate) use shape_ops::{
+    pad_axis_backward_with_budget, pad_axis_shape, pad_axis_with_budget,
+    repeat_axis_backward_with_budget, repeat_axis_shape, repeat_axis_with_budget,
+    roll_axis_backward_with_budget, roll_axis_with_budget,
 };
 
 use super::{buffer, compensated, domain, length_error};

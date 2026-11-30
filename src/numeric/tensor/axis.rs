@@ -1,0 +1,1123 @@
+//! Explicitly budgeted axis-wise tensor kernels.
+//!
+//! The routines in this module operate directly on immutable row-major tensor
+//! storage.  They do not materialize transposes or expanded intermediates, and
+//! all result payloads are charged through the caller's shared execution budget.
+
+use crate::{
+    diagnostics::{Diagnostic, Span},
+    limits::Budget,
+    numeric::{buffer, compensated, domain},
+    value::{finite_number, FiniteFloat, NumericTensor, MAX_TENSOR_RANK},
+};
+
+use super::{checked_shape, finish, shape_error, TensorLimits};
+
+#[derive(Clone, Copy, Debug)]
+struct AxisPlan {
+    shape: [usize; MAX_TENSOR_RANK],
+    rank: usize,
+    axis: usize,
+    extent: usize,
+    outer: usize,
+    inner: usize,
+    groups: usize,
+}
+
+impl AxisPlan {
+    fn new(shape: &[usize], axis: usize) -> Result<Self, Diagnostic> {
+        checked_shape(shape)?;
+        if axis >= shape.len() {
+            return Err(shape_error("tensor axis is outside the input rank"));
+        }
+        let mut stored = [0; MAX_TENSOR_RANK];
+        stored[..shape.len()].copy_from_slice(shape);
+        let outer = shape[..axis].iter().product::<usize>();
+        let extent = shape[axis];
+        let inner = shape[axis + 1..].iter().product::<usize>();
+        let groups = outer.checked_mul(inner).ok_or_else(|| {
+            shape_error("tensor axis group count exceeds its bounded representation")
+        })?;
+        Ok(Self {
+            shape: stored,
+            rank: shape.len(),
+            axis,
+            extent,
+            outer,
+            inner,
+            groups,
+        })
+    }
+
+    fn input_shape(&self) -> &[usize] {
+        &self.shape[..self.rank]
+    }
+
+    fn reduced_shape(&self, keep_dims: bool) -> ([usize; MAX_TENSOR_RANK], usize) {
+        let mut shape = self.shape;
+        if keep_dims {
+            shape[self.axis] = 1;
+            (shape, self.rank)
+        } else {
+            shape.copy_within(self.axis + 1..self.rank, self.axis);
+            (shape, self.rank - 1)
+        }
+    }
+
+    fn group_base(&self, group: usize) -> usize {
+        let outer = group / self.inner;
+        let inner = group % self.inner;
+        outer * self.extent * self.inner + inner
+    }
+
+    fn input_index(&self, group: usize, axis_index: usize) -> usize {
+        self.group_base(group) + axis_index * self.inner
+    }
+
+    fn reduced_offset_from_input(&self, flat: usize) -> usize {
+        let row = self.extent * self.inner;
+        (flat / row) * self.inner + flat % self.inner
+    }
+
+    fn require_nonempty(&self, operation: &str) -> Result<(), Diagnostic> {
+        if self.extent == 0 {
+            Err(domain(
+                Span::default(),
+                &format!("{operation} requires a nonempty reduction axis"),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn same_shape(&self, tensor: &NumericTensor, operation: &str) -> Result<(), Diagnostic> {
+        if tensor.shape() == self.input_shape() {
+            Ok(())
+        } else {
+            Err(shape_error(operation))
+        }
+    }
+
+    fn exact_reduced_shape(
+        &self,
+        keep_dims: bool,
+        tensor: &NumericTensor,
+        operation: &str,
+    ) -> Result<(), Diagnostic> {
+        let (shape, rank) = self.reduced_shape(keep_dims);
+        if tensor.shape() == &shape[..rank] {
+            Ok(())
+        } else {
+            Err(shape_error(operation))
+        }
+    }
+}
+
+fn charge_work(budget: &mut Budget, units: usize, per_cell: u64) -> Result<(), Diagnostic> {
+    let work = (units as u64).checked_mul(per_cell).ok_or_else(|| {
+        Diagnostic::new(
+            crate::diagnostics::DiagnosticKind::ExecutionLimit,
+            Span::default(),
+            "tensor axis work overflow",
+        )
+    })?;
+    budget.charge(work, Span::default())
+}
+
+fn stable_mean(
+    cells: &[FiniteFloat],
+    plan: AxisPlan,
+    group: usize,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<f64, Diagnostic> {
+    let denominator = plan.extent as f64;
+    let values = || (0..plan.extent).map(|axis| Ok(cells[plan.input_index(group, axis)].get()));
+    if let Ok(sum) = compensated(values(), span) {
+        return Ok(sum / denominator);
+    }
+    charge_work(budget, plan.extent, 2)?;
+    if let Ok(average) = compensated(
+        (0..plan.extent).map(|axis| Ok(cells[plan.input_index(group, axis)].get() / denominator)),
+        span,
+    ) {
+        return Ok(average);
+    }
+    charge_work(budget, plan.extent, 3)?;
+    let scale = (0..plan.extent)
+        .map(|axis| cells[plan.input_index(group, axis)].get().abs())
+        .fold(0.0_f64, f64::max);
+    if scale == 0.0 {
+        return Ok(0.0);
+    }
+    let normalized = compensated(
+        (0..plan.extent).map(|axis| Ok(cells[plan.input_index(group, axis)].get() / scale)),
+        span,
+    )?;
+    finite_number((normalized / denominator).clamp(-1.0, 1.0) * scale, span).map(FiniteFloat::get)
+}
+
+fn stable_l2_group(
+    cells: &[FiniteFloat],
+    plan: AxisPlan,
+    group: usize,
+    span: Span,
+) -> Result<(f64, f64), Diagnostic> {
+    let scale = (0..plan.extent)
+        .map(|axis| cells[plan.input_index(group, axis)].get().abs())
+        .fold(0.0_f64, f64::max);
+    if scale == 0.0 {
+        return Ok((0.0, 0.0));
+    }
+    let squares = (0..plan.extent).map(|axis| {
+        let normalized = cells[plan.input_index(group, axis)].get() / scale;
+        Ok(normalized * normalized)
+    });
+    Ok((scale, compensated(squares, span)?.sqrt()))
+}
+
+fn shifted_exp(value: f64, maximum: f64) -> f64 {
+    let shifted = value - maximum;
+    if shifted.is_finite() {
+        shifted.exp()
+    } else {
+        0.0
+    }
+}
+
+fn log_partition_group(
+    cells: &[FiniteFloat],
+    plan: AxisPlan,
+    group: usize,
+    span: Span,
+) -> Result<(f64, f64), Diagnostic> {
+    let maximum = (0..plan.extent)
+        .map(|axis| cells[plan.input_index(group, axis)].get())
+        .fold(f64::NEG_INFINITY, f64::max);
+    let terms = (0..plan.extent).map(|axis| {
+        Ok(shifted_exp(
+            cells[plan.input_index(group, axis)].get(),
+            maximum,
+        ))
+    });
+    let sum = compensated(terms, span)?;
+    Ok((maximum, sum.ln()))
+}
+
+fn dot_group(
+    left: &[FiniteFloat],
+    right: &[FiniteFloat],
+    plan: AxisPlan,
+    group: usize,
+    span: Span,
+) -> Result<f64, Diagnostic> {
+    let terms = (0..plan.extent).map(|axis| {
+        let index = plan.input_index(group, axis);
+        finite_number(left[index].get() * right[index].get(), span).map(FiniteFloat::get)
+    });
+    compensated(terms, span)
+}
+
+/// Arithmetic mean over one axis.
+pub fn mean_axis(
+    input: &NumericTensor,
+    axis: usize,
+    keep_dims: bool,
+    limits: TensorLimits,
+) -> Result<NumericTensor, Diagnostic> {
+    mean_axis_with_budget(input, axis, keep_dims, &mut limits.budget())
+}
+
+pub(crate) fn mean_axis_with_budget(
+    input: &NumericTensor,
+    axis: usize,
+    keep_dims: bool,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let plan = AxisPlan::new(input.shape(), axis)?;
+    plan.require_nonempty("tensor mean")?;
+    let (shape, rank) = plan.reduced_shape(keep_dims);
+    let target = &shape[..rank];
+    charge_work(budget, plan.groups, (4 + plan.rank) as u64)?;
+    charge_work(budget, input.len(), 5)?;
+    let span = Span::default();
+    let mut output = buffer(plan.groups, budget, span)?;
+    for group in 0..plan.groups {
+        output.push(finite_number(
+            stable_mean(input.cells(), plan, group, budget, span)?,
+            span,
+        )?);
+    }
+    finish(output, target)
+}
+
+/// Reverse pass for `mean_axis`.
+pub fn mean_axis_backward(
+    original_shape: &[usize],
+    axis: usize,
+    keep_dims: bool,
+    upstream: &NumericTensor,
+    limits: TensorLimits,
+) -> Result<NumericTensor, Diagnostic> {
+    mean_axis_backward_with_budget(
+        original_shape,
+        axis,
+        keep_dims,
+        upstream,
+        &mut limits.budget(),
+    )
+}
+
+pub(crate) fn mean_axis_backward_with_budget(
+    original_shape: &[usize],
+    axis: usize,
+    keep_dims: bool,
+    upstream: &NumericTensor,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let plan = AxisPlan::new(original_shape, axis)?;
+    plan.require_nonempty("tensor mean")?;
+    plan.exact_reduced_shape(
+        keep_dims,
+        upstream,
+        "tensor mean backward requires the exact reduced shape",
+    )?;
+    charge_work(
+        budget,
+        original_shape.iter().product(),
+        (3 + plan.rank) as u64,
+    )?;
+    let span = Span::default();
+    let count = original_shape.iter().product();
+    let mut output = buffer(count, budget, span)?;
+    let denominator = plan.extent as f64;
+    for flat in 0..count {
+        let reduced = plan.reduced_offset_from_input(flat);
+        output.push(finite_number(
+            upstream.cells()[reduced].get() / denominator,
+            span,
+        )?);
+    }
+    finish(output, original_shape)
+}
+
+/// Population variance over one axis.  The mean and squared deviations are
+/// evaluated independently for each row-major axis group.
+pub fn variance_axis(
+    input: &NumericTensor,
+    axis: usize,
+    keep_dims: bool,
+    limits: TensorLimits,
+) -> Result<NumericTensor, Diagnostic> {
+    variance_axis_with_budget(input, axis, keep_dims, &mut limits.budget())
+}
+
+pub(crate) fn variance_axis_with_budget(
+    input: &NumericTensor,
+    axis: usize,
+    keep_dims: bool,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let plan = AxisPlan::new(input.shape(), axis)?;
+    plan.require_nonempty("tensor variance")?;
+    let (shape, rank) = plan.reduced_shape(keep_dims);
+    let span = Span::default();
+    charge_work(budget, plan.groups, (6 + plan.rank) as u64)?;
+    charge_work(budget, input.len(), 10)?;
+    let mut output = buffer(plan.groups, budget, span)?;
+    for group in 0..plan.groups {
+        let mean = stable_mean(input.cells(), plan, group, budget, span)?;
+        let scale = (0..plan.extent)
+            .map(|axis| (input.cells()[plan.input_index(group, axis)].get() - mean).abs())
+            .fold(0.0_f64, f64::max);
+        let variance = if scale == 0.0 {
+            0.0
+        } else {
+            let squares = (0..plan.extent).map(|axis| {
+                let difference = input.cells()[plan.input_index(group, axis)].get() - mean;
+                let normalized = difference / scale;
+                Ok(normalized * normalized)
+            });
+            let average = compensated(squares, span)? / plan.extent as f64;
+            finite_number((scale * average.sqrt()).powi(2), span)?.get()
+        };
+        output.push(finite_number(variance, span)?);
+    }
+    finish(output, &shape[..rank])
+}
+
+/// Reverse pass for population variance: `2 * (x - mean(x)) / n` times the
+/// upstream cotangent.
+pub fn variance_axis_backward(
+    input: &NumericTensor,
+    axis: usize,
+    keep_dims: bool,
+    upstream: &NumericTensor,
+    limits: TensorLimits,
+) -> Result<NumericTensor, Diagnostic> {
+    variance_axis_backward_with_budget(input, axis, keep_dims, upstream, &mut limits.budget())
+}
+
+pub(crate) fn variance_axis_backward_with_budget(
+    input: &NumericTensor,
+    axis: usize,
+    keep_dims: bool,
+    upstream: &NumericTensor,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let plan = AxisPlan::new(input.shape(), axis)?;
+    plan.require_nonempty("tensor variance")?;
+    plan.exact_reduced_shape(
+        keep_dims,
+        upstream,
+        "tensor variance backward requires the exact reduced shape",
+    )?;
+    let span = Span::default();
+    charge_work(budget, plan.groups, (4 + plan.rank) as u64)?;
+    charge_work(budget, input.len(), 11)?;
+    let mut means = buffer(plan.groups, budget, span)?;
+    for group in 0..plan.groups {
+        means.push(finite_number(
+            stable_mean(input.cells(), plan, group, budget, span)?,
+            span,
+        )?);
+    }
+    let mut output = buffer(input.len(), budget, span)?;
+    let factor = 2.0 / plan.extent as f64;
+    for flat in 0..input.len() {
+        let reduced = plan.reduced_offset_from_input(flat);
+        let difference =
+            finite_number(input.cells()[flat].get() - means[reduced].get(), span)?.get();
+        let scaled = finite_number(difference * factor, span)?.get();
+        output.push(finite_number(
+            upstream.cells()[reduced].get() * scaled,
+            span,
+        )?);
+    }
+    finish(output, input.shape())
+}
+
+/// Root-mean-square reduction over one axis.  Scaling before squaring permits
+/// finite RMS values even when the unscaled sum of squares would overflow.
+pub fn rms_axis(
+    input: &NumericTensor,
+    axis: usize,
+    keep_dims: bool,
+    limits: TensorLimits,
+) -> Result<NumericTensor, Diagnostic> {
+    rms_axis_with_budget(input, axis, keep_dims, &mut limits.budget())
+}
+
+pub(crate) fn rms_axis_with_budget(
+    input: &NumericTensor,
+    axis: usize,
+    keep_dims: bool,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let plan = AxisPlan::new(input.shape(), axis)?;
+    plan.require_nonempty("tensor rms")?;
+    let (shape, rank) = plan.reduced_shape(keep_dims);
+    let span = Span::default();
+    charge_work(budget, plan.groups, (4 + plan.rank) as u64)?;
+    charge_work(budget, input.len(), 7)?;
+    let mut output = buffer(plan.groups, budget, span)?;
+    for group in 0..plan.groups {
+        let (scale, normalized_norm) = stable_l2_group(input.cells(), plan, group, span)?;
+        let rms = if scale == 0.0 {
+            0.0
+        } else {
+            let normalized_rms = normalized_norm / (plan.extent as f64).sqrt();
+            finite_number(scale * normalized_rms, span)?.get()
+        };
+        output.push(finite_number(rms, span)?);
+    }
+    finish(output, &shape[..rank])
+}
+
+/// Reverse pass for RMS. A zero-valued group has the zero subgradient.
+pub fn rms_axis_backward(
+    input: &NumericTensor,
+    axis: usize,
+    keep_dims: bool,
+    upstream: &NumericTensor,
+    limits: TensorLimits,
+) -> Result<NumericTensor, Diagnostic> {
+    rms_axis_backward_with_budget(input, axis, keep_dims, upstream, &mut limits.budget())
+}
+
+pub(crate) fn rms_axis_backward_with_budget(
+    input: &NumericTensor,
+    axis: usize,
+    keep_dims: bool,
+    upstream: &NumericTensor,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let plan = AxisPlan::new(input.shape(), axis)?;
+    plan.require_nonempty("tensor rms")?;
+    plan.exact_reduced_shape(
+        keep_dims,
+        upstream,
+        "tensor rms backward requires the exact reduced shape",
+    )?;
+    let span = Span::default();
+    charge_work(budget, plan.groups, (4 + plan.rank) as u64)?;
+    charge_work(budget, input.len(), 12)?;
+    let mut rms = buffer(plan.groups, budget, span)?;
+    for group in 0..plan.groups {
+        let (scale, normalized_norm) = stable_l2_group(input.cells(), plan, group, span)?;
+        let value = if scale == 0.0 {
+            0.0
+        } else {
+            let normalized_rms = normalized_norm / (plan.extent as f64).sqrt();
+            scale * normalized_rms
+        };
+        rms.push(finite_number(value, span)?);
+    }
+    let denominator = plan.extent as f64;
+    let mut output = buffer(input.len(), budget, span)?;
+    for flat in 0..input.len() {
+        let reduced = plan.reduced_offset_from_input(flat);
+        let root = rms[reduced].get();
+        let value = if root == 0.0 {
+            0.0
+        } else {
+            let normalized = input.cells()[flat].get() / root;
+            upstream.cells()[reduced].get() * (normalized / denominator)
+        };
+        output.push(finite_number(value, span)?);
+    }
+    finish(output, input.shape())
+}
+
+/// Stable log-sum-exp reduction over one axis.
+pub fn logsumexp_axis(
+    input: &NumericTensor,
+    axis: usize,
+    keep_dims: bool,
+    limits: TensorLimits,
+) -> Result<NumericTensor, Diagnostic> {
+    logsumexp_axis_with_budget(input, axis, keep_dims, &mut limits.budget())
+}
+
+pub(crate) fn logsumexp_axis_with_budget(
+    input: &NumericTensor,
+    axis: usize,
+    keep_dims: bool,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let plan = AxisPlan::new(input.shape(), axis)?;
+    plan.require_nonempty("tensor logsumexp")?;
+    let (shape, rank) = plan.reduced_shape(keep_dims);
+    let span = Span::default();
+    charge_work(budget, plan.groups, (5 + plan.rank) as u64)?;
+    charge_work(budget, input.len(), 8)?;
+    let mut output = buffer(plan.groups, budget, span)?;
+    for group in 0..plan.groups {
+        let (maximum, log_sum) = log_partition_group(input.cells(), plan, group, span)?;
+        output.push(finite_number(maximum + log_sum, span)?);
+    }
+    finish(output, &shape[..rank])
+}
+
+/// Reverse pass for log-sum-exp, equal to a softmax-weighted upstream.
+pub fn logsumexp_axis_backward(
+    input: &NumericTensor,
+    axis: usize,
+    keep_dims: bool,
+    upstream: &NumericTensor,
+    limits: TensorLimits,
+) -> Result<NumericTensor, Diagnostic> {
+    logsumexp_axis_backward_with_budget(input, axis, keep_dims, upstream, &mut limits.budget())
+}
+
+pub(crate) fn logsumexp_axis_backward_with_budget(
+    input: &NumericTensor,
+    axis: usize,
+    keep_dims: bool,
+    upstream: &NumericTensor,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let plan = AxisPlan::new(input.shape(), axis)?;
+    plan.require_nonempty("tensor logsumexp")?;
+    plan.exact_reduced_shape(
+        keep_dims,
+        upstream,
+        "tensor logsumexp backward requires the exact reduced shape",
+    )?;
+    let span = Span::default();
+    charge_work(budget, input.len(), 12)?;
+    let mut output = buffer(input.len(), budget, span)?;
+    output.resize(input.len(), finite_number(0.0, span)?);
+    for group in 0..plan.groups {
+        let (maximum, log_sum) = log_partition_group(input.cells(), plan, group, span)?;
+        let normalization = log_sum.exp();
+        let upstream_value = upstream.cells()[group].get();
+        for axis_index in 0..plan.extent {
+            let index = plan.input_index(group, axis_index);
+            let probability = shifted_exp(input.cells()[index].get(), maximum) / normalization;
+            output[index] = finite_number(upstream_value * probability, span)?;
+        }
+    }
+    finish(output, input.shape())
+}
+
+/// Stable softmax over one axis.
+pub fn softmax_axis(
+    input: &NumericTensor,
+    axis: usize,
+    limits: TensorLimits,
+) -> Result<NumericTensor, Diagnostic> {
+    softmax_axis_with_budget(input, axis, &mut limits.budget())
+}
+
+pub(crate) fn softmax_axis_with_budget(
+    input: &NumericTensor,
+    axis: usize,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let plan = AxisPlan::new(input.shape(), axis)?;
+    plan.require_nonempty("tensor softmax")?;
+    let span = Span::default();
+    charge_work(budget, input.len(), 12)?;
+    let mut output = buffer(input.len(), budget, span)?;
+    output.resize(input.len(), finite_number(0.0, span)?);
+    for group in 0..plan.groups {
+        let (maximum, log_sum) = log_partition_group(input.cells(), plan, group, span)?;
+        let normalization = log_sum.exp();
+        for axis_index in 0..plan.extent {
+            let index = plan.input_index(group, axis_index);
+            output[index] = finite_number(
+                shifted_exp(input.cells()[index].get(), maximum) / normalization,
+                span,
+            )?;
+        }
+    }
+    finish(output, input.shape())
+}
+
+/// Vector-Jacobian product for axis softmax.
+pub fn softmax_axis_backward(
+    input: &NumericTensor,
+    axis: usize,
+    upstream: &NumericTensor,
+    limits: TensorLimits,
+) -> Result<NumericTensor, Diagnostic> {
+    softmax_axis_backward_with_budget(input, axis, upstream, &mut limits.budget())
+}
+
+pub(crate) fn softmax_axis_backward_with_budget(
+    input: &NumericTensor,
+    axis: usize,
+    upstream: &NumericTensor,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let plan = AxisPlan::new(input.shape(), axis)?;
+    plan.require_nonempty("tensor softmax")?;
+    plan.same_shape(
+        upstream,
+        "tensor softmax backward requires upstream to match the input shape",
+    )?;
+    let span = Span::default();
+    charge_work(budget, input.len(), 20)?;
+    let softmax = softmax_axis_with_budget(input, axis, budget)?;
+    let mut output = buffer(input.len(), budget, span)?;
+    output.resize(input.len(), finite_number(0.0, span)?);
+    for group in 0..plan.groups {
+        let dot = dot_group(softmax.cells(), upstream.cells(), plan, group, span)?;
+        for axis_index in 0..plan.extent {
+            let index = plan.input_index(group, axis_index);
+            let value = softmax.cells()[index].get() * (upstream.cells()[index].get() - dot);
+            output[index] = finite_number(value, span)?;
+        }
+    }
+    finish(output, input.shape())
+}
+
+/// Stable log-softmax over one axis.
+pub fn log_softmax_axis(
+    input: &NumericTensor,
+    axis: usize,
+    limits: TensorLimits,
+) -> Result<NumericTensor, Diagnostic> {
+    log_softmax_axis_with_budget(input, axis, &mut limits.budget())
+}
+
+pub(crate) fn log_softmax_axis_with_budget(
+    input: &NumericTensor,
+    axis: usize,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let plan = AxisPlan::new(input.shape(), axis)?;
+    plan.require_nonempty("tensor log-softmax")?;
+    let span = Span::default();
+    charge_work(budget, input.len(), 12)?;
+    let mut output = buffer(input.len(), budget, span)?;
+    output.resize(input.len(), finite_number(0.0, span)?);
+    for group in 0..plan.groups {
+        let (maximum, log_sum) = log_partition_group(input.cells(), plan, group, span)?;
+        let partition = finite_number(maximum + log_sum, span)?.get();
+        for axis_index in 0..plan.extent {
+            let index = plan.input_index(group, axis_index);
+            output[index] = finite_number(input.cells()[index].get() - partition, span)?;
+        }
+    }
+    finish(output, input.shape())
+}
+
+/// Vector-Jacobian product for log-softmax.
+pub fn log_softmax_axis_backward(
+    input: &NumericTensor,
+    axis: usize,
+    upstream: &NumericTensor,
+    limits: TensorLimits,
+) -> Result<NumericTensor, Diagnostic> {
+    log_softmax_axis_backward_with_budget(input, axis, upstream, &mut limits.budget())
+}
+
+pub(crate) fn log_softmax_axis_backward_with_budget(
+    input: &NumericTensor,
+    axis: usize,
+    upstream: &NumericTensor,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let plan = AxisPlan::new(input.shape(), axis)?;
+    plan.require_nonempty("tensor log-softmax")?;
+    plan.same_shape(
+        upstream,
+        "tensor log-softmax backward requires upstream to match the input shape",
+    )?;
+    let span = Span::default();
+    charge_work(budget, input.len(), 20)?;
+    let log_softmax = log_softmax_axis_with_budget(input, axis, budget)?;
+    let mut output = buffer(input.len(), budget, span)?;
+    output.resize(input.len(), finite_number(0.0, span)?);
+    for group in 0..plan.groups {
+        let sum = compensated(
+            (0..plan.extent)
+                .map(|axis_index| Ok(upstream.cells()[plan.input_index(group, axis_index)].get())),
+            span,
+        )?;
+        for axis_index in 0..plan.extent {
+            let index = plan.input_index(group, axis_index);
+            let probability = log_softmax.cells()[index].get().exp();
+            output[index] = finite_number(upstream.cells()[index].get() - probability * sum, span)?;
+        }
+    }
+    finish(output, input.shape())
+}
+
+/// L2-normalize every group along one axis.  A zero-norm group is rejected so
+/// that the operation and its derivative have a single deterministic domain.
+pub fn normalize_axis(
+    input: &NumericTensor,
+    axis: usize,
+    limits: TensorLimits,
+) -> Result<NumericTensor, Diagnostic> {
+    normalize_axis_with_budget(input, axis, &mut limits.budget())
+}
+
+pub(crate) fn normalize_axis_with_budget(
+    input: &NumericTensor,
+    axis: usize,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let plan = AxisPlan::new(input.shape(), axis)?;
+    plan.require_nonempty("tensor normalize")?;
+    let span = Span::default();
+    charge_work(budget, input.len(), 12)?;
+    let mut output = buffer(input.len(), budget, span)?;
+    output.resize(input.len(), finite_number(0.0, span)?);
+    for group in 0..plan.groups {
+        let (scale, normalized_norm) = stable_l2_group(input.cells(), plan, group, span)?;
+        if scale == 0.0 {
+            return Err(domain(span, "tensor normalize requires nonzero axis norms"));
+        }
+        for axis_index in 0..plan.extent {
+            let index = plan.input_index(group, axis_index);
+            let scaled = input.cells()[index].get() / scale;
+            output[index] = finite_number(scaled / normalized_norm, span)?;
+        }
+    }
+    finish(output, input.shape())
+}
+
+/// Vector-Jacobian product for L2 normalization.
+pub fn normalize_axis_backward(
+    input: &NumericTensor,
+    axis: usize,
+    upstream: &NumericTensor,
+    limits: TensorLimits,
+) -> Result<NumericTensor, Diagnostic> {
+    normalize_axis_backward_with_budget(input, axis, upstream, &mut limits.budget())
+}
+
+pub(crate) fn normalize_axis_backward_with_budget(
+    input: &NumericTensor,
+    axis: usize,
+    upstream: &NumericTensor,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let plan = AxisPlan::new(input.shape(), axis)?;
+    plan.require_nonempty("tensor normalize")?;
+    plan.same_shape(
+        upstream,
+        "tensor normalize backward requires upstream to match the input shape",
+    )?;
+    let span = Span::default();
+    charge_work(budget, input.len(), 24)?;
+    let normalized = normalize_axis_with_budget(input, axis, budget)?;
+    let mut output = buffer(input.len(), budget, span)?;
+    output.resize(input.len(), finite_number(0.0, span)?);
+    for group in 0..plan.groups {
+        let (scale, normalized_norm) = stable_l2_group(input.cells(), plan, group, span)?;
+        let dot = dot_group(normalized.cells(), upstream.cells(), plan, group, span)?;
+        for axis_index in 0..plan.extent {
+            let index = plan.input_index(group, axis_index);
+            let projected = normalized.cells()[index].get() * dot;
+            let scaled = (upstream.cells()[index].get() - projected) / scale;
+            output[index] = finite_number(scaled / normalized_norm, span)?;
+        }
+    }
+    finish(output, input.shape())
+}
+
+/// Reverse one axis. The operation is its own derivative permutation.
+pub fn reverse_axis(
+    input: &NumericTensor,
+    axis: usize,
+    limits: TensorLimits,
+) -> Result<NumericTensor, Diagnostic> {
+    reverse_axis_with_budget(input, axis, &mut limits.budget())
+}
+
+pub(crate) fn reverse_axis_with_budget(
+    input: &NumericTensor,
+    axis: usize,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let plan = AxisPlan::new(input.shape(), axis)?;
+    let span = Span::default();
+    charge_work(budget, input.len(), (2 + plan.rank) as u64)?;
+    let mut output = buffer(input.len(), budget, span)?;
+    output.resize(input.len(), finite_number(0.0, span)?);
+    for group in 0..plan.groups {
+        for axis_index in 0..plan.extent {
+            let from = plan.input_index(group, axis_index);
+            let to = plan.input_index(group, plan.extent - 1 - axis_index);
+            output[to] = input.cells()[from];
+        }
+    }
+    finish(output, input.shape())
+}
+
+pub(crate) fn reverse_axis_backward_with_budget(
+    input_shape: &[usize],
+    axis: usize,
+    upstream: &NumericTensor,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let plan = AxisPlan::new(input_shape, axis)?;
+    plan.same_shape(
+        upstream,
+        "tensor reverse backward requires upstream to match the input shape",
+    )?;
+    reverse_axis_with_budget(upstream, axis, budget)
+}
+
+/// Select a half-open range from one axis. The result keeps the original rank.
+pub fn slice_axis(
+    input: &NumericTensor,
+    axis: usize,
+    start: usize,
+    end: usize,
+    limits: TensorLimits,
+) -> Result<NumericTensor, Diagnostic> {
+    slice_axis_with_budget(input, axis, start, end, &mut limits.budget())
+}
+
+pub(crate) fn slice_axis_with_budget(
+    input: &NumericTensor,
+    axis: usize,
+    start: usize,
+    end: usize,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let plan = AxisPlan::new(input.shape(), axis)?;
+    if start > end || end > plan.extent {
+        return Err(shape_error("tensor slice bounds exceed the selected axis"));
+    }
+    let width = end - start;
+    let mut shape = [0; MAX_TENSOR_RANK];
+    shape[..plan.rank].copy_from_slice(input.shape());
+    shape[axis] = width;
+    let target = &shape[..plan.rank];
+    let output_count = checked_shape(target)?;
+    let span = Span::default();
+    charge_work(budget, output_count, (3 + plan.rank) as u64)?;
+    let mut output = buffer(output_count, budget, span)?;
+    for outer in 0..plan.outer {
+        for selected in start..end {
+            let base = (outer * plan.extent + selected) * plan.inner;
+            output.extend_from_slice(&input.cells()[base..base + plan.inner]);
+        }
+    }
+    finish(output, target)
+}
+
+/// Scatter a slice cotangent back into an input-shaped zero tensor.
+pub fn slice_axis_backward(
+    original_shape: &[usize],
+    axis: usize,
+    start: usize,
+    end: usize,
+    upstream: &NumericTensor,
+    limits: TensorLimits,
+) -> Result<NumericTensor, Diagnostic> {
+    slice_axis_backward_with_budget(
+        original_shape,
+        axis,
+        start,
+        end,
+        upstream,
+        &mut limits.budget(),
+    )
+}
+
+pub(crate) fn slice_axis_backward_with_budget(
+    original_shape: &[usize],
+    axis: usize,
+    start: usize,
+    end: usize,
+    upstream: &NumericTensor,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let plan = AxisPlan::new(original_shape, axis)?;
+    if start > end || end > plan.extent {
+        return Err(shape_error("tensor slice bounds exceed the selected axis"));
+    }
+    let mut sliced = [0; MAX_TENSOR_RANK];
+    sliced[..plan.rank].copy_from_slice(original_shape);
+    sliced[axis] = end - start;
+    if upstream.shape() != &sliced[..plan.rank] {
+        return Err(shape_error(
+            "tensor slice backward requires the exact forward slice shape",
+        ));
+    }
+    let count = checked_shape(original_shape)?;
+    let span = Span::default();
+    charge_work(budget, count, (3 + plan.rank) as u64)?;
+    let mut output = buffer(count, budget, span)?;
+    output.resize(count, finite_number(0.0, span)?);
+    let width = end - start;
+    for outer in 0..plan.outer {
+        for selected in 0..width {
+            let destination = (outer * plan.extent + start + selected) * plan.inner;
+            let source = (outer * width + selected) * plan.inner;
+            output[destination..destination + plan.inner]
+                .copy_from_slice(&upstream.cells()[source..source + plan.inner]);
+        }
+    }
+    finish(output, original_shape)
+}
+
+fn validate_permutation(rank: usize, axes: &[usize]) -> Result<(), Diagnostic> {
+    if axes.len() != rank {
+        return Err(shape_error(
+            "tensor permutation must specify exactly one axis per input dimension",
+        ));
+    }
+    let mut seen = [false; MAX_TENSOR_RANK];
+    for &axis in axes {
+        if axis >= rank || seen[axis] {
+            return Err(shape_error(
+                "tensor permutation axes must be unique and within the input rank",
+            ));
+        }
+        seen[axis] = true;
+    }
+    Ok(())
+}
+
+pub(crate) fn permute_shape(
+    input: &[usize],
+    axes: &[usize],
+    output: &mut [usize; MAX_TENSOR_RANK],
+) -> Result<usize, Diagnostic> {
+    checked_shape(input)?;
+    validate_permutation(input.len(), axes)?;
+    for (to, &from) in axes.iter().enumerate() {
+        output[to] = input[from];
+    }
+    Ok(input.len())
+}
+
+pub(crate) fn slice_shape(
+    input: &[usize],
+    axis: usize,
+    start: usize,
+    end: usize,
+    output: &mut [usize; MAX_TENSOR_RANK],
+) -> Result<usize, Diagnostic> {
+    checked_shape(input)?;
+    if axis >= input.len() {
+        return Err(shape_error("tensor slice axis is outside the input rank"));
+    }
+    if start > end || end > input[axis] {
+        return Err(shape_error("tensor slice bounds exceed the selected axis"));
+    }
+    output[..input.len()].copy_from_slice(input);
+    output[axis] = end - start;
+    checked_shape(&output[..input.len()])?;
+    Ok(input.len())
+}
+
+/// Arbitrary rank-preserving axis permutation.
+pub fn permute_axes(
+    input: &NumericTensor,
+    axes: &[usize],
+    limits: TensorLimits,
+) -> Result<NumericTensor, Diagnostic> {
+    permute_axes_with_budget(input, axes, &mut limits.budget())
+}
+
+pub(crate) fn permute_axes_with_budget(
+    input: &NumericTensor,
+    axes: &[usize],
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    validate_permutation(input.rank(), axes)?;
+    let span = Span::default();
+    charge_work(budget, input.len(), (1 + 2 * input.rank()) as u64)?;
+    if input.is_empty() || axes.iter().copied().eq(0..input.rank()) {
+        return Ok(input
+            .permute(axes)
+            .expect("validated tensor identity/empty permutation"));
+    }
+    budget.charge_vector_allocation(input.len() * std::mem::size_of::<FiniteFloat>(), span)?;
+    input.permute(axes).ok_or_else(|| {
+        crate::diagnostics::Diagnostic::new(
+            crate::diagnostics::DiagnosticKind::VectorAllocation,
+            span,
+            "cannot reserve tensor permutation",
+        )
+    })
+}
+
+/// Apply the inverse permutation to an upstream tensor.
+pub fn permute_axes_backward(
+    original_shape: &[usize],
+    axes: &[usize],
+    upstream: &NumericTensor,
+    limits: TensorLimits,
+) -> Result<NumericTensor, Diagnostic> {
+    permute_axes_backward_with_budget(original_shape, axes, upstream, &mut limits.budget())
+}
+
+pub(crate) fn permute_axes_backward_with_budget(
+    original_shape: &[usize],
+    axes: &[usize],
+    upstream: &NumericTensor,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    checked_shape(original_shape)?;
+    validate_permutation(original_shape.len(), axes)?;
+    let mut expected = [0; MAX_TENSOR_RANK];
+    for (output, &input) in axes.iter().enumerate() {
+        expected[output] = original_shape[input];
+    }
+    if upstream.shape() != &expected[..axes.len()] {
+        return Err(shape_error(
+            "tensor permutation backward requires the exact forward output shape",
+        ));
+    }
+    let mut inverse = [0; MAX_TENSOR_RANK];
+    for (output, &input) in axes.iter().enumerate() {
+        inverse[input] = output;
+    }
+    permute_axes_with_budget(upstream, &inverse[..axes.len()], budget)
+}
+
+/// Inclusive prefix sums along one axis. Empty axes produce an empty tensor.
+pub fn cumulative_sum_axis(
+    input: &NumericTensor,
+    axis: usize,
+    limits: TensorLimits,
+) -> Result<NumericTensor, Diagnostic> {
+    cumulative_sum_axis_with_budget(input, axis, &mut limits.budget())
+}
+
+pub(crate) fn cumulative_sum_axis_with_budget(
+    input: &NumericTensor,
+    axis: usize,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let plan = AxisPlan::new(input.shape(), axis)?;
+    let span = Span::default();
+    charge_work(budget, input.len(), (5 + plan.rank) as u64)?;
+    let mut output = buffer(input.len(), budget, span)?;
+    output.resize(input.len(), finite_number(0.0, span)?);
+    for group in 0..plan.groups {
+        let mut sum = 0.0_f64;
+        let mut correction = 0.0_f64;
+        for axis_index in 0..plan.extent {
+            let index = plan.input_index(group, axis_index);
+            let value = input.cells()[index].get();
+            let next = finite_number(sum + value, span)?.get();
+            let delta = if sum.abs() >= value.abs() {
+                (sum - next) + value
+            } else {
+                (value - next) + sum
+            };
+            correction = finite_number(correction + delta, span)?.get();
+            sum = next;
+            output[index] = finite_number(sum + correction, span)?;
+        }
+    }
+    finish(output, input.shape())
+}
+
+/// Reverse-mode derivative of an inclusive prefix sum is an inclusive suffix
+/// sum of the upstream cotangents.
+pub fn cumulative_sum_axis_backward(
+    original_shape: &[usize],
+    axis: usize,
+    upstream: &NumericTensor,
+    limits: TensorLimits,
+) -> Result<NumericTensor, Diagnostic> {
+    cumulative_sum_axis_backward_with_budget(original_shape, axis, upstream, &mut limits.budget())
+}
+
+pub(crate) fn cumulative_sum_axis_backward_with_budget(
+    original_shape: &[usize],
+    axis: usize,
+    upstream: &NumericTensor,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let plan = AxisPlan::new(original_shape, axis)?;
+    plan.same_shape(
+        upstream,
+        "tensor cumulative-sum backward requires upstream to match the input shape",
+    )?;
+    let span = Span::default();
+    charge_work(budget, upstream.len(), (5 + plan.rank) as u64)?;
+    let mut output = buffer(upstream.len(), budget, span)?;
+    output.resize(upstream.len(), finite_number(0.0, span)?);
+    for group in 0..plan.groups {
+        let mut sum = 0.0_f64;
+        let mut correction = 0.0_f64;
+        for axis_index in (0..plan.extent).rev() {
+            let index = plan.input_index(group, axis_index);
+            let value = upstream.cells()[index].get();
+            let next = finite_number(sum + value, span)?.get();
+            let delta = if sum.abs() >= value.abs() {
+                (sum - next) + value
+            } else {
+                (value - next) + sum
+            };
+            correction = finite_number(correction + delta, span)?.get();
+            sum = next;
+            output[index] = finite_number(sum + correction, span)?;
+        }
+    }
+    finish(output, original_shape)
+}

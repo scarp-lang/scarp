@@ -1,0 +1,310 @@
+//! Additional differentiable tensor reductions.
+//!
+//! These kernels reduce one explicit axis without materializing a transposed
+//! tensor. Max/min use a deterministic first-occurrence tie rule so their VJP
+//! is reproducible. L2 norm uses scale-normalized squares to avoid overflowing
+//! an intermediate norm when the final norm is representable.
+
+use crate::{
+    diagnostics::{Diagnostic, DiagnosticKind, Span},
+    limits::Budget,
+    numeric::{buffer, compensated, domain, length_error},
+    value::{finite_number, FiniteFloat, NumericTensor, MAX_TENSOR_RANK},
+};
+
+use super::{finish, TensorLimits};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TensorReduction {
+    Maximum,
+    Minimum,
+    L1Norm,
+    L2Norm,
+}
+
+fn shape_error(message: &str) -> Diagnostic {
+    Diagnostic::new(DiagnosticKind::VectorLength, Span::default(), message)
+}
+
+fn output_shape(
+    input: &NumericTensor,
+    axis: usize,
+    keep_dims: bool,
+) -> Result<([usize; MAX_TENSOR_RANK], usize), Diagnostic> {
+    if axis >= input.rank() {
+        return Err(shape_error(
+            "tensor reduction axis is outside the input rank",
+        ));
+    }
+    let mut shape = [0; MAX_TENSOR_RANK];
+    if keep_dims {
+        shape[..input.rank()].copy_from_slice(input.shape());
+        shape[axis] = 1;
+        Ok((shape, input.rank()))
+    } else {
+        shape[..axis].copy_from_slice(&input.shape()[..axis]);
+        shape[axis..input.rank() - 1].copy_from_slice(&input.shape()[axis + 1..]);
+        Ok((shape, input.rank() - 1))
+    }
+}
+
+fn count(shape: &[usize]) -> Result<usize, Diagnostic> {
+    crate::value::tensor_element_count(shape).ok_or_else(|| length_error(Span::default()))
+}
+
+fn outer_inner(shape: &[usize], axis: usize) -> Result<(usize, usize, usize), Diagnostic> {
+    let outer = count(&shape[..axis])?;
+    let inner = count(&shape[axis + 1..])?;
+    Ok((outer, shape[axis], inner))
+}
+
+fn charge_work(
+    budget: &mut Budget,
+    output_count: usize,
+    axis_extent: usize,
+    operation: TensorReduction,
+) -> Result<(), Diagnostic> {
+    let per_term = match operation {
+        TensorReduction::Maximum | TensorReduction::Minimum => 2,
+        TensorReduction::L1Norm => 3,
+        TensorReduction::L2Norm => 6,
+    };
+    let work = output_count
+        .checked_mul(axis_extent.max(1))
+        .and_then(|n| n.checked_mul(per_term))
+        .and_then(|n| n.checked_add(output_count))
+        .ok_or_else(|| {
+            Diagnostic::new(
+                DiagnosticKind::ExecutionLimit,
+                Span::default(),
+                "tensor reduction work overflow",
+            )
+        })?;
+    budget.charge(work as u64, Span::default())
+}
+
+pub fn reduce_axis(
+    operation: TensorReduction,
+    input: &NumericTensor,
+    axis: usize,
+    keep_dims: bool,
+    limits: TensorLimits,
+) -> Result<NumericTensor, Diagnostic> {
+    let mut budget = limits.budget();
+    reduce_axis_with_budget(operation, input, axis, keep_dims, &mut budget)
+}
+
+pub(crate) fn reduce_axis_with_budget(
+    operation: TensorReduction,
+    input: &NumericTensor,
+    axis: usize,
+    keep_dims: bool,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let (shape, rank) = output_shape(input, axis, keep_dims)?;
+    let shape = &shape[..rank];
+    let output_count = count(shape)?;
+    let (outer, extent, inner) = outer_inner(input.shape(), axis)?;
+    if extent == 0 && output_count != 0 {
+        return Err(domain(
+            Span::default(),
+            "maximum, minimum and norm reductions require a nonempty reduced axis",
+        ));
+    }
+    charge_work(budget, output_count, extent, operation)?;
+    let mut output = buffer(output_count, budget, Span::default())?;
+    if output_count == 0 {
+        return finish(output, shape);
+    }
+    debug_assert_eq!(output_count, outer * inner);
+    for outer_index in 0..outer {
+        for inner_index in 0..inner {
+            let first = outer_index * extent * inner + inner_index;
+            let value = match operation {
+                TensorReduction::Maximum => {
+                    let mut best = input.cells()[first].get();
+                    for offset in 1..extent {
+                        best = best.max(input.cells()[first + offset * inner].get());
+                    }
+                    best
+                }
+                TensorReduction::Minimum => {
+                    let mut best = input.cells()[first].get();
+                    for offset in 1..extent {
+                        best = best.min(input.cells()[first + offset * inner].get());
+                    }
+                    best
+                }
+                TensorReduction::L1Norm => {
+                    let terms = (0..extent)
+                        .map(|offset| Ok(input.cells()[first + offset * inner].get().abs()));
+                    compensated(terms, Span::default())?
+                }
+                TensorReduction::L2Norm => stable_l2(input, first, inner, extent)?,
+            };
+            output.push(finite_number(value, Span::default())?);
+        }
+    }
+    finish(output, shape)
+}
+
+fn stable_l2(
+    input: &NumericTensor,
+    first: usize,
+    inner: usize,
+    extent: usize,
+) -> Result<f64, Diagnostic> {
+    let scale = (0..extent)
+        .map(|offset| input.cells()[first + offset * inner].get().abs())
+        .fold(0.0_f64, f64::max);
+    if scale == 0.0 {
+        return Ok(0.0);
+    }
+    let squares = (0..extent).map(|offset| {
+        let value = input.cells()[first + offset * inner].get() / scale;
+        Ok(value * value)
+    });
+    let normalized = compensated(squares, Span::default())?.sqrt();
+    finite_number(scale * normalized, Span::default()).map(FiniteFloat::get)
+}
+
+pub fn reduce_axis_backward(
+    operation: TensorReduction,
+    input: &NumericTensor,
+    axis: usize,
+    keep_dims: bool,
+    upstream: &NumericTensor,
+    limits: TensorLimits,
+) -> Result<NumericTensor, Diagnostic> {
+    let mut budget = limits.budget();
+    reduce_axis_backward_with_budget(operation, input, axis, keep_dims, upstream, &mut budget)
+}
+
+pub(crate) fn reduce_axis_backward_with_budget(
+    operation: TensorReduction,
+    input: &NumericTensor,
+    axis: usize,
+    keep_dims: bool,
+    upstream: &NumericTensor,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let (shape, rank) = output_shape(input, axis, keep_dims)?;
+    if upstream.shape() != &shape[..rank] {
+        return Err(shape_error(
+            "tensor reduction backward requires the exact forward output shape",
+        ));
+    }
+    let (outer, extent, inner) = outer_inner(input.shape(), axis)?;
+    let output_count = upstream.len();
+    if extent == 0 && output_count != 0 {
+        return Err(domain(
+            Span::default(),
+            "maximum, minimum and norm reductions require a nonempty reduced axis",
+        ));
+    }
+    // One full input pass plus the forward-style scan needed for extrema/norms.
+    charge_work(budget, output_count, extent, operation)?;
+    budget.charge(input.len() as u64 * 4, Span::default())?;
+    let mut gradient = buffer(input.len(), budget, Span::default())?;
+    gradient.resize(input.len(), finite_number(0.0, Span::default())?);
+    if input.is_empty() {
+        return finish(gradient, input.shape());
+    }
+    debug_assert_eq!(output_count, outer * inner);
+    for outer_index in 0..outer {
+        for inner_index in 0..inner {
+            let output_index = outer_index * inner + inner_index;
+            let g = upstream.cells()[output_index].get();
+            if g == 0.0 {
+                continue;
+            }
+            let first = outer_index * extent * inner + inner_index;
+            match operation {
+                TensorReduction::Maximum | TensorReduction::Minimum => {
+                    let mut selected = 0;
+                    let mut best = input.cells()[first].get();
+                    for offset in 1..extent {
+                        let candidate = input.cells()[first + offset * inner].get();
+                        let better = match operation {
+                            TensorReduction::Maximum => candidate > best,
+                            TensorReduction::Minimum => candidate < best,
+                            _ => unreachable!(),
+                        };
+                        if better {
+                            best = candidate;
+                            selected = offset;
+                        }
+                    }
+                    gradient[first + selected * inner] = finite_number(g, Span::default())?;
+                }
+                TensorReduction::L1Norm => {
+                    for offset in 0..extent {
+                        let index = first + offset * inner;
+                        let x = input.cells()[index].get();
+                        let contribution = if x > 0.0 {
+                            g
+                        } else if x < 0.0 {
+                            -g
+                        } else {
+                            0.0
+                        };
+                        gradient[index] = finite_number(contribution, Span::default())?;
+                    }
+                }
+                TensorReduction::L2Norm => {
+                    let scale = (0..extent)
+                        .map(|offset| input.cells()[first + offset * inner].get().abs())
+                        .fold(0.0_f64, f64::max);
+                    if scale == 0.0 {
+                        continue;
+                    }
+                    let squares = (0..extent).map(|offset| {
+                        let x = input.cells()[first + offset * inner].get() / scale;
+                        Ok(x * x)
+                    });
+                    let normalized = compensated(squares, Span::default())?.sqrt();
+                    for offset in 0..extent {
+                        let index = first + offset * inner;
+                        // x/norm == (x/scale)/normalized; this avoids constructing
+                        // an overflowing norm before taking the finite quotient.
+                        let direction = (input.cells()[index].get() / scale) / normalized;
+                        gradient[index] = finite_number(g * direction, Span::default())?;
+                    }
+                }
+            }
+        }
+    }
+    finish(gradient, input.shape())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tensor(values: &[f64], shape: &[usize]) -> NumericTensor {
+        NumericTensor::new(values, shape).unwrap()
+    }
+
+    const LIMITS: TensorLimits = TensorLimits {
+        max_steps: 1_000_000,
+        max_vector_bytes: 1_000_000,
+    };
+
+    #[test]
+    fn tie_breaks_choose_first_extremum() {
+        let input = tensor(&[2.0, 2.0, 1.0], &[3]);
+        let upstream = tensor(&[1.0], &[]);
+        assert_eq!(
+            reduce_axis_backward(
+                TensorReduction::Maximum,
+                &input,
+                0,
+                false,
+                &upstream,
+                LIMITS
+            )
+            .unwrap(),
+            tensor(&[1.0, 0.0, 0.0], &[3])
+        );
+    }
+}
