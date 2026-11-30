@@ -399,8 +399,11 @@ fn depth_calls_slots_and_work_limits_are_deterministic() {
 #[test]
 fn deep_recursion_uses_heap_frames_on_a_small_host_stack() {
     let program = scarp::compile("funcra f(n: integer) -> integer { if n==0 { return 0; } return f(n-1)+1; } print(f(10000));").unwrap();
+    // Windows needs a larger minimum stack for thread startup and debug frames.
+    // Even 512 KiB remains small enough to catch recursive host-stack execution.
+    let stack_size = if cfg!(windows) { 512 * 1024 } else { 128 * 1024 };
     std::thread::Builder::new()
-        .stack_size(128 * 1024)
+        .stack_size(stack_size)
         .spawn(move || {
             let mut out = Vec::new();
             scarp::interpreter::execute_with_options(
