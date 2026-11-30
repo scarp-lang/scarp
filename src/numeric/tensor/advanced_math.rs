@@ -434,21 +434,15 @@ mod tests {
         close(actual.cells()[0].get(), expected);
         close(actual.cells()[1].get(), -expected);
 
-        let derivative = math_unary_backward(
-            TensorMathUnary::Atan,
-            &t(&[1e155]),
-            &t(&[1.0]),
-            LIMITS,
-        )
-        .unwrap();
+        let derivative =
+            math_unary_backward(TensorMathUnary::Atan, &t(&[1e155]), &t(&[1.0]), LIMITS).unwrap();
         assert!(derivative.cells()[0].get() > 0.0);
         let derivative =
             math_unary_backward(TensorMathUnary::Log10, &t(&[f64::MAX]), &t(&[1.0]), LIMITS)
                 .unwrap();
         assert!(derivative.cells()[0].get() > 0.0);
         let derivative =
-            math_unary_backward(TensorMathUnary::Expm1, &t(&[-100.0]), &t(&[1.0]), LIMITS)
-                .unwrap();
+            math_unary_backward(TensorMathUnary::Expm1, &t(&[-100.0]), &t(&[1.0]), LIMITS).unwrap();
         assert_eq!(derivative.cells()[0].get(), (-100.0_f64).exp());
     }
 
