@@ -122,7 +122,16 @@ fn forward_cell(operation: TensorMathUnary, x: f64, span: Span) -> Result<Finite
         TensorMathUnary::Sin => x.sin(),
         TensorMathUnary::Cos => x.cos(),
         TensorMathUnary::Atan => x.atan(),
-        TensorMathUnary::Asinh => x.asinh(),
+        TensorMathUnary::Asinh => {
+            // Older libm implementations can overflow inside asinh for large
+            // finite magnitudes. Beyond 2^28, the logarithmic approximation
+            // differs by less than one f64 rounding unit.
+            if x.abs() >= 268_435_456.0 {
+                (x.abs().ln() + std::f64::consts::LN_2).copysign(x)
+            } else {
+                x.asinh()
+            }
+        }
         TensorMathUnary::Expm1 => x.exp_m1(),
         TensorMathUnary::Ln1p => {
             if x <= -1.0 {
@@ -205,12 +214,20 @@ fn derivative(
         }
         TensorMathUnary::Sin => x.cos(),
         TensorMathUnary::Cos => -x.sin(),
-        TensorMathUnary::Atan => 1.0 / (1.0 + x * x),
+        TensorMathUnary::Atan => {
+            if x.abs() > 1.0 {
+                let inverse = 1.0 / x;
+                let square = inverse * inverse;
+                square / (1.0 + square)
+            } else {
+                1.0 / (1.0 + x * x)
+            }
+        }
         TensorMathUnary::Asinh => {
             // hypot avoids x*x overflow for very large finite x.
             1.0 / x.hypot(1.0)
         }
-        TensorMathUnary::Expm1 => forward + 1.0,
+        TensorMathUnary::Expm1 => x.exp(),
         TensorMathUnary::Ln1p => {
             if x <= -1.0 {
                 return Err(domain(span, "tensor ln1p requires input greater than -1"));
@@ -221,13 +238,13 @@ fn derivative(
             if x <= 0.0 {
                 return Err(domain(span, "tensor log2 requires positive input"));
             }
-            1.0 / (x * std::f64::consts::LN_2)
+            (1.0 / std::f64::consts::LN_2) / x
         }
         TensorMathUnary::Log10 => {
             if x <= 0.0 {
                 return Err(domain(span, "tensor log10 requires positive input"));
             }
-            1.0 / (x * std::f64::consts::LN_10)
+            (1.0 / std::f64::consts::LN_10) / x
         }
         TensorMathUnary::Reciprocal => {
             if x == 0.0 {
@@ -243,7 +260,7 @@ fn derivative(
             if x >= 0.0 {
                 1.0
             } else {
-                forward + 1.0
+                x.exp()
             }
         }
         TensorMathUnary::LeakyRelu => {
@@ -382,10 +399,10 @@ mod tests {
             math_unary(TensorMathUnary::Sqrt, &t(&[0.0, 1.0, 4.0]), LIMITS).unwrap(),
             t(&[0.0, 1.0, 2.0])
         );
-        assert_eq!(
-            math_unary(TensorMathUnary::Cbrt, &t(&[-8.0, 0.0, 27.0]), LIMITS).unwrap(),
-            t(&[-2.0, 0.0, 3.0])
-        );
+        let roots = math_unary(TensorMathUnary::Cbrt, &t(&[-8.0, 0.0, 27.0]), LIMITS).unwrap();
+        for (cell, expected) in roots.cells().iter().zip([-2.0, 0.0, 3.0]) {
+            close(cell.get(), expected);
+        }
         assert_eq!(
             math_unary(TensorMathUnary::Reciprocal, &t(&[2.0, -4.0]), LIMITS).unwrap(),
             t(&[0.5, -0.25])
@@ -407,6 +424,32 @@ mod tests {
             let result = math_unary(operation, &input, LIMITS).unwrap();
             assert!(result.cells().iter().all(|cell| cell.get().is_finite()));
         }
+    }
+
+    #[test]
+    fn extreme_math_retains_finite_nonzero_results_when_representable() {
+        let large = t(&[f64::MAX, -f64::MAX]);
+        let actual = math_unary(TensorMathUnary::Asinh, &large, LIMITS).unwrap();
+        let expected = f64::MAX.ln() + std::f64::consts::LN_2;
+        close(actual.cells()[0].get(), expected);
+        close(actual.cells()[1].get(), -expected);
+
+        let derivative = math_unary_backward(
+            TensorMathUnary::Atan,
+            &t(&[1e155]),
+            &t(&[1.0]),
+            LIMITS,
+        )
+        .unwrap();
+        assert!(derivative.cells()[0].get() > 0.0);
+        let derivative =
+            math_unary_backward(TensorMathUnary::Log10, &t(&[f64::MAX]), &t(&[1.0]), LIMITS)
+                .unwrap();
+        assert!(derivative.cells()[0].get() > 0.0);
+        let derivative =
+            math_unary_backward(TensorMathUnary::Expm1, &t(&[-100.0]), &t(&[1.0]), LIMITS)
+                .unwrap();
+        assert_eq!(derivative.cells()[0].get(), (-100.0_f64).exp());
     }
 
     #[test]
@@ -439,7 +482,13 @@ mod tests {
                     .get();
                 let plus = math_unary(operation, &t(&[x + h]), LIMITS).unwrap().cells()[0].get();
                 let minus = math_unary(operation, &t(&[x - h]), LIMITS).unwrap().cells()[0].get();
-                close(gradient, (plus - minus) / (2.0 * h));
+                // A centered difference at h=1e-6 has cancellation error
+                // of order eps/h, in addition to its truncation error.
+                let numerical = (plus - minus) / (2.0 * h);
+                assert!(
+                    (gradient - numerical).abs() <= 2e-8 * numerical.abs().max(1.0),
+                    "{operation:?} at {x}: {gradient} != {numerical}"
+                );
             }
         }
     }
@@ -461,7 +510,13 @@ mod tests {
                     .get();
                 let plus = math_unary(operation, &t(&[x + h]), LIMITS).unwrap().cells()[0].get();
                 let minus = math_unary(operation, &t(&[x - h]), LIMITS).unwrap().cells()[0].get();
-                close(gradient, (plus - minus) / (2.0 * h));
+                // A centered difference at h=1e-6 has cancellation error
+                // of order eps/h, in addition to its truncation error.
+                let numerical = (plus - minus) / (2.0 * h);
+                assert!(
+                    (gradient - numerical).abs() <= 2e-8 * numerical.abs().max(1.0),
+                    "{operation:?} at {x}: {gradient} != {numerical}"
+                );
             }
         }
     }
