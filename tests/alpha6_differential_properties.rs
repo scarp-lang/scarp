@@ -414,7 +414,10 @@ fn generic_collection_specializations_remain_distinct_and_reusable() {
     assert_eq!(program.generic_specialization_count(), 2);
     assert_eq!(output(source), "1 a\ntrue 7\n9\n");
     let unsupported = "pure funcra first<K: Comparable, V>(items: map<K, V>, key: K, fallback: V) -> V { return map_get_or(items, key, fallback); }";
-    assert_eq!(scarp::compile(unsupported).unwrap_err().kind, Kind::MapLimit);
+    assert_eq!(
+        scarp::compile(unsupported).unwrap_err().kind,
+        Kind::MapLimit
+    );
 }
 
 #[test]
