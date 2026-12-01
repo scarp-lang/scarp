@@ -110,7 +110,7 @@ fn substitute_from(
     )
 }
 
-fn resolve_builtin_variant(
+pub(super) fn resolve_builtin_variant(
     family: BuiltinVariant,
     first: SourceType,
     second: Option<SourceType>,

@@ -58,3 +58,20 @@ unsupported aggregate programs before emission.
 
 See `examples/typed_submission.srp` and
 `tests/source_option_result.rs` for the executable contract and diagnostics.
+
+## Safe collection lookups (v0.0.8 development)
+
+The proposed development intrinsics are:
+
+| Query | Result |
+| --- | --- |
+| `array_get(array<T, N>, index)` | `option<T>` |
+| `list_get(list<T>, index)` | `option<T>` |
+| `map_get(map<K, V>, key)` | `option<V>` |
+
+A valid index or present key yields `Some(value)`; a negative or out-of-range
+index or absent key yields `None`. These are ordinary Option values, not a
+separate error model. Present results charge the ordinary nominal variant
+payload budget; absent results have no payload allocation. Ordinary checked
+indexing and the existing fallback lookup intrinsics remain unchanged.
+Map lookups retain the existing bounded key-comparison work accounting.
