@@ -27,7 +27,7 @@ jobs:
       CARGO_NET_OFFLINE: 'true'
       CARGO_INCREMENTAL: '0'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Verify exact million-, ten-million- and billion-digit sparse outputs
         run: cargo test --release --locked --offline --test bigint_scalable -- --ignored --test-threads=1
