@@ -144,3 +144,20 @@ fn collection_lookup_retains_option_identity_across_modules() {
     assert!(output.is_empty());
     assert!(errors.is_empty());
 }
+
+#[test]
+fn generic_map_keys_and_option_queries_integrate() {
+    let source = r#"
+        pure funcra fetch<K: MapKey, V>(items: map<K, V>, key: K) -> option<V> {
+            return map_get(items, key);
+        }
+        pure funcra vacant<K: MapKey, V>() -> map<K, V> {
+            return [map: <K, V>];
+        }
+        bind empty: map<boolean, integer> = vacant();
+        assert(fetch(empty, true) == new option<integer>::None());
+        assert(fetch([map: 7: "seven"], 7) == new option<string>::Some("seven"));
+        assert(fetch([map: "ready": true], "ready") == new option<boolean>::Some(true));
+    "#;
+    assert!(run(source).is_empty());
+}
