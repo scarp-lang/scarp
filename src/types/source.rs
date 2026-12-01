@@ -537,7 +537,7 @@ impl SourceType {
             }
             Self::List(list) => return Self::list(map(&list.element)?).ok_or_else(too_large),
             Self::Map(map_type) => {
-                return Self::map(&map_type.key, map(&map_type.value)?).ok_or_else(too_large)
+                return Self::map(map(&map_type.key)?, map(&map_type.value)?).ok_or_else(too_large)
             }
             Self::VariantApplication(application) => Some((
                 application.family,
@@ -644,17 +644,12 @@ impl SourceType {
     }
 
     /// Keys have a canonical total order and cannot be floating-point or
-    /// composite types. Values may be any bounded non-unit source type.
+    /// composite types. Generic keys must have the MapKey constraint.
+    /// Values may be any bounded non-unit source type.
     pub fn map(key: impl Into<Self>, value: impl Into<Self>) -> Option<Self> {
         let key = key.into();
         let value = value.into();
-        if !matches!(
-            key,
-            Self::Primitive(PrimitiveType::Integer)
-                | Self::Primitive(PrimitiveType::Boolean)
-                | Self::Primitive(PrimitiveType::String)
-        ) || value == PrimitiveType::Unit
-        {
+        if !key.is_map_key() || value == PrimitiveType::Unit {
             return None;
         }
         let key_shape = key.shape();
@@ -665,14 +660,17 @@ impl SourceType {
                 .nodes
                 .checked_add(value_shape.nodes)?
                 .checked_add(1)?,
-            expanded: value_shape.expanded.checked_add(2)?,
+            expanded: key_shape
+                .expanded
+                .checked_add(value_shape.expanded)?
+                .checked_add(1)?,
             display_bytes: key_shape
                 .display_bytes
                 .checked_add(value_shape.display_bytes)?
                 .checked_add("map<, >".len())?,
             contains_array: true,
-            has_nominal_ref: value_shape.has_nominal_ref,
-            has_parameter: value_shape.has_parameter,
+            has_nominal_ref: key_shape.has_nominal_ref || value_shape.has_nominal_ref,
+            has_parameter: key_shape.has_parameter || value_shape.has_parameter,
         }
         .checked()?;
         Some(Self::Map(Arc::new(MapType { key, value, shape })))
@@ -819,6 +817,13 @@ impl SourceType {
     pub(crate) fn is_bitwise(&self) -> bool {
         self.as_primitive().is_some_and(PrimitiveType::is_bitwise)
             || self.has_constraint(TypeConstraint::Bitwise)
+    }
+
+    pub(crate) fn is_map_key(&self) -> bool {
+        matches!(
+            self.as_primitive(),
+            Some(PrimitiveType::Integer | PrimitiveType::Boolean | PrimitiveType::String)
+        ) || self.has_constraint(TypeConstraint::MapKey)
     }
 
     pub(crate) fn is_ordered(&self) -> bool {

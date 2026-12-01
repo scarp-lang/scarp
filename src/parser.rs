@@ -1136,7 +1136,7 @@ impl Parser<'_> {
                 ParseError::new(
                     DiagnosticKind::MapLimit,
                     Span::new(span.start, end),
-                    "map keys must be integer, boolean or string; map values must be non-unit",
+                    "map keys must be integer, boolean or string, or a parameter constrained by MapKey; map values must be non-unit",
                 )
             });
         }
@@ -1534,13 +1534,14 @@ impl Parser<'_> {
                     "Comparable" => TypeConstraint::Comparable,
                     "Integral" => TypeConstraint::Integral,
                     "Bitwise" => TypeConstraint::Bitwise,
+                    "MapKey" => TypeConstraint::MapKey,
                     _ => {
                         return Err(ParseError::new(
                             DiagnosticKind::GenericDefinition,
                             span,
                             format!("unknown constraint {constraint:?}"),
                         )
-                        .with_help("use Numeric, Comparable, Integral or Bitwise"))
+                        .with_help("use Numeric, Comparable, Integral, Bitwise or MapKey"))
                     }
                 })
             } else {

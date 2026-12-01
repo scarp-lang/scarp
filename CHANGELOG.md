@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.8-alpha.1 — candidate under validation
+
+- Add constrained generic map keys and contextual key/value inference.
+- Add canonical Option-returning map, array and list lookup queries.
+- Simplify verified constant native branches and in-range array selections.
+- Strengthen opened source and manifest validation.
+- Carry forward the unpublished alpha.6 tensor, numerical and runtime changes.
+
 ## 0.0.7-alpha.6 — candidate under validation
 
 - Extend tensor differentiation to multiple selected parameters and seeded vector-Jacobian products.

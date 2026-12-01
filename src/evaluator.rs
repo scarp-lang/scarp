@@ -100,6 +100,33 @@ enum NumericTask {
     FixedIntrinsic(crate::value::fixed_integer::intrinsics::Intrinsic),
 }
 
+/// Construct the same canonical Option representation as an explicit source
+/// constructor. Only Some owns a nominal payload allocation.
+fn lookup_option(
+    expression: &ResolvedExpression,
+    node: usize,
+    payload: Option<&Value>,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Value, Diagnostic> {
+    let resolver::NodeMetadata::CollectionOption(kind) = &expression.node_metadata[&node] else {
+        unreachable!("resolved collection lookup type");
+    };
+    let tag = u8::from(payload.is_some());
+    if payload.is_some() {
+        budget.charge_nominal_allocation(
+            VariantValue::allocation_bytes(),
+            span,
+            DiagnosticKind::VariantAllocation,
+        )?;
+    }
+    Ok(Value::Variant(VariantValue::from_checked(
+        kind.clone(),
+        tag,
+        payload.cloned(),
+    )))
+}
+
 impl Workspace {
     pub(crate) fn clear(&mut self) {
         self.values.clear();
@@ -820,6 +847,18 @@ impl Workspace {
                                 Value::Array(ArrayValue::from_checked(kind, elements))
                             }
                         }
+                        ArrayIntrinsic::Get => {
+                            let position = values[start + 1].require_integer(span)?;
+                            lookup_option(
+                                expression,
+                                node,
+                                usize::try_from(position)
+                                    .ok()
+                                    .and_then(|position| array.elements().get(position)),
+                                budget,
+                                span,
+                            )?
+                        }
                         ArrayIntrinsic::GetOr => {
                             let index = values[start + 1].require_integer(span)?;
                             usize::try_from(index)
@@ -884,6 +923,17 @@ impl Workspace {
                         .expect("list operation has checked first argument");
                     let result = if operation == ListIntrinsic::Len {
                         Value::Integer(list.len() as i64)
+                    } else if operation == ListIntrinsic::Get {
+                        let position = values[start + 1].require_integer(span)?;
+                        lookup_option(
+                            expression,
+                            node,
+                            usize::try_from(position)
+                                .ok()
+                                .and_then(|position| list.elements().get(position)),
+                            budget,
+                            span,
+                        )?
                     } else {
                         let index = if operation == ListIntrinsic::Set
                             || operation == ListIntrinsic::Remove
@@ -988,7 +1038,9 @@ impl Workspace {
                                     second_index.expect("checked second list index"),
                                 );
                             }
-                            ListIntrinsic::Len => unreachable!("length needs no allocation"),
+                            ListIntrinsic::Len | ListIntrinsic::Get => {
+                                unreachable!("query needs no list snapshot allocation")
+                            }
                         }
                         Value::List(ListValue::from_checked(list.kind().clone(), items))
                     };
@@ -1075,6 +1127,16 @@ impl Workspace {
                         MapIntrinsic::Contains => {
                             Value::Boolean(key_index.expect("lookup").0.is_some())
                         }
+                        MapIntrinsic::Get => lookup_option(
+                            expression,
+                            node,
+                            key_index
+                                .expect("lookup")
+                                .0
+                                .map(|found| &map.entries()[found].1),
+                            budget,
+                            span,
+                        )?,
                         MapIntrinsic::GetOr => {
                             if let Some(found) = key_index.expect("lookup").0 {
                                 map.entries()[found].1.clone()

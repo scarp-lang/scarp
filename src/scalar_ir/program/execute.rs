@@ -385,6 +385,11 @@ mod tests {
             "(not false or ((2 * 3) / 0 == 42)) and (x < ((1 << 3) - 1))",
             "if x < 0 { (2 * 3) + (-9223372036854775808 % -1) } else { 2 * 3 }",
             "(2 * 3) + (if x < 0 { 1 << 64 } else { 5 / 0 })",
+            "(if true { 6 * 7 } else { 1 / 0 }) + x",
+            "(if false { 1 / 0 } else { 6 * 7 }) + x",
+            "(true or ((1 / 0) == 0)) and (x < 10)",
+            "(false and ((1 / 0) == 0)) or (x < 10)",
+            "if true { 1 / 0 } else { 42 }",
         ] {
             let source = format!("// चयन\r\nbind x = 0; print({expression});");
             let ir = ScalarProgramIr::lower(&compile(&source).unwrap()).unwrap();
@@ -410,6 +415,69 @@ mod tests {
                         evaluate(original),
                         "{expression}, input {input}, work {max_work}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn optimized_constant_index_preserves_results_and_failure_spans() {
+        use crate::{
+            scalar_ir::{Instruction, Operation},
+            value::ValueType,
+        };
+
+        for index in [-1, 0, 1, 2, i64::MAX] {
+            for dynamic in [false, true] {
+                let span = Span::new(4, 9);
+                let instructions = [
+                    if dynamic {
+                        Operation::Load { dst: 0, slot: 0 }
+                    } else {
+                        Operation::Integer { dst: 0, value: 17 }
+                    },
+                    Operation::Integer { dst: 1, value: 23 },
+                    Operation::Integer {
+                        dst: 2,
+                        value: index,
+                    },
+                    Operation::Work,
+                    Operation::Index {
+                        dst: 3,
+                        index: 2,
+                        elements: vec![0, 1],
+                    },
+                ];
+                let original = ScalarExpressionIr {
+                    registers: vec![ValueType::Integer; 4],
+                    slots: vec![ValueType::Integer],
+                    root: 3,
+                    result_width: 1,
+                    steps: instructions
+                        .into_iter()
+                        .map(|kind| Instruction { kind, span })
+                        .collect(),
+                };
+                original.verify().unwrap();
+                let optimized = original.optimize_verified(None).unwrap();
+                let checked = optimized
+                    .steps
+                    .iter()
+                    .any(|step| matches!(step.kind, Operation::Index { .. }));
+                assert_eq!(checked, !(0..2).contains(&index));
+                for input in [-99, 0, 99] {
+                    for max_work in 0..=3 {
+                        let storage = [Value::Integer(input)];
+                        let evaluate = |ir: &ScalarExpressionIr| {
+                            ir.execute(&storage, &mut Budget::new(max_work))
+                                .map_err(|error| (error.kind, error.span, error.message))
+                        };
+                        assert_eq!(
+                            evaluate(&optimized),
+                            evaluate(&original),
+                            "index {index}, dynamic {dynamic}, work {max_work}"
+                        );
+                    }
                 }
             }
         }
