@@ -437,7 +437,10 @@ mod tests {
                         Operation::Integer { dst: 0, value: 17 }
                     },
                     Operation::Integer { dst: 1, value: 23 },
-                    Operation::Integer { dst: 2, value: index },
+                    Operation::Integer {
+                        dst: 2,
+                        value: index,
+                    },
                     Operation::Work,
                     Operation::Index {
                         dst: 3,
