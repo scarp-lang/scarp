@@ -30,7 +30,11 @@ fn collection_lookup_uses_canonical_option_types() {
 fn collection_lookup_checks_all_small_index_boundaries() {
     for length in 0_i64..=8 {
         let values: Vec<i64> = (0..length).map(|n| n * 7 - 3).collect();
-        let elements = values.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+        let elements = values
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
         let elements = if elements.is_empty() {
             "<integer>".to_owned()
         } else {
@@ -66,7 +70,10 @@ fn collection_lookup_preserves_nominal_payload_budget() {
     ] {
         let mut output = Vec::new();
         let error = scarp::run_with_options(source, &mut output, options).unwrap_err();
-        assert!(format!("{error:?}").contains("VariantAllocation"), "{error:?}");
+        assert!(
+            format!("{error:?}").contains("VariantAllocation"),
+            "{error:?}"
+        );
         assert!(output.is_empty());
     }
     for source in [
@@ -94,7 +101,10 @@ fn collection_lookup_rejects_wrong_index_key_and_arity() {
         "print(list_get([list: 1], 0, 2));",
         "print(map_get([map: 1: 2]));",
     ] {
-        assert_eq!(scarp::compile(source).unwrap_err().kind, Kind::CallArguments);
+        assert_eq!(
+            scarp::compile(source).unwrap_err().kind,
+            Kind::CallArguments
+        );
     }
 }
 

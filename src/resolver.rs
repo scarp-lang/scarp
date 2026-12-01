@@ -2277,10 +2277,8 @@ fn resolve_expression(
                                 resolver.registry,
                                 *function_span,
                             )?;
-                            node_metadata.insert(
-                                index,
-                                NodeMetadata::CollectionOption(kind.clone()),
-                            );
+                            node_metadata
+                                .insert(index, NodeMetadata::CollectionOption(kind.clone()));
                             kind
                         }
                         ArrayIntrinsic::Swap => {
@@ -2390,10 +2388,8 @@ fn resolve_expression(
                                 resolver.registry,
                                 *function_span,
                             )?;
-                            node_metadata.insert(
-                                index,
-                                NodeMetadata::CollectionOption(kind.clone()),
-                            );
+                            node_metadata
+                                .insert(index, NodeMetadata::CollectionOption(kind.clone()));
                             kind
                         }
                         _ => types[first].clone(),
@@ -2459,10 +2455,8 @@ fn resolve_expression(
                                 resolver.registry,
                                 *function_span,
                             )?;
-                            node_metadata.insert(
-                                index,
-                                NodeMetadata::CollectionOption(kind.clone()),
-                            );
+                            node_metadata
+                                .insert(index, NodeMetadata::CollectionOption(kind.clone()));
                             kind
                         }
                         MapIntrinsic::GetOr => map.value().clone(),
