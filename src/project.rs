@@ -174,9 +174,7 @@ pub fn info(directory: &Path) -> Result<ProjectInfo, String> {
     }
     let file = File::open(&manifest_path)
         .map_err(|error| format!("could not read {MANIFEST}: {error}"))?;
-    if checked_manifest_metadata(&manifest_path, &file, &link_meta)?.len()
-        > MAX_MANIFEST_BYTES
-    {
+    if checked_manifest_metadata(&manifest_path, &file, &link_meta)?.len() > MAX_MANIFEST_BYTES {
         return Err("project manifest exceeds 4096 bytes".into());
     }
     let mut bytes = Vec::new();
@@ -265,10 +263,8 @@ mod manifest_identity_tests {
 
     #[test]
     fn rejects_replaced_manifest_and_symlink_after_open() {
-        let directory = std::env::temp_dir().join(format!(
-            "scarp-manifest-handle-{}",
-            std::process::id()
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("scarp-manifest-handle-{}", std::process::id()));
         fs::create_dir(&directory).unwrap();
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {

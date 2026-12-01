@@ -415,10 +415,7 @@ mod checked_handle_tests {
 
     #[test]
     fn rejects_replaced_source_and_escaping_symlink_before_reading() {
-        let root = std::env::temp_dir().join(format!(
-            "scarp-module-handle-{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("scarp-module-handle-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {

@@ -1098,7 +1098,10 @@ fn read_frontend_source(path: &Path) -> io::Result<String> {
             "not a regular file",
         ));
     }
-    read_frontend_source_file(fs::File::open(path)?, ModuleLimits::default().max_file_bytes)
+    read_frontend_source_file(
+        fs::File::open(path)?,
+        ModuleLimits::default().max_file_bytes,
+    )
 }
 
 fn read_frontend_source_file(file: fs::File, limit: usize) -> io::Result<String> {
@@ -1395,10 +1398,8 @@ mod frontend_handle_tests {
 
     #[test]
     fn opened_source_enforces_byte_limit_and_strict_utf8() {
-        let directory = env::temp_dir().join(format!(
-            "scarp-frontend-handle-{}",
-            std::process::id()
-        ));
+        let directory =
+            env::temp_dir().join(format!("scarp-frontend-handle-{}", std::process::id()));
         fs::create_dir(&directory).unwrap();
         let path = directory.join("main.srp");
         struct Cleanup(std::path::PathBuf);
