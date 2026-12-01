@@ -117,6 +117,37 @@ pub struct ProjectInfo {
     pub entry_path: PathBuf,
 }
 
+// Keep manifest validation tied to the opened ordinary file. The identity
+// comparison is defense in depth for trusted directories, not atomic isolation.
+fn checked_manifest_metadata(
+    path: &Path,
+    file: &File,
+    before: &fs::Metadata,
+) -> Result<fs::Metadata, String> {
+    let opened = file
+        .metadata()
+        .map_err(|error| format!("could not stat {MANIFEST}: {error}"))?;
+    let current = fs::symlink_metadata(path)
+        .map_err(|error| format!("could not stat {MANIFEST}: {error}"))?;
+    if !opened.is_file() || !current.file_type().is_file() {
+        return Err("project manifest must be an ordinary file, not a symlink".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened.dev() != before.dev()
+            || opened.ino() != before.ino()
+            || opened.dev() != current.dev()
+            || opened.ino() != current.ino()
+        {
+            return Err("project manifest changed during open".into());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = before;
+    Ok(opened)
+}
+
 /// Read the same strictly bounded project manifest used by run/verify, with no
 /// source execution, imports, network access or dependency installation.
 ///
@@ -143,10 +174,7 @@ pub fn info(directory: &Path) -> Result<ProjectInfo, String> {
     }
     let file = File::open(&manifest_path)
         .map_err(|error| format!("could not read {MANIFEST}: {error}"))?;
-    if file
-        .metadata()
-        .map_err(|error| format!("could not stat {MANIFEST}: {error}"))?
-        .len()
+    if checked_manifest_metadata(&manifest_path, &file, &link_meta)?.len()
         > MAX_MANIFEST_BYTES
     {
         return Err("project manifest exceeds 4096 bytes".into());
@@ -228,4 +256,40 @@ pub fn info(directory: &Path) -> Result<ProjectInfo, String> {
 /// No ancestor search, symlink escape, source execution, or registry access.
 pub fn entry_file(directory: &Path) -> Result<PathBuf, String> {
     info(directory).map(|project| project.entry_path)
+}
+
+#[cfg(all(test, unix))]
+mod manifest_identity_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn rejects_replaced_manifest_and_symlink_after_open() {
+        let directory = std::env::temp_dir().join(format!(
+            "scarp-manifest-handle-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&directory).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(self.0.join(MANIFEST_V2));
+                let _ = fs::remove_file(self.0.join("original"));
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let path = directory.join(MANIFEST_V2);
+        let moved = directory.join("original");
+        fs::write(&path, "original").unwrap();
+        let before = fs::symlink_metadata(&path).unwrap();
+        let file = File::open(&path).unwrap();
+        assert!(checked_manifest_metadata(&path, &file, &before).is_ok());
+        fs::rename(&path, &moved).unwrap();
+        fs::write(&path, "replacement").unwrap();
+        assert!(checked_manifest_metadata(&path, &file, &before).is_err());
+        fs::remove_file(&path).unwrap();
+        symlink(&moved, &path).unwrap();
+        assert!(checked_manifest_metadata(&path, &file, &before).is_err());
+    }
 }
