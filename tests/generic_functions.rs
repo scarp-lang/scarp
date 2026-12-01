@@ -620,3 +620,92 @@ fn exported_integer_templates_specialize_through_module_linking() {
     assert_eq!(output, b"5 5\n");
     assert!(errors.is_empty());
 }
+
+#[test]
+fn generic_map_key_constraint_infers_key_and_value_types() {
+    let source = r#"
+        pure funcra lookup<K: MapKey, V>(items: map<K, V>, key: K, fallback: V) -> V {
+            return map_get_or(items, key, fallback);
+        }
+        pure funcra keys<K: MapKey, V>(items: map<K, V>) -> list<K> {
+            return map_keys(items);
+        }
+        pure funcra singleton<K: MapKey, V>(key: K, value: V) -> map<K, V> {
+            return map_set([map: <K, V>], key, value);
+        }
+        print(lookup([map: 1: "one"], 1, "missing"));
+        print(lookup([map: true: 7], false, 0));
+        print(lookup([map: "x": 9], "x", 0));
+        print(keys([map: 2: true, 1: false])[0]);
+        print(keys([map: true: 1, false: 2])[0]);
+        print(keys([map: "b": 1, "a": 2])[0]);
+        print(map_get_or(singleton("answer", 42), "answer", 0));
+    "#;
+    assert_eq!(run(source), "one\n0\n9\n1\nfalse\na\n42\n");
+}
+
+#[test]
+fn generic_map_key_context_and_constraint_boundaries() {
+    assert_eq!(
+        run(r#"
+            pure funcra vacant<K: MapKey, V>() -> map<K, V> { return [map: <K, V>]; }
+            bind names: map<string, integer> = vacant();
+            bind flags: map<boolean, string> = vacant();
+            bind numbers: map<integer, boolean> = vacant();
+            print(map_len(names), map_len(flags), map_len(numbers));
+        "#),
+        "0 0 0\n"
+    );
+    for source in [
+        "pure funcra f<K,V>(items: map<K,V>) -> integer { return map_len(items); }",
+        "pure funcra f<K: Numeric,V>(items: map<K,V>) -> integer { return map_len(items); }",
+        "pure funcra f<K: Comparable,V>(items: map<K,V>) -> integer { return map_len(items); }",
+    ] {
+        let error = scarp::compile(source).unwrap_err();
+        assert_eq!(error.kind, Kind::MapLimit, "{source}: {error:?}");
+        assert!(error.message.contains("MapKey"), "{error:?}");
+    }
+    for kind in ["float", "decimal", "bigint", "i32"] {
+        let source = format!(
+            "pure funcra f<K: MapKey>(key: K) -> K {{ return key; }} f::<{kind}>(1);"
+        );
+        let error = scarp::compile(&source).unwrap_err();
+        assert_eq!(error.kind, Kind::GenericArguments, "{source}: {error:?}");
+        assert!(error.message.contains("requires MapKey"), "{error:?}");
+    }
+}
+
+#[test]
+fn generic_map_key_constraint_crosses_module_boundaries() {
+    let mut loader = MemorySourceLoader::new();
+    loader
+        .insert(
+            "lib.srp",
+            r#"
+        pub pure funcra lookup<K: MapKey, V>(items: map<K,V>, key: K, fallback: V) -> V {
+            return map_get_or(items, key, fallback);
+        }
+        "#,
+        )
+        .unwrap();
+    loader
+        .insert(
+            "main.srp",
+            r#"
+        import "lib.srp" as lib;
+        print(lib.lookup([map: 1: "one"], 1, "missing"));
+        print(lib.lookup([map: "x": 9], "x", 0));
+        print(lib.lookup([map: false: "no"], true, "missing"));
+        "#,
+        )
+        .unwrap();
+    let program =
+        modules::compile_with_loader("main.srp", &loader, ModuleLimits::default()).unwrap();
+    let mut output = Vec::new();
+    let mut errors = Vec::new();
+    program
+        .execute(&mut output, &mut errors, ExecutionOptions::default())
+        .unwrap();
+    assert_eq!(output, b"one\n9\nmissing\n");
+    assert!(errors.is_empty());
+}

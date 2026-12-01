@@ -32,10 +32,11 @@ types. Imported functions use `alias.name::<...>(...)`.
 ## How inference works
 
 Scarp matches explicit value arguments against the declared parameter types.
-It can infer through tuples, fixed arrays, lists and the values of maps with a
-concrete key type. Array lengths, tuple arity and map keys must agree. Repeated
-uses of a type parameter must infer the same type. Numerical types preserve
-their own precision and overflow behavior.
+It can infer through tuples, fixed arrays, lists and maps. A generic map key
+must declare the MapKey constraint. Both the key and value types then
+participate in inference. Array lengths, tuple arity and concrete map keys
+must agree. Repeated uses of a type parameter must infer the same type.
+Numerical types preserve their own precision and overflow behavior.
 
 A declared binding type, assignment target, return type or parameter default
 can supply remaining type arguments from the expected result. A function
@@ -73,6 +74,10 @@ use an explicit argument such as `outer(empty::<integer>())`.
 | `Comparable` | Numeric types and tuples whose members are recursively comparable | Ordering, including the existing lexicographic tuple ordering |
 | `Integral` | `integer`, fixed-width integers, and `bigint` | Numeric operations and remainder (`%`, `%=`) |
 | `Bitwise` | `integer` and fixed-width integers | Integral operations, `~`, `&`, `\|`, `^`, `<<`, `>>`, and their assignment forms |
+
+The `MapKey` constraint accepts exactly `integer`, `boolean`, and `string`.
+It is independent of numeric, ordering, integral, and bitwise constraints;
+canonical map ordering does not grant generic source ordering operations.
 
 The body is checked against its declared constraints, including when it is
 unused. A `Comparable` parameter can be ordered but cannot be multiplied.
