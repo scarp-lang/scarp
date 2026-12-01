@@ -666,9 +666,8 @@ fn generic_map_key_context_and_constraint_boundaries() {
         assert!(error.message.contains("MapKey"), "{error:?}");
     }
     for kind in ["float", "decimal", "bigint", "i32"] {
-        let source = format!(
-            "pure funcra f<K: MapKey>(key: K) -> K {{ return key; }} f::<{kind}>(1);"
-        );
+        let source =
+            format!("pure funcra f<K: MapKey>(key: K) -> K {{ return key; }} f::<{kind}>(1);");
         let error = scarp::compile(&source).unwrap_err();
         assert_eq!(error.kind, Kind::GenericArguments, "{source}: {error:?}");
         assert!(error.message.contains("requires MapKey"), "{error:?}");

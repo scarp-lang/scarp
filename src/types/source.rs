@@ -660,7 +660,10 @@ impl SourceType {
                 .nodes
                 .checked_add(value_shape.nodes)?
                 .checked_add(1)?,
-            expanded: key_shape.expanded.checked_add(value_shape.expanded)?.checked_add(1)?,
+            expanded: key_shape
+                .expanded
+                .checked_add(value_shape.expanded)?
+                .checked_add(1)?,
             display_bytes: key_shape
                 .display_bytes
                 .checked_add(value_shape.display_bytes)?
