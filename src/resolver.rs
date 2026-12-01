@@ -1750,6 +1750,259 @@ fn require_integer_operation(
     integer_operator_requirement(kind, bound, supported, span)
 }
 
+// Keep collection-specific type resolution out of the general expression
+// frame. Deeply nested match blocks have a bounded host stack in debug builds.
+#[inline(never)]
+fn resolve_collection_call(
+    syntax: &Expression,
+    index: usize,
+    types: &[SourceType],
+    registry: &mut TypeRegistryBuilder,
+    node_metadata: &mut std::collections::BTreeMap<usize, NodeMetadata>,
+) -> Result<Option<(SourceType, ResolvedCall)>, Diagnostic> {
+    let node = &syntax.nodes()[index];
+    let ExpressionKind::UserCall {
+        name,
+        arguments,
+        function_span,
+        ..
+    } = &node.kind
+    else {
+        return Ok(None);
+    };
+    if let Some(operation) = ArrayIntrinsic::from_name(name) {
+        if arguments.len() != operation.arity()
+            || arguments.iter().any(|argument| argument.label.is_some())
+        {
+            return Err(Diagnostic::new(
+                DiagnosticKind::CallArguments,
+                *function_span,
+                format!("{name} requires {} positional arguments", operation.arity()),
+            ));
+        }
+        let first = arguments[0].expression;
+        let array = types[first].as_array().ok_or_else(|| {
+            Diagnostic::new(
+                DiagnosticKind::TypeMismatch,
+                syntax.nodes()[first].span,
+                format!("{name} requires array<T, N> as its first argument"),
+            )
+        })?;
+        let result = match operation {
+            ArrayIntrinsic::Len => ValueType::Integer.into(),
+            ArrayIntrinsic::Reverse => types[first].clone(),
+            ArrayIntrinsic::Concat => {
+                let second = arguments[1].expression;
+                let second_span = syntax.nodes()[second].span;
+                let right = types[second].as_array().ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagnosticKind::TypeMismatch,
+                        second_span,
+                        "array_concat requires a fixed array as its second argument",
+                    )
+                })?;
+                require_type(right.element(), array.element(), second_span)?;
+                SourceType::array(array.element(), array.len() + right.len())
+                    .ok_or_else(|| Diagnostic::new(
+                        DiagnosticKind::ArrayLimit,
+                        node.span,
+                        "concatenated array exceeds fixed length or expanded shape limits",
+                    ))?
+            }
+            ArrayIntrinsic::Get => {
+                let position = arguments[1].expression;
+                require_type(
+                    &types[position],
+                    ValueType::Integer,
+                    syntax.nodes()[position].span,
+                )?;
+                let kind = generics::resolve_builtin_variant(
+                    crate::types::BuiltinVariant::Option,
+                    array.element().clone(),
+                    None,
+                    registry,
+                    *function_span,
+                )?;
+                node_metadata
+                    .insert(index, NodeMetadata::CollectionOption(kind.clone()));
+                kind
+            }
+            ArrayIntrinsic::Swap => {
+                for argument in &arguments[1..] {
+                    require_type(
+                        &types[argument.expression],
+                        ValueType::Integer,
+                        syntax.nodes()[argument.expression].span,
+                    )?;
+                }
+                types[first].clone()
+            }
+            ArrayIntrinsic::GetOr | ArrayIntrinsic::Set => {
+                let index = arguments[1].expression;
+                let value = arguments[2].expression;
+                require_type(
+                    &types[index],
+                    ValueType::Integer,
+                    syntax.nodes()[index].span,
+                )?;
+                require_type(
+                    &types[value],
+                    array.element(),
+                    syntax.nodes()[value].span,
+                )?;
+                if operation == ArrayIntrinsic::Set {
+                    types[first].clone()
+                } else {
+                    array.element().clone()
+                }
+            }
+        };
+        return Ok(Some((result, ResolvedCall::Array(operation))));
+    }
+    if let Some(operation) = ListIntrinsic::from_name(name) {
+        if arguments.len() != operation.arity()
+            || arguments.iter().any(|argument| argument.label.is_some())
+        {
+            return Err(Diagnostic::new(
+                DiagnosticKind::CallArguments,
+                *function_span,
+                format!("{name} requires {} positional arguments", operation.arity()),
+            ));
+        }
+        let first = arguments[0].expression;
+        let list = types[first].as_list().ok_or_else(|| {
+            Diagnostic::new(
+                DiagnosticKind::TypeMismatch,
+                syntax.nodes()[first].span,
+                format!("{name} requires list<T> as its first argument"),
+            )
+        })?;
+        match operation {
+            ListIntrinsic::Push => {
+                let value = arguments[1].expression;
+                require_type(
+                    &types[value],
+                    list.element(),
+                    syntax.nodes()[value].span,
+                )?;
+            }
+            ListIntrinsic::Set => {
+                let position = arguments[1].expression;
+                let value = arguments[2].expression;
+                require_type(
+                    &types[position],
+                    ValueType::Integer,
+                    syntax.nodes()[position].span,
+                )?;
+                require_type(
+                    &types[value],
+                    list.element(),
+                    syntax.nodes()[value].span,
+                )?;
+            }
+            ListIntrinsic::Get | ListIntrinsic::Remove => {
+                let position = arguments[1].expression;
+                require_type(
+                    &types[position],
+                    ValueType::Integer,
+                    syntax.nodes()[position].span,
+                )?;
+            }
+            ListIntrinsic::Swap => {
+                for argument in &arguments[1..] {
+                    require_type(
+                        &types[argument.expression],
+                        ValueType::Integer,
+                        syntax.nodes()[argument.expression].span,
+                    )?;
+                }
+            }
+            ListIntrinsic::Len | ListIntrinsic::Reverse => {}
+        }
+        let result = match operation {
+            ListIntrinsic::Len => ValueType::Integer.into(),
+            ListIntrinsic::Get => {
+                let kind = generics::resolve_builtin_variant(
+                    crate::types::BuiltinVariant::Option,
+                    list.element().clone(),
+                    None,
+                    registry,
+                    *function_span,
+                )?;
+                node_metadata
+                    .insert(index, NodeMetadata::CollectionOption(kind.clone()));
+                kind
+            }
+            _ => types[first].clone(),
+        };
+        return Ok(Some((result, ResolvedCall::List(operation))));
+    }
+    if let Some(operation) = MapIntrinsic::from_name(name) {
+        if arguments.len() != operation.arity()
+            || arguments.iter().any(|argument| argument.label.is_some())
+        {
+            return Err(Diagnostic::new(
+                DiagnosticKind::CallArguments,
+                *function_span,
+                format!("{name} requires {} positional arguments", operation.arity()),
+            ));
+        }
+        let first = arguments[0].expression;
+        let map = types[first].as_map().ok_or_else(|| {
+            Diagnostic::new(
+                DiagnosticKind::TypeMismatch,
+                syntax.nodes()[first].span,
+                format!("{name} requires map<K, V> as the first argument"),
+            )
+        })?;
+        if !matches!(
+            operation,
+            MapIntrinsic::Len | MapIntrinsic::Keys | MapIntrinsic::Values
+        ) {
+            let key = arguments[1].expression;
+            require_type(&types[key], map.key(), syntax.nodes()[key].span)?;
+        }
+        if matches!(operation, MapIntrinsic::GetOr | MapIntrinsic::Set) {
+            let value = arguments[2].expression;
+            require_type(&types[value], map.value(), syntax.nodes()[value].span)?;
+        }
+        let result = match operation {
+            MapIntrinsic::Len => ValueType::Integer.into(),
+            MapIntrinsic::Keys => SourceType::list(map.key()).ok_or_else(|| {
+                Diagnostic::new(
+                    DiagnosticKind::ListLimit,
+                    *function_span,
+                    "map key projection exceeds list type shape limits",
+                )
+            })?,
+            MapIntrinsic::Values => SourceType::list(map.value()).ok_or_else(|| {
+                Diagnostic::new(
+                    DiagnosticKind::ListLimit,
+                    *function_span,
+                    "map value projection exceeds list type shape limits",
+                )
+            })?,
+            MapIntrinsic::Contains => ValueType::Boolean.into(),
+            MapIntrinsic::Get => {
+                let kind = generics::resolve_builtin_variant(
+                    crate::types::BuiltinVariant::Option,
+                    map.value().clone(),
+                    None,
+                    registry,
+                    *function_span,
+                )?;
+                node_metadata
+                    .insert(index, NodeMetadata::CollectionOption(kind.clone()));
+                kind
+            }
+            MapIntrinsic::GetOr => map.value().clone(),
+            MapIntrinsic::Set | MapIntrinsic::Remove => types[first].clone(),
+        };
+        return Ok(Some((result, ResolvedCall::Map(operation))));
+    }
+    Ok(None)
+}
+
 fn resolve_expression(
     mut syntax: Expression,
     resolver: &mut Resolver<'_>,
@@ -2222,250 +2475,19 @@ fn resolve_expression(
                     types.push(kind);
                     continue;
                 }
-                if let Some(operation) =
-                    ArrayIntrinsic::from_name(name).filter(|_| !names.contains_key(name))
-                {
-                    if arguments.len() != operation.arity()
-                        || arguments.iter().any(|argument| argument.label.is_some())
-                    {
-                        return Err(Diagnostic::new(
-                            DiagnosticKind::CallArguments,
-                            *function_span,
-                            format!("{name} requires {} positional arguments", operation.arity()),
-                        ));
+                if !names.contains_key(name) {
+                    if let Some((kind, operation)) = resolve_collection_call(
+                        &syntax,
+                        index,
+                        &types,
+                        resolver.registry,
+                        &mut node_metadata,
+                    )? {
+                        slots.push(None);
+                        calls.push(Some(operation));
+                        types.push(kind);
+                        continue;
                     }
-                    let first = arguments[0].expression;
-                    let array = types[first].as_array().ok_or_else(|| {
-                        Diagnostic::new(
-                            DiagnosticKind::TypeMismatch,
-                            syntax.nodes()[first].span,
-                            format!("{name} requires array<T, N> as its first argument"),
-                        )
-                    })?;
-                    let result = match operation {
-                        ArrayIntrinsic::Len => ValueType::Integer.into(),
-                        ArrayIntrinsic::Reverse => types[first].clone(),
-                        ArrayIntrinsic::Concat => {
-                            let second = arguments[1].expression;
-                            let second_span = syntax.nodes()[second].span;
-                            let right = types[second].as_array().ok_or_else(|| {
-                                Diagnostic::new(
-                                    DiagnosticKind::TypeMismatch,
-                                    second_span,
-                                    "array_concat requires a fixed array as its second argument",
-                                )
-                            })?;
-                            require_type(right.element(), array.element(), second_span)?;
-                            SourceType::array(array.element(), array.len() + right.len())
-                                .ok_or_else(|| Diagnostic::new(
-                                    DiagnosticKind::ArrayLimit,
-                                    node.span,
-                                    "concatenated array exceeds fixed length or expanded shape limits",
-                                ))?
-                        }
-                        ArrayIntrinsic::Get => {
-                            let position = arguments[1].expression;
-                            require_type(
-                                &types[position],
-                                ValueType::Integer,
-                                syntax.nodes()[position].span,
-                            )?;
-                            let kind = generics::resolve_builtin_variant(
-                                crate::types::BuiltinVariant::Option,
-                                array.element().clone(),
-                                None,
-                                resolver.registry,
-                                *function_span,
-                            )?;
-                            node_metadata
-                                .insert(index, NodeMetadata::CollectionOption(kind.clone()));
-                            kind
-                        }
-                        ArrayIntrinsic::Swap => {
-                            for argument in &arguments[1..] {
-                                require_type(
-                                    &types[argument.expression],
-                                    ValueType::Integer,
-                                    syntax.nodes()[argument.expression].span,
-                                )?;
-                            }
-                            types[first].clone()
-                        }
-                        ArrayIntrinsic::GetOr | ArrayIntrinsic::Set => {
-                            let index = arguments[1].expression;
-                            let value = arguments[2].expression;
-                            require_type(
-                                &types[index],
-                                ValueType::Integer,
-                                syntax.nodes()[index].span,
-                            )?;
-                            require_type(
-                                &types[value],
-                                array.element(),
-                                syntax.nodes()[value].span,
-                            )?;
-                            if operation == ArrayIntrinsic::Set {
-                                types[first].clone()
-                            } else {
-                                array.element().clone()
-                            }
-                        }
-                    };
-                    slots.push(None);
-                    calls.push(Some(ResolvedCall::Array(operation)));
-                    types.push(result);
-                    continue;
-                }
-                if let Some(operation) =
-                    ListIntrinsic::from_name(name).filter(|_| !names.contains_key(name))
-                {
-                    if arguments.len() != operation.arity()
-                        || arguments.iter().any(|argument| argument.label.is_some())
-                    {
-                        return Err(Diagnostic::new(
-                            DiagnosticKind::CallArguments,
-                            *function_span,
-                            format!("{name} requires {} positional arguments", operation.arity()),
-                        ));
-                    }
-                    let first = arguments[0].expression;
-                    let list = types[first].as_list().ok_or_else(|| {
-                        Diagnostic::new(
-                            DiagnosticKind::TypeMismatch,
-                            syntax.nodes()[first].span,
-                            format!("{name} requires list<T> as its first argument"),
-                        )
-                    })?;
-                    match operation {
-                        ListIntrinsic::Push => {
-                            let value = arguments[1].expression;
-                            require_type(
-                                &types[value],
-                                list.element(),
-                                syntax.nodes()[value].span,
-                            )?;
-                        }
-                        ListIntrinsic::Set => {
-                            let position = arguments[1].expression;
-                            let value = arguments[2].expression;
-                            require_type(
-                                &types[position],
-                                ValueType::Integer,
-                                syntax.nodes()[position].span,
-                            )?;
-                            require_type(
-                                &types[value],
-                                list.element(),
-                                syntax.nodes()[value].span,
-                            )?;
-                        }
-                        ListIntrinsic::Get | ListIntrinsic::Remove => {
-                            let position = arguments[1].expression;
-                            require_type(
-                                &types[position],
-                                ValueType::Integer,
-                                syntax.nodes()[position].span,
-                            )?;
-                        }
-                        ListIntrinsic::Swap => {
-                            for argument in &arguments[1..] {
-                                require_type(
-                                    &types[argument.expression],
-                                    ValueType::Integer,
-                                    syntax.nodes()[argument.expression].span,
-                                )?;
-                            }
-                        }
-                        ListIntrinsic::Len | ListIntrinsic::Reverse => {}
-                    }
-                    let result = match operation {
-                        ListIntrinsic::Len => ValueType::Integer.into(),
-                        ListIntrinsic::Get => {
-                            let kind = generics::resolve_builtin_variant(
-                                crate::types::BuiltinVariant::Option,
-                                list.element().clone(),
-                                None,
-                                resolver.registry,
-                                *function_span,
-                            )?;
-                            node_metadata
-                                .insert(index, NodeMetadata::CollectionOption(kind.clone()));
-                            kind
-                        }
-                        _ => types[first].clone(),
-                    };
-                    slots.push(None);
-                    calls.push(Some(ResolvedCall::List(operation)));
-                    types.push(result);
-                    continue;
-                }
-                if let Some(operation) =
-                    MapIntrinsic::from_name(name).filter(|_| !names.contains_key(name))
-                {
-                    if arguments.len() != operation.arity()
-                        || arguments.iter().any(|argument| argument.label.is_some())
-                    {
-                        return Err(Diagnostic::new(
-                            DiagnosticKind::CallArguments,
-                            *function_span,
-                            format!("{name} requires {} positional arguments", operation.arity()),
-                        ));
-                    }
-                    let first = arguments[0].expression;
-                    let map = types[first].as_map().ok_or_else(|| {
-                        Diagnostic::new(
-                            DiagnosticKind::TypeMismatch,
-                            syntax.nodes()[first].span,
-                            format!("{name} requires map<K, V> as the first argument"),
-                        )
-                    })?;
-                    if !matches!(
-                        operation,
-                        MapIntrinsic::Len | MapIntrinsic::Keys | MapIntrinsic::Values
-                    ) {
-                        let key = arguments[1].expression;
-                        require_type(&types[key], map.key(), syntax.nodes()[key].span)?;
-                    }
-                    if matches!(operation, MapIntrinsic::GetOr | MapIntrinsic::Set) {
-                        let value = arguments[2].expression;
-                        require_type(&types[value], map.value(), syntax.nodes()[value].span)?;
-                    }
-                    let result = match operation {
-                        MapIntrinsic::Len => ValueType::Integer.into(),
-                        MapIntrinsic::Keys => SourceType::list(map.key()).ok_or_else(|| {
-                            Diagnostic::new(
-                                DiagnosticKind::ListLimit,
-                                *function_span,
-                                "map key projection exceeds list type shape limits",
-                            )
-                        })?,
-                        MapIntrinsic::Values => SourceType::list(map.value()).ok_or_else(|| {
-                            Diagnostic::new(
-                                DiagnosticKind::ListLimit,
-                                *function_span,
-                                "map value projection exceeds list type shape limits",
-                            )
-                        })?,
-                        MapIntrinsic::Contains => ValueType::Boolean.into(),
-                        MapIntrinsic::Get => {
-                            let kind = generics::resolve_builtin_variant(
-                                crate::types::BuiltinVariant::Option,
-                                map.value().clone(),
-                                None,
-                                resolver.registry,
-                                *function_span,
-                            )?;
-                            node_metadata
-                                .insert(index, NodeMetadata::CollectionOption(kind.clone()));
-                            kind
-                        }
-                        MapIntrinsic::GetOr => map.value().clone(),
-                        MapIntrinsic::Set | MapIntrinsic::Remove => types[first].clone(),
-                    };
-                    slots.push(None);
-                    calls.push(Some(ResolvedCall::Map(operation)));
-                    types.push(result);
-                    continue;
                 }
                 if !names.contains_key(name) {
                     if let Some((kind, operation)) = resolve_numeric_call(
