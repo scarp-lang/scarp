@@ -1776,7 +1776,7 @@ fn resolve_expression(
             ..
         } = &mut node.kind
         {
-            if key.has_nominal_ref() {
+            if key.has_nominal_ref() || key.has_parameter() {
                 *key = resolver.annotation(key, node.span)?;
             }
             if value.has_nominal_ref() || value.has_parameter() {
