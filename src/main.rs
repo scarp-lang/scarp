@@ -1090,14 +1090,28 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
 }
 
 fn read_frontend_source(path: &Path) -> io::Result<String> {
-    let limit = ModuleLimits::default().max_file_bytes;
+    // Reject a known non-regular path before opening it (for example a FIFO).
+    // The opened handle is then independently checked before any read.
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    read_frontend_source_file(
+        fs::File::open(path)?,
+        ModuleLimits::default().max_file_bytes,
+    )
+}
+
+fn read_frontend_source_file(file: fs::File, limit: usize) -> io::Result<String> {
     let too_large = || {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("source file exceeds {limit} bytes"),
         )
     };
-    let metadata = fs::metadata(path)?;
+    let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1109,8 +1123,7 @@ fn read_frontend_source(path: &Path) -> io::Result<String> {
     }
     let mut source = String::new();
     // Enforce the cap during the read as well, in case the file grows.
-    fs::File::open(path)?
-        .take(limit as u64 + 1)
+    file.take((limit as u64).saturating_add(1))
         .read_to_string(&mut source)?;
     if source.len() > limit {
         return Err(too_large());
@@ -1377,4 +1390,38 @@ fn write_output(result: io::Result<()>, errors: &mut impl Write) -> u8 {
 
 fn output_error(error: io::Error, errors: &mut impl Write, json: bool) -> ExitCode {
     ExitCode::from(write_formatted_output(Err(error), errors, json))
+}
+
+#[cfg(test)]
+mod frontend_handle_tests {
+    use super::*;
+
+    #[test]
+    fn opened_source_enforces_byte_limit_and_strict_utf8() {
+        let directory =
+            env::temp_dir().join(format!("scarp-frontend-handle-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("main.srp");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(self.0.join("main.srp"));
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory);
+        fs::write(&path, "é").unwrap();
+        assert_eq!(
+            read_frontend_source_file(fs::File::open(&path).unwrap(), 2).unwrap(),
+            "é"
+        );
+        assert!(read_frontend_source_file(fs::File::open(&path).unwrap(), 1).is_err());
+        fs::write(&path, [0xff]).unwrap();
+        assert_eq!(
+            read_frontend_source_file(fs::File::open(&path).unwrap(), 2)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 }

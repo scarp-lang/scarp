@@ -219,6 +219,8 @@ pub(crate) enum NodeMetadata {
         kind: SourceType,
         tag: u8,
     },
+    /// Canonical Option result type for a collection lookup.
+    CollectionOption(SourceType),
 }
 
 /// Pure queries on immutable fixed-size arrays.
@@ -226,6 +228,7 @@ pub(crate) enum NodeMetadata {
 pub(crate) enum ArrayIntrinsic {
     Len,
     Concat,
+    Get,
     GetOr,
     Set,
     Reverse,
@@ -237,6 +240,7 @@ impl ArrayIntrinsic {
         match name {
             "array_len" => Some(Self::Len),
             "array_concat" => Some(Self::Concat),
+            "array_get" => Some(Self::Get),
             "array_get_or" => Some(Self::GetOr),
             "array_set" => Some(Self::Set),
             "array_reverse" => Some(Self::Reverse),
@@ -248,7 +252,7 @@ impl ArrayIntrinsic {
     pub(crate) fn arity(self) -> usize {
         match self {
             Self::Len | Self::Reverse => 1,
-            Self::Concat => 2,
+            Self::Concat | Self::Get => 2,
             Self::GetOr | Self::Set | Self::Swap => 3,
         }
     }
@@ -259,6 +263,7 @@ impl ArrayIntrinsic {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ListIntrinsic {
     Push,
+    Get,
     Set,
     Remove,
     Len,
@@ -269,6 +274,7 @@ impl ListIntrinsic {
     pub(crate) fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "list_push" => Self::Push,
+            "list_get" => Self::Get,
             "list_set" => Self::Set,
             "list_remove" => Self::Remove,
             "list_len" => Self::Len,
@@ -279,7 +285,7 @@ impl ListIntrinsic {
     }
     pub(crate) fn arity(self) -> usize {
         match self {
-            Self::Push | Self::Remove => 2,
+            Self::Push | Self::Get | Self::Remove => 2,
             Self::Set | Self::Swap => 3,
             Self::Len | Self::Reverse => 1,
         }
@@ -293,6 +299,7 @@ pub(crate) enum MapIntrinsic {
     Keys,
     Values,
     Contains,
+    Get,
     GetOr,
     Set,
     Remove,
@@ -304,6 +311,7 @@ impl MapIntrinsic {
             "map_keys" => Self::Keys,
             "map_values" => Self::Values,
             "map_contains" => Self::Contains,
+            "map_get" => Self::Get,
             "map_get_or" => Self::GetOr,
             "map_set" => Self::Set,
             "map_remove" => Self::Remove,
@@ -314,7 +322,7 @@ impl MapIntrinsic {
     pub(crate) fn arity(self) -> usize {
         match self {
             Self::Len | Self::Keys | Self::Values => 1,
-            Self::Contains | Self::Remove => 2,
+            Self::Contains | Self::Get | Self::Remove => 2,
             Self::GetOr | Self::Set => 3,
         }
     }
@@ -1776,7 +1784,7 @@ fn resolve_expression(
             ..
         } = &mut node.kind
         {
-            if key.has_nominal_ref() {
+            if key.has_nominal_ref() || key.has_parameter() {
                 *key = resolver.annotation(key, node.span)?;
             }
             if value.has_nominal_ref() || value.has_parameter() {
@@ -2255,6 +2263,24 @@ fn resolve_expression(
                                     "concatenated array exceeds fixed length or expanded shape limits",
                                 ))?
                         }
+                        ArrayIntrinsic::Get => {
+                            let position = arguments[1].expression;
+                            require_type(
+                                &types[position],
+                                ValueType::Integer,
+                                syntax.nodes()[position].span,
+                            )?;
+                            let kind = generics::resolve_builtin_variant(
+                                crate::types::BuiltinVariant::Option,
+                                array.element().clone(),
+                                None,
+                                resolver.registry,
+                                *function_span,
+                            )?;
+                            node_metadata
+                                .insert(index, NodeMetadata::CollectionOption(kind.clone()));
+                            kind
+                        }
                         ArrayIntrinsic::Swap => {
                             for argument in &arguments[1..] {
                                 require_type(
@@ -2333,7 +2359,7 @@ fn resolve_expression(
                                 syntax.nodes()[value].span,
                             )?;
                         }
-                        ListIntrinsic::Remove => {
+                        ListIntrinsic::Get | ListIntrinsic::Remove => {
                             let position = arguments[1].expression;
                             require_type(
                                 &types[position],
@@ -2352,10 +2378,21 @@ fn resolve_expression(
                         }
                         ListIntrinsic::Len | ListIntrinsic::Reverse => {}
                     }
-                    let result = if operation == ListIntrinsic::Len {
-                        SourceType::from(ValueType::Integer)
-                    } else {
-                        types[first].clone()
+                    let result = match operation {
+                        ListIntrinsic::Len => ValueType::Integer.into(),
+                        ListIntrinsic::Get => {
+                            let kind = generics::resolve_builtin_variant(
+                                crate::types::BuiltinVariant::Option,
+                                list.element().clone(),
+                                None,
+                                resolver.registry,
+                                *function_span,
+                            )?;
+                            node_metadata
+                                .insert(index, NodeMetadata::CollectionOption(kind.clone()));
+                            kind
+                        }
+                        _ => types[first].clone(),
                     };
                     slots.push(None);
                     calls.push(Some(ResolvedCall::List(operation)));
@@ -2410,6 +2447,18 @@ fn resolve_expression(
                             )
                         })?,
                         MapIntrinsic::Contains => ValueType::Boolean.into(),
+                        MapIntrinsic::Get => {
+                            let kind = generics::resolve_builtin_variant(
+                                crate::types::BuiltinVariant::Option,
+                                map.value().clone(),
+                                None,
+                                resolver.registry,
+                                *function_span,
+                            )?;
+                            node_metadata
+                                .insert(index, NodeMetadata::CollectionOption(kind.clone()));
+                            kind
+                        }
                         MapIntrinsic::GetOr => map.value().clone(),
                         MapIntrinsic::Set | MapIntrinsic::Remove => types[first].clone(),
                     };

@@ -65,6 +65,40 @@ fn literal(operation: &Operation) -> bool {
     )
 }
 
+/// Select a lane only when the verified index is known and in bounds.
+/// Invalid constants retain the checked operation and its failure span.
+fn constant_index_source(operation: &Operation, known: &[Option<Constant>]) -> Option<usize> {
+    let Operation::Index {
+        index, elements, ..
+    } = operation
+    else {
+        return None;
+    };
+    let Constant::Integer(index) = known[*index]? else {
+        return None;
+    };
+    elements.get(usize::try_from(index).ok()?).copied()
+}
+
+fn constant_branch_target(
+    operation: &Operation,
+    known: &[Option<Constant>],
+    pc: usize,
+) -> Option<usize> {
+    let Operation::Branch {
+        condition,
+        when_true,
+        target,
+    } = *operation
+    else {
+        return None;
+    };
+    let Constant::Boolean(value) = known[condition]? else {
+        return None;
+    };
+    Some(if value == when_true { target } else { pc + 1 })
+}
+
 fn join(destination: &mut Option<Vec<Option<Constant>>>, incoming: Cow<'_, [Option<Constant>]>) {
     if let Some(existing) = destination {
         for (value, other) in existing.iter_mut().zip(incoming.iter()) {
@@ -79,7 +113,7 @@ fn join(destination: &mut Option<Vec<Option<Constant>>>, incoming: Cow<'_, [Opti
 
 impl ScalarExpressionIr {
     /// The original expression has passed preflight and IR verification.
-    /// Keep both branch edges, even when the condition itself is constant.
+    /// Keep both branch edges during propagation, then compact proven unreachable arms.
     /// Statement slots and results of calls are treated as unknown.
     pub(super) fn optimize_verified(
         &self,
@@ -91,7 +125,7 @@ impl ScalarExpressionIr {
 
         let mut branch_inputs: Vec<Option<Vec<Option<Constant>>>> = Vec::new();
         let mut fallthrough = Some(vec![None; self.registers.len()]);
-        let mut folded = Vec::new();
+        let mut rewrites = Vec::new();
         for (pc, step) in self.steps.iter().enumerate() {
             // Every edge moves forward, so all incoming branch facts are
             // available here. Carry straight-line facts without snapshots.
@@ -102,9 +136,21 @@ impl ScalarExpressionIr {
             let (writes, _, _) = step.kind.register_accesses();
             match writes {
                 [Some(dst), None] => {
-                    let value = constant_result(&step.kind, known, step.span);
-                    if let Some(constant) = value.filter(|_| !literal(&step.kind)) {
-                        folded.push((pc, constant.definition(dst)));
+                    let indexed = constant_index_source(&step.kind, known);
+                    let value = indexed
+                        .map(|source| known[source])
+                        .unwrap_or_else(|| constant_result(&step.kind, known, step.span));
+                    if let Some(source) = indexed {
+                        // All lanes have the verified destination type. The
+                        // original work charge remains even if dispatch is gone.
+                        rewrites.push((
+                            pc,
+                            value.map_or(Operation::Move { dst, src: source }, |constant| {
+                                constant.definition(dst)
+                            }),
+                        ));
+                    } else if let Some(constant) = value.filter(|_| !literal(&step.kind)) {
+                        rewrites.push((pc, constant.definition(dst)));
                     }
                     known[dst] = value;
                 }
@@ -114,6 +160,10 @@ impl ScalarExpressionIr {
                 }
                 _ => {}
             }
+            if let Some(target) = constant_branch_target(&step.kind, known, pc) {
+                rewrites.push((pc, Operation::Jump { target }));
+            }
+            // Propagate facts on the original CFG; compact only after rewriting.
             let (next, alternative) = step.kind.successors(pc);
             let alternative = alternative.filter(|&target| target != next);
             if next == pc + 1 && alternative.is_none() {
@@ -129,17 +179,39 @@ impl ScalarExpressionIr {
                 join(&mut branch_inputs[next], Cow::Owned(incoming));
             }
         }
-        if folded.is_empty() {
+        if rewrites.is_empty() {
             return Ok(Cow::Borrowed(self));
         }
 
         let mut optimized = self.clone();
-        for (pc, definition) in folded {
+        for (pc, definition) in rewrites {
             optimized.steps[pc].kind = definition;
         }
+        optimized.remove_unreachable();
         optimized.remove_unused_definitions();
         optimized.verify_with_calls(call_arities)?;
         Ok(Cow::Owned(optimized))
+    }
+
+    fn remove_unreachable(&mut self) {
+        // The original verified graph and the replacement edges are forward
+        // only. One scan therefore marks every reachable boundary.
+        let len = self.steps.len();
+        let mut reachable = vec![false; len + 1];
+        reachable[0] = true;
+        for (pc, step) in self.steps.iter().enumerate() {
+            if reachable[pc] {
+                let (next, alternative) = step.kind.successors(pc);
+                reachable[next] = true;
+                if let Some(target) = alternative {
+                    reachable[target] = true;
+                }
+            }
+        }
+        if reachable[..len].iter().all(|&keep| keep) {
+            return;
+        }
+        self.compact(&reachable[..len]);
     }
 
     fn remove_unused_definitions(&mut self) {
@@ -169,11 +241,15 @@ impl ScalarExpressionIr {
             }
         }
 
+        self.compact(&kept);
+    }
+
+    fn compact(&mut self, kept: &[bool]) {
         // Map each original instruction boundary to its compacted boundary,
         // including jump labels on a removed definition or at the end.
         let mut offsets = Vec::with_capacity(kept.len() + 1);
         let mut offset = 0;
-        for &keep in &kept {
+        for &keep in kept {
             offsets.push(offset);
             offset += usize::from(keep);
         }

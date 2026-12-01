@@ -299,6 +299,34 @@ impl FileSourceLoader {
         }
         Ok(path)
     }
+
+    fn checked_handle(
+        &self,
+        path: &Path,
+        file: &fs::File,
+    ) -> Result<fs::Metadata, SourceLoadError> {
+        let metadata = file
+            .metadata()
+            .map_err(|error| self.read_error(path, SourceLoadKind::Io, error))?;
+        if !metadata.is_file() {
+            return Err(self.read_error(path, SourceLoadKind::Io, "not a regular file"));
+        }
+        // Recheck containment before consuming bytes. On Unix also compare
+        // the opened object against the freshly validated path identity.
+        let current = self.checked(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let current = fs::metadata(&current)
+                .map_err(|error| self.read_error(path, SourceLoadKind::Io, error))?;
+            if metadata.dev() != current.dev() || metadata.ino() != current.ino() {
+                return Err(path_error("module source changed during open"));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = current;
+        Ok(metadata)
+    }
 }
 impl SourceLoader for FileSourceLoader {
     fn resolve(&self, importer: Option<&str>, specifier: &str) -> Result<String, SourceLoadError> {
@@ -325,10 +353,7 @@ impl SourceLoader for FileSourceLoader {
         let path = self.checked(&self.path(identity))?;
         let file = fs::File::open(&path)
             .map_err(|error| self.read_error(&path, SourceLoadKind::Io, error))?;
-        let amount = file
-            .metadata()
-            .map_err(|error| SourceLoadError::new(SourceLoadKind::Io, error.to_string()))?
-            .len();
+        let amount = self.checked_handle(&path, &file)?.len();
         if amount > max_bytes as u64 {
             return Err(SourceLoadError::new(
                 SourceLoadKind::Limit,
@@ -381,4 +406,43 @@ fn portable_name(path: &Path) -> Option<Cow<'_, str>> {
     } else {
         Cow::Borrowed(name)
     })
+}
+
+#[cfg(all(test, unix))]
+mod checked_handle_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn rejects_replaced_source_and_escaping_symlink_before_reading() {
+        let root = std::env::temp_dir().join(format!("scarp-module-handle-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for name in ["main.srp", "original.srp", "escape.srp"] {
+                    let _ = fs::remove_file(self.0.join(name));
+                }
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let loader = FileSourceLoader::new(&root).unwrap();
+        let path = loader.root().join("main.srp");
+        fs::write(&path, "original").unwrap();
+        let file = fs::File::open(&path).unwrap();
+        assert!(loader.checked_handle(&path, &file).is_ok());
+        fs::rename(&path, loader.root().join("original.srp")).unwrap();
+        fs::write(&path, "replacement").unwrap();
+        assert_eq!(
+            loader.checked_handle(&path, &file).unwrap_err().kind,
+            SourceLoadKind::InvalidPath
+        );
+        let escape = loader.root().join("escape.srp");
+        symlink(loader.root().parent().unwrap(), &escape).unwrap();
+        assert_eq!(
+            loader.checked_handle(&escape, &file).unwrap_err().kind,
+            SourceLoadKind::InvalidPath
+        );
+    }
 }

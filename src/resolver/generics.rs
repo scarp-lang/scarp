@@ -110,7 +110,7 @@ fn substitute_from(
     )
 }
 
-fn resolve_builtin_variant(
+pub(super) fn resolve_builtin_variant(
     family: BuiltinVariant,
     first: SourceType,
     second: Option<SourceType>,
@@ -251,7 +251,10 @@ impl<'a> Inference<'a> {
             (SourceType::List(pattern), SourceType::List(value)) => {
                 self.unify(pattern.element(), value.element(), span, from_context)?;
             }
-            (SourceType::Map(pattern), SourceType::Map(value)) if pattern.key() == value.key() => {
+            (SourceType::Map(pattern), SourceType::Map(value))
+                if pattern.key().has_parameter() || pattern.key() == value.key() =>
+            {
+                self.unify(pattern.key(), value.key(), span, from_context)?;
                 self.unify(pattern.value(), value.value(), span, from_context)?;
             }
             (SourceType::Variant(pattern), SourceType::Variant(actual_variant)) => {
@@ -351,6 +354,7 @@ fn checked_binding(
         Some(TypeConstraint::Comparable) => kind.is_ordered(),
         Some(TypeConstraint::Integral) => kind.is_integral(),
         Some(TypeConstraint::Bitwise) => kind.is_bitwise(),
+        Some(TypeConstraint::MapKey) => kind.is_map_key(),
         None => kind != ValueType::Unit,
     };
     if allowed {

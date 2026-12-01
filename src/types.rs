@@ -16,6 +16,8 @@ pub enum TypeConstraint {
     Comparable,
     Integral,
     Bitwise,
+    /// A key accepted by deterministic maps: integer, boolean or string.
+    MapKey,
 }
 
 impl fmt::Display for TypeConstraint {
@@ -25,6 +27,7 @@ impl fmt::Display for TypeConstraint {
             Self::Comparable => "Comparable",
             Self::Integral => "Integral",
             Self::Bitwise => "Bitwise",
+            Self::MapKey => "MapKey",
         })
     }
 }
@@ -39,6 +42,7 @@ impl TypeConstraint {
             Self::Integral => matches!(required, Self::Comparable | Self::Numeric | Self::Integral),
             Self::Numeric => matches!(required, Self::Numeric | Self::Comparable),
             Self::Comparable => matches!(required, Self::Comparable),
+            Self::MapKey => matches!(required, Self::MapKey),
         }
     }
 }

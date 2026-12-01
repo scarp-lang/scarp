@@ -298,7 +298,10 @@ try {
         )
         if ($entry.ExitCode -ne 0 -or $entry.Stderr.Length -ne 0) { throw 'Packaged native aggregate object command failed' }
         $abi = [Text.Encoding]::UTF8.GetString($entry.Stdout) | ConvertFrom-Json -ErrorAction Stop
-        if ($abi.peak_stack_bytes -ne 160 -or $abi.integer_arguments -ne 2 -or $abi.max_active_frames -ne 1) {
+        # Optimization may reduce the required frame size; keep the original
+        # stack budget as an upper bound and verify the ABI shape independently.
+        if ($abi.peak_stack_bytes -le 0 -or $abi.peak_stack_bytes -gt 160 -or
+            $abi.integer_arguments -ne 2 -or $abi.max_active_frames -ne 1) {
             throw 'Packaged native aggregate ABI differs'
         }
         $stringSource = Join-Path $extractedPackage 'examples/string_operators.srp'
