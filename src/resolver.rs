@@ -1802,12 +1802,13 @@ fn resolve_collection_call(
                     )
                 })?;
                 require_type(right.element(), array.element(), second_span)?;
-                SourceType::array(array.element(), array.len() + right.len())
-                    .ok_or_else(|| Diagnostic::new(
+                SourceType::array(array.element(), array.len() + right.len()).ok_or_else(|| {
+                    Diagnostic::new(
                         DiagnosticKind::ArrayLimit,
                         node.span,
                         "concatenated array exceeds fixed length or expanded shape limits",
-                    ))?
+                    )
+                })?
             }
             ArrayIntrinsic::Get => {
                 let position = arguments[1].expression;
@@ -1823,8 +1824,7 @@ fn resolve_collection_call(
                     registry,
                     *function_span,
                 )?;
-                node_metadata
-                    .insert(index, NodeMetadata::CollectionOption(kind.clone()));
+                node_metadata.insert(index, NodeMetadata::CollectionOption(kind.clone()));
                 kind
             }
             ArrayIntrinsic::Swap => {
@@ -1845,11 +1845,7 @@ fn resolve_collection_call(
                     ValueType::Integer,
                     syntax.nodes()[index].span,
                 )?;
-                require_type(
-                    &types[value],
-                    array.element(),
-                    syntax.nodes()[value].span,
-                )?;
+                require_type(&types[value], array.element(), syntax.nodes()[value].span)?;
                 if operation == ArrayIntrinsic::Set {
                     types[first].clone()
                 } else {
@@ -1880,11 +1876,7 @@ fn resolve_collection_call(
         match operation {
             ListIntrinsic::Push => {
                 let value = arguments[1].expression;
-                require_type(
-                    &types[value],
-                    list.element(),
-                    syntax.nodes()[value].span,
-                )?;
+                require_type(&types[value], list.element(), syntax.nodes()[value].span)?;
             }
             ListIntrinsic::Set => {
                 let position = arguments[1].expression;
@@ -1894,11 +1886,7 @@ fn resolve_collection_call(
                     ValueType::Integer,
                     syntax.nodes()[position].span,
                 )?;
-                require_type(
-                    &types[value],
-                    list.element(),
-                    syntax.nodes()[value].span,
-                )?;
+                require_type(&types[value], list.element(), syntax.nodes()[value].span)?;
             }
             ListIntrinsic::Get | ListIntrinsic::Remove => {
                 let position = arguments[1].expression;
@@ -1929,8 +1917,7 @@ fn resolve_collection_call(
                     registry,
                     *function_span,
                 )?;
-                node_metadata
-                    .insert(index, NodeMetadata::CollectionOption(kind.clone()));
+                node_metadata.insert(index, NodeMetadata::CollectionOption(kind.clone()));
                 kind
             }
             _ => types[first].clone(),
@@ -1991,8 +1978,7 @@ fn resolve_collection_call(
                     registry,
                     *function_span,
                 )?;
-                node_metadata
-                    .insert(index, NodeMetadata::CollectionOption(kind.clone()));
+                node_metadata.insert(index, NodeMetadata::CollectionOption(kind.clone()));
                 kind
             }
             MapIntrinsic::GetOr => map.value().clone(),
@@ -2475,19 +2461,23 @@ fn resolve_expression(
                     types.push(kind);
                     continue;
                 }
-                if !names.contains_key(name) {
-                    if let Some((kind, operation)) = resolve_collection_call(
+                if !names.contains_key(name)
+                    && (ArrayIntrinsic::from_name(name).is_some()
+                        || ListIntrinsic::from_name(name).is_some()
+                        || MapIntrinsic::from_name(name).is_some())
+                {
+                    let (kind, operation) = resolve_collection_call(
                         &syntax,
                         index,
                         &types,
                         resolver.registry,
                         &mut node_metadata,
-                    )? {
-                        slots.push(None);
-                        calls.push(Some(operation));
-                        types.push(kind);
-                        continue;
-                    }
+                    )?
+                    .expect("known collection intrinsic");
+                    slots.push(None);
+                    calls.push(Some(operation));
+                    types.push(kind);
+                    continue;
                 }
                 if !names.contains_key(name) {
                     if let Some((kind, operation)) = resolve_numeric_call(
