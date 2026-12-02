@@ -148,6 +148,25 @@ fn checked_manifest_metadata(
     Ok(opened)
 }
 
+// Fall back to the legacy spelling only when the preferred path is absent.
+// Carry the successful metadata lookup into the ordinary-file checks.
+fn select_manifest(
+    root: &Path,
+    metadata: impl Fn(&Path) -> std::io::Result<fs::Metadata>,
+) -> Result<(PathBuf, fs::Metadata), String> {
+    let preferred = root.join(MANIFEST_V2);
+    match metadata(&preferred) {
+        Ok(found) => Ok((preferred, found)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let legacy = root.join(MANIFEST);
+            let found = metadata(&legacy)
+                .map_err(|error| format!("could not open {MANIFEST_V2} or {MANIFEST}: {error}"))?;
+            Ok((legacy, found))
+        }
+        Err(error) => Err(format!("could not open {MANIFEST_V2}: {error}")),
+    }
+}
+
 /// Read the same strictly bounded project manifest used by run/verify, with no
 /// source execution, imports, network access or dependency installation.
 ///
@@ -161,14 +180,7 @@ pub fn info(directory: &Path) -> Result<ProjectInfo, String> {
     // Prefer the new filename; on case-insensitive filesystems a legacy
     // Scarp.project may resolve at both spellings, so the format is selected
     // from the file's actual content instead of filename case alone.
-    let new_path = root.join(MANIFEST_V2);
-    let manifest_path = if fs::symlink_metadata(&new_path).is_ok() {
-        new_path
-    } else {
-        root.join(MANIFEST)
-    };
-    let link_meta = fs::symlink_metadata(&manifest_path)
-        .map_err(|error| format!("could not open {MANIFEST_V2} or {MANIFEST}: {error}"))?;
+    let (manifest_path, link_meta) = select_manifest(&root, |path| fs::symlink_metadata(path))?;
     if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
         return Err("project manifest must be an ordinary file, not a symlink".into());
     }
@@ -254,6 +266,74 @@ pub fn info(directory: &Path) -> Result<ProjectInfo, String> {
 /// No ancestor search, symlink escape, source execution, or registry access.
 pub fn entry_file(directory: &Path) -> Result<PathBuf, String> {
     info(directory).map(|project| project.entry_path)
+}
+
+#[cfg(test)]
+mod manifest_selection_tests {
+    use super::*;
+    use std::{cell::RefCell, io::ErrorKind};
+
+    #[test]
+    fn preferred_manifest_wins_without_a_second_lookup() {
+        let root = Path::new("project");
+        let (selected, _) = select_manifest(root, |path| {
+            assert_eq!(path, root.join(MANIFEST_V2).as_path());
+            fs::metadata(".")
+        })
+        .unwrap();
+        assert_eq!(selected, root.join(MANIFEST_V2));
+    }
+
+    #[test]
+    fn missing_preferred_manifest_uses_legacy() {
+        let root = Path::new("project");
+        let calls = RefCell::new(Vec::new());
+        let (selected, _) = select_manifest(root, |path| {
+            calls.borrow_mut().push(path.to_path_buf());
+            if path == root.join(MANIFEST_V2).as_path() {
+                Err(ErrorKind::NotFound.into())
+            } else {
+                assert_eq!(path, root.join(MANIFEST).as_path());
+                fs::metadata(".")
+            }
+        })
+        .unwrap();
+        assert_eq!(selected, root.join(MANIFEST));
+        assert_eq!(
+            calls.into_inner(),
+            vec![root.join(MANIFEST_V2), root.join(MANIFEST)]
+        );
+    }
+
+    #[test]
+    fn preferred_lookup_errors_do_not_trigger_legacy_fallback() {
+        let root = Path::new("project");
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::Other] {
+            let error = select_manifest(root, |path| {
+                assert_eq!(path, root.join(MANIFEST_V2).as_path());
+                Err(std::io::Error::new(kind, "preferred lookup failed"))
+            })
+            .unwrap_err();
+            assert!(error.contains("could not open scarp.project:"), "{error}");
+            assert!(error.contains("preferred lookup failed"), "{error}");
+        }
+    }
+
+    #[test]
+    fn missing_both_manifests_reports_both_spellings() {
+        let root = Path::new("project");
+        let calls = RefCell::new(Vec::new());
+        let error = select_manifest(root, |path| {
+            calls.borrow_mut().push(path.to_path_buf());
+            Err(ErrorKind::NotFound.into())
+        })
+        .unwrap_err();
+        assert!(error.contains("scarp.project or Scarp.project"), "{error}");
+        assert_eq!(
+            calls.into_inner(),
+            vec![root.join(MANIFEST_V2), root.join(MANIFEST)]
+        );
+    }
 }
 
 #[cfg(all(test, unix))]
