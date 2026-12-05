@@ -140,6 +140,12 @@ print(bigint_root(bigint("1000000"), 3)); // 100
 print(bigint_is_prime(bigint("97"))); // true
 ```
 
+For large inputs and small degrees, `bigint_root` uses budgeted integer
+Newton steps. It returns the unique integer `r` with
+`r^k <= n < (r+1)^k` and never converts the operands to floating point.
+Higher degrees use bounded binary search; both paths retain the existing
+work and BigInt resource limits.
+
 Primality up to 2^64-1 uses deterministic Miller–Rabin with seven
 established witnesses. Above this bound, exact primality first uses
 the probable-prime screen and then performs budgeted trial division if
