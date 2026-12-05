@@ -78,6 +78,71 @@ fn roots_floor_and_degree_boundaries() {
 }
 
 #[test]
+fn large_roots_agree_with_checked_integer_oracle() {
+    fn reference(n: u128, degree: u32) -> u128 {
+        let (mut lo, mut hi) = (0_u128, n);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if mid.checked_pow(degree).is_some_and(|power| power <= n) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    let mut source = String::new();
+    let mut expected = String::new();
+    for degree in 3..=9 {
+        let pivot = 10_u128.pow(30_u32.div_ceil(degree));
+        let power = pivot.pow(degree);
+        for n in [
+            10_u128.pow(29) - 1,
+            10_u128.pow(29),
+            power - 1,
+            power,
+            power + 1,
+            u128::MAX,
+        ] {
+            source.push_str(&format!("print(bigint_root(bigint(\"{n}\"),{degree}));\n"));
+            expected.push_str(&format!("{}\n", reference(n, degree)));
+        }
+    }
+    assert_eq!(run(&source), expected);
+}
+
+#[test]
+fn large_cube_root_under_tight_work_and_digit_quotas() {
+    let input = "9".repeat(300);
+    // The cube root of 10^300 - 1 lies strictly between 10^100 - 1 and 10^100.
+    let source = format!("print(bigint_root(bigint(\"{input}\"),3));");
+    let options = ExecutionOptions {
+        limits: ExecutionLimits {
+            max_steps: 50_000,
+            ..ExecutionLimits::default()
+        },
+        max_bigint_digits: input.len(),
+        ..ExecutionOptions::default()
+    };
+    let mut output = Vec::new();
+    scarp::run_with_options(&source, &mut output, options).unwrap();
+    assert_eq!(output, format!("{}\n", "9".repeat(100)).into_bytes());
+    assert!(scarp::check_with_options(&source, options).is_ok());
+    fails(
+        &format!("print(\"pending\"); {source}"),
+        ExecutionOptions {
+            limits: ExecutionLimits {
+                max_steps: 1_000,
+                ..options.limits
+            },
+            ..options
+        },
+        Kind::ExecutionLimit,
+    );
+}
+
+#[test]
 fn deterministic_primality_covers_signed_values_and_unsigned_64_bit_boundary() {
     assert_eq!(
         run(r#"
