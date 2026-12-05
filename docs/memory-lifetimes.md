@@ -206,17 +206,33 @@ stack budget against that footprint.
 ### Interpreter terminal self-calls
 
 On a terminal self-call the binding and supplied-argument buffers keep their
-fixed frame shape. The evaluator retires its value stack and task stack
-individually. A stack with capacity above 128 entries drops its backing
-allocation at the transfer, so a wide expression early in the recursion cannot
-hold that allocation through later, smaller calls.
+fixed frame shape. The evaluator retires its value stack, task stack and
+tensor tape at the transfer. Each expression stack drops its allocation when
+its capacity exceeds 128 entries. The tape drops both of its buffers when
+either exceeds that threshold. Smaller buffers can serve the next invocation.
+This bounds the scratch storage retained across a transfer, while an
+individual expression may temporarily allocate more within its normal limits.
+
+### Tensor differentiation tape
+
+The compiler schedules each forward tensor's last primal read. A tensor
+with shape-only reverse consumers releases its tape reference after its
+last forward consumer. A tensor whose cells are needed for reverse mode
+stays live through the final reverse consumer, including operands that
+have no adjoint of their own. Reshapes and returned values can still own
+shared buffers. Early tape retirement changes live references while
+preserving cumulative work and allocation charges.
+
+### Native aggregate storage
 
 In the bounded ELF64 backend, aggregate locals containing integer or Boolean
 values live in verified stack lanes. Their components cannot escape through
 the integer-only call signature. Replacing a mutable binding copies the
 completed value into its own frame lanes, preserving earlier immutable
 aliases. Expression temporaries use the existing liveness-based stack and
-register planner. Scope retirement ends reads of the local's lanes.
+register planner. Scope retirement ends reads of all the local's lanes
+together. The IR verifier checks that an ordinary retirement or loop exit
+covers the entire aggregate before stack allocation treats its lanes as free.
 
 ### UEFI stack storage
 

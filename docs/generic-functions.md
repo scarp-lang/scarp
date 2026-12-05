@@ -128,7 +128,11 @@ print(unpack(present("Scarp"), "missing"));
 The specialized type has the same case layout and semantic identity as the
 equivalent concrete Option or Result type. The usual exhaustiveness and result
 propagation rules apply. A Result propagated with `?` requires an identical
-error type.
+error type. In a propagation binding such as `bind value: integer = read()?`,
+the annotation can infer a generic success payload. For Result propagation, the
+enclosing function's Result error type can also infer the operand's error
+payload, even on an unannotated binding. The enclosing success type supplies
+no constraint on the operand's success payload.
 
 ## Compilation and execution
 
