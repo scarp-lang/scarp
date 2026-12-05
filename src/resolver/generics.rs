@@ -151,6 +151,35 @@ pub(super) fn resolve_builtin_variant(
     SourceType::variant(id, span, name.into(), family.cases(first, second)).ok_or_else(error)
 }
 
+/// A propagation binding can fix just the error type of a Result. Its
+/// success payload is independent of the enclosing function's success type.
+#[derive(Clone)]
+pub(super) enum Expectation {
+    Exact(SourceType),
+    Propagation {
+        family: BuiltinVariant,
+        success: Option<SourceType>,
+        error: Option<SourceType>,
+    },
+}
+
+impl Expectation {
+    pub(super) fn for_propagation(
+        outer: &SourceType,
+        success: Option<&SourceType>,
+    ) -> Option<Self> {
+        let (family, _, error) = outer.as_variant()?.builtin_arguments()?;
+        if success.is_none() && error.is_none() {
+            return None;
+        }
+        Some(Self::Propagation {
+            family,
+            success: success.cloned(),
+            error: error.cloned(),
+        })
+    }
+}
+
 pub(super) struct Inference<'a> {
     function: &'a FunctionInfo,
     inferred: Vec<Option<(SourceType, Span)>>,
@@ -292,11 +321,30 @@ impl<'a> Inference<'a> {
 
     fn apply_context(
         &mut self,
-        expected: Option<&SourceType>,
+        expected: Option<&Expectation>,
         span: Span,
     ) -> Result<(), Diagnostic> {
-        if let Some(expected) = expected.filter(|_| !self.explicit) {
-            self.unify(&self.function.result, expected, span, true)?;
+        if self.explicit {
+            return Ok(());
+        }
+        match expected {
+            Some(Expectation::Exact(expected)) => {
+                self.unify(&self.function.result, expected, span, true)?;
+            }
+            Some(Expectation::Propagation { family, error, .. }) => {
+                if let Some((_, _, template_error)) = self
+                    .function
+                    .result
+                    .as_variant()
+                    .and_then(|variant| variant.builtin_arguments())
+                    .filter(|(result_family, _, _)| result_family == family)
+                {
+                    if let Some((template, actual)) = template_error.zip(error.as_ref()) {
+                        self.unify(template, actual, span, true)?;
+                    }
+                }
+            }
+            None => {}
         }
         Ok(())
     }
@@ -305,7 +353,7 @@ impl<'a> Inference<'a> {
     /// argument type prevents substitution only where that type appears.
     fn contextual_bindings(
         mut self,
-        expected: Option<&SourceType>,
+        expected: Option<&Expectation>,
         span: Span,
     ) -> Result<Vec<Option<SourceType>>, Diagnostic> {
         self.apply_context(expected, span)?;
@@ -322,7 +370,7 @@ impl<'a> Inference<'a> {
 
     pub(super) fn finish(
         mut self,
-        expected: Option<&SourceType>,
+        expected: Option<&Expectation>,
         span: Span,
     ) -> Result<Vec<SourceType>, Diagnostic> {
         self.apply_context(expected, span)?;
@@ -537,9 +585,9 @@ pub(super) fn operation(
 /// call before the ordinary bottom-up pass checks its arguments.
 pub(super) fn call_expectations(
     syntax: &Expression,
-    expected: Option<&SourceType>,
+    expected: Option<Expectation>,
     resolver: &mut Resolver<'_>,
-) -> Result<BTreeMap<usize, SourceType>, Diagnostic> {
+) -> Result<BTreeMap<usize, Expectation>, Diagnostic> {
     let mut calls = BTreeMap::new();
     let needs_inference = syntax.nodes().iter().any(|node| {
         let ExpressionKind::UserCall {
@@ -570,7 +618,7 @@ pub(super) fn call_expectations(
                     let (name, _) = field.label.as_ref().expect("record fields have names");
                     if let Some((_, kind)) = record.fields().iter().find(|(field, _)| field == name)
                     {
-                        pending.push((field.expression, kind.clone()));
+                        pending.push((field.expression, Expectation::Exact(kind.clone())));
                     }
                 }
             }
@@ -585,7 +633,7 @@ pub(super) fn call_expectations(
                     .iter()
                     .find(|(case, _)| case == &constructor.tag)
                 {
-                    pending.push((payload, kind.clone()));
+                    pending.push((payload, Expectation::Exact(kind.clone())));
                 }
             }
             ExpressionKind::UserCall { .. } => {
@@ -594,8 +642,23 @@ pub(super) fn call_expectations(
             _ => {}
         }
     }
-    if let Some(kind) = expected {
-        pending.push((syntax.root(), kind.clone()));
+    if let Some(expected) = expected {
+        let root = syntax.root();
+        let expected = match expected {
+            Expectation::Propagation {
+                family,
+                success: Some(success),
+                error,
+            } => Expectation::Exact(resolve_builtin_variant(
+                family,
+                success,
+                error,
+                resolver.registry,
+                syntax.nodes()[root].span,
+            )?),
+            other => other,
+        };
+        pending.push((root, expected));
     }
     while let Some((index, kind)) = pending.pop() {
         match (&syntax.nodes()[index].kind, &kind) {
@@ -616,28 +679,37 @@ pub(super) fn call_expectations(
                 pending.extend(branches.iter().map(|b| (b.result, kind.clone())));
                 pending.push((*otherwise, kind));
             }
-            (ExpressionKind::Tuple { elements }, SourceType::Tuple(tuple))
+            (ExpressionKind::Tuple { elements }, Expectation::Exact(SourceType::Tuple(tuple)))
                 if elements.len() == tuple.elements().len() =>
             {
                 pending.extend(
                     elements
                         .iter()
                         .copied()
-                        .zip(tuple.elements().iter().cloned()),
+                        .zip(tuple.elements().iter().cloned().map(Expectation::Exact)),
                 );
             }
-            (ExpressionKind::List { elements, .. }, SourceType::List(list)) => {
-                pending.extend(elements.iter().map(|&i| (i, list.element().clone())));
+            (ExpressionKind::List { elements, .. }, Expectation::Exact(SourceType::List(list))) => {
+                pending.extend(
+                    elements
+                        .iter()
+                        .map(|&i| (i, Expectation::Exact(list.element().clone()))),
+                );
             }
-            (ExpressionKind::Array { elements, .. }, SourceType::Array(array))
-                if elements.len() == array.len() =>
-            {
-                pending.extend(elements.iter().map(|&i| (i, array.element().clone())));
+            (
+                ExpressionKind::Array { elements, .. },
+                Expectation::Exact(SourceType::Array(array)),
+            ) if elements.len() == array.len() => {
+                pending.extend(
+                    elements
+                        .iter()
+                        .map(|&i| (i, Expectation::Exact(array.element().clone()))),
+                );
             }
-            (ExpressionKind::Map { entries, .. }, SourceType::Map(map)) => {
+            (ExpressionKind::Map { entries, .. }, Expectation::Exact(SourceType::Map(map))) => {
                 for &(key, value) in entries {
-                    pending.push((key, map.key().clone()));
-                    pending.push((value, map.value().clone()));
+                    pending.push((key, Expectation::Exact(map.key().clone())));
+                    pending.push((value, Expectation::Exact(map.value().clone())));
                 }
             }
             _ => {}
@@ -652,9 +724,9 @@ pub(super) fn call_expectations(
 fn parameter_expectations(
     syntax: &Expression,
     index: usize,
-    expected: Option<&SourceType>,
+    expected: Option<&Expectation>,
     resolver: &mut Resolver<'_>,
-) -> Vec<(usize, SourceType)> {
+) -> Vec<(usize, Expectation)> {
     let ExpressionKind::UserCall {
         name,
         arguments,
@@ -711,7 +783,7 @@ fn parameter_expectations(
                 )
                 .ok()?
             };
-            Some((argument.expression, kind))
+            Some((argument.expression, Expectation::Exact(kind)))
         })
         .collect()
 }
