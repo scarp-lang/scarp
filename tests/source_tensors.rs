@@ -506,3 +506,20 @@ fn tensor_compound_assignment_checks_the_result_shape_and_preserves_aliases() {
         Kind::TypeMismatch
     );
 }
+
+#[test]
+fn tensor_tape_keeps_inactive_primal_operands_needed_by_the_reverse_pass() {
+    let program = "
+        bind x: tensor<float, 2> = [2.0, 3.0];
+        bind scale: tensor<float, 2> = [4.0, 5.0];
+        bind upstream: tensor<float, 2> = [1.0, -2.0];
+        bind (value, gradient) = tensor_vjp(x, (x + x) * (scale + scale) - x, upstream);
+        print(value, gradient);
+        print(tensor_vjp(x, tensor_reshape(x, 1, 2), tensor_reshape(upstream, 1, 2)));
+    ";
+    assert_eq!(
+        output(program),
+        "tensor<float, 2> [30.0, 57.0] tensor<float, 2> [15.0, -38.0]\n\
+         (tensor<float, 1, 2> [2.0, 3.0], tensor<float, 2> [1.0, -2.0])\n",
+    );
+}

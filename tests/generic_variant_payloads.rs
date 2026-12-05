@@ -246,3 +246,70 @@ fn constructor_context_keeps_explicit_types_and_constraints() {
         }
     }
 }
+
+#[test]
+fn propagation_infers_inner_success_and_outer_error_independently() {
+    let source = r#"
+        pure funcra absent<T>() -> option<T> { return new option<T>::None(); }
+        pure funcra present<T>(value: T) -> option<T> { return new option<T>::Some(value); }
+        pure funcra identity<T>(value: T) -> T { return value; }
+        pure funcra ok<E>(value: integer) -> result<integer, E> {
+            return new result<integer, E>::Ok(value);
+        }
+        pure funcra failure<T>(error: string) -> result<T, string> {
+            return new result<T, string>::Err(error);
+        }
+        pure funcra as_text(use_none: boolean) -> option<string> {
+            bind number: integer = (if use_none { identity(absent()) } else { present(7) })?;
+            return new option<string>::Some(integer_to_text(number));
+        }
+        pure funcra text_result(fail: boolean) -> result<string, string> {
+            if fail {
+                bind number: integer = failure("missing")?;
+                return new result<string, string>::Ok(integer_to_text(number));
+            }
+            bind number = ok(42)?;
+            return new result<string, string>::Ok(integer_to_text(number));
+        }
+        assert(as_text(true) == new option<string>::None());
+        assert(as_text(false) == new option<string>::Some("7"));
+        assert(text_result(true) == new result<string, string>::Err("missing"));
+        assert(text_result(false) == new result<string, string>::Ok("42"));
+    "#;
+    assert!(run(source).is_empty());
+}
+
+#[test]
+fn propagation_inference_preserves_missing_types_constraints_and_explicit_arguments() {
+    let cases = [
+        (
+            "pure funcra absent<T>() -> option<T> { return new option<T>::None(); }
+             pure funcra f() -> option<integer> { bind value = absent()?; return new option<integer>::Some(1); }",
+            Kind::GenericArguments,
+            "cannot infer type parameter T",
+        ),
+        (
+            "pure funcra ok<T, E>() -> result<T, E> { return ok::<T, E>(); }
+             pure funcra f() -> result<integer, string> { bind value = ok()?; return new result<integer, string>::Ok(1); }",
+            Kind::GenericArguments,
+            "cannot infer type parameter T",
+        ),
+        (
+            "pure funcra ok<E: Numeric>() -> result<integer, E> { return new result<integer, E>::Ok(1); }
+             pure funcra f() -> result<integer, string> { bind value = ok()?; return new result<integer, string>::Ok(value); }",
+            Kind::GenericArguments,
+            "requires Numeric",
+        ),
+        (
+            "pure funcra ok<E>() -> result<integer, E> { return new result<integer, E>::Ok(1); }
+             pure funcra f() -> result<integer, string> { bind value = ok::<boolean>()?; return new result<integer, string>::Ok(value); }",
+            Kind::InvalidReturn,
+            "cannot propagate",
+        ),
+    ];
+    for (source, kind, message) in cases {
+        let error = scarp::compile(source).unwrap_err();
+        assert_eq!(error.kind, kind, "{error:?}");
+        assert!(error.message.contains(message), "{error:?}");
+    }
+}
