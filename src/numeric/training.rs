@@ -8,40 +8,48 @@ use crate::{
     value::{finite_number, NumericVector, Value},
 };
 
-fn sigmoid(value: f64) -> f64 {
-    if value >= 0.0 {
-        1.0 / (1.0 + (-value).exp())
+// In the subnormal tail the denominator rounds to one. Apply the exponential
+// in two factors so a large cotangent can preserve a representable result
+// even when the derivative alone would underflow or lose most of its bits.
+fn scale_derivative(cotangent: f64, derivative: f64, exponent: f64) -> f64 {
+    if derivative >= f64::MIN_POSITIVE {
+        cotangent * derivative
     } else {
-        let e = value.exp();
-        e / (1.0 + e)
+        let half = (exponent * 0.5).exp();
+        (cotangent * half) * half
     }
 }
 
-fn derivative(function: Builtin, x: f64) -> f64 {
+pub(super) fn sigmoid_vjp(x: f64, cotangent: f64) -> f64 {
+    let exponent = -x.abs();
+    let weight = exponent.exp();
+    let denominator = 1.0 + weight;
+    scale_derivative(cotangent, weight / (denominator * denominator), exponent)
+}
+
+pub(super) fn tanh_vjp(x: f64, cotangent: f64) -> f64 {
+    let exponent = -2.0 * x.abs();
+    let denominator = 1.0 + exponent.exp();
+    let scaled_exponent = exponent + 2.0 * std::f64::consts::LN_2;
+    let derivative = scaled_exponent.exp() / (denominator * denominator);
+    scale_derivative(cotangent, derivative, scaled_exponent)
+}
+
+pub(super) fn softplus_vjp(x: f64, cotangent: f64) -> f64 {
+    if x >= 0.0 {
+        cotangent * (1.0 / (1.0 + (-x).exp()))
+    } else {
+        let weight = x.exp();
+        scale_derivative(cotangent, weight / (1.0 + weight), x)
+    }
+}
+
+fn activation_vjp(function: Builtin, x: f64, cotangent: f64) -> f64 {
     match function {
-        Builtin::ReluBackward => {
-            if x > 0.0 {
-                1.0
-            } else {
-                0.0
-            }
-        }
-        Builtin::SigmoidBackward => {
-            // Unlike sigmoid(x) * (1 - sigmoid(x)), this retains the
-            // positive tail after sigmoid(x) rounds to one.
-            let e = (-x.abs()).exp();
-            let denom = 1.0 + e;
-            e / (denom * denom)
-        }
-        Builtin::TanhBackward => {
-            // sech^2(x), with the factor four inside exp so subnormal
-            // results do not vanish prematurely. An overflowing negative
-            // exponent is benign and represents an underflow to zero.
-            let exponent = -2.0 * x.abs();
-            let denom = 1.0 + exponent.exp();
-            (exponent + std::f64::consts::LN_2 * 2.0).exp() / (denom * denom)
-        }
-        Builtin::SoftplusBackward => sigmoid(x),
+        Builtin::ReluBackward => cotangent * if x > 0.0 { 1.0 } else { 0.0 },
+        Builtin::SigmoidBackward => sigmoid_vjp(x, cotangent),
+        Builtin::TanhBackward => tanh_vjp(x, cotangent),
+        Builtin::SoftplusBackward => softplus_vjp(x, cotangent),
         _ => unreachable!("activation derivative dispatch"),
     }
 }
@@ -146,7 +154,7 @@ pub(super) fn evaluate(
     let mut output = buffer(values.len(), budget, span)?;
     for (x, g) in values.as_slice().iter().zip(gradient.as_slice()) {
         output.push(finite_number(
-            g.get() * derivative(function, x.get()),
+            activation_vjp(function, x.get(), g.get()),
             span,
         )?);
     }

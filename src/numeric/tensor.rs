@@ -643,10 +643,16 @@ pub(crate) fn matmul_backward_with_budget(
 
 /// A broadcast elementwise operation's reverse pass. Each operand gradient
 /// is accumulated directly in its original shape.
+#[derive(Clone, Copy)]
+enum BinaryVjp<'a> {
+    Add,
+    Subtract,
+    Multiply(&'a NumericTensor, &'a NumericTensor),
+    Divide(&'a NumericTensor, &'a NumericTensor),
+}
+
 struct BinaryGradient<'a> {
-    operation: TensorBinary,
-    left: &'a NumericTensor,
-    right: &'a NumericTensor,
+    operation: BinaryVjp<'a>,
     upstream: &'a NumericTensor,
 }
 
@@ -654,45 +660,49 @@ impl BinaryGradient<'_> {
     fn accumulate(
         &self,
         for_left: bool,
+        own_shape: &[usize],
+        own_count: usize,
         output: &mut Vec<crate::value::FiniteFloat>,
     ) -> Result<(), Diagnostic> {
         let span = Span::default();
-        let own = if for_left { self.left } else { self.right };
-        if own.is_empty() {
+        if own_count == 0 {
             return Ok(());
         }
         if self.upstream.is_empty() {
-            output.resize(own.len(), finite_number(0.0, span)?);
+            output.resize(own_count, finite_number(0.0, span)?);
             return Ok(());
         }
 
         let shape = self.upstream.shape();
-        let plan = BatchGradientPlan::new(shape, own.shape());
+        let plan = BatchGradientPlan::new(shape, own_shape);
         let mut coordinates = [0; MAX_TENSOR_RANK];
         let coordinates = &mut coordinates[..shape.len()];
-        for index in 0..own.len() {
+        for index in 0..own_count {
             plan.fixed_coordinates(index, coordinates);
             let terms = (0..plan.repeats).map(|term| {
                 let flat = plan.select_batch(term, coordinates);
                 let g = self.upstream.cells()[flat].get();
-                let a = self.left.cells()[projected_offset(self.left.shape(), coordinates)].get();
-                let b = self.right.cells()[projected_offset(self.right.shape(), coordinates)].get();
+                let cell = |input: &NumericTensor| {
+                    input.cells()[projected_offset(input.shape(), coordinates)].get()
+                };
                 let value = match self.operation {
-                    TensorBinary::Add => g,
-                    TensorBinary::Subtract if for_left => g,
-                    TensorBinary::Subtract => -g,
-                    TensorBinary::Multiply if for_left => g * b,
-                    TensorBinary::Multiply => g * a,
-                    TensorBinary::Divide => {
-                        if b == 0.0 {
+                    BinaryVjp::Add => g,
+                    BinaryVjp::Subtract if for_left => g,
+                    BinaryVjp::Subtract => -g,
+                    BinaryVjp::Multiply(left, right) => {
+                        g * cell(if for_left { right } else { left })
+                    }
+                    BinaryVjp::Divide(left, right) => {
+                        let denominator = cell(right);
+                        if denominator == 0.0 {
                             return Err(domain(span, "tensor division backward by zero"));
                         }
-                        let left = finite_number(g / b, span)?.get();
+                        let left_gradient = finite_number(g / denominator, span)?.get();
                         if for_left {
-                            left
+                            left_gradient
                         } else {
-                            let quotient = finite_number(a / b, span)?.get();
-                            -left * quotient
+                            let quotient = finite_number(cell(left) / denominator, span)?.get();
+                            -left_gradient * quotient
                         }
                     }
                 };
@@ -731,8 +741,39 @@ pub(crate) fn binary_backward_with_budget(
     upstream: &NumericTensor,
     budget: &mut Budget,
 ) -> Result<(NumericTensor, NumericTensor), Diagnostic> {
+    let operation = match operation {
+        TensorBinary::Add => BinaryVjp::Add,
+        TensorBinary::Subtract => BinaryVjp::Subtract,
+        TensorBinary::Multiply => BinaryVjp::Multiply(left, right),
+        TensorBinary::Divide => BinaryVjp::Divide(left, right),
+    };
+    binary_vjp(operation, left.shape(), right.shape(), upstream, budget)
+}
+
+pub(crate) fn binary_linear_backward_with_budget(
+    subtract: bool,
+    left_shape: &[usize],
+    right_shape: &[usize],
+    upstream: &NumericTensor,
+    budget: &mut Budget,
+) -> Result<(NumericTensor, NumericTensor), Diagnostic> {
+    let operation = if subtract {
+        BinaryVjp::Subtract
+    } else {
+        BinaryVjp::Add
+    };
+    binary_vjp(operation, left_shape, right_shape, upstream, budget)
+}
+
+fn binary_vjp(
+    operation: BinaryVjp<'_>,
+    left_shape: &[usize],
+    right_shape: &[usize],
+    upstream: &NumericTensor,
+    budget: &mut Budget,
+) -> Result<(NumericTensor, NumericTensor), Diagnostic> {
     let mut shape = [0; MAX_TENSOR_RANK];
-    let rank = broadcast_shape(left.shape(), right.shape(), &mut shape)?;
+    let rank = broadcast_shape(left_shape, right_shape, &mut shape)?;
     let shape = &shape[..rank];
     let output_count = count(shape)?;
     if upstream.shape() != shape {
@@ -741,22 +782,22 @@ pub(crate) fn binary_backward_with_budget(
         ));
     }
     let span = Span::default();
-    charge(budget, left.len(), (1 + left.rank()) as u64)?;
-    charge(budget, right.len(), (1 + right.rank()) as u64)?;
+    let left_count = count(left_shape)?;
+    let right_count = count(right_shape)?;
+    charge(budget, left_count, (1 + left_shape.len()) as u64)?;
+    charge(budget, right_count, (1 + right_shape.len()) as u64)?;
     charge(budget, output_count, 2 * (6 + 4 * rank as u64))?;
-    let mut left_output = buffer(left.len(), budget, span)?;
-    let mut right_output = buffer(right.len(), budget, span)?;
+    let mut left_output = buffer(left_count, budget, span)?;
+    let mut right_output = buffer(right_count, budget, span)?;
     let gradient = BinaryGradient {
         operation,
-        left,
-        right,
         upstream,
     };
-    gradient.accumulate(true, &mut left_output)?;
-    gradient.accumulate(false, &mut right_output)?;
+    gradient.accumulate(true, left_shape, left_count, &mut left_output)?;
+    gradient.accumulate(false, right_shape, right_count, &mut right_output)?;
     Ok((
-        finish(left_output, left.shape())?,
-        finish(right_output, right.shape())?,
+        finish(left_output, left_shape)?,
+        finish(right_output, right_shape)?,
     ))
 }
 
@@ -870,17 +911,9 @@ pub(crate) fn unary_backward_with_budget(
                         0.0
                     }
                 }
-                TensorUnary::Sigmoid => {
-                    let e = (-x.abs()).exp();
-                    let denom = 1.0 + e;
-                    g * (e / (denom * denom))
-                }
-                TensorUnary::Tanh => {
-                    let exponent = -2.0 * x.abs();
-                    let denom = 1.0 + exponent.exp();
-                    g * ((exponent + 2.0 * std::f64::consts::LN_2).exp() / (denom * denom))
-                }
-                TensorUnary::Softplus => g * tensor_sigmoid(x),
+                TensorUnary::Sigmoid => super::training::sigmoid_vjp(x, g),
+                TensorUnary::Tanh => super::training::tanh_vjp(x, g),
+                TensorUnary::Softplus => super::training::softplus_vjp(x, g),
             }
         };
         result.push(finite_number(value, span)?);
