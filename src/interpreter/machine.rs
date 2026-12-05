@@ -172,9 +172,9 @@ impl<'a> Frame<'a> {
     }
 
     fn recycle_storage(&mut self) -> FrameStorage {
-        // A terminal transfer reuses the active evaluator buffers for the
-        // same function. Clear their values before moving the storage.
-        self.workspace.clear();
+        // A terminal transfer keeps the frame's fixed storage, but an
+        // earlier expression must not pin oversized scratch buffers.
+        self.workspace.retire_for_reuse(MAX_SPARE_BUFFER_ITEMS);
         self.take_storage()
     }
 
@@ -1260,6 +1260,52 @@ mod retirement_runtime_tests {
 
         frame.environment = vec![Value::Unit; super::MAX_SPARE_BUFFER_ITEMS + 1];
         assert!(frame.take_spare_storage().is_none());
+    }
+
+    #[test]
+    fn terminal_transfer_releases_oversized_expression_stacks() {
+        use crate::{limits::Budget, resolver::ResolvedStatement};
+
+        let elements = vec!["1"; 256].join(", ");
+        let program = crate::compile(&format!("bind wide = [list: {elements}];")).unwrap();
+        let ResolvedStatement::Store { value, .. } = &program.statements[0].kind else {
+            panic!("expected the list binding");
+        };
+        let mut frame = Frame {
+            function: Some(0),
+            call_span: Span::default(),
+            tail_sites: Vec::new(),
+            operations: &[],
+            retirement: None,
+            previous_operation: None,
+            environment: vec![Value::Integer(7)],
+            supplied: vec![true],
+            pc: 0,
+            stage: Stage::Body,
+            expression: None,
+            completion: Completion::Discard,
+            workspace: Workspace::default(),
+            output: None,
+            result: Value::Unit,
+        };
+        let slot_storage = frame.environment.as_ptr();
+        for _ in 0..16 {
+            frame
+                .workspace
+                .evaluate(value, &[], &mut Budget::new(10_000))
+                .unwrap();
+            let (values, tasks) = frame.workspace.stack_capacities();
+            assert!(values > super::MAX_SPARE_BUFFER_ITEMS);
+            assert!(tasks > super::MAX_SPARE_BUFFER_ITEMS);
+            let (environment, supplied, workspace) = frame.recycle_storage();
+            assert_eq!(workspace.stack_capacities(), (0, 0));
+            assert_eq!(environment.as_ptr(), slot_storage);
+            assert_eq!(environment, [Value::Unit]);
+            assert_eq!(supplied, [false]);
+            frame.environment = environment;
+            frame.supplied = supplied;
+            frame.workspace = workspace;
+        }
     }
 
     #[test]

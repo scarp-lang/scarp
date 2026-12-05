@@ -87,7 +87,10 @@ For a tensor output, `tensor_vjp(parameters, expression, upstream)`
 returns the forward tensor and the vector–Jacobian product for each
 selected input. The upstream tensor must exactly match the output shape.
 Scarp evaluates the upstream argument once before running the graph and
-uses its cells as fixed weights for the reverse pass.
+uses its cells as fixed weights for the reverse pass. The sigmoid, tanh and
+softplus adjoints preserve representable weighted gradients even when the
+unweighted derivative would underflow in binary64. Extremely small weighted
+gradients can still round to zero.
 
 ```scarp
 bind w: tensor<float, 2> = [2.0, 3.0];
@@ -103,7 +106,9 @@ the operations to differentiate inside the graph expression. The expression
 and selected parameters share a limit of 1024 nodes. Each call captures
 current binding values and accumulates repeated edges in deterministic
 order. The graph checks both local adjoints of each active binary
-operation, including the adjoint for an inactive operand.
+operation, including the adjoint for an inactive operand. The tape keeps
+primal cells through their last required read. Addition, subtraction, and
+shape-only adjoints use the input shapes recorded by the compiler.
 
 Explicit tensor adjoints are also available. Use `tensor_add_backward`,
 `tensor_sub_backward`, `tensor_mul_backward`, `tensor_div_backward` or

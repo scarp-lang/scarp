@@ -307,3 +307,120 @@ fn source_signatures_and_training_example_execute() {
     scarp::run(source, &mut out).unwrap();
     assert_eq!(String::from_utf8(out).unwrap(), expected);
 }
+
+#[test]
+fn large_cotangents_preserve_extreme_activation_tails_across_backends() {
+    use scarp::numeric::{
+        autodiff::{Graph, GraphLimits, Unary},
+        tensor::{unary_backward, TensorLimits, TensorUnary},
+    };
+    use scarp::value::NumericTensor;
+
+    // Independent 90-digit Decimal evaluation of exp(-750) * 1e300
+    // and 4 * exp(-750) * 1e300. Both denominators round to one in f64.
+    const SIGMOID: f64 = 1.901_684_963_475_006_4e-26;
+    const TANH: f64 = 7.606_739_853_900_026e-26;
+    let seed = 1e300;
+    let relative_close = |actual: f64, expected: f64| {
+        assert!(
+            (actual / expected - 1.0).abs() < 2e-13,
+            "{actual:e} != {expected:e}"
+        );
+    };
+    for (vector_op, tensor_op, scalar_op, input, expected) in [
+        (
+            Builtin::SigmoidBackward,
+            TensorUnary::Sigmoid,
+            Some(Unary::Sigmoid),
+            -750.0,
+            SIGMOID,
+        ),
+        (
+            Builtin::SigmoidBackward,
+            TensorUnary::Sigmoid,
+            Some(Unary::Sigmoid),
+            750.0,
+            SIGMOID,
+        ),
+        (
+            Builtin::TanhBackward,
+            TensorUnary::Tanh,
+            Some(Unary::Tanh),
+            -375.0,
+            TANH,
+        ),
+        (
+            Builtin::TanhBackward,
+            TensorUnary::Tanh,
+            Some(Unary::Tanh),
+            375.0,
+            TANH,
+        ),
+        (
+            Builtin::SoftplusBackward,
+            TensorUnary::Softplus,
+            None,
+            -750.0,
+            SIGMOID,
+        ),
+    ] {
+        let vector = call(vector_op, &[v(&[input; 3]), v(&[seed, -seed, 0.0])]);
+        let tensor = unary_backward(
+            tensor_op,
+            &NumericTensor::new(&[input; 3], &[3]).unwrap(),
+            &NumericTensor::new(&[seed, -seed, 0.0], &[3]).unwrap(),
+            TensorLimits {
+                max_steps: 48,
+                max_vector_bytes: 24,
+            },
+        )
+        .unwrap();
+        for (actual, expected) in elements(&vector)
+            .into_iter()
+            .zip([expected, -expected, 0.0])
+        {
+            if expected == 0.0 {
+                assert_eq!(actual, 0.0);
+            } else {
+                relative_close(actual, expected);
+            }
+        }
+        for (tensor_cell, vector_cell) in tensor.cells().iter().zip(elements(&vector)) {
+            assert_eq!(tensor_cell.get(), vector_cell);
+        }
+        if let Some(scalar_op) = scalar_op {
+            let mut graph = Graph::new(2).unwrap();
+            let parameter = graph.input().unwrap();
+            let output = graph.unary(scalar_op, &parameter).unwrap();
+            let limits = GraphLimits {
+                max_steps: 100,
+                max_vector_bytes: 128,
+            };
+            let tape = graph.evaluate(&output, &[input], -seed, limits).unwrap();
+            relative_close(tape.gradient(&parameter).unwrap(), -expected);
+        }
+    }
+}
+
+#[test]
+fn scarp_source_ad_preserves_activation_tails_with_large_upstream_seeds() {
+    let source = r#"
+        bind x = -750.0;
+        bind (_, scalar_gradient) = value_grad(x, 1e300 * scalar_sigmoid(x));
+        bind input = [tensor: <float> -750.0];
+        bind seed = [tensor: <float> 1e300];
+        bind (_, tensor_gradient) = tensor_vjp(input, tensor_softplus(input), seed);
+        print(scalar_gradient, tensor_item(tensor_gradient));
+    "#;
+    let mut output = Vec::new();
+    scarp::run(source, &mut output).unwrap();
+    let gradients: Vec<f64> = std::str::from_utf8(&output)
+        .unwrap()
+        .split_whitespace()
+        .map(|part| part.parse().unwrap())
+        .collect();
+    assert_eq!(gradients.len(), 2);
+    for gradient in gradients {
+        assert!((gradient / 1.901_684_963_475_006_4e-26 - 1.0).abs() < 2e-13);
+    }
+}

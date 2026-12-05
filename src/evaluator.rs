@@ -149,6 +149,11 @@ impl Workspace {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn stack_capacities(&self) -> (usize, usize) {
+        (self.values.capacity(), self.tasks.capacity())
+    }
+
     pub(crate) fn evaluate(
         &mut self,
         expression: &ResolvedExpression,

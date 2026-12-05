@@ -38,6 +38,8 @@ impl GradientCall {
 pub(crate) struct TapeWorkspace {
     values: Vec<Option<NumericTensor>>,
     gradients: Vec<Option<NumericTensor>>,
+    #[cfg(test)]
+    peak_forward_primals: usize,
 }
 
 impl TapeWorkspace {
@@ -58,6 +60,7 @@ impl TapeWorkspace {
 #[derive(Debug)]
 pub(crate) struct TensorGraph {
     nodes: Box<[Node]>,
+    primal_last_uses: Box<[PrimalLastUse]>,
     output: usize,
     seed_expression: Option<usize>,
     parameter_count: usize,
@@ -70,6 +73,36 @@ struct Node {
     kind: SourceType,
     span: Span,
     active: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrimalLastUse {
+    Forward(usize),
+    Output,
+    Backward(usize),
+}
+
+impl PrimalLastUse {
+    fn plan(nodes: &[Node], output: usize) -> Box<[Self]> {
+        let mut last_uses: Vec<_> = (0..nodes.len()).map(Self::Forward).collect();
+        for (id, node) in nodes.iter().enumerate() {
+            let retain = node.active && node.op.backward_uses_primal_values();
+            node.op.map(|operand| {
+                // Ascending consumers advance the last forward use. The
+                // first reverse consumer encountered runs last in reverse.
+                if matches!(last_uses[operand], Self::Forward(_)) {
+                    last_uses[operand] = if retain {
+                        Self::Backward(id)
+                    } else {
+                        Self::Forward(id)
+                    };
+                }
+                operand
+            });
+        }
+        last_uses[output] = Self::Output;
+        last_uses.into_boxed_slice()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -108,6 +141,30 @@ enum Operation {
 }
 
 impl Operation {
+    /// These adjoints use the upstream cells and static operand shapes.
+    /// Keep primals by default when adding a value-dependent operation.
+    fn backward_uses_primal_values(self) -> bool {
+        !matches!(
+            self,
+            Self::Input(_)
+                | Self::Binary(TensorBinary::Add | TensorBinary::Subtract, _, _)
+                | Self::Reshape(_)
+                | Self::Broadcast(_)
+                | Self::Transpose(_)
+                | Self::Concatenate(_, _, _)
+                | Self::SumAxis(_, _)
+                | Self::MeanAxis(_, _)
+                | Self::ReverseAxis(_, _)
+                | Self::SliceAxis(_, _, _, _)
+                | Self::PermuteAxes(_, _, _)
+                | Self::CumulativeSumAxis(_, _)
+                | Self::RepeatAxis(_, _, _)
+                | Self::RollAxis(_, _, _)
+                | Self::AveragePool1d(_, _)
+                | Self::AveragePool2d(_, _)
+        )
+    }
+
     fn map(self, mut index: impl FnMut(usize) -> usize) -> Self {
         match self {
             Self::Input(_) => self,
@@ -453,9 +510,12 @@ impl TensorGraph {
             };
             indices.insert(index, id);
         }
+        let output = indices[&root];
+        let primal_last_uses = PrimalLastUse::plan(&nodes, output);
         let graph = Self {
             nodes: nodes.into(),
-            output: indices[&root],
+            primal_last_uses,
+            output,
             seed_expression,
             parameter_count,
             parameter_tuple,
@@ -493,17 +553,19 @@ impl TensorGraph {
     ) -> Result<Value, Diagnostic> {
         let count = self.nodes.len();
         budget.charge(4 * count as u64, span)?;
-        let TapeWorkspace { values, gradients } = workspace;
+        #[cfg(test)]
+        {
+            workspace.peak_forward_primals = 0;
+        }
+        let TapeWorkspace {
+            values, gradients, ..
+        } = workspace;
         super::reserve_empty_buffer(values, count, budget, span)?;
         super::reserve_empty_buffer(gradients, count, budget, span)?;
         gradients.resize_with(count, || None);
-        for node in self.nodes.iter() {
+        for (id, node) in self.nodes.iter().enumerate() {
             let input = |id: usize| values[id].as_ref().expect("earlier graph node");
-            let shape = node
-                .kind
-                .as_tensor()
-                .expect("typed graph node")
-                .dimensions();
+            let shape = self.shape(id);
             let value = match node.op {
                 Operation::Input(slot) => Ok(environment[slot]
                     .as_tensor()
@@ -624,21 +686,32 @@ impl TensorGraph {
             }
             .map_err(|err| at(err, node.span))?;
             values.push(Some(value));
+            #[cfg(test)]
+            {
+                let live = values.iter().filter(|value| value.is_some()).count();
+                workspace.peak_forward_primals = workspace.peak_forward_primals.max(live);
+            }
+            let last_use = PrimalLastUse::Forward(id);
+            self.retire_operands(node, last_use, values);
+            if self.primal_last_uses[id] == last_use {
+                values[id] = None;
+            }
         }
-        let output = values[self.output].as_ref().expect("graph output");
+        let output = values[self.output].take().expect("graph output");
         let primal = if seed.is_some() {
             source_tensor::wrap(output.clone())
         } else {
-            let loss = tensor::sum_to_shape_with_budget(output, &[], budget)
+            let loss = tensor::sum_to_shape_with_budget(&output, &[], budget)
                 .map_err(|err| at(err, span))?;
             Value::Float(loss.cells()[0])
         };
         if self.nodes[self.output].active {
             gradients[self.output] = Some(match seed {
                 Some(seed) => seed.as_tensor().expect("typed upstream").clone(),
-                None => fill(output, 1.0, budget, span)?,
+                None => fill(output.shape(), 1.0, budget, span)?,
             });
         }
+        drop(output);
         for (id, node) in self
             .nodes
             .iter()
@@ -650,19 +723,12 @@ impl TensorGraph {
                 self.backward(node, &upstream, values, gradients, budget)
                     .map_err(|err| at(err, node.span))?;
             }
-            // All consumers are later in the topological order and have run.
-            // Release references while retaining earlier primals for their VJPs.
-            values[id] = None;
+            self.retire_operands(node, PrimalLastUse::Backward(id), values);
         }
         let mut gradient_at = |id: usize, budget: &mut Budget| -> Result<Value, Diagnostic> {
             let gradient = match gradients[id].take() {
                 Some(value) => value,
-                None => fill(
-                    values[id].as_ref().expect("graph parameter"),
-                    0.0,
-                    budget,
-                    span,
-                )?,
+                None => fill(self.shape(id), 0.0, budget, span)?,
             };
             Ok(source_tensor::wrap(gradient))
         };
@@ -682,6 +748,28 @@ impl TensorGraph {
             gradient_at(0, budget)?
         };
         make_tuple([primal, gradient], budget, span)
+    }
+
+    fn shape(&self, id: usize) -> &[usize] {
+        self.nodes[id]
+            .kind
+            .as_tensor()
+            .expect("typed graph node")
+            .dimensions()
+    }
+
+    fn retire_operands(
+        &self,
+        node: &Node,
+        last_use: PrimalLastUse,
+        values: &mut [Option<NumericTensor>],
+    ) {
+        node.op.map(|operand| {
+            if self.primal_last_uses[operand] == last_use {
+                values[operand] = None;
+            }
+            operand
+        });
     }
 
     fn backward(
@@ -719,6 +807,15 @@ impl TensorGraph {
             | Operation::Conv2d(a, b, _)
             | Operation::Loss(_, a, b) => {
                 let (left, right) = match node.op {
+                    Operation::Binary(op @ (TensorBinary::Add | TensorBinary::Subtract), _, _) => {
+                        tensor::binary_linear_backward_with_budget(
+                            op == TensorBinary::Subtract,
+                            self.shape(a),
+                            self.shape(b),
+                            upstream,
+                            budget,
+                        )?
+                    }
                     Operation::Binary(op, _, _) => tensor::binary_backward_with_budget(
                         op,
                         input(a),
@@ -730,8 +827,8 @@ impl TensorGraph {
                         tensor::matmul_backward_with_budget(input(a), input(b), upstream, budget)?
                     }
                     Operation::Concatenate(_, _, axis) => tensor::concatenate_backward_with_budget(
-                        input(a).shape(),
-                        input(b).shape(),
+                        self.shape(a),
+                        self.shape(b),
                         axis,
                         upstream,
                         budget,
@@ -809,23 +906,23 @@ impl TensorGraph {
                         tensor::math_unary_backward_with_budget(op, input(a), upstream, budget)?
                     }
                     Operation::Reshape(_) => upstream
-                        .reshape(input(a).shape())
+                        .reshape(self.shape(a))
                         .expect("checked reverse reshape"),
                     Operation::Broadcast(_) => {
-                        tensor::sum_to_shape_with_budget(upstream, input(a).shape(), budget)?
+                        tensor::sum_to_shape_with_budget(upstream, self.shape(a), budget)?
                     }
                     Operation::Transpose(_) => {
                         tensor::transpose_with_budget(upstream, budget, node.span)?
                     }
                     Operation::SumAxis(_, axis) => tensor::sum_axis_backward_with_budget(
-                        input(a).shape(),
+                        self.shape(a),
                         axis,
                         false,
                         upstream,
                         budget,
                     )?,
                     Operation::MeanAxis(_, axis) => tensor::mean_axis_backward_with_budget(
-                        input(a).shape(),
+                        self.shape(a),
                         axis,
                         false,
                         upstream,
@@ -874,14 +971,14 @@ impl TensorGraph {
                         )?
                     }
                     Operation::ReverseAxis(_, axis) => tensor::reverse_axis_backward_with_budget(
-                        input(a).shape(),
+                        self.shape(a),
                         axis,
                         upstream,
                         budget,
                     )?,
                     Operation::SliceAxis(_, axis, start, end) => {
                         tensor::slice_axis_backward_with_budget(
-                            input(a).shape(),
+                            self.shape(a),
                             axis,
                             start,
                             end,
@@ -891,7 +988,7 @@ impl TensorGraph {
                     }
                     Operation::PermuteAxes(_, axes, rank) => {
                         tensor::permute_axes_backward_with_budget(
-                            input(a).shape(),
+                            self.shape(a),
                             &axes[..rank],
                             upstream,
                             budget,
@@ -899,7 +996,7 @@ impl TensorGraph {
                     }
                     Operation::CumulativeSumAxis(_, axis) => {
                         tensor::cumulative_sum_axis_backward_with_budget(
-                            input(a).shape(),
+                            self.shape(a),
                             axis,
                             upstream,
                             budget,
@@ -907,7 +1004,7 @@ impl TensorGraph {
                     }
                     Operation::RepeatAxis(_, axis, repeats) => {
                         tensor::repeat_axis_backward_with_budget(
-                            input(a).shape(),
+                            self.shape(a),
                             axis,
                             repeats,
                             upstream,
@@ -915,7 +1012,7 @@ impl TensorGraph {
                         )?
                     }
                     Operation::RollAxis(_, axis, shift) => tensor::roll_axis_backward_with_budget(
-                        input(a).shape(),
+                        self.shape(a),
                         axis,
                         shift,
                         upstream,
@@ -923,7 +1020,7 @@ impl TensorGraph {
                     )?,
                     Operation::AveragePool1d(_, [window, stride, pad_left, pad_right]) => {
                         tensor::avg_pool1d_backward_with_budget(
-                            input(a).shape(),
+                            self.shape(a),
                             window,
                             stride,
                             pad_left,
@@ -945,7 +1042,7 @@ impl TensorGraph {
                         _,
                         [window_y, window_x, stride_y, stride_x, pad_top, pad_bottom, pad_left, pad_right],
                     ) => tensor::avg_pool2d_backward_with_budget(
-                        input(a).shape(),
+                        self.shape(a),
                         window_y,
                         window_x,
                         stride_y,
@@ -978,18 +1075,19 @@ impl TensorGraph {
 }
 
 fn fill(
-    input: &NumericTensor,
+    shape: &[usize],
     value: f64,
     budget: &mut Budget,
     span: Span,
 ) -> Result<NumericTensor, Diagnostic> {
-    budget.charge(input.len() as u64, span)?;
-    let mut cells = super::buffer(input.len(), budget, span)?;
+    let count = crate::value::tensor_element_count(shape).expect("typed graph shape");
+    budget.charge(count as u64, span)?;
+    let mut cells = super::buffer(count, budget, span)?;
     cells.resize(
-        input.len(),
+        count,
         FiniteFloat::new(value).expect("finite gradient seed"),
     );
-    tensor::finish(cells, input.shape()).map_err(|err| at(err, span))
+    tensor::finish(cells, shape).map_err(|err| at(err, span))
 }
 
 fn ungrouped(syntax: &Expression, mut index: usize) -> usize {
@@ -1031,4 +1129,61 @@ fn at(mut error: Diagnostic, span: Span) -> Diagnostic {
         error.span = span;
     }
     error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resolver::ResolvedStatement;
+
+    #[test]
+    fn linear_tensor_graph_retires_primals_at_their_last_forward_read() {
+        let additions = " + constant".repeat(96);
+        let source = format!(
+            "bind x = tensor_broadcast([tensor: <float> 0.0], 256); bind constant = tensor_broadcast([tensor: <float> 0.0], 256);
+             bind inactive = tensor_broadcast([tensor: <float> 0.0], 256);
+             bind derivatives = tensor_value_grad((x, inactive), tensor_sum(x{additions}));"
+        );
+        let program = crate::compile(&source).unwrap();
+        let ResolvedStatement::Store { value, .. } = &program.statements[3].kind else {
+            panic!("expected derivative binding");
+        };
+        let Some(ResolvedCall::TensorGraph(graph)) = &value.calls[value.syntax.root()] else {
+            panic!("expected a tensor gradient graph");
+        };
+        let environment = [
+            source_tensor::wrap(NumericTensor::new(&[2.0; 256], &[256]).unwrap()),
+            source_tensor::wrap(NumericTensor::new(&[1.0; 256], &[256]).unwrap()),
+            source_tensor::wrap(NumericTensor::new(&[3.0; 256], &[256]).unwrap()),
+        ];
+        let mut workspace = TapeWorkspace::default();
+        let mut budget = Budget::new(2_000_000).with_vector_bytes(2_000_000);
+        let result = graph
+            .evaluate(
+                &environment,
+                &mut budget,
+                Span::default(),
+                &mut workspace,
+                None,
+            )
+            .unwrap();
+        let members = result.as_tuple().unwrap().elements();
+        assert_eq!(members[0].as_float(), Some(98.0 * 256.0));
+        let gradients = members[1].as_tuple().unwrap().elements();
+        assert_eq!(
+            gradients[0].as_tensor().unwrap().cells(),
+            NumericTensor::new(&[1.0; 256], &[256]).unwrap().cells()
+        );
+        assert_eq!(
+            gradients[1].as_tensor().unwrap().cells(),
+            NumericTensor::new(&[0.0; 256], &[256]).unwrap().cells()
+        );
+        let usage = budget.usage();
+        assert_eq!(usage.steps, 689_810);
+        let metadata_bytes = 2 * 99 * std::mem::size_of::<Option<NumericTensor>>();
+        assert_eq!(usage.vector_bytes, 593_928 + metadata_bytes);
+        assert!(workspace.values.is_empty());
+        assert!(workspace.gradients.is_empty());
+        assert_eq!(workspace.peak_forward_primals, 3);
+    }
 }

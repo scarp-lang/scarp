@@ -157,16 +157,8 @@ fn unary_vjp(op: Unary, x: f64, y: f64, g: f64) -> Result<FiniteFloat, Diagnosti
                 0.0
             }
         }
-        Unary::Sigmoid => {
-            let e = (-x.abs()).exp();
-            let d = 1.0 + e;
-            g * (e / (d * d))
-        }
-        Unary::Tanh => {
-            let exponent = -2.0 * x.abs();
-            let d = 1.0 + exponent.exp();
-            g * ((exponent + 2.0 * std::f64::consts::LN_2).exp() / (d * d))
-        }
+        Unary::Sigmoid => super::training::sigmoid_vjp(x, g),
+        Unary::Tanh => super::training::tanh_vjp(x, g),
     };
     checked(value)
 }
