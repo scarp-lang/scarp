@@ -13,7 +13,9 @@ mod variants;
 pub(crate) use variants::MatchTarget;
 mod type_info;
 
-use crate::types::{SourceType, TypeConstraint, TypeId, TypeLimits, TypeRegistryBuilder};
+use crate::types::{
+    BuiltinVariant, SourceType, TypeConstraint, TypeId, TypeLimits, TypeRegistryBuilder,
+};
 pub use callable::{
     CallableBindError, CallableCatalog, CallableSlot, CallableSlotError, CallableSlotInvokeError,
     HostArguments, NamedCallableRef,
@@ -804,7 +806,11 @@ impl<'a> Resolver<'a> {
         syntax: Expression,
         expected: Option<&SourceType>,
     ) -> Result<ResolvedExpression, Diagnostic> {
-        resolve_expression(syntax, self, expected)
+        resolve_expression(
+            syntax,
+            self,
+            expected.cloned().map(generics::Expectation::Exact),
+        )
     }
 
     fn binding_name(&self, name: &str, span: Span) -> Result<(), Diagnostic> {
@@ -1010,11 +1016,15 @@ impl<'a> Resolver<'a> {
                     })
                     .transpose()?;
                 // Resolve before insertion: a shadowing initializer sees the outer name.
-                let expected = annotation
-                    .as_ref()
-                    .filter(|_| propagate.is_none())
-                    .map(|a| &a.kind);
-                let value = self.expression_with_expected(initializer, expected)?;
+                let annotated_kind = annotation.as_ref().map(|a| &a.kind);
+                let expected = if propagate.is_some() {
+                    self.result.as_ref().and_then(|(outer, _)| {
+                        generics::Expectation::for_propagation(outer, annotated_kind)
+                    })
+                } else {
+                    annotated_kind.cloned().map(generics::Expectation::Exact)
+                };
+                let value = resolve_expression(initializer, self, expected)?;
                 let (kind, propagation) = if let Some(marker) = propagate {
                     if mutable {
                         return Err(Diagnostic::new(
@@ -1048,23 +1058,25 @@ impl<'a> Resolver<'a> {
                         )
                         .with_related(*declared, "the result type is declared here")
                     })?;
-                    let (success_tag, failure_tag) = if input.name().starts_with("option<")
-                        && output.name().starts_with("option<")
-                    {
-                        (1, 0)
-                    } else if input.name().starts_with("result<")
-                        && output.name().starts_with("result<")
-                        && input.cases()[1].1 == output.cases()[1].1
-                    {
-                        (0, 1)
-                    } else {
-                        return Err(Diagnostic::new(
+                    let (success_tag, failure_tag) = match (
+                        input.builtin_arguments(),
+                        output.builtin_arguments(),
+                    ) {
+                        (
+                            Some((BuiltinVariant::Option, _, _)),
+                            Some((BuiltinVariant::Option, _, _)),
+                        ) => (1, 0),
+                        (
+                            Some((BuiltinVariant::Result, _, inner_error)),
+                            Some((BuiltinVariant::Result, _, outer_error)),
+                        ) if inner_error == outer_error => (0, 1),
+                        _ => return Err(Diagnostic::new(
                             DiagnosticKind::InvalidReturn,
                             marker,
                             format!("cannot propagate {} from a funcra returning {outer}", value.kind),
                         )
                         .with_related(*declared, "the enclosing result type is declared here")
-                        .with_help("use option-to-option propagation or result-to-result with an identical error type"));
+                        .with_help("use option-to-option propagation or result-to-result with an identical error type")),
                     };
                     let success = input.cases()[success_tag].1.as_ref().expect("payload case");
                     (
@@ -1992,7 +2004,7 @@ fn resolve_collection_call(
 fn resolve_expression(
     mut syntax: Expression,
     resolver: &mut Resolver<'_>,
-    expected: Option<&SourceType>,
+    expected: Option<generics::Expectation>,
 ) -> Result<ResolvedExpression, Diagnostic> {
     let expectations = if resolver.has_generics {
         generics::call_expectations(&syntax, expected, resolver)?
