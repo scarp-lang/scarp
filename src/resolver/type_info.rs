@@ -10,7 +10,7 @@ pub(super) struct ProgramTypes {
     bindings: Vec<TypeId>,
     functions: Vec<TypeId>,
     builtins: BTreeMap<(Builtin, usize), TypeId>,
-    divmod: Option<TypeId>,
+    bigint_tuples: BTreeMap<BigIntTupleIntrinsic, TypeId>,
     input: BTreeMap<crate::input::IoBuiltin, TypeId>,
 }
 
@@ -82,7 +82,9 @@ impl TypedExpression<'_> {
                             .copied()
                     }
                     Some(ResolvedCall::Io(input)) => self.types.input.get(&input).copied(),
-                    Some(ResolvedCall::BigIntDivMod) => self.types.divmod,
+                    Some(ResolvedCall::BigIntTuple(op)) => {
+                        self.types.bigint_tuples.get(&op).copied()
+                    }
                     Some(
                         ResolvedCall::Array(_)
                         | ResolvedCall::List(_)
@@ -273,7 +275,7 @@ pub(super) fn build(
         functions.push(id);
     }
     let mut builtins = BTreeMap::new();
-    let mut divmod = None;
+    let mut bigint_tuples = BTreeMap::new();
     let mut input = BTreeMap::new();
     for (_, expression) in expressions(program, program.functions.len()) {
         for (index, call) in expression.calls.iter().enumerate() {
@@ -292,17 +294,19 @@ pub(super) fn build(
                         entry.insert(id);
                     }
                 }
-                Some(ResolvedCall::BigIntDivMod) if divmod.is_none() => {
-                    divmod = Some(
-                        registry
+                Some(ResolvedCall::BigIntTuple(op)) => {
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        bigint_tuples.entry(*op)
+                    {
+                        let id = registry
                             .intern(TypeKind::Function {
-                                parameters: vec![ValueType::BigInt.id(), ValueType::BigInt.id()]
-                                    .into(),
+                                parameters: vec![ValueType::BigInt.id(); op.arity()].into(),
                                 result: expression.types[index],
                                 effect: FunctionEffect::Pure,
                             })
-                            .map_err(|error| failure(error, span))?,
-                    );
+                            .map_err(|error| failure(error, span))?;
+                        entry.insert(id);
+                    }
                 }
                 Some(ResolvedCall::Builtin(builtin)) => {
                     let ExpressionKind::UserCall { arguments, .. } =
@@ -337,7 +341,7 @@ pub(super) fn build(
         bindings,
         functions,
         builtins,
-        divmod,
+        bigint_tuples,
         input,
     })
 }

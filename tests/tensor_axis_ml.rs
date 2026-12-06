@@ -1084,3 +1084,15 @@ fn generated_small_shapes_preserve_reduction_reference() {
         }
     }
 }
+
+#[test]
+fn strided_partitions_keep_confident_tails_independently() {
+    let input = t(&[-46.0, 0.0, 0.0, -50.0, -1000.0, -51.0], &[3, 2]);
+    let a = (-46.0_f64).exp().ln_1p();
+    let b = ((-50.0_f64).exp() + (-51.0_f64).exp()).ln_1p();
+    let reduced = logsumexp_axis(&input, 0, false, LIMITS).unwrap();
+    assert_eq!(reduced.shape(), &[2]);
+    assert_eq!(values(&reduced), [a, b]);
+    let log_probs = values(&log_softmax_axis(&input, 0, LIMITS).unwrap());
+    assert_eq!(log_probs, [-46.0, -b, -a, -50.0, -1000.0, -51.0]);
+}

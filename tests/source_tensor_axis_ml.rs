@@ -549,3 +549,18 @@ fn axis_builtin_names_can_be_plain_bindings_when_not_called() {
     "#;
     assert_eq!(output(source), "1 2 3\n");
 }
+
+#[test]
+fn autodiff_variance_retains_an_adjacent_large_float_spread() {
+    let source = r#"
+        bind x: tensor<float, 2> = [1099511627776.0,1099511627776.0002];
+        bind result = tensor_value_grad(x, tensor_sum(tensor_variance_axis(x,0)));
+        print(result[0]);
+        print(result[1][0]);
+        print(result[1][1]);
+    "#;
+    assert_eq!(
+        numbers(source),
+        [2.0_f64.powi(-26), -2.0_f64.powi(-13), 2.0_f64.powi(-13)]
+    );
+}

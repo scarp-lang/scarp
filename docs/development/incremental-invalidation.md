@@ -67,9 +67,9 @@ Compile the updated graph with the *same existing compiler pipeline* first.
 Then call `old_snapshot.compare(&new_snapshot)`. It compares:
 
 1. Present/absent identities in the old and new successfully compiled graphs.
-2. The **full original source bytes** and loader-provided display labels
-   (which affect diagnostics), not modification timestamps or a
-   lossy/hash-only approximation.
+2. The **full original source bytes**, loader-provided display labels, and
+   diagnostic qualifier prefixes, not modification timestamps or a lossy
+   hash-only approximation.
 3. Each importer's ordered **per-declaration resolved target identities**,
    rather than the numeric source IDs (which may be renumbered).
 
@@ -82,9 +82,10 @@ new snapshot, and therefore no transition.
 
 Import aliases are compared individually: a change from targets `[A, A, B]`
 to `[A, B, B]` invalidates the importer even though the deduplicated target
-set remains `[A, B]`. A changed source display label also invalidates the
-file and its importers, even with identical canonical identity and text.
-These checks prevent stale source locations or alias bindings.
+set remains `[A, B]`. A changed source display label or diagnostic qualifier
+also invalidates the file and its importers, even with identical canonical
+identity and text. These checks prevent stale source locations, callable
+names in diagnostics, and alias bindings.
 
 The comparison does **not** verify compiler version, type/constant/index
 budgets, external runtime settings, edited document revisions, origin-root

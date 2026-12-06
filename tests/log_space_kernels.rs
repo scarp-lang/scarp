@@ -167,3 +167,46 @@ fn program_allocation_limit_covers_logsoftmax_but_not_logsumexp() {
         Kind::VectorBudget,
     );
 }
+
+#[test]
+fn confident_categorical_outputs_keep_sub_epsilon_tail_mass() {
+    let input = vector(&[-1000.0, 0.0, -45.0, -48.0]);
+    let tail = (-45.0_f64).exp() + (-48.0_f64).exp();
+    let log_sum = tail.ln_1p();
+    let target = Value::Integer(1);
+    for (function, expected) in [
+        (Builtin::LogProb, -log_sum),
+        (Builtin::CrossEntropy, log_sum),
+    ] {
+        let score = numeric::evaluate(function, &[input.clone(), target.clone()], 16)
+            .unwrap()
+            .as_float()
+            .unwrap();
+        assert_eq!(score, expected);
+    }
+    let gradient = numeric::evaluate(Builtin::LossGrad, &[input.clone(), target], 24).unwrap();
+    let row = gradient.as_vector().unwrap().as_slice();
+    assert_eq!(row[0].get(), 0.0);
+    assert_eq!(row[1].get(), (-log_sum).exp_m1());
+    assert!((row[1].get() + row[2].get() + row[3].get()).abs() < tail * 4.0 * f64::EPSILON);
+
+    let logs = numeric::evaluate(Builtin::LogSoftmax, &[input], 16).unwrap();
+    assert_eq!(logs.as_vector().unwrap().as_slice()[1].get(), -log_sum);
+}
+
+#[test]
+fn logsumexp_preserves_a_subnormal_tail_but_counts_all_tied_maxima() {
+    let small = vector(&[-745.0, 0.0, -1000.0]);
+    let value = numeric::evaluate(Builtin::LogSumExp, &[small], 12)
+        .unwrap()
+        .as_float()
+        .unwrap();
+    assert_eq!(value.to_bits(), 1);
+
+    let tied = vector(&[0.0, -0.0, -1000.0, 0.0]);
+    let value = numeric::evaluate(Builtin::LogSumExp, &[tied], 16)
+        .unwrap()
+        .as_float()
+        .unwrap();
+    assert!((value - 3.0_f64.ln()).abs() <= f64::EPSILON);
+}

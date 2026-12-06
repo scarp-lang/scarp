@@ -209,6 +209,18 @@ impl<'a> Frame<'a> {
         }
     }
 
+    fn retire_after_ensure(&mut self) {
+        // A nested call may suspend the active condition. Its stage
+        // already points at the next contract, but retirement waits for
+        // the current condition to complete successfully.
+        if let (Stage::Ensures(next), Some(plan)) = (&self.stage, self.retirement) {
+            debug_assert!(*next > 0);
+            for slot in plan.after_ensure(*next - 1) {
+                self.environment[slot] = Value::Unit;
+            }
+        }
+    }
+
     fn finish(&mut self, program: &ResolvedProgram, value: Value) {
         self.previous_operation = None;
         let Some(id) = self.function else {
@@ -798,6 +810,9 @@ fn run_plan<'a>(
                                         ),
                                     ));
                                 }
+                                if post {
+                                    frame.retire_after_ensure();
+                                }
                             }
                             Completion::Output => {
                                 if let Some(number) = value.as_bigint() {
@@ -1344,6 +1359,63 @@ mod retirement_runtime_tests {
         let (slots, _, _) = frame.take_spare_storage().unwrap();
         assert_eq!(slots, [Value::Unit, Value::Unit]);
         assert_eq!(result.as_str(), Some(returned.as_ref()));
+    }
+
+    #[test]
+    fn ensure_retirement_releases_only_parameters_with_no_later_read() {
+        let program = crate::compile(
+            r#"pure funcra f(a: string, b: string, c: string) -> string
+                needs text_len(a) > 0;
+                ensures text_len(a) + text_len(c) > 0;
+                ensures text_len(b) > 0;
+                ensures result == c;
+                { return c; }"#,
+        )
+        .unwrap();
+        let function = &program.functions[0];
+        let make = |text: &str| {
+            let owned: Arc<str> = Arc::from(text);
+            (Arc::downgrade(&owned), Value::String(owned))
+        };
+        let (a, a_owned) = make("a");
+        let (b, b_owned) = make("b");
+        let (c, c_owned) = make("c");
+        let mut frame = Frame {
+            function: Some(0),
+            call_span: Span::default(),
+            tail_sites: Vec::new(),
+            operations: &function.statements,
+            retirement: function.retirement.as_deref(),
+            previous_operation: None,
+            environment: vec![a_owned, b_owned, c_owned.clone(), Value::Unit],
+            supplied: vec![true; 3],
+            pc: 0,
+            stage: Stage::Body,
+            expression: None,
+            completion: Completion::Discard,
+            workspace: Workspace::default(),
+            output: None,
+            result: Value::Unit,
+        };
+        frame.finish(&program, c_owned);
+        assert!(a.upgrade().is_some() && b.upgrade().is_some());
+        frame.stage = Stage::Ensures(2);
+        frame.retire_after_ensure();
+        assert!(a.upgrade().is_none());
+        assert!(b.upgrade().is_some() && c.upgrade().is_some());
+        frame.stage = Stage::Ensures(3);
+        frame.retire_after_ensure();
+        assert!(b.upgrade().is_none());
+        assert!(c.upgrade().is_some());
+        frame.stage = Stage::Ensures(4);
+        frame.retire_after_ensure();
+        assert!(c.upgrade().is_some(), "the result retains its alias");
+        assert_eq!(
+            frame.environment[..3],
+            [Value::Unit, Value::Unit, Value::Unit]
+        );
+        assert_eq!(frame.take_result(&program).as_str(), Some("c"));
+        assert!(c.upgrade().is_none());
     }
 }
 

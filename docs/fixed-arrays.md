@@ -89,6 +89,24 @@ arrays. Reordering also charges execution work proportional to the array
 length. Neither operation changes the existing 4,096-element maximum.
 
 See the [runnable reordering example](../examples/array_reordering.srp).
+## Repeated elements (development source)
+
+`array_fill(value, length)` constructs an immutable fixed array of the
+first argument's exact type. The length must be a nonnegative integer literal.
+It is part of the resulting type, so a variable or arithmetic expression does
+not stand in for a literal. The first argument is evaluated once, including
+when the requested length is zero.
+
+```scarp
+bind values: array<integer, 3> = array_fill(7, 3);
+bind empty: array<string, 0> = array_fill("example", 0);
+print(values[2], array_len(empty)); // 7 0
+```
+
+The outer backing is newly allocated and charged. Nested immutable values may
+share their existing backing; this does not make later updates in-place.
+Existing length and expanded-shape limits apply.
+
 ## Bounds and accounting
 
 | Measure | Ceiling |

@@ -352,3 +352,118 @@ fn generated_small_shapes_match_adjoint_identity_for_smooth_norms() {
         }
     }
 }
+
+#[test]
+fn l2_backward_keeps_rescaled_subnormal_directions_on_a_strided_axis() {
+    let tiny = f64::from_bits(1);
+    let input = t(&[f64::MAX, -tiny, -tiny, f64::MAX, f64::MAX, tiny], &[3, 2]);
+    let upstream = t(&[f64::MAX, -f64::MAX], &[1, 2]);
+    let grad =
+        reduce_axis_backward(TensorReduction::L2Norm, &input, 0, true, &upstream, LIMITS).unwrap();
+    assert_eq!(grad.shape(), &[3, 2]);
+    assert_eq!(grad.cells()[1].get(), tiny);
+    assert_eq!(grad.cells()[2].get(), -tiny);
+    assert_eq!(grad.cells()[5].get(), -tiny);
+    close(grad.cells()[0].get() / f64::MAX, 1.0 / 2.0_f64.sqrt());
+    assert_eq!(grad.cells()[4].get(), grad.cells()[0].get());
+    assert_eq!(grad.cells()[3].get(), -f64::MAX);
+}
+
+#[test]
+fn l2_backward_rescales_without_intermediate_overflow_or_subnormal_rounding() {
+    let cases: [(f64, f64, f64, f64); 4] = [
+        // The slope rounds to a nonzero subnormal with low relative precision.
+        (f64::MAX, 1.0e-15, f64::MAX, 1.0e-15),
+        // A quotient between 0 and half the smallest subnormal can still scale
+        // to a normal gradient in either sign.
+        (1.0e250, -1.0e-100, -1.0e200, 1.0e-150),
+        (1.0e100, 1.0e-240, 1.0e25, 1.0e-315),
+        // Straight multiplication can overflow, even when the true gradient
+        // is moderate.
+        (f64::MAX, 2.0, f64::MAX, 2.0),
+    ];
+    for (scale, small, upstream, expected) in cases {
+        let result = reduce_axis_backward(
+            TensorReduction::L2Norm,
+            &t(&[scale, small], &[2]),
+            0,
+            false,
+            &t(&[upstream], &[]),
+            LIMITS,
+        )
+        .unwrap();
+        let actual = result.cells()[1].get();
+        let tolerance = (expected.abs() * 5e-15).max(f64::from_bits(1));
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "{actual:e} != {expected:e}"
+        );
+    }
+}
+
+#[test]
+fn l2_backward_rounds_true_underflow_only_at_the_final_result() {
+    let tiny = f64::from_bits(1);
+    let result = reduce_axis_backward(
+        TensorReduction::L2Norm,
+        &t(&[f64::MAX, tiny, 3.0 * tiny, 5.0 * tiny], &[4]),
+        0,
+        false,
+        &t(&[f64::MAX / 2.0], &[]),
+        LIMITS,
+    )
+    .unwrap();
+    let actual: Vec<_> = result.cells().iter().map(|cell| cell.get()).collect();
+    assert_eq!(actual, [f64::MAX / 2.0, 0.0, 2.0 * tiny, 2.0 * tiny]);
+}
+
+#[test]
+fn l2_backward_preserves_binary_exponents_across_the_direction_boundary() {
+    fn power(exp: i32) -> f64 {
+        if exp < -1022 {
+            f64::from_bits(1 << (exp + 1074))
+        } else {
+            f64::from_bits(((exp + 1023) as u64) << 52)
+        }
+    }
+    let exponents = [
+        -1074, -1073, -1050, -1022, -1000, -700, -200, -1, 0, 15, 200, 700, 1023,
+    ];
+    let mut checked = 0;
+    for scale_exp in exponents {
+        for x_exp in exponents {
+            // The small component's squared contribution rounds to zero in
+            // the scale-normalized norm, so its reference is an exact power.
+            if x_exp > scale_exp - 30 {
+                continue;
+            }
+            let scale = power(scale_exp);
+            let x = power(x_exp);
+            for g_exp in exponents {
+                let g = power(g_exp);
+                let expected_exp = x_exp + g_exp - scale_exp;
+                let expected = if expected_exp < -1074 {
+                    0.0
+                } else {
+                    -power(expected_exp)
+                };
+                let result = reduce_axis_backward(
+                    TensorReduction::L2Norm,
+                    &t(&[scale, x], &[2]),
+                    0,
+                    false,
+                    &t(&[-g], &[]),
+                    LIMITS,
+                )
+                .unwrap();
+                let actual = result.cells()[1].get();
+                assert_eq!(
+                    actual, expected,
+                    "scale=2^{scale_exp}, x=2^{x_exp}, g=-2^{g_exp}"
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 910);
+}

@@ -15,11 +15,13 @@ use crate::{
 mod advanced;
 pub(crate) mod bitwise;
 pub mod encoding;
+mod fibonacci_mod;
 /// Experimental file-backed decimal addition and subtraction for Rust hosts.
 pub mod file;
 mod modular;
 mod number_theory;
 mod radix;
+mod ratios;
 mod sequences;
 mod utilities;
 
@@ -105,8 +107,16 @@ impl BigInt {
         budget: &mut Budget,
         span: Span,
     ) -> Result<Self, Diagnostic> {
+        Self::from_word_magnitude(value.unsigned_abs(), value < 0, budget, span)
+    }
+
+    fn from_word_magnitude(
+        mut magnitude: u64,
+        negative: bool,
+        budget: &mut Budget,
+        span: Span,
+    ) -> Result<Self, Diagnostic> {
         budget.charge(3, span)?;
-        let mut magnitude = value.unsigned_abs();
         let count = if magnitude == 0 {
             0
         } else if magnitude < BASE {
@@ -121,7 +131,7 @@ impl BigInt {
             limbs.push((magnitude % BASE) as u32);
             magnitude /= BASE;
         }
-        finish(limbs, value < 0, budget, span)
+        finish(limbs, negative, budget, span)
     }
     pub(crate) fn parse_decimal(
         text: &str,
@@ -506,8 +516,9 @@ fn remainder(
         .map(|(_, remainder)| remainder.expect("requested remainder"))
 }
 
-/// Long division finds each base-10^9 quotient digit by binary search.
-/// Every mode pays the same work and materializes only its requested results.
+/// Long division brackets each base-10^9 quotient digit using a two-limb
+/// divisor prefix. Every mode pays the same work and materializes only its
+/// requested results.
 fn divide(
     left: &BigInt,
     right: &BigInt,
@@ -535,9 +546,11 @@ fn divide(
     let work = if m == 1 {
         n as u64
     } else {
+        // A fixed allowance covers shifting/normalizing the remainder,
+        // one trial product, one full comparison, up to two subtractions,
+        // and constant-width prefix arithmetic for each digit.
         (count as u64)
-            .saturating_mul(m as u64)
-            .saturating_mul(64)
+            .saturating_mul((m as u64).saturating_mul(16).saturating_add(12))
             .saturating_add((n as u64).saturating_mul(4))
     };
     budget.charge(work, span)?;
@@ -581,20 +594,28 @@ fn divide(
         for i in (0..count).rev() {
             remainder.insert(0, left.limbs[i]);
             normalize(&mut remainder);
-            let (mut low, mut high) = (0_u32, (BASE - 1) as u32);
-            while low < high {
-                let digit = low + (high - low) / 2 + 1;
-                multiply_small(&right.limbs, digit, &mut trial);
-                if magnitude_cmp(&trial, &remainder) != Ordering::Greater {
-                    low = digit;
-                } else {
-                    high = digit - 1;
-                }
+            if remainder.len() < m {
+                // The quotient was initialized to zeros, so this digit
+                // requires neither a trial product nor a subtraction.
+                continue;
             }
+            let (lower, upper) = quotient_digit_bounds(&remainder, &right.limbs);
+            if upper == 0 {
+                continue;
+            }
+            multiply_small(&right.limbs, upper, &mut trial);
+            let digit = if lower != upper && magnitude_cmp(&trial, &remainder) == Ordering::Greater
+            {
+                // The bounds differ by at most one. Correct the
+                // existing product rather than multiplying again.
+                subtract_magnitude(&mut trial, &right.limbs);
+                lower
+            } else {
+                upper
+            };
             if let Some(quotient) = &mut quotient {
-                quotient[i] = low;
+                quotient[i] = digit;
             }
-            multiply_small(&right.limbs, low, &mut trial);
             subtract_magnitude(&mut remainder, &trial);
         }
         remainder
@@ -607,6 +628,26 @@ fn divide(
         .transpose()?;
     Ok((quotient, remainder))
 }
+/// Let T = BASE^(m-2), D = a*T + d and R = b*T + r, with 0 <= d,r < T.
+/// D has m limbs and the long-division invariant is 0 <= R < BASE*D.
+/// Then floor(b/(a+1)) <= floor(R/D) <= floor(b/a): the upper
+/// inequality uses that (b+1)/a cannot pass the next integer after b/a.
+/// Since b < BASE*(a+1) and a >= BASE, the real prefix quotients differ
+/// by less than one, so their integer floors are at most one apart.
+fn quotient_digit_bounds(remainder: &[u32], divisor: &[u32]) -> (u32, u32) {
+    let m = divisor.len();
+    let radix = u128::from(BASE);
+    let padded_high = remainder.get(m).copied().unwrap_or(0);
+    let b = (u128::from(padded_high) * radix + u128::from(remainder[m - 1])) * radix
+        + u128::from(remainder[m - 2]);
+    let a = u128::from(divisor[m - 1]) * radix + u128::from(divisor[m - 2]);
+    let digit_max = radix - 1;
+    let lower = (b / (a + 1)).min(digit_max) as u32;
+    let upper = (b / a).min(digit_max) as u32;
+    debug_assert!(upper - lower <= 1);
+    (lower, upper)
+}
+
 fn multiply_small(limbs: &[u32], digit: u32, result: &mut Vec<u32>) {
     result.clear();
     let mut carry = 0_u64;

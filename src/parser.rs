@@ -1136,7 +1136,7 @@ impl Parser<'_> {
                 ParseError::new(
                     DiagnosticKind::MapLimit,
                     Span::new(span.start, end),
-                    "map keys must be integer, boolean or string, or a parameter constrained by MapKey; map values must be non-unit",
+                    "map keys must be integer, bigint, boolean or string, or a parameter constrained by MapKey; map values must be non-unit",
                 )
             });
         }

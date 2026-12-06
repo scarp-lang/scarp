@@ -1,0 +1,130 @@
+use scarp::{diagnostics::DiagnosticKind, ExecutionLimits, ExecutionOptions, RunError};
+
+const BASE: u128 = 1_000_000_000;
+
+fn script(left: u128, divisor: u128, a_sign: &str, d_sign: &str) -> String {
+    format!(
+        "bind n=bigint(\"{a_sign}{left}\"); bind d=bigint(\"{d_sign}{divisor}\");          bind p=bigint_divmod(n,d); print(p[0],p[1],n/d,n%d);"
+    )
+}
+
+fn signed(value: u128, negative: bool) -> String {
+    if negative && value != 0 {
+        format!("-{value}")
+    } else {
+        value.to_string()
+    }
+}
+
+fn expected(n: u128, d: u128, left_negative: bool, right_negative: bool) -> String {
+    let q = signed(n / d, left_negative != right_negative);
+    let r = signed(n % d, left_negative);
+    format!("{q} {r} {q} {r}\n")
+}
+
+fn execute(source: &str, options: ExecutionOptions) -> Result<String, RunError> {
+    let mut out = Vec::new();
+    scarp::run_with_options(source, &mut out, options)?;
+    Ok(String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn unnormalized_divisor_prefix_guesses_on_both_sides_of_an_exact_product() {
+    let divisor = BASE * BASE + BASE - 1;
+    // For these neighbors the leading pair of the divisor is [1, 0].
+    // The prefix predicts a candidate of 5 for both. The low-limb trial
+    // comparison must distinguish the exact product from one less than it.
+    let lower = divisor * 5 - 1;
+    let upper = divisor * 5;
+    for (left, answer) in [(lower, (4, divisor - 1)), (upper, (5, 0))] {
+        assert_eq!(
+            execute(&script(left, divisor, "", ""), ExecutionOptions::default()).unwrap(),
+            format!("{} {} {} {}\n", answer.0, answer.1, answer.0, answer.1)
+        );
+    }
+}
+
+#[test]
+fn internal_zero_digits_and_maximum_digits_keep_the_position() {
+    for divisor in [BASE, BASE + 7, BASE * BASE + 1, BASE * BASE - 1] {
+        for quotient in [BASE * BASE + 1, BASE * BASE + BASE - 1, BASE * BASE - 1, 1] {
+            for remainder in [0, 1, divisor - 1] {
+                let left = divisor * quotient + remainder;
+                let source = script(left, divisor, "", "");
+                assert_eq!(
+                    execute(&source, ExecutionOptions::default()).unwrap(),
+                    expected(left, divisor, false, false)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn multi_limb_division_matches_an_independent_wide_integer_oracle() {
+    let mut state = 1216531_u128;
+    let mut next = || {
+        state = state.wrapping_mul(1471232483111134181).wrapping_add(37);
+        state >> 21
+    };
+    for i in 0..144 {
+        let n = next();
+        let mut d = next() % (BASE * BASE * BASE);
+        if i % 3 == 0 {
+            d /= BASE;
+        }
+        d = d.max(BASE);
+        let left_negative = i % 2 == 0;
+        let right_negative = i % 4 < 2;
+        let source = script(
+            n,
+            d,
+            if left_negative { "-" } else { "" },
+            if right_negative { "-" } else { "" },
+        );
+        assert_eq!(
+            execute(&source, ExecutionOptions::default()).unwrap(),
+            expected(n, d, left_negative, right_negative)
+        );
+    }
+}
+
+#[test]
+fn fixed_work_allowance_is_bounded_and_errors_remain_atomic() {
+    let divisor = "123456789".repeat(20);
+    let n = format!("{divisor}{}", "000000000".repeat(30));
+    let source = format!(
+        "print(\"buffered\"); print(bigint_divmod(bigint(\"{n}\"),bigint(\"{divisor}\")));"
+    );
+    let limits = ExecutionLimits {
+        max_steps: 13_000,
+        ..ExecutionLimits::default()
+    };
+    let options = ExecutionOptions {
+        limits,
+        ..ExecutionOptions::default()
+    };
+    assert_eq!(
+        execute(&source, options).unwrap(),
+        format!("buffered\n(1{}, 0)\n", "0".repeat(270))
+    );
+    let too_low = ExecutionOptions {
+        limits: ExecutionLimits {
+            max_steps: 200,
+            ..limits
+        },
+        ..options
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let RunError::Diagnostic(error) =
+        scarp::run_with_io_and_options(&source, &mut out, &mut err, too_low).unwrap_err()
+    else {
+        panic!("expected resource error");
+    };
+    assert_eq!(error.kind, DiagnosticKind::ExecutionLimit);
+    assert_eq!(
+        scarp::check_with_options(&source, too_low).unwrap_err(),
+        error
+    );
+    assert!(out.is_empty() && err.is_empty());
+}

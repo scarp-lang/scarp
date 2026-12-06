@@ -331,3 +331,75 @@ fn maximum_visible_vector_is_bounded_and_deterministic() {
         Kind::VectorBudget
     );
 }
+
+#[test]
+fn endpoint_and_singleton_selection_need_no_vector_copy() {
+    let values = [4.0, -0.0, 3.0, 0.0];
+    for (fraction, expected) in [(0.0, -0.0_f64), (-0.0, -0.0), (1.0, 4.0)] {
+        let args = arguments(&values, Some(fraction));
+        assert_eq!(
+            numeric::evaluate_with_vector_limit(Builtin::Quantile, &args, 4, 0)
+                .unwrap()
+                .as_float()
+                .unwrap()
+                .to_bits(),
+            expected.to_bits(),
+        );
+        assert_eq!(
+            numeric::evaluate_with_vector_limit(Builtin::Quantile, &args, 3, 0)
+                .unwrap_err()
+                .kind,
+            Kind::ExecutionLimit,
+        );
+    }
+    let single = arguments(&[-0.0], None);
+    assert_eq!(
+        numeric::evaluate_with_vector_limit(Builtin::Median, &single, 1, 0)
+            .unwrap()
+            .as_float()
+            .unwrap()
+            .to_bits(),
+        (-0.0_f64).to_bits(),
+    );
+}
+
+#[test]
+fn partial_selection_matches_sorted_reference_for_every_rank_and_half_rank() {
+    for len in [5_usize, 17, 33, 65, 129] {
+        let unique: Vec<_> = (0..len).map(|n| (n + 1) as f64).collect();
+        let mut reverse = unique.clone();
+        reverse.reverse();
+        let mut even_then_odd = Vec::new();
+        even_then_odd.extend(unique.iter().step_by(2).copied());
+        even_then_odd.extend(unique.iter().skip(1).step_by(2).copied());
+        let duplicates: Vec<_> = even_then_odd.iter().map(|n| *n % 7.0).collect();
+        for values in [unique, reverse, even_then_odd, duplicates] {
+            let mut sorted = values.clone();
+            sorted.sort_by(f64::total_cmp);
+            // len - 1 is a power of two, so every tested fraction and rank
+            // is an exact binary64 number. Samples are small exact integers.
+            for twice_rank in 0..=(len - 1) * 2 {
+                let index = twice_rank / 2;
+                let expected = if twice_rank % 2 == 0 {
+                    sorted[index]
+                } else {
+                    (sorted[index] + sorted[index + 1]) / 2.0
+                };
+                let fraction = twice_rank as f64 / ((len - 1) * 2) as f64;
+                assert_eq!(
+                    result(&values, fraction),
+                    expected,
+                    "n={len}, rank={twice_rank}/2"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn partial_selection_preserves_signed_zeros_at_interior_integer_ranks() {
+    let values = [1.0, 0.0, -1.0, -0.0, -0.0];
+    assert_eq!(result(&values, 0.25).to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(result(&values, 0.5).to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(result(&values, 0.75).to_bits(), 0.0_f64.to_bits());
+}

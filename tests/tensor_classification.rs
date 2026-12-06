@@ -183,3 +183,103 @@ fn generated_losses_and_gradients_are_finite() {
         }
     }
 }
+
+fn relative(actual: f64, expected: f64) {
+    assert!(
+        (actual - expected).abs() <= expected.abs() * 8.0 * f64::EPSILON,
+        "{actual:e} != {expected:e}"
+    );
+}
+
+#[test]
+fn loss_is_shift_invariant_even_when_partition_rounds_to_maximum() {
+    // The offset's ULP is 2, larger than log(1 + exp(-2) + exp(-4)).
+    let offset = 2.0_f64.powi(53);
+    for smooth in [0.0, 0.25, 0.75] {
+        let row = t(&[0.0, -2.0, -4.0], &[1, 3]);
+        let shifted = t(&[offset, offset - 2.0, offset - 4.0], &[1, 3]);
+        for target in [0, 1, 2] {
+            assert_eq!(
+                softmax_cross_entropy(&row, &[target], smooth, LIMITS).unwrap(),
+                softmax_cross_entropy(&shifted, &[target], smooth, LIMITS).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn large_uniform_logits_retain_the_log_class_count() {
+    for offset in [-f64::MAX, f64::MAX] {
+        let logits = t(&[offset; 3], &[1, 3]);
+        for smooth in [0.0, 0.5, 0.99] {
+            relative(
+                softmax_cross_entropy(&logits, &[2], smooth, LIMITS)
+                    .unwrap()
+                    .cells()[0]
+                    .get(),
+                3.0_f64.ln(),
+            );
+        }
+    }
+}
+
+#[test]
+fn confident_prediction_keeps_rare_loss_and_both_gradient_components() {
+    let logits = t(&[10.0, -30.0], &[1, 2]);
+    let tail = (-40.0_f64).exp();
+    let upstream = t(&[-2.0], &[1]);
+    relative(
+        softmax_cross_entropy(&logits, &[0], 0.0, LIMITS)
+            .unwrap()
+            .cells()[0]
+            .get(),
+        tail.ln_1p(),
+    );
+    let gradient = softmax_cross_entropy_backward(&logits, &[0], 0.0, &upstream, LIMITS).unwrap();
+    let component = 2.0 * tail / (1.0 + tail);
+    relative(gradient.cells()[0].get(), component);
+    relative(gradient.cells()[1].get(), -component);
+}
+
+#[test]
+fn smoothing_can_weight_an_overflowing_gap_into_range() {
+    let logits = t(&[f64::MAX, -f64::MAX], &[1, 2]);
+    // The low class's uniform weight is one quarter.
+    relative(
+        softmax_cross_entropy(&logits, &[0], 0.5, LIMITS)
+            .unwrap()
+            .cells()[0]
+            .get(),
+        f64::MAX * 0.5,
+    );
+    // With the low class as the target, its combined weight is 0.625.
+    assert!(softmax_cross_entropy(&logits, &[1], 0.75, LIMITS).is_err());
+}
+
+#[test]
+fn arbitrarily_small_smoothing_survives_weighting_a_huge_gap() {
+    let logits = t(&[f64::MAX, -f64::MAX], &[1, 2]);
+    let smoothing = f64::from_bits(1);
+    // Computing smoothing / class_count first would round down to zero.
+    relative(
+        softmax_cross_entropy(&logits, &[0], smoothing, LIMITS)
+            .unwrap()
+            .cells()[0]
+            .get(),
+        f64::MAX * smoothing,
+    );
+}
+
+#[test]
+fn singleton_rows_have_exactly_zero_loss_and_gradient() {
+    let logits = t(&[f64::MAX, -f64::MAX], &[2, 1]);
+    assert_eq!(
+        softmax_cross_entropy(&logits, &[0, 0], 0.75, LIMITS).unwrap(),
+        t(&[0.0; 2], &[2])
+    );
+    assert_eq!(
+        softmax_cross_entropy_backward(&logits, &[0, 0], 0.75, &t(&[f64::MAX; 2], &[2]), LIMITS)
+            .unwrap(),
+        t(&[0.0; 2], &[2, 1])
+    );
+}

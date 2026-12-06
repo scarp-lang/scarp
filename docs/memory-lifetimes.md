@@ -57,7 +57,9 @@ The interpreter applies the plan when it reaches the next resolved operation
 after finishing the previous operation and any pending output. Calls and
 expression evaluation keep their temporaries until that point. The function
 body can release an unused parameter after defaults and preconditions finish.
-Parameters read by a postcondition stay live until it runs. Returned values
+Parameters read by multiple postconditions stay live through their final
+possible read. The interpreter releases the frame's handle only after that
+condition succeeds, even if it suspended for a nested call. Returned values
 and output snapshots keep their references when a frame releases its own.
 
 Analysis and retained plan size have per-compilation bounds. A frame that

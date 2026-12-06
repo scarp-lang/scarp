@@ -3,6 +3,56 @@
 use super::*;
 
 impl BigInt {
+    /// Returns (g, x, y), with g nonnegative and self*x + other*y = g.
+    pub(crate) fn extended_gcd(
+        &self,
+        other: &Self,
+        budget: &mut Budget,
+        span: Span,
+    ) -> Result<(Self, Self, Self), Diagnostic> {
+        budget.check_bigint_digits(self.decimal_digits().max(other.decimal_digits()), span)?;
+        budget.charge(1, span)?;
+        let zero = Self::from_integer(0, budget, span)?;
+        if self.is_zero() && other.is_zero() {
+            return Ok((zero.clone(), zero.clone(), zero));
+        }
+        let one = Self::from_integer(1, budget, span)?;
+        if other.is_zero() {
+            return Ok((
+                self.absolute(),
+                if self.is_negative() {
+                    one.negated()
+                } else {
+                    one
+                },
+                zero,
+            ));
+        }
+        let (mut previous, mut current) = (self.absolute(), other.absolute());
+        let (mut previous_x, mut x) = (one.clone(), zero.clone());
+        let (mut previous_y, mut y) = (zero, one);
+        loop {
+            budget.charge(1, span)?;
+            let (quotient, next) = divmod(&previous, &current, budget, span)?;
+            if next.is_zero() {
+                // The current row is the answer; computing coefficients
+                // for the final zero row would spend budget needlessly.
+                return Ok((
+                    current,
+                    if self.is_negative() { x.negated() } else { x },
+                    if other.is_negative() { y.negated() } else { y },
+                ));
+            }
+            let qx = multiply(&quotient, &x, budget, span)?;
+            let qy = multiply(&quotient, &y, budget, span)?;
+            let next_x = add(&previous_x, &qx.negated(), budget, span)?;
+            let next_y = add(&previous_y, &qy.negated(), budget, span)?;
+            (previous, current) = (current, next);
+            (previous_x, x) = (x, next_x);
+            (previous_y, y) = (y, next_y);
+        }
+    }
+
     /// Euclid's algorithm on nonnegative magnitudes. gcd(0,0) = 0.
     pub(crate) fn gcd(
         &self,

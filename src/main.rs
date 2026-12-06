@@ -152,7 +152,8 @@ const EXEC_HELP: &str = "Usage: scarp exec [budget options] [--] [file.srp|proje
 Run the current project or a selected source file with the interpreter.
 Without a path, use the current scarp.project/Scarp.project entrypoint, then
 src/main.srp, then main.srp. No parent-directory or arbitrary-file search.
-Explicit source paths and project directories remain supported.
+Explicit source paths and project directories remain supported. An explicit
+directory must contain a valid project manifest; it is not searched for main.srp.
 Terminal prompts and typed input work by default; no --interactive needed.
 A selected input call can wait for user input. Use Ctrl+C to cancel.
 --diagnostic-format=json is available for real compiler errors.
@@ -385,20 +386,11 @@ fn main() -> ExitCode {
     ExitCode::from(status)
 }
 
-// Activate project execution only when the directory actually contains a
-// manifest. Otherwise preserve legacy "run" usage errors and the original
-// "could not read DIRECTORY" single-file diagnostic.
-fn has_project_manifest(directory: &Path) -> bool {
-    directory.is_dir()
-        && (fs::symlink_metadata(directory.join(project::MANIFEST_V2)).is_ok()
-            || fs::symlink_metadata(directory.join(project::MANIFEST)).is_ok())
-}
-
 // A zero-argument exec runs the active project's declared source, with a
 // predictable fallback for tiny standalone examples. Do not scan arbitrary
 // files or parent directories: that could execute an unrelated program.
 fn default_exec_target() -> Option<&'static str> {
-    if has_project_manifest(Path::new(".")) {
+    if project::has_manifest_candidate(Path::new(".")) {
         Some(".")
     } else if Path::new("src/main.srp").is_file() {
         Some("src/main.srp")
@@ -713,93 +705,6 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             }
         };
     }
-    // exec is the ergonomic default. A single entry command works for both
-    // prompted/typed input and ordinary output without a separate I/O mode.
-    // Keep historical run/launch semantics intact for existing integrations.
-    if args.first().is_some_and(|command| command == "exec") {
-        args[0] = OsString::from("run");
-        let already_interactive = args
-            .iter()
-            .skip(1)
-            .take_while(|argument| argument.as_os_str() != OsStr::new("--"))
-            .any(|argument| argument.as_os_str() == OsStr::new("--interactive"));
-        if !already_interactive {
-            args.insert(1, OsString::from("--interactive"));
-        }
-
-        // Reuse the real CLI parser to distinguish an omitted positional path
-        // from a malformed option or an explicit filename. This also supports
-        // scarp exec --max-steps N and other ordinary budget flags.
-        let mut with_placeholder = args.clone();
-        with_placeholder.push(OsString::from("."));
-        if invocation(&args).is_err() && invocation(&with_placeholder).is_ok() {
-            let Some(target) = default_exec_target() else {
-                let message = "no Scarp entrypoint found in the current directory; add scarp.project, src/main.srp or main.srp, or pass an explicit .srp path";
-                if args
-                    .iter()
-                    .any(|argument| argument == "--diagnostic-format=json")
-                {
-                    let _ =
-                        scarp::diagnostics::write_json_message(message, Some(EXEC_HELP), errors);
-                } else {
-                    let _ = writeln!(errors, "error: {message}");
-                }
-                return 2;
-            };
-            args.push(OsString::from(target));
-        }
-    }
-    if matches!(args.as_slice(), [command] if command == "run" || command == "verify")
-        && has_project_manifest(Path::new("."))
-    {
-        args.push(OsString::from("."));
-    }
-    // A source path keeps the historical single-file run behavior. A project
-    // directory uses the project-aware launch path with identical budgets.
-    if args.first().is_some_and(|command| command == "run")
-        && args.len() > 1
-        && args
-            .last()
-            .is_some_and(|path| has_project_manifest(Path::new(path)))
-    {
-        let mut forwarded = args.clone();
-        forwarded[0] = OsString::from("launch");
-        return dispatch(forwarded, output, errors);
-    }
-    if args.first().is_some_and(|command| command == "launch") {
-        let mut forwarded = args.clone();
-        forwarded[0] = OsString::from("run");
-        let format_hint = diagnostic_format_hint(&forwarded);
-        let root = match invocation(&forwarded) {
-            Ok(invocation) => Path::new(invocation.filename).to_path_buf(),
-            Err(message) => {
-                if format_hint {
-                    let _ =
-                        scarp::diagnostics::write_json_message(message, Some(LAUNCH_HELP), errors);
-                } else {
-                    let _ = writeln!(errors, "error: {message}\n\n{LAUNCH_HELP}");
-                }
-                return 2;
-            }
-        };
-        let entry = match project::entry_file(&root) {
-            Ok(entry) => entry,
-            Err(message) => {
-                if format_hint {
-                    let _ = scarp::diagnostics::write_json_message(&message, None, errors);
-                } else {
-                    let _ = writeln!(errors, "error: {message}");
-                }
-                return 1;
-            }
-        };
-        // Pass the exact existing option prefix to the real interpreter.
-        // This keeps all runtime budgets, diagnostics and output semantics.
-        *forwarded
-            .last_mut()
-            .expect("validated invocation has an entry") = entry.into_os_string();
-        return dispatch(forwarded, output, errors);
-    }
     let navigation = if args.first().is_some_and(|command| command == "inspect") {
         match args.get(1).and_then(|s| s.to_str()) {
             Some("symbols") => Some(false),
@@ -898,14 +803,28 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         json_diagnostics,
     } = match invocation(&args) {
         Ok(invocation) => invocation,
-        Err(message) => {
-            if format_hint {
-                let _ = scarp::diagnostics::write_json_message(message, Some(HELP), errors);
-            } else {
-                let _ = writeln!(errors, "error: {message}\n\n{HELP}");
-            }
-            return 2;
-        }
+        Err(message) => return file_usage_error(message, file_help(&args[0]), errors, format_hint),
+    };
+    let filename = match filename {
+        Some(filename) => filename,
+        None if command == "exec" => match default_exec_target() {
+            Some(target) => OsStr::new(target),
+            None => return file_usage_error(
+                "no Scarp entrypoint found in the current directory; add scarp.project, src/main.srp or main.srp, or pass an explicit .srp path",
+                EXEC_HELP,
+                errors,
+                json_diagnostics,
+            ),
+        },
+        None if args.len() == 1
+            && (command == "run" || command == "verify")
+            && project::has_manifest_candidate(Path::new(".")) => OsStr::new("."),
+        None => return file_usage_error(
+            "expected a command and a file path",
+            file_help(command),
+            errors,
+            json_diagnostics,
+        ),
     };
     if !file_command(command) {
         let _ = writeln!(
@@ -916,10 +835,17 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         return 2;
     }
     let path = Path::new(filename);
-    // Static verification and module inspection accept an explicit project
-    // directory. Both reuse launch's bounded manifest/contained entrypoint
-    // checks and the existing nonexecuting source-graph compiler path.
-    let project_entry = if matches!(command.to_str(), Some("verify" | "modules")) && path.is_dir() {
+    // Resolve the parsed target once. In particular, an option operand is
+    // never mistaken for a project path, and launch never reparses a manifest
+    // entrypoint as a new command line.
+    let use_manifest = match command.to_str() {
+        Some("launch") => true,
+        Some("exec" | "verify" | "modules") => path.is_dir(),
+        // Historical run treats a manifest-free directory as a source path.
+        Some("run") => path.is_dir() && project::has_manifest_candidate(path),
+        _ => false,
+    };
+    let project_entry = if use_manifest {
         match project::entry_file(path) {
             Ok(entry) => Some(entry),
             Err(message) => {
@@ -1134,8 +1060,29 @@ fn read_frontend_source_file(file: fs::File, limit: usize) -> io::Result<String>
 fn file_command(command: &OsStr) -> bool {
     matches!(
         command.to_str(),
-        Some("run" | "verify" | "tokens" | "check" | "modules")
+        Some("run" | "exec" | "launch" | "verify" | "tokens" | "check" | "modules")
     )
+}
+
+fn execution_command(command: &OsStr) -> bool {
+    matches!(command.to_str(), Some("run" | "exec" | "launch"))
+}
+
+fn file_help(command: &OsStr) -> &'static str {
+    match command.to_str() {
+        Some("exec") => EXEC_HELP,
+        Some("launch") => LAUNCH_HELP,
+        _ => HELP,
+    }
+}
+
+fn file_usage_error(message: &str, help: &str, errors: &mut impl Write, json: bool) -> u8 {
+    if json {
+        let _ = scarp::diagnostics::write_json_message(message, Some(help), errors);
+    } else {
+        let _ = writeln!(errors, "error: {message}\n\n{help}");
+    }
+    2
 }
 
 fn execution_limit_flag(flag: &str) -> bool {
@@ -1188,7 +1135,7 @@ fn diagnostic_format_hint(args: &[OsString]) -> bool {
 
 struct Invocation<'a> {
     command: &'a OsStr,
-    filename: &'a OsStr,
+    filename: Option<&'a OsStr>,
     options: ExecutionOptions,
     input_limits: InputLimits,
     input_file: Option<&'a OsStr>,
@@ -1243,7 +1190,7 @@ fn invocation(args: &[OsString]) -> Result<Invocation<'_>, &'static str> {
             continue;
         }
         if argument == "--interactive" {
-            if command != "run" {
+            if !execution_command(command) {
                 return Err("--interactive is available only for executable programs");
             }
             if interactive {
@@ -1254,7 +1201,7 @@ fn invocation(args: &[OsString]) -> Result<Invocation<'_>, &'static str> {
             continue;
         }
         if argument == "--input-file" {
-            if command != "run" {
+            if !execution_command(command) {
                 return Err("--input-file is available only for executable programs");
             }
             if input_file.is_some() {
@@ -1272,7 +1219,7 @@ fn invocation(args: &[OsString]) -> Result<Invocation<'_>, &'static str> {
             Some(flag) if execution_limit_flag(flag) => flag,
             _ => break,
         };
-        if command != "run" && command != "check" {
+        if !execution_command(command) && command != "check" {
             return Err("execution limits are available only for run and check");
         }
         if seen.contains(&flag) {
@@ -1319,19 +1266,19 @@ fn invocation(args: &[OsString]) -> Result<Invocation<'_>, &'static str> {
         seen.push(flag);
         index += 2;
     }
-    let filename = args
-        .get(index)
-        .ok_or("expected a command and a file path")?;
-    if index + 1 != args.len() || (!separator && filename.to_string_lossy().starts_with('-')) {
+    let filename = args.get(index).map(OsString::as_os_str);
+    if filename.is_some_and(|path| {
+        index + 1 != args.len() || (!separator && path.to_string_lossy().starts_with('-'))
+    }) {
         return Err("expected a command and a file path");
     }
     Ok(Invocation {
         command: command.as_os_str(),
-        filename: filename.as_os_str(),
+        filename,
         options,
         input_limits,
         input_file,
-        interactive,
+        interactive: interactive || command == "exec",
         json,
         json_diagnostics,
     })

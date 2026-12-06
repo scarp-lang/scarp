@@ -5,7 +5,7 @@
 //! loader access occurs here; only callers can establish whether a file changed.
 
 use super::{ModuleProgram, SourceId, SourceMap};
-use std::{collections::HashSet, error::Error, fmt, sync::Arc};
+use std::{cmp::Ordering, error::Error, fmt, sync::Arc};
 
 /// Independent limits for retained invalidation metadata and preflight edits.
 /// The edge limit counts import declarations, not distinct target files.
@@ -65,15 +65,15 @@ pub struct EditImpact {
     pub must_rediscover: bool,
 }
 
-/// Compare two successful, independently compiled graphs using exact contents
-/// and resolved loader identities, never mtimes or unstable SourceIds.
+/// Compare successful graphs by exact source and loader metadata, never
+/// mtimes or unstable SourceIds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransitionImpact {
     /// Removed files in old-graph discovery order.
     pub removed_old: Vec<SourceId>,
     /// Newly reachable files in new-graph discovery order.
     pub added_new: Vec<SourceId>,
-    /// Same-identity files whose source or import target changed.
+    /// Same-identity files with changed text, label, qualifier or import target.
     pub modified_old: Vec<SourceId>,
     pub modified_new: Vec<SourceId>,
     /// Changed roots and all their transitive importers in each graph.
@@ -85,11 +85,15 @@ pub struct TransitionImpact {
 ///
 /// SourceId and SymbolId are not stable across graph rebuilds. Keep this
 /// snapshot scoped to its original compilation and compare canonical loader
-/// identities to bridge versions. Clones share the original validated text.
+/// identities to bridge versions. Clones share the original validated text
+/// and compiler-owned diagnostic qualifiers.
 #[derive(Debug, Clone)]
 pub struct InvalidationSnapshot {
     identities: Vec<String>,
+    // Source IDs sorted by canonical identity; the text is owned only once.
+    identity_order: Vec<SourceId>,
     sources: Arc<SourceMap>,
+    diagnostic_qualifiers: Arc<[Option<String>]>,
     // Per-import target IDs, in original declaration order (duplicates kept).
     forward: Vec<Vec<SourceId>>,
     reverse: Vec<Vec<SourceId>>,
@@ -107,7 +111,8 @@ impl InvalidationSnapshot {
         if files > limits.max_files {
             return Err(InvalidationError::FileLimit);
         }
-        if program.sources().files().len() != files {
+        if program.sources().files().len() != files || program.diagnostic_qualifiers.len() != files
+        {
             return Err(InvalidationError::InvalidGraph);
         }
         let mut identities = Vec::new();
@@ -123,11 +128,14 @@ impl InvalidationSnapshot {
             .try_reserve(files)
             .map_err(|_| InvalidationError::Allocation)?;
 
-        let mut seen = HashSet::new();
+        let mut identity_order = Vec::new();
+        identity_order
+            .try_reserve_exact(files)
+            .map_err(|_| InvalidationError::Allocation)?;
         let mut identity_bytes = 0usize;
         let mut total_edges = 0usize;
         for (id, module) in program.modules().iter().enumerate() {
-            if module.source != id || !seen.insert(module.identity.as_str()) {
+            if module.source != id {
                 return Err(InvalidationError::DuplicateIdentity);
             }
             identity_bytes = identity_bytes
@@ -157,13 +165,23 @@ impl InvalidationSnapshot {
                 return Err(InvalidationError::InvalidGraph);
             }
             identities.push(module.identity.clone());
+            identity_order.push(id);
             forward.push(imports.iter().map(|import| import.target).collect());
             reverse.push(importers.to_vec());
         }
 
+        identity_order.sort_unstable_by(|&a, &b| identities[a].cmp(&identities[b]));
+        if identity_order
+            .windows(2)
+            .any(|pair| identities[pair[0]] == identities[pair[1]])
+        {
+            return Err(InvalidationError::DuplicateIdentity);
+        }
         Ok(Self {
             identities,
+            identity_order,
             sources: program.sources().clone(),
+            diagnostic_qualifiers: program.diagnostic_qualifiers.clone(),
             forward,
             reverse,
             limits,
@@ -180,7 +198,10 @@ impl InvalidationSnapshot {
     }
 
     fn id_for(&self, identity: &str) -> Option<SourceId> {
-        self.identities.iter().position(|name| name == identity)
+        self.identity_order
+            .binary_search_by(|&id| self.identities[id].as_str().cmp(identity))
+            .ok()
+            .map(|index| self.identity_order[index])
     }
 
     /// Preflight edits using the old graph's identity space. Unknown
@@ -221,15 +242,15 @@ impl InvalidationSnapshot {
             }
         }
         Ok(EditImpact {
-            affected: self.closure(&roots),
+            affected: self.closure(roots.iter()),
             unknown_identity: false,
             must_rediscover: !changed.is_empty(),
         })
     }
 
-    /// Exact source-content and resolved-target comparison between successful
-    /// compilations. A changed importer is a root even when its original source
-    /// bytes are equal but a loader now maps an import to another target.
+    /// Exact source-content, diagnostic metadata and resolved-target comparison
+    /// between successful compilations. Unchanged text can still be a root if
+    /// a loader changes its display label, diagnostic qualifier or import target.
     ///
     /// This validates dependency impact, not eligibility to reuse a compiled
     /// program: compiler options, source revisions, successful parse/type-check,
@@ -240,8 +261,9 @@ impl InvalidationSnapshot {
         let mut modified_old = Vec::new();
         let mut modified_new = Vec::new();
 
-        for (old, identity) in self.identities.iter().enumerate() {
-            let Some(new) = next.id_for(identity) else {
+        let (old_to_new, matched_new) = self.align_identities(next);
+        for (old, &mapped) in old_to_new.iter().enumerate() {
+            let Some(new) = mapped else {
                 removed_old.push(old);
                 continue;
             };
@@ -250,35 +272,28 @@ impl InvalidationSnapshot {
             // human-facing source label; diagnostics and tooling locations
             // must not silently keep that old display name.
             let changed_label = self.sources.files()[old].name != next.sources.files()[new].name;
+            // The display name names a source location, whereas the
+            // qualifier also appears inside callable diagnostics. Cache hits
+            // already check it; invalidation must not report it as unchanged.
+            let changed_qualifier =
+                self.diagnostic_qualifiers[old] != next.diagnostic_qualifiers[new];
             let targets_changed = self.forward[old].len() != next.forward[new].len()
                 || self.forward[old]
                     .iter()
                     .zip(&next.forward[new])
-                    .any(|(&left, &right)| self.identities[left] != next.identities[right]);
-            if changed_text || changed_label || targets_changed {
+                    .any(|(&left, &right)| old_to_new[left] != Some(right));
+            if changed_text || changed_label || changed_qualifier || targets_changed {
                 modified_old.push(old);
                 modified_new.push(new);
             }
         }
-        for (new, identity) in next.identities.iter().enumerate() {
-            if self.id_for(identity).is_none() {
+        for (new, matched) in matched_new.into_iter().enumerate() {
+            if !matched {
                 added_new.push(new);
             }
         }
-        let affected_old = self.closure(
-            &removed_old
-                .iter()
-                .chain(&modified_old)
-                .copied()
-                .collect::<Vec<_>>(),
-        );
-        let affected_new = next.closure(
-            &added_new
-                .iter()
-                .chain(&modified_new)
-                .copied()
-                .collect::<Vec<_>>(),
-        );
+        let affected_old = self.closure(removed_old.iter().chain(&modified_old));
+        let affected_new = next.closure(added_new.iter().chain(&modified_new));
         TransitionImpact {
             removed_old,
             added_new,
@@ -289,21 +304,48 @@ impl InvalidationSnapshot {
         }
     }
 
-    /// Sorted, deduplicated transitive importer closure, including roots.
-    fn closure(&self, roots: &[SourceId]) -> Vec<SourceId> {
-        let mut dirty = vec![false; self.file_count()];
-        let mut pending = roots.to_vec();
-        while let Some(id) = pending.pop() {
-            if dirty[id] {
-                continue;
+    /// Merge the sorted indexes by canonical identity. Comparing import
+    /// vectors can then use the translation table instead of repeating
+    /// identity string comparisons per edge.
+    fn align_identities(&self, next: &Self) -> (Vec<Option<SourceId>>, Vec<bool>) {
+        let mut old_to_new = vec![None; self.file_count()];
+        let mut matched_new = vec![false; next.file_count()];
+        let mut old_index = 0;
+        let mut new_index = 0;
+        while let (Some(&old), Some(&new)) = (
+            self.identity_order.get(old_index),
+            next.identity_order.get(new_index),
+        ) {
+            match self.identities[old].cmp(&next.identities[new]) {
+                Ordering::Less => old_index += 1,
+                Ordering::Greater => new_index += 1,
+                Ordering::Equal => {
+                    old_to_new[old] = Some(new);
+                    matched_new[new] = true;
+                    old_index += 1;
+                    new_index += 1;
+                }
             }
-            dirty[id] = true;
-            pending.extend(
-                self.reverse[id]
-                    .iter()
-                    .copied()
-                    .filter(|&next| !dirty[next]),
-            );
+        }
+        (old_to_new, matched_new)
+    }
+
+    /// Sorted, deduplicated transitive importer closure, including roots.
+    fn closure<'a>(&self, roots: impl IntoIterator<Item = &'a SourceId>) -> Vec<SourceId> {
+        let mut dirty = vec![false; self.file_count()];
+        let mut pending = Vec::new();
+        let enqueue = |id, seen: &mut [bool], work: &mut Vec<_>| {
+            if !std::mem::replace(&mut seen[id], true) {
+                work.push(id);
+            }
+        };
+        for &id in roots {
+            enqueue(id, &mut dirty, &mut pending);
+        }
+        while let Some(id) = pending.pop() {
+            for &importer in &self.reverse[id] {
+                enqueue(importer, &mut dirty, &mut pending);
+            }
         }
         dirty
             .into_iter()

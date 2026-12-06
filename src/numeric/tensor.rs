@@ -18,6 +18,7 @@ pub mod reduction_ext;
 pub mod resample;
 pub mod segment;
 mod shape_ops;
+mod variance;
 
 pub use axis::{
     cumulative_sum_axis, cumulative_sum_axis_backward, log_softmax_axis, log_softmax_axis_backward,

@@ -226,6 +226,7 @@ pub(crate) enum NodeMetadata {
 /// Pure queries on immutable fixed-size arrays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ArrayIntrinsic {
+    Fill,
     Len,
     Concat,
     Get,
@@ -238,6 +239,7 @@ pub(crate) enum ArrayIntrinsic {
 impl ArrayIntrinsic {
     fn from_name(name: &str) -> Option<Self> {
         match name {
+            "array_fill" => Some(Self::Fill),
             "array_len" => Some(Self::Len),
             "array_concat" => Some(Self::Concat),
             "array_get" => Some(Self::Get),
@@ -252,7 +254,7 @@ impl ArrayIntrinsic {
     pub(crate) fn arity(self) -> usize {
         match self {
             Self::Len | Self::Reverse => 1,
-            Self::Concat | Self::Get => 2,
+            Self::Fill | Self::Concat | Self::Get => 2,
             Self::GetOr | Self::Set | Self::Swap => 3,
         }
     }
@@ -336,7 +338,7 @@ pub(crate) enum ResolvedCall {
         parameters: Vec<usize>,
     },
     Builtin(Builtin),
-    BigIntDivMod,
+    BigIntTuple(BigIntTupleIntrinsic),
     Array(ArrayIntrinsic),
     List(ListIntrinsic),
     Tensor(crate::numeric::source_tensor::TensorCall),
@@ -351,9 +353,41 @@ pub(crate) enum ResolvedCall {
     Native(NativeIntrinsic),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum BigIntTupleIntrinsic {
+    DivMod,
+    ExtendedGcd,
+    Crt,
+}
+
+impl BigIntTupleIntrinsic {
+    fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "bigint_divmod" => Self::DivMod,
+            "bigint_extended_gcd" => Self::ExtendedGcd,
+            "bigint_crt" => Self::Crt,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn arity(self) -> usize {
+        match self {
+            Self::DivMod | Self::ExtendedGcd => 2,
+            Self::Crt => 4,
+        }
+    }
+
+    fn result_arity(self) -> usize {
+        match self {
+            Self::DivMod | Self::Crt => 2,
+            Self::ExtendedGcd => 3,
+        }
+    }
+}
+
 pub(crate) fn is_builtin_name(name: &str) -> bool {
     use crate::numeric::source_autodiff;
-    name == "bigint_divmod"
+    BigIntTupleIntrinsic::named(name).is_some()
         || crate::value::fixed_integer::named_cast(name).is_some()
         || crate::value::fixed_integer::intrinsics::Intrinsic::named(name).is_some()
         || name == source_autodiff::VALUE_GRAD
@@ -1781,6 +1815,29 @@ fn resolve_collection_call(
             ));
         }
         let first = arguments[0].expression;
+        if operation == ArrayIntrinsic::Fill {
+            let count = arguments[1].expression;
+            let count_node = &syntax.nodes()[count];
+            require_type(&types[count], ValueType::Integer, count_node.span)?;
+            let ExpressionKind::Integer(length) = &count_node.kind else {
+                return Err(Diagnostic::new(
+                    DiagnosticKind::ArrayLimit,
+                    count_node.span,
+                    "array_fill requires a nonnegative integer literal length",
+                ));
+            };
+            let kind = usize::try_from(*length)
+                .ok()
+                .and_then(|length| SourceType::array(&types[first], length))
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagnosticKind::ArrayLimit,
+                        count_node.span,
+                        "array_fill exceeds fixed array length or expanded shape limits",
+                    )
+                })?;
+            return Ok(Some((kind, ResolvedCall::Array(operation))));
+        }
         let array = types[first].as_array().ok_or_else(|| {
             Diagnostic::new(
                 DiagnosticKind::TypeMismatch,
@@ -1789,6 +1846,7 @@ fn resolve_collection_call(
             )
         })?;
         let result = match operation {
+            ArrayIntrinsic::Fill => unreachable!("array_fill checked separately"),
             ArrayIntrinsic::Len => ValueType::Integer.into(),
             ArrayIntrinsic::Reverse => types[first].clone(),
             ArrayIntrinsic::Concat => {
@@ -2201,7 +2259,7 @@ fn resolve_expression(
                     Diagnostic::new(
                         DiagnosticKind::MapLimit,
                         node.span,
-                        "map requires integer, boolean or string keys and a non-unit value",
+                        "map requires integer, bigint, boolean or string keys and a non-unit value",
                     )
                 })?;
                 (kind, None)
@@ -2438,12 +2496,22 @@ fn resolve_expression(
                 }
                 // Composite numerical intrinsic: its result is a structural tuple,
                 // not a primitive Builtin. User-declared functions can shadow it.
-                if name == "bigint_divmod" && !names.contains_key(name) {
-                    if arguments.len() != 2 || arguments.iter().any(|a| a.label.is_some()) {
+                if let Some(operation) =
+                    BigIntTupleIntrinsic::named(name).filter(|_| !names.contains_key(name))
+                {
+                    if arguments.len() != operation.arity()
+                        || arguments.iter().any(|a| a.label.is_some())
+                    {
+                        let arity = match operation {
+                            BigIntTupleIntrinsic::DivMod | BigIntTupleIntrinsic::ExtendedGcd => {
+                                "two"
+                            }
+                            BigIntTupleIntrinsic::Crt => "four",
+                        };
                         return Err(Diagnostic::new(
                             DiagnosticKind::CallArguments,
                             *function_span,
-                            "bigint_divmod requires two positional bigint arguments",
+                            format!("{name} requires {arity} positional bigint arguments"),
                         ));
                     }
                     for argument in arguments {
@@ -2454,10 +2522,10 @@ fn resolve_expression(
                         )?;
                     }
                     let kind =
-                        SourceType::tuple(vec![ValueType::BigInt.into(), ValueType::BigInt.into()])
-                            .expect("two primitive members form a valid source tuple");
+                        SourceType::tuple(vec![ValueType::BigInt.into(); operation.result_arity()])
+                            .expect("primitive members form a valid source tuple");
                     slots.push(None);
-                    calls.push(Some(ResolvedCall::BigIntDivMod));
+                    calls.push(Some(ResolvedCall::BigIntTuple(operation)));
                     types.push(kind);
                     continue;
                 }

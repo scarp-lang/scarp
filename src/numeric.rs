@@ -29,6 +29,7 @@ mod temperature;
 pub mod tensor;
 pub(crate) mod tensor_graph;
 mod text;
+mod text_matcher;
 mod tiles;
 mod topk;
 mod training;
@@ -155,6 +156,7 @@ pub enum Builtin {
     BigIntBitLength,
     BigIntToText,
     BigIntGcd,
+    BigIntJacobi,
     BigIntLcm,
     BigIntSqrt,
     BigIntPowMod,
@@ -192,6 +194,7 @@ pub enum Builtin {
     BigIntFactorial,
     BigIntRoot,
     BigIntFibonacci,
+    BigIntFibonacciMod,
     BigIntNextPrime,
     BigIntBinomial,
     BigIntPermutation,
@@ -202,6 +205,7 @@ pub enum Builtin {
     BigIntMin,
     BigIntMax,
     BigIntModInverse,
+    BigIntRatioCmp,
 }
 
 impl Builtin {
@@ -245,6 +249,7 @@ impl Builtin {
             "bigint_bit_length" => Self::BigIntBitLength,
             "bigint_to_text" => Self::BigIntToText,
             "bigint_gcd" => Self::BigIntGcd,
+            "bigint_jacobi" => Self::BigIntJacobi,
             "bigint_lcm" => Self::BigIntLcm,
             "bigint_sqrt" => Self::BigIntSqrt,
             "bigint_pow_mod" => Self::BigIntPowMod,
@@ -272,6 +277,7 @@ impl Builtin {
             "bigint_factorial" => Self::BigIntFactorial,
             "bigint_root" => Self::BigIntRoot,
             "bigint_fibonacci" => Self::BigIntFibonacci,
+            "bigint_fibonacci_mod" => Self::BigIntFibonacciMod,
             "bigint_next_prime" => Self::BigIntNextPrime,
             "bigint_binomial" => Self::BigIntBinomial,
             "bigint_permutation" => Self::BigIntPermutation,
@@ -282,6 +288,7 @@ impl Builtin {
             "bigint_min" => Self::BigIntMin,
             "bigint_max" => Self::BigIntMax,
             "bigint_mod_inverse" => Self::BigIntModInverse,
+            "bigint_ratio_cmp" => Self::BigIntRatioCmp,
             "integer_to_text" => Self::IntegerToText,
             "float_to_text" => Self::FloatToText,
             "text_to_integer" => Self::TextToInteger,
@@ -459,7 +466,9 @@ impl Builtin {
             | Self::BigIntIsPrime
             | Self::BigIntIsProbablePrime => &[ValueType::BigInt],
             Self::BigIntFactorial | Self::BigIntFibonacci => &[Integer],
+            Self::BigIntFibonacciMod => &[Integer, ValueType::BigInt],
             Self::BigIntBinomial | Self::BigIntPermutation => &[Integer, Integer],
+            Self::BigIntRatioCmp => &[ValueType::BigInt; 4],
             Self::BigIntMin | Self::BigIntMax | Self::BigIntModInverse => {
                 &[ValueType::BigInt, ValueType::BigInt]
             }
@@ -479,7 +488,9 @@ impl Builtin {
             }
             Self::BigIntNot => &[ValueType::BigInt],
             Self::BigIntShl | Self::BigIntShr => &[ValueType::BigInt, Integer],
-            Self::BigIntGcd | Self::BigIntLcm => &[ValueType::BigInt, ValueType::BigInt],
+            Self::BigIntGcd | Self::BigIntJacobi | Self::BigIntLcm => {
+                &[ValueType::BigInt, ValueType::BigInt]
+            }
             Self::BigIntSqrt => &[ValueType::BigInt],
             Self::IntegerToText => &[Integer],
             Self::FloatToText => &[Float],
@@ -606,11 +617,13 @@ impl Builtin {
             | Self::BigIntShl
             | Self::BigIntShr => ValueType::BigInt,
             Self::BigIntBitLength
+            | Self::BigIntJacobi
             | Self::BigIntDigits
             | Self::BigIntDigitSum
             | Self::BigIntTrailingZeros
             | Self::BigIntSign
-            | Self::BigIntLog2 => ValueType::Integer,
+            | Self::BigIntLog2
+            | Self::BigIntRatioCmp => ValueType::Integer,
             Self::BigIntIsEven
             | Self::BigIntIsOdd
             | Self::BigIntIsZero
@@ -621,6 +634,7 @@ impl Builtin {
             Self::BigIntFactorial
             | Self::BigIntRoot
             | Self::BigIntFibonacci
+            | Self::BigIntFibonacciMod
             | Self::BigIntNextPrime
             | Self::BigIntBinomial
             | Self::BigIntPermutation
@@ -757,6 +771,7 @@ impl Builtin {
                 | Self::BigIntBitLength
                 | Self::BigIntToText
                 | Self::BigIntGcd
+                | Self::BigIntJacobi
                 | Self::BigIntLcm
                 | Self::BigIntSqrt
                 | Self::BigIntPowMod
@@ -784,6 +799,7 @@ impl Builtin {
                 | Self::BigIntFactorial
                 | Self::BigIntRoot
                 | Self::BigIntFibonacci
+                | Self::BigIntFibonacciMod
                 | Self::BigIntNextPrime
                 | Self::BigIntBinomial
                 | Self::BigIntPermutation
@@ -794,6 +810,7 @@ impl Builtin {
                 | Self::BigIntMin
                 | Self::BigIntMax
                 | Self::BigIntModInverse
+                | Self::BigIntRatioCmp
         )
     }
 
@@ -1028,17 +1045,30 @@ fn log_partition(values: &NumericVector, span: Span) -> Result<(f64, f64), Diagn
         .iter()
         .map(|value| value.get())
         .fold(f64::NEG_INFINITY, f64::max);
-    let terms = values.as_slice().iter().map(|value| {
-        let shifted = value.get() - maximum;
-        Ok(if shifted.is_finite() {
-            shifted.exp()
-        } else {
-            0.0
-        })
-    });
-    let sum = compensated(terms, span)?;
-    // The maximum always contributes 1.0, so sum is in [1, vector length].
-    Ok((maximum, sum.ln()))
+    let shifts = values.as_slice().iter().map(|value| value.get() - maximum);
+    Ok((maximum, log_shifted_partition(shifts, span)?))
+}
+
+// Inputs are maximum-shifted scores from a nonempty finite group. Peel
+// off exactly one zero shift (exp(0) = 1), not all tied maxima. Summing
+// the tail before ln_1p retains mass otherwise rounded away in 1 + tail,
+// including subnormal contributions. A -infinite shift represents
+// underflowing mass, never a nonfinite input score.
+fn log_shifted_partition(shifts: impl Iterator<Item = f64>, span: Span) -> Result<f64, Diagnostic> {
+    let mut removed_origin = false;
+    let tail = compensated(
+        shifts.filter_map(|shift| {
+            if !removed_origin && shift == 0.0 {
+                removed_origin = true;
+                None
+            } else {
+                Some(Ok(shift.exp()))
+            }
+        }),
+        span,
+    )?;
+    debug_assert!(removed_origin);
+    Ok(tail.ln_1p())
 }
 
 // Validate a categorical index before any scan or buffer creation.
@@ -1360,16 +1390,14 @@ pub(crate) fn evaluate_with_spans(
             let (maximum, log_sum) = log_partition(left, span)?;
             let mut values = buffer(left.len(), budget, span)?;
             for (index, value) in floats().enumerate() {
-                let shifted = value - maximum;
-                let probability = if shifted.is_finite() {
-                    (shifted - log_sum).exp()
-                } else {
-                    0.0
-                };
+                let log_probability = (value - maximum) - log_sum;
                 let gradient = if Some(index) == target {
-                    probability - 1.0
+                    // exp(x) - 1 would round a confident target's small
+                    // negative gradient to zero. exp_m1 also maps -inf
+                    // to -1 without exposing an infinite language value.
+                    log_probability.exp_m1()
                 } else {
-                    probability
+                    log_probability.exp()
                 };
                 values.push(finite_number(gradient, span)?);
             }
@@ -1542,6 +1570,7 @@ pub(crate) fn evaluate_with_spans(
         | Builtin::BigIntBitLength
         | Builtin::BigIntToText
         | Builtin::BigIntGcd
+        | Builtin::BigIntJacobi
         | Builtin::BigIntLcm
         | Builtin::BigIntSqrt
         | Builtin::BigIntPowMod
@@ -1569,6 +1598,7 @@ pub(crate) fn evaluate_with_spans(
         | Builtin::BigIntFactorial
         | Builtin::BigIntRoot
         | Builtin::BigIntFibonacci
+        | Builtin::BigIntFibonacciMod
         | Builtin::BigIntNextPrime
         | Builtin::BigIntBinomial
         | Builtin::BigIntPermutation
@@ -1579,6 +1609,7 @@ pub(crate) fn evaluate_with_spans(
         | Builtin::BigIntMin
         | Builtin::BigIntMax
         | Builtin::BigIntModInverse
+        | Builtin::BigIntRatioCmp
         | Builtin::IntegerToText
         | Builtin::FloatToText
         | Builtin::TextToInteger

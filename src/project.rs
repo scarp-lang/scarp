@@ -148,6 +148,22 @@ fn checked_manifest_metadata(
     Ok(opened)
 }
 
+/// An absent manifest permits a CLI fallback; an unreadable one does not.
+/// Leave the precise error and ordinary-file checks to the project resolver.
+pub fn has_manifest_candidate(root: &Path) -> bool {
+    manifest_candidate(|name| fs::symlink_metadata(root.join(name)).map(|_| ()))
+}
+
+fn manifest_candidate(probe: impl Fn(&str) -> std::io::Result<()>) -> bool {
+    for name in [MANIFEST_V2, MANIFEST] {
+        match probe(name) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => return true,
+        }
+    }
+    false
+}
+
 // Fall back to the legacy spelling only when the preferred path is absent.
 // Carry the successful metadata lookup into the ordinary-file checks.
 fn select_manifest(
@@ -272,6 +288,43 @@ pub fn entry_file(directory: &Path) -> Result<PathBuf, String> {
 mod manifest_selection_tests {
     use super::*;
     use std::{cell::RefCell, io::ErrorKind};
+
+    #[test]
+    fn discovery_falls_back_only_after_two_absent_manifest_paths() {
+        use std::{cell::RefCell, io::ErrorKind};
+
+        for (preferred, legacy, found, probes) in [
+            (None, None, true, 1),
+            (Some(ErrorKind::PermissionDenied), None, true, 1),
+            (Some(ErrorKind::InvalidData), None, true, 1),
+            (Some(ErrorKind::NotFound), None, true, 2),
+            (
+                Some(ErrorKind::NotFound),
+                Some(ErrorKind::PermissionDenied),
+                true,
+                2,
+            ),
+            (
+                Some(ErrorKind::NotFound),
+                Some(ErrorKind::NotFound),
+                false,
+                2,
+            ),
+        ] {
+            let names = RefCell::new(Vec::new());
+            let observed = manifest_candidate(|name| {
+                let kind = match name {
+                    MANIFEST_V2 => preferred,
+                    MANIFEST => legacy,
+                    _ => panic!("unexpected manifest candidate"),
+                };
+                names.borrow_mut().push(name.to_owned());
+                kind.map_or(Ok(()), |kind| Err(kind.into()))
+            });
+            assert_eq!(observed, found);
+            assert_eq!(*names.borrow(), [MANIFEST_V2, MANIFEST][..probes]);
+        }
+    }
 
     #[test]
     fn preferred_manifest_wins_without_a_second_lookup() {

@@ -57,24 +57,22 @@ pub(super) fn evaluate(
         .iter()
         .map(|value| value.get())
         .fold(f64::NEG_INFINITY, f64::max);
-    let normalizer = compensated(
-        scores.as_slice().iter().map(|value| {
-            finite_number(
-                exponential(shifted(value.get(), maximum, temperature)),
-                span,
-            )
-            .map(FiniteFloat::get)
-        }),
-        span,
-    )?;
-    let log_normalizer = normalizer.ln();
+    let shifts = scores
+        .as_slice()
+        .iter()
+        .map(|value| shifted(value.get(), maximum, temperature));
+    let normalizer = match function {
+        Builtin::SoftmaxTemp => compensated(shifts.map(|value| Ok(exponential(value))), span)?,
+        Builtin::LogSoftmaxTemp => log_shifted_partition(shifts, span)?,
+        _ => unreachable!("temperature dispatch accepts only normalization built-ins"),
+    };
     let mut output = buffer::<FiniteFloat>(scores.len(), budget, span)?;
 
     for score in scores.as_slice() {
         let difference = shifted(score.get(), maximum, temperature);
         let result = match function {
             Builtin::SoftmaxTemp => exponential(difference) / normalizer,
-            Builtin::LogSoftmaxTemp => difference - log_normalizer,
+            Builtin::LogSoftmaxTemp => difference - normalizer,
             _ => unreachable!("temperature dispatch accepts only normalization built-ins"),
         };
         output.push(finite_number(result, span)?);

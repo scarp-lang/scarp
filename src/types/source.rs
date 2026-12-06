@@ -209,7 +209,7 @@ impl ListType {
     }
 }
 
-/// Deterministic typed map. Key types are integer, boolean or string.
+/// Deterministic typed map. Key types are integer, bigint, boolean or string.
 /// Values use the same bounded composite type model as lists and arrays.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct MapType {
@@ -822,7 +822,12 @@ impl SourceType {
     pub(crate) fn is_map_key(&self) -> bool {
         matches!(
             self.as_primitive(),
-            Some(PrimitiveType::Integer | PrimitiveType::Boolean | PrimitiveType::String)
+            Some(
+                PrimitiveType::Integer
+                    | PrimitiveType::BigInt
+                    | PrimitiveType::Boolean
+                    | PrimitiveType::String
+            )
         ) || self.has_constraint(TypeConstraint::MapKey)
     }
 

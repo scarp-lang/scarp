@@ -7,7 +7,9 @@ types, independent of the current entry count: `map<K, V>`.
 
 The initial supported keys are `integer`, `boolean`, and `string`. Keys are
 stored in canonical ascending order (numeric, false-before-true, or UTF-8
-lexicographic, respectively). Floating-point, composite, and unit keys are
+lexicographic, respectively). Development builds additionally support exact
+`bigint` keys in signed numerical order, without coercing them to `integer`.
+Floating-point, composite, and unit keys are
 rejected. Values can be any supported bounded non-unit type, including
 records, lists and nested maps.
 
@@ -45,7 +47,7 @@ normal eager call semantics. If lazy evaluation is needed, put the fallback
 computation in control flow rather than relying on this intrinsic.
 
 Every map holds at most **1024 distinct entries** (E0081). Binary-search
-comparisons, UTF-8 key scans, ordered insertions, and new immutable
+comparisons, UTF-8 key scans, BigInt limb comparisons, ordered insertions, and new immutable
 snapshots consume deterministic work units. Source map allocations share
 `ExecutionOptions.max_array_bytes` and `--max-array-bytes` with list and
 fixed-array payloads (E0083). These account logical payload bytes, not

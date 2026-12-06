@@ -1,6 +1,28 @@
 //! Exact sequences, combinatorics and additional integer operations.
 use super::*;
 
+// 64 divides the decimal limb radix, so this first test reads only the
+// lowest limb. 4095 = 9 * 5 * 7 * 13 combines four coprime residue tests
+// in one high-to-low pass. The bitsets are generated from the definition
+// at compile time; a survivor is not necessarily an integer square.
+const SQUARES_MOD_64: [u64; 1] = square_residues::<1>(64);
+const SQUARES_MOD_4095: [u64; 64] = square_residues::<64>(4095);
+
+const fn square_residues<const WORDS: usize>(modulus: usize) -> [u64; WORDS] {
+    let mut bits = [0; WORDS];
+    let mut n = 0;
+    while n < modulus {
+        let square = n * n % modulus;
+        bits[square / 64] |= 1_u64 << (square % 64);
+        n += 1;
+    }
+    bits
+}
+
+fn is_square_residue(bits: &[u64], residue: usize) -> bool {
+    bits[residue / 64] & (1_u64 << (residue % 64)) != 0
+}
+
 impl BigInt {
     pub(crate) fn fibonacci(n: i64, budget: &mut Budget, span: Span) -> Result<Self, Diagnostic> {
         if n < 0 {
@@ -36,20 +58,29 @@ impl BigInt {
         span: Span,
     ) -> Result<Self, Diagnostic> {
         validate_selection(n, k, span)?;
-        let k = k.min(n - k);
-        let mut result = Self::from_integer(1, budget, span)?;
+        let k = k.min(n - k) as u64;
+        // C(n,k) >= C(2k,k) >= 2^k after symmetry. A conservative
+        // decimal bound cheaply rejects unrepresentably large selections.
+        let lower_digits = k * 3 / 10 + 1;
+        budget.check_bigint_digits(usize::try_from(lower_digits).unwrap_or(usize::MAX), span)?;
+        let mut result = buffer(1, budget, span)?;
+        result.push(1);
+        let base = n as u64 - k;
         for i in 1..=k {
             budget.charge(1, span)?;
-            let mut numerator = Self::from_integer(n - k + i, budget, span)?;
-            let mut divisor = Self::from_integer(i, budget, span)?;
-            // Cancel before multiplying to avoid oversized intermediates.
-            let common = numerator.gcd(&divisor, budget, span)?;
-            numerator = quotient(&numerator, &common, budget, span)?;
-            divisor = quotient(&divisor, &common, budget, span)?;
-            result = quotient(&result, &divisor, budget, span)?;
-            result = multiply(&result, &numerator, budget, span)?;
+            let numerator = base + i;
+            let common = bounded_word_gcd(numerator, i, budget, span)?;
+            let divisor = i / common;
+            // C(base+i,i) is integral. After reducing numerator and
+            // denominator to coprime words, divisor divides the old
+            // C(base+i-1,i-1) exactly, before any multiplication.
+            if divisor != 1 {
+                divide_selection_limb_buffer(&mut result, divisor, budget, span)?;
+            }
+            multiply_selection_limb_buffer(&mut result, numerator / common, budget, span)?;
+            budget.check_bigint_digits(digits(&result), span)?;
         }
-        Ok(result)
+        finish(result, false, budget, span)
     }
 
     pub(crate) fn permutation(
@@ -96,6 +127,23 @@ impl BigInt {
         if self.is_negative() {
             return Ok(false);
         }
+        let Some(&lowest) = self.limbs.first() else {
+            return Ok(true);
+        };
+        if !is_square_residue(&SQUARES_MOD_64, (lowest % 64) as usize) {
+            return Ok(false);
+        }
+
+        // Prepay for every limb before scanning. The accumulator is below
+        // 4095 and each limb below BASE, so the recurrence fits in u64.
+        budget.charge(self.limbs.len() as u64, span)?;
+        let residue = self.limbs.iter().rev().fold(0_u64, |residue, &limb| {
+            (residue * BASE + u64::from(limb)) % 4095
+        });
+        if !is_square_residue(&SQUARES_MOD_4095, residue as usize) {
+            return Ok(false);
+        }
+
         let root = self.integer_sqrt(budget, span)?;
         let square = multiply(&root, &root, budget, span)?;
         budget.charge(self.limbs.len() as u64 + 1, span)?;
@@ -221,6 +269,97 @@ fn domain(span: Span, message: &str) -> Diagnostic {
 fn validate_selection(n: i64, k: i64, span: Span) -> Result<(), Diagnostic> {
     if n < 0 || k < 0 || k > n {
         return Err(domain(span, "combinatorics requires 0 <= k <= n"));
+    }
+    Ok(())
+}
+
+fn bounded_word_gcd(
+    mut a: u64,
+    mut b: u64,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<u64, Diagnostic> {
+    while b != 0 {
+        budget.charge(1, span)?;
+        (a, b) = (b, a % b);
+    }
+    Ok(a)
+}
+
+fn divide_selection_limb_buffer(
+    limbs: &mut Vec<u32>,
+    divisor: u64,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    // The carry is below a positive i64-sized divisor; widening keeps
+    // carry * BASE + limb exact even for the largest scalar operands.
+    budget.charge(limbs.len() as u64 * 3, span)?;
+    let mut carry = 0_u128;
+    let radix = u128::from(BASE);
+    let divisor = u128::from(divisor);
+    for limb in limbs.iter_mut().rev() {
+        let column = carry * radix + u128::from(*limb);
+        *limb = (column / divisor) as u32;
+        carry = column % divisor;
+    }
+    debug_assert_eq!(carry, 0, "a reduced binomial divisor is exact");
+    normalize(limbs);
+    Ok(())
+}
+
+fn multiply_selection_limb_buffer(
+    limbs: &mut Vec<u32>,
+    factor: u64,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    if factor == 1 {
+        return Ok(());
+    }
+    // Reserve work for the whole scan and up to three new base-10^9
+    // columns from the i64-sized carry.
+    budget.charge(limbs.len() as u64 * 3 + 3, span)?;
+    let radix = u128::from(BASE);
+    let factor = u128::from(factor);
+    let mut carry = 0_u128;
+    for limb in limbs.iter_mut() {
+        let column = u128::from(*limb) * factor + carry;
+        *limb = (column % radix) as u32;
+        carry = column / radix;
+    }
+    if carry != 0 {
+        let extra = if carry < radix {
+            1
+        } else if carry < radix * radix {
+            2
+        } else {
+            3
+        };
+        let needed = limbs
+            .len()
+            .checked_add(extra)
+            .ok_or_else(|| allocation(span))?;
+        if needed > limbs.capacity() {
+            // Count the complete replacement allocation up front. Try the
+            // exact requirement if geometric growth would exceed the limit.
+            let grown = limbs.capacity().saturating_mul(2).max(needed);
+            let width = std::mem::size_of::<u32>();
+            let bytes = |count: usize| count.checked_mul(width).ok_or_else(|| allocation(span));
+            let capacity = if budget.check_bigint_allocation(bytes(grown)?, span).is_ok() {
+                grown
+            } else {
+                needed
+            };
+            budget.charge_bigint_allocation(bytes(capacity)?, span)?;
+            limbs
+                .try_reserve_exact(capacity - limbs.len())
+                .map_err(|_| allocation(span))?;
+        }
+    }
+    while carry != 0 {
+        limbs.push((carry % radix) as u32);
+        carry /= radix;
     }
     Ok(())
 }
