@@ -797,41 +797,13 @@ impl Workspace {
                         unreachable!("resolved bigint tuple call")
                     };
                     debug_assert_eq!(arguments.len(), op.arity());
-                    let start = values.len() - op.arity();
-                    let a = values[start].as_bigint().expect("typed bigint");
-                    let b = values[start + 1].as_bigint().expect("typed bigint");
-                    match op {
-                        BigIntTupleIntrinsic::DivMod => {
-                            let (q, r) = crate::bigint::divmod(
-                                a,
-                                b,
-                                budget,
-                                expression.syntax.nodes()[arguments[1].expression].span,
-                            )?;
-                            values.truncate(start);
-                            values.extend([Value::BigInt(q), Value::BigInt(r)]);
-                            finish_tuple(values, 2, budget, span)?;
-                        }
-                        BigIntTupleIntrinsic::ExtendedGcd => {
-                            let (g, x, y) = a.extended_gcd(b, budget, span)?;
-                            values.truncate(start);
-                            values.extend([Value::BigInt(g), Value::BigInt(x), Value::BigInt(y)]);
-                            finish_tuple(values, 3, budget, span)?;
-                        }
-                        BigIntTupleIntrinsic::Crt => {
-                            let (solution, period) = crate::bigint::BigInt::merge_congruences(
-                                a,
-                                b,
-                                values[start + 2].as_bigint().expect("typed bigint"),
-                                values[start + 3].as_bigint().expect("typed bigint"),
-                                budget,
-                                span,
-                            )?;
-                            values.truncate(start);
-                            values.extend([Value::BigInt(solution), Value::BigInt(period)]);
-                            finish_tuple(values, 2, budget, span)?;
-                        }
-                    }
+                    evaluate_bigint_tuple(
+                        op,
+                        values,
+                        budget,
+                        span,
+                        expression.syntax.nodes()[arguments[1].expression].span,
+                    )?;
                 }
                 Task::ArrayIntrinsic(operation, node, span) => {
                     let start = values.len() - operation.arity();
@@ -1687,6 +1659,47 @@ fn reserve_array_snapshot(
         )
     })?;
     Ok(elements)
+}
+
+// Keep the specialized BigInt branches out of the shared evaluator loop.
+#[inline(never)]
+fn evaluate_bigint_tuple(
+    op: BigIntTupleIntrinsic,
+    values: &mut Vec<Value>,
+    budget: &mut Budget,
+    span: Span,
+    divisor_span: Span,
+) -> Result<(), Diagnostic> {
+    let start = values.len() - op.arity();
+    let a = values[start].as_bigint().expect("typed bigint");
+    let b = values[start + 1].as_bigint().expect("typed bigint");
+    match op {
+        BigIntTupleIntrinsic::DivMod => {
+            let (q, r) = crate::bigint::divmod(a, b, budget, divisor_span)?;
+            values.truncate(start);
+            values.extend([Value::BigInt(q), Value::BigInt(r)]);
+            finish_tuple(values, 2, budget, span)
+        }
+        BigIntTupleIntrinsic::ExtendedGcd => {
+            let (g, x, y) = a.extended_gcd(b, budget, span)?;
+            values.truncate(start);
+            values.extend([Value::BigInt(g), Value::BigInt(x), Value::BigInt(y)]);
+            finish_tuple(values, 3, budget, span)
+        }
+        BigIntTupleIntrinsic::Crt => {
+            let (solution, period) = crate::bigint::BigInt::merge_congruences(
+                a,
+                b,
+                values[start + 2].as_bigint().expect("typed bigint"),
+                values[start + 3].as_bigint().expect("typed bigint"),
+                budget,
+                span,
+            )?;
+            values.truncate(start);
+            values.extend([Value::BigInt(solution), Value::BigInt(period)]);
+            finish_tuple(values, 2, budget, span)
+        }
+    }
 }
 
 fn finish_tuple(
