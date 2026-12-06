@@ -75,7 +75,8 @@ use an explicit argument such as `outer(empty::<integer>())`.
 | `Integral` | `integer`, fixed-width integers, and `bigint` | Numeric operations and remainder (`%`, `%=`) |
 | `Bitwise` | `integer` and fixed-width integers | Integral operations, `~`, `&`, `\|`, `^`, `<<`, `>>`, and their assignment forms |
 
-The `MapKey` constraint accepts exactly `integer`, `boolean`, and `string`.
+The `MapKey` constraint accepts `integer`, `boolean`, and `string`;
+development builds additionally accept `bigint`.
 It is independent of numeric, ordering, integral, and bitwise constraints;
 canonical map ordering does not grant generic source ordering operations.
 

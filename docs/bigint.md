@@ -81,12 +81,26 @@ runtime binding, not a folded library constant.
 | `bigint_pow_mod(x, exponent, modulus)` | Nonnegative residue for a nonnegative integer exponent and strictly positive BigInt modulus. Uses variable-time arithmetic. |
 | `bigint_pow_mod_big(x, exponent, modulus)` | Nonnegative residue for a nonnegative BigInt exponent and strictly positive BigInt modulus. Uses variable-time arithmetic. |
 | `bigint_divmod(a,b)` | `tuple<bigint,bigint>` with truncating quotient and dividend-signed remainder. Divisor must be nonzero. |
+| `bigint_extended_gcd(a,b)` | `tuple<bigint,bigint,bigint>` holding `(g,x,y)` with `g >= 0` and `a*x+b*y == g`. Both zero returns `(0,0,0)`. |
+| `bigint_crt(a,m,b,n)` | `tuple<bigint,bigint>` holding the least nonnegative value congruent to `a` modulo `m` and to `b` modulo `n`, and the positive period `lcm(m,n)`. Moduli must be positive, and inconsistent pairs report a numeric domain diagnostic. |
 
 Radix parsing checks both the original digit count and the result’s decimal
 digit count against `--max-bigint-digits`. Radix formatting pays text allocation
 and work quotas. Modular multiplication intermediates pay the ordinary BigInt
 limits. Run [`examples/bigint_exact.srp`](../examples/bigint_exact.srp) with the
 development compiler.
+
+### Jacobi symbol (development)
+
+`bigint_jacobi(a, n) -> integer` takes a signed BigInt numerator and a
+positive odd BigInt denominator. It returns `-1`, `0`, or `1`.
+The result for `n = 1` is `1`, including when `a = 0`.
+For example, `bigint_jacobi(bigint("2"), bigint("15"))` returns `1`.
+
+The algorithm uses quadratic reciprocity and bounded remainder operations,
+not factorization. For an odd prime denominator it gives the Legendre symbol.
+For a composite denominator, a result of `1` alone does **not** establish
+that the numerator is a quadratic residue. The operation is variable-time.
 
 ### Powers with BigInt exponents
 
@@ -165,6 +179,7 @@ cargo test --locked --offline --test bigint_utilities
 | Built-in | Signature | Contract |
 | --- | --- | --- |
 | `bigint_fibonacci(n)` | integer → bigint | F(0)=0, F(1)=1; nonnegative index. |
+| `bigint_fibonacci_mod(n, m)` | integer, bigint → bigint | Exact F(n) modulo positive m; 0 ≤ result < m. |
 | `bigint_binomial(n,k)` | integer, integer → bigint | Exact combinations for 0 <= k <= n. |
 | `bigint_permutation(n,k)` | integer, integer → bigint | Ordered selections for 0 <= k <= n. |
 | `bigint_next_prime(n)` | bigint → bigint | Smallest proven prime strictly greater than n. |
@@ -174,9 +189,11 @@ cargo test --locked --offline --test bigint_utilities
 | `bigint_is_palindrome(n)` | bigint → boolean | Nonnegative canonical decimal palindrome; negatives are false. |
 | `bigint_min(a,b)`, `bigint_max(a,b)` | bigint, bigint → bigint | Signed ordering, returning a shared immutable operand. |
 | `bigint_mod_inverse(a,m)` | bigint, bigint → bigint | Least nonnegative inverse; m > 1 and gcd(a,m)=1 required. |
+| `bigint_ratio_cmp(a,b,c,d)` | bigint, bigint, bigint, bigint → integer | Exact ordering of `a/b` and `c/d` as -1, 0 or 1. Denominators may be negative but not zero. The continued-fraction comparison never forms a cross product. |
 
 ```scarp
 print(bigint_fibonacci(100)); // 354224848179261915075
+print(bigint_fibonacci_mod(9223372036854775807, bigint("17"))); // 13
 print(bigint_binomial(10, 3)); // 120
 print(bigint_permutation(10, 3)); // 720
 print(bigint_next_prime(bigint("100"))); // 101

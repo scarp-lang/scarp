@@ -7,11 +7,11 @@
 use crate::{
     diagnostics::{Diagnostic, Span},
     limits::Budget,
-    numeric::{buffer, compensated, domain},
+    numeric::{buffer, compensated, domain, log_shifted_partition},
     value::{finite_number, FiniteFloat, NumericTensor, MAX_TENSOR_RANK},
 };
 
-use super::{checked_shape, finish, shape_error, TensorLimits};
+use super::{checked_shape, finish, shape_error, variance::VarianceGroup, TensorLimits};
 
 #[derive(Clone, Copy, Debug)]
 struct AxisPlan {
@@ -194,14 +194,8 @@ fn log_partition_group(
     let maximum = (0..plan.extent)
         .map(|axis| cells[plan.input_index(group, axis)].get())
         .fold(f64::NEG_INFINITY, f64::max);
-    let terms = (0..plan.extent).map(|axis| {
-        Ok(shifted_exp(
-            cells[plan.input_index(group, axis)].get(),
-            maximum,
-        ))
-    });
-    let sum = compensated(terms, span)?;
-    Ok((maximum, sum.ln()))
+    let shifts = (0..plan.extent).map(|axis| cells[plan.input_index(group, axis)].get() - maximum);
+    Ok((maximum, log_shifted_partition(shifts, span)?))
 }
 
 fn dot_group(
@@ -323,25 +317,13 @@ pub(crate) fn variance_axis_with_budget(
     let (shape, rank) = plan.reduced_shape(keep_dims);
     let span = Span::default();
     charge_work(budget, plan.groups, (6 + plan.rank) as u64)?;
-    charge_work(budget, input.len(), 10)?;
+    charge_work(budget, input.len(), 13)?;
     let mut output = buffer(plan.groups, budget, span)?;
     for group in 0..plan.groups {
-        let mean = stable_mean(input.cells(), plan, group, budget, span)?;
-        let scale = (0..plan.extent)
-            .map(|axis| (input.cells()[plan.input_index(group, axis)].get() - mean).abs())
-            .fold(0.0_f64, f64::max);
-        let variance = if scale == 0.0 {
-            0.0
-        } else {
-            let squares = (0..plan.extent).map(|axis| {
-                let difference = input.cells()[plan.input_index(group, axis)].get() - mean;
-                let normalized = difference / scale;
-                Ok(normalized * normalized)
-            });
-            let average = compensated(squares, span)? / plan.extent as f64;
-            finite_number((scale * average.sqrt()).powi(2), span)?.get()
-        };
-        output.push(finite_number(variance, span)?);
+        let base = plan.group_base(group);
+        let values = || (0..plan.extent).map(|axis| input.cells()[base + axis * plan.inner].get());
+        let statistics = VarianceGroup::new(values, plan.extent, span)?;
+        output.push(finite_number(statistics.population(values(), span)?, span)?);
     }
     finish(output, &shape[..rank])
 }
@@ -374,25 +356,24 @@ pub(crate) fn variance_axis_backward_with_budget(
     )?;
     let span = Span::default();
     charge_work(budget, plan.groups, (4 + plan.rank) as u64)?;
-    charge_work(budget, input.len(), 11)?;
-    let mut means = buffer(plan.groups, budget, span)?;
-    for group in 0..plan.groups {
-        means.push(finite_number(
-            stable_mean(input.cells(), plan, group, budget, span)?,
-            span,
-        )?);
-    }
+    // Bound the shifted mean, physical-sum retry, strided writes, and
+    // exponent decomposition of all four factors in a worst-case cell.
+    charge_work(budget, input.len(), 44)?;
     let mut output = buffer(input.len(), budget, span)?;
-    let factor = 2.0 / plan.extent as f64;
-    for flat in 0..input.len() {
-        let reduced = plan.reduced_offset_from_input(flat);
-        let difference =
-            finite_number(input.cells()[flat].get() - means[reduced].get(), span)?.get();
-        let scaled = finite_number(difference * factor, span)?.get();
-        output.push(finite_number(
-            upstream.cells()[reduced].get() * scaled,
-            span,
-        )?);
+    output.resize(input.len(), finite_number(0.0, span)?);
+    for group in 0..plan.groups {
+        let gradient = upstream.cells()[group].get();
+        if gradient == 0.0 {
+            continue;
+        }
+        let base = plan.group_base(group);
+        let values = || (0..plan.extent).map(|axis| input.cells()[base + axis * plan.inner].get());
+        let statistics = VarianceGroup::new(values, plan.extent, span)?;
+        let sum = statistics.physical_sum(values(), span);
+        for (axis, value) in values().enumerate() {
+            output[base + axis * plan.inner] =
+                finite_number(statistics.gradient(value, gradient, sum), span)?;
+        }
     }
     finish(output, input.shape())
 }

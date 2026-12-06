@@ -9,7 +9,7 @@ use crate::{
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     limits::Budget,
     numeric::{buffer, compensated, domain, length_error},
-    value::{finite_number, FiniteFloat, NumericTensor, MAX_TENSOR_RANK},
+    value::{finite_number, NumericTensor, MAX_TENSOR_RANK},
 };
 
 use super::{finish, TensorLimits};
@@ -140,7 +140,10 @@ pub(crate) fn reduce_axis_with_budget(
                         .map(|offset| Ok(input.cells()[first + offset * inner].get().abs()));
                     compensated(terms, Span::default())?
                 }
-                TensorReduction::L2Norm => stable_l2(input, first, inner, extent)?,
+                TensorReduction::L2Norm => {
+                    let (scale, normalized) = l2_components(input, first, inner, extent)?;
+                    scale * normalized
+                }
             };
             output.push(finite_number(value, Span::default())?);
         }
@@ -148,24 +151,75 @@ pub(crate) fn reduce_axis_with_budget(
     finish(output, shape)
 }
 
-fn stable_l2(
+fn l2_components(
     input: &NumericTensor,
     first: usize,
     inner: usize,
     extent: usize,
-) -> Result<f64, Diagnostic> {
+) -> Result<(f64, f64), Diagnostic> {
     let scale = (0..extent)
         .map(|offset| input.cells()[first + offset * inner].get().abs())
         .fold(0.0_f64, f64::max);
     if scale == 0.0 {
-        return Ok(0.0);
+        return Ok((0.0, 0.0));
     }
     let squares = (0..extent).map(|offset| {
         let value = input.cells()[first + offset * inner].get() / scale;
         Ok(value * value)
     });
     let normalized = compensated(squares, Span::default())?.sqrt();
-    finite_number(scale * normalized, Span::default()).map(FiniteFloat::get)
+    Ok((scale, normalized))
+}
+
+// Split a positive finite value into a significand in [1, 2) and an
+// unrestricted base-2 exponent. Multiplication by 2^52 normalizes all
+// nonzero subnormals exactly before extracting the floating-point fields.
+fn positive_binary_parts(value: f64) -> (f64, i32) {
+    debug_assert!(value.is_finite() && value > 0.0);
+    const FRACTION: u64 = (1_u64 << 52) - 1;
+    let (bits, offset) = if value < f64::MIN_POSITIVE {
+        ((value * 4_503_599_627_370_496.0).to_bits(), 52)
+    } else {
+        (value.to_bits(), 0)
+    };
+    let fraction = f64::from_bits((bits & FRACTION) | 1.0_f64.to_bits());
+    (fraction, (bits >> 52) as i32 - 1023 - offset)
+}
+
+fn normal_power_of_two(exponent: i32) -> f64 {
+    debug_assert!((-1022..=1023).contains(&exponent));
+    f64::from_bits(((exponent + 1023) as u64) << 52)
+}
+
+fn l2_gradient_cell(x: f64, upstream: f64, scale: f64, normalized: f64) -> f64 {
+    let direction = (x / scale) / normalized;
+    if direction.is_normal() || x == 0.0 {
+        return upstream * direction;
+    }
+
+    // A subnormal direction may round substantially, or to zero, before
+    // multiplying by upstream. Combine exponents separately so neither an
+    // overflowing norm/product nor a prematurely underflowing ratio is needed.
+    let (x_frac, x_exp) = positive_binary_parts(x.abs());
+    let (g_frac, g_exp) = positive_binary_parts(upstream.abs());
+    let (scale_frac, scale_exp) = positive_binary_parts(scale);
+    let (fraction, adjustment) =
+        positive_binary_parts(((g_frac / scale_frac) * x_frac) / normalized);
+    let exponent = x_exp + g_exp - scale_exp + adjustment;
+    let magnitude = match exponent {
+        ..=-1076 => 0.0,
+        -1075..=-1023 => {
+            // Scale exactly into [2^-53, 1), then round once into the
+            // subnormal output range, including a tie at half a unit.
+            (fraction * normal_power_of_two(exponent + 1022)) * f64::MIN_POSITIVE
+        }
+        _ => fraction * normal_power_of_two(exponent),
+    };
+    if x.is_sign_negative() != upstream.is_sign_negative() {
+        -magnitude
+    } else {
+        magnitude
+    }
 }
 
 pub fn reduce_axis_backward(
@@ -252,23 +306,15 @@ pub(crate) fn reduce_axis_backward_with_budget(
                     }
                 }
                 TensorReduction::L2Norm => {
-                    let scale = (0..extent)
-                        .map(|offset| input.cells()[first + offset * inner].get().abs())
-                        .fold(0.0_f64, f64::max);
+                    let (scale, normalized) = l2_components(input, first, inner, extent)?;
                     if scale == 0.0 {
                         continue;
                     }
-                    let squares = (0..extent).map(|offset| {
-                        let x = input.cells()[first + offset * inner].get() / scale;
-                        Ok(x * x)
-                    });
-                    let normalized = compensated(squares, Span::default())?.sqrt();
                     for offset in 0..extent {
                         let index = first + offset * inner;
-                        // x/norm == (x/scale)/normalized; this avoids constructing
-                        // an overflowing norm before taking the finite quotient.
-                        let direction = (input.cells()[index].get() / scale) / normalized;
-                        gradient[index] = finite_number(g * direction, Span::default())?;
+                        let contribution =
+                            l2_gradient_cell(input.cells()[index].get(), g, scale, normalized);
+                        gradient[index] = finite_number(contribution, Span::default())?;
                     }
                 }
             }

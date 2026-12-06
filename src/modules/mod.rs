@@ -73,6 +73,7 @@ pub struct SourceFile {
     pub name: String,
     start: usize,
     length: usize,
+    location_index: diagnostics::LocationIndex,
 }
 impl SourceFile {
     pub fn range(&self) -> std::ops::Range<usize> {
@@ -112,11 +113,17 @@ impl SourceMap {
         if !source.is_char_boundary(local.start) || !source.is_char_boundary(local.end) {
             return None;
         }
+        let start = file.location_index.at(source, local.start);
+        let end = if local.start == local.end {
+            start
+        } else {
+            file.location_index.at(source, local.end)
+        };
         Some(SourceLocation {
             source: id,
             span: local,
-            start: diagnostics::location(source, local.start),
-            end: diagnostics::location(source, local.end),
+            start,
+            end,
         })
     }
     fn locate(&self, span: Span) -> Option<(&SourceFile, Span, &str)> {
@@ -160,11 +167,14 @@ impl SourceMap {
         self.text
             .try_reserve(additional)
             .map_err(|_| limit(Span::default(), "source coordinate storage"))?;
+        let location_index = diagnostics::LocationIndex::new(source)
+            .map_err(|_| limit(Span::default(), "source position index storage"))?;
         let start = self.text.len();
         self.files.push(SourceFile {
             name,
             start,
             length: source.len(),
+            location_index,
         });
         self.text.push_str(source);
         self.text.push('\n');
@@ -250,7 +260,7 @@ pub struct ModuleProgram {
     program: ResolvedProgram,
     sources: Arc<SourceMap>,
     modules: Vec<ModuleInfo>,
-    diagnostic_qualifiers: Vec<Option<String>>,
+    diagnostic_qualifiers: Arc<[Option<String>]>,
     inspection: inspection::Inspection,
     constant_dependencies: Vec<ConstantDependency>,
 }

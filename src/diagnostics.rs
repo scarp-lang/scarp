@@ -3,7 +3,9 @@
 use std::fmt;
 
 mod json;
+mod location_index;
 pub use json::write_json_message;
+pub(crate) use location_index::LocationIndex;
 
 /// A half-open byte range in the original UTF-8 source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -65,17 +67,22 @@ impl<'a> LocationTracker<'a> {
             self.offset = 0;
             self.position = Location { line: 1, column: 1 };
         }
-        for character in self.source[self.offset..offset].chars() {
-            if character == '\n' {
-                self.position.line += 1;
-                self.position.column = 1;
-            } else {
-                self.position.column += 1;
-            }
-        }
+        self.position = advance(self.position, &self.source[self.offset..offset]);
         self.offset = offset;
         self.position
     }
+}
+
+fn advance(mut position: Location, fragment: &str) -> Location {
+    for character in fragment.chars() {
+        if character == '\n' {
+            position.line += 1;
+            position.column = 1;
+        } else {
+            position.column += 1;
+        }
+    }
+    position
 }
 
 // One catalogue owns variants, stable codes and developer-facing explanations.
@@ -102,7 +109,7 @@ macro_rules! diagnostic_catalogue {
 }
 diagnostic_catalogue! {
     InvalidCharacter => ("E0001", "Invalid source character. Use the documented punctuation and ASCII identifiers; write Unicode text inside strings or comments."),
-    UnterminatedString => ("E0002", "Unterminated string. Close the double quote before a physical newline or end of input; use escaped newline text inside a string."),
+    UnterminatedString => ("E0002", "Unterminated string. Match the opening quote or raw delimiter. Ordinary strings must close before a physical newline; use escaped newline text or a multiline literal."),
     InvalidEscape => ("E0003", "Invalid string escape. Use backslash, double quote, n, t or r after a backslash, or \\u{HEX} with one to six ASCII hexadecimal digits for a Unicode scalar value."),
     UnexpectedToken => ("E0004", "Unexpected syntax or invalid binding type. Check punctuation, required initializers, braces and primitive type names at the highlighted token."),
     UnknownStatement => ("E0005", "Unknown statement form. Use bind/var, supported output forms and documented control flow; migrate old let declarations to bind or var."),
@@ -182,7 +189,7 @@ diagnostic_catalogue! {
     ListLimit => ("E0078", "Typed dynamic list length or type complexity exceeded limits. A list holds at most 4096 elements, uses one exact non-unit element type and has bounded nesting."),
     ListIndex => ("E0079", "Dynamic list index is outside its current length. An empty list has no valid index; use a nonnegative integer less than its length."),
     ListAllocation => ("E0080", "Typed list payload allocation exceeded the shared fixed-array/list byte quota or bounded storage reservation failed. Reuse immutable snapshots or adjust --max-array-bytes."),
-    MapLimit => ("E0081", "Typed map key, value or length limits were exceeded. Keys must be integer, boolean or string. Maps contain at most 1024 distinct entries."),
+    MapLimit => ("E0081", "Typed map key, value or length limits were exceeded. Keys must be integer, bigint, boolean or string. Maps contain at most 1024 distinct entries."),
     MapKey => ("E0082", "Duplicate map key in a source map literal, or map key not found where a key is required. Use unique keys; order is canonical rather than insertion based."),
     MapAllocation => ("E0083", "Map payload exceeded the existing shared array/list/map byte quota, or its storage could not be reserved."),
     InvalidBooleanInput => ("E0084", "Invalid boolean input. Enter the lowercase literal true or false without surrounding whitespace."),
@@ -193,6 +200,8 @@ diagnostic_catalogue! {
     TensorIndex => ("E0089", "Tensor index is out of bounds for the selected axis, or a scalar tensor was indexed. Use a nonnegative index smaller than the axis length."),
     AutoDiffExpression => ("E0090", "Unsupported source differentiation expression or graph shape. Use named bindings for the selected parameters and a bounded expression of supported operations."),
     FixedIntegerOverflow => ("E0091", "Fixed-width integer arithmetic overflow. Use a wider destination or reduce the operands."),
+    UnterminatedBlockComment => ("E0092", "Unterminated block comment. Match each opening /* with a closing */; block comments may nest."),
+    RawStringFenceLimit => ("E0093", "A raw string fence accepts one through sixteen hash marks. Use matching shorter delimiters or escape the quotes in an ordinary string."),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

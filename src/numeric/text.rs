@@ -1,4 +1,4 @@
-use super::*;
+use super::{text_matcher::TextMatcher, *};
 use crate::limits::text_construction;
 
 pub(super) fn reserve(bytes: usize, budget: &mut Budget, span: Span) -> Result<String, Diagnostic> {
@@ -69,16 +69,18 @@ pub(super) fn evaluate(
                 )
                 .with_help("supply a nonempty exact UTF-8 substring; replacement may be empty"));
             }
-            let work = u64::try_from(text.len())
-                .unwrap_or(u64::MAX)
-                .saturating_mul(u64::try_from(pattern.len()).unwrap_or(u64::MAX))
-                .saturating_add(text.len() as u64)
-                .saturating_add(pattern.len() as u64)
-                .saturating_mul(2)
-                .max(1);
-            budget.charge(work, span)?;
-            let count = text.matches(pattern).count();
-            if count == 0 || pattern == replacement {
+            if pattern.len() > text.len() {
+                budget.charge(1, span)?;
+                return Ok(args[0].clone());
+            }
+            budget.charge(pattern.len() as u64, span)?;
+            if pattern == replacement {
+                return Ok(args[0].clone());
+            }
+            let matcher = TextMatcher::new(pattern, false, budget, span)?;
+            let mut count = 0_usize;
+            matcher.each_match(text, budget, span, |_| count += 1)?;
+            if count == 0 {
                 return Ok(args[0].clone());
             }
             let removed = count
@@ -94,11 +96,11 @@ pub(super) fn evaluate(
                 .ok_or_else(|| size_error(span))?;
             let mut result = reserve(bytes, budget, span)?;
             let mut start = 0;
-            for (offset, matched) in text.match_indices(pattern) {
+            matcher.each_match(text, budget, span, |offset| {
                 result.push_str(&text[start..offset]);
                 result.push_str(replacement);
-                start = offset + matched.len();
-            }
+                start = offset + pattern.len();
+            })?;
             result.push_str(&text[start..]);
             result
         }

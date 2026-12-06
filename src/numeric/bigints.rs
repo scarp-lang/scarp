@@ -28,6 +28,14 @@ pub(super) fn evaluate(
             argument_span(0),
         )
         .map(Value::BigInt),
+        Builtin::BigIntFibonacciMod => BigInt::fibonacci_mod(
+            args[0].as_integer().expect("typed integer"),
+            args[1].as_bigint().expect("typed bigint"),
+            budget,
+            span,
+            [argument_span(0), argument_span(1)],
+        )
+        .map(Value::BigInt),
         Builtin::BigIntBinomial | Builtin::BigIntPermutation => {
             let n = args[0].as_integer().expect("typed integer");
             let k = args[1].as_integer().expect("typed integer");
@@ -49,6 +57,23 @@ pub(super) fn evaluate(
                 a.max(b)
             };
             Ok(Value::BigInt(selected.clone()))
+        }
+        Builtin::BigIntRatioCmp => {
+            let value = |i: usize| args[i].as_bigint().expect("typed bigint");
+            let order = BigInt::compare_ratios(
+                value(0),
+                value(1),
+                value(2),
+                value(3),
+                budget,
+                span,
+                [argument_span(1), argument_span(3)],
+            )?;
+            Ok(Value::Integer(match order {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            }))
         }
         Builtin::BigIntModInverse => args[0]
             .as_bigint()
@@ -89,6 +114,16 @@ pub(super) fn evaluate(
             .expect("typed bigint")
             .gcd(args[1].as_bigint().expect("typed bigint"), budget, span)
             .map(Value::BigInt),
+        Builtin::BigIntJacobi => args[0]
+            .as_bigint()
+            .expect("typed bigint")
+            .jacobi(
+                args[1].as_bigint().expect("typed bigint"),
+                budget,
+                span,
+                argument_span(1),
+            )
+            .map(Value::Integer),
         Builtin::BigIntLcm => args[0]
             .as_bigint()
             .expect("typed bigint")

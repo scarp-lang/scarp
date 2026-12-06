@@ -3,7 +3,7 @@
 use super::AnalysisBudget;
 use crate::resolver::{DestructureStep, ResolvedArgument, ResolvedExpression, ResolvedStatement};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub(super) struct FlowEdge<'a> {
     pub(super) target: usize,
     pub(super) payload: &'a [DestructureStep],
@@ -134,6 +134,46 @@ impl<'a> Flow<'a> {
         }
         flow.edge(next, &[]);
         Some(flow)
+    }
+
+    /// Normalize successors once. The backward fixed point and the final
+    /// retirement emitter can then share the same ordered edges.
+    pub(super) fn normalize_edges(&mut self, budget: &mut AnalysisBudget) -> Option<()> {
+        let count = self.edges.len();
+        if count < 2 {
+            return Some(());
+        }
+        budget.consume(count)?;
+        if self
+            .edges
+            .windows(2)
+            .any(|pair| pair[0].target > pair[1].target)
+        {
+            // Bound even the sort of a wide dispatch in the optional pass.
+            budget.consume(
+                count.saturating_mul(usize::BITS as usize - (count - 1).leading_zeros() as usize),
+            )?;
+            self.edges.sort_unstable_by_key(|edge| edge.target);
+        }
+        if self.edges.iter().all(|edge| edge.payload.is_empty()) {
+            self.edges.dedup_by_key(|edge| edge.target);
+        }
+        Some(())
+    }
+
+    /// Ordered unique destinations and their incoming case-specific writes.
+    pub(super) fn destinations(&self) -> impl Iterator<Item = (usize, &[FlowEdge<'a>])> {
+        let mut rest = self.edges.as_slice();
+        std::iter::from_fn(move || {
+            let target = rest.first()?.target;
+            let end = rest
+                .iter()
+                .position(|edge| edge.target != target)
+                .unwrap_or(rest.len());
+            let (group, following) = rest.split_at(end);
+            rest = following;
+            Some((target, group))
+        })
     }
 
     fn expression(

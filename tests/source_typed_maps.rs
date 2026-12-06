@@ -168,6 +168,70 @@ fn utf8_map_keys_are_ordered_by_unicode_utf8_scalar_encoding() {
 }
 
 #[test]
+fn bigint_keys_preserve_signed_order_and_immutable_snapshots() {
+    let source = r#"
+        bind high = bigint("123456789012345678901234567891");
+        bind near = bigint("123456789012345678901234567890");
+        bind low = bigint("-123456789012345678901234567890");
+        bind zero = bigint("0");
+        bind empty: map<bigint, string> = [map: <bigint, string>];
+        bind original = [map: high: "high", zero: "zero", low: "low", near: "near"];
+        bind reordered = [map: near: "near", low: "low", zero: "zero", high: "high"];
+        bind changed = map_set(original, near, "updated");
+        bind removed = map_remove(changed, low);
+        print(map_len(empty), original == reordered);
+        print(map_keys(original));
+        print(map_values(original));
+        print(map_get_or(original, near, "missing"), map_get_or(removed, near, "missing"));
+        print(map_contains(removed, low), map_contains(original, low), map_contains(original, high));
+    "#;
+    assert_eq!(
+        output(source),
+        concat!(
+            "0 true\n",
+            "[list: -123456789012345678901234567890, 0, 123456789012345678901234567890, 123456789012345678901234567891]\n",
+            "[list: \"low\", \"zero\", \"near\", \"high\"]\n",
+            "near updated\n",
+            "false true true\n"
+        )
+    );
+}
+
+#[test]
+fn bigint_keys_specialize_generic_maps_without_numeric_coercion() {
+    let source = r#"
+        pure funcra lookup<K: MapKey,V>(m: map<K,V>, key: K, fallback: V) -> V {
+            return map_get_or(m,key,fallback);
+        }
+        bind key=bigint("9223372036854775808");
+        bind lookup_table=[map: key: 7];
+        print(lookup(lookup_table,key,0), lookup(lookup_table,key+bigint("1"),-1));
+    "#;
+    assert_eq!(output(source), "7 -1\n");
+    let mixed = "bind mixed = [map: bigint(\"1\"): 10, 1: 20];";
+    assert_eq!(
+        scarp::compile(mixed).unwrap_err().kind,
+        DiagnosticKind::TypeMismatch
+    );
+}
+
+#[test]
+fn bigint_equal_keys_fail_atomically_even_when_written_differently() {
+    for source in [
+        r#"print("pending"); bind m=[map: bigint("-0"): 1, bigint("0"): 2];"#,
+        r#"print("pending"); bind m=[map: bigint("999999999999999999999")+bigint("1"): 1, bigint("1000000000000000000000"): 2];"#,
+    ] {
+        let mut bytes = Vec::new();
+        let scarp::RunError::Diagnostic(error) = scarp::run(source, &mut bytes).unwrap_err() else {
+            panic!("expected a duplicate-key diagnostic");
+        };
+        assert_eq!(error.kind, DiagnosticKind::MapKey);
+        assert!(bytes.is_empty());
+        assert_eq!(scarp::check(source).unwrap_err(), error);
+    }
+}
+
+#[test]
 fn malformed_empty_map_requires_key_and_value_annotations() {
     let error = scarp::compile("bind x = [map: ];").unwrap_err();
     assert_eq!(error.kind, DiagnosticKind::UnexpectedToken);

@@ -4,6 +4,8 @@ use std::fmt;
 
 use crate::diagnostics::{Diagnostic, DiagnosticKind, Span};
 
+const MAX_RAW_FENCE_HASHES: usize = 16;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
     LeftBracket,
@@ -156,6 +158,10 @@ impl Lexer<'_> {
                 }
                 continue;
             }
+            if self.source[self.cursor..].starts_with("/*") {
+                self.block_comment()?;
+                continue;
+            }
             let kind = match character {
                 '<' | '>'
                     if self.source[self.cursor..].starts_with(if character == '<' {
@@ -267,6 +273,17 @@ impl Lexer<'_> {
                 }
                 'r' if self.source[self.cursor..].starts_with("r\"") => {
                     TokenKind::String(self.literal_text(2, "\"", false)?)
+                }
+                'r' if self.source[self.cursor..].starts_with("r#") => {
+                    // A hash opener is only a string when followed by a
+                    // quote. Otherwise keep the previous r / invalid-# split.
+                    match self.raw_fenced_prefix() {
+                        Some(hashes) => TokenKind::String(self.fenced_raw_text(hashes)?),
+                        None => {
+                            self.bump();
+                            TokenKind::Identifier("r".to_owned())
+                        }
+                    }
                 }
                 '"' => TokenKind::String(self.string()?),
                 '+' | '-' | '*' | '/' => {
@@ -433,6 +450,40 @@ impl Lexer<'_> {
         })
     }
 
+    fn block_comment(&mut self) -> Result<(), Diagnostic> {
+        let opening = self.cursor;
+        let bytes = self.source.as_bytes();
+        let mut at = opening + 2;
+        let mut depth: usize = 1;
+        // ASCII marker bytes cannot be part of a UTF-8 multibyte character.
+        // Scan one byte at a time and only resume lexing after an ASCII close.
+        // Depth is bounded by half the source length; there is no recursion
+        // or per-nesting storage. An opening delimiter is never reused.
+        while let Some(pair) = bytes.get(at..at + 2) {
+            match pair {
+                b"/*" => {
+                    depth += 1;
+                    at += 2;
+                }
+                b"*/" => {
+                    depth -= 1;
+                    at += 2;
+                    if depth == 0 {
+                        self.cursor = at;
+                        return Ok(());
+                    }
+                }
+                _ => at += 1,
+            }
+        }
+        Err(Diagnostic::new(
+            DiagnosticKind::UnterminatedBlockComment,
+            Span::new(opening, opening + 2),
+            "unterminated block comment",
+        )
+        .with_help("close each nested /* with a matching */"))
+    }
+
     fn decimal_digits(&mut self, start: usize) -> Result<(), Diagnostic> {
         let digits_start = self.cursor;
         while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
@@ -476,6 +527,48 @@ impl Lexer<'_> {
             "unterminated raw or multiline string literal",
         )
         .with_help("close the literal with its opening quote delimiter"))
+    }
+
+    fn raw_fenced_prefix(&self) -> Option<usize> {
+        let after_r = &self.source.as_bytes()[self.cursor + 1..];
+        let hashes = after_r.iter().take_while(|&&byte| byte == b'#').count();
+        (after_r.get(hashes) == Some(&b'"')).then_some(hashes)
+    }
+
+    /// A fenced raw literal keeps every body byte, including Unicode bytes,
+    /// CRLF, comments and quotes followed by fewer than the opening hashes.
+    /// Scan only ASCII quote boundaries; the body allocates once on success.
+    fn fenced_raw_text(&mut self, hashes: usize) -> Result<String, Diagnostic> {
+        let start = self.cursor;
+        let quote = start + 1 + hashes;
+        let body = quote + 1;
+        if hashes > MAX_RAW_FENCE_HASHES {
+            return Err(Diagnostic::new(
+                DiagnosticKind::RawStringFenceLimit,
+                Span::new(start, body),
+                format!("raw string fence exceeds {MAX_RAW_FENCE_HASHES} hash marks"),
+            )
+            .with_help(
+                "use a shorter fence not present in the string body, or use an escaped string",
+            ));
+        }
+        let fence = &self.source[start + 1..quote];
+        let mut search = body;
+        while let Some(relative) = self.source[search..].find('"') {
+            let candidate = search + relative;
+            let after_quote = candidate + 1;
+            if self.source[after_quote..].starts_with(fence) {
+                self.cursor = after_quote + hashes;
+                return Ok(self.source[body..candidate].to_owned());
+            }
+            search = after_quote;
+        }
+        Err(Diagnostic::new(
+            DiagnosticKind::UnterminatedString,
+            Span::new(start, body),
+            "unterminated fenced raw string literal",
+        )
+        .with_help(format!(r#"close the literal with "{fence}"#)))
     }
 
     fn string(&mut self) -> Result<String, Diagnostic> {

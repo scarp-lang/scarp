@@ -1,4 +1,4 @@
-//! Ordered immutable typed source maps. Keys are integer, boolean or string.
+//! Ordered immutable typed source maps. Keys are integer, bigint, boolean or string.
 //! Ordering is canonical by key value, independent of insertion order.
 use super::{
     tuple::{display_nested, value_capture, value_work},
@@ -20,19 +20,24 @@ struct MapStorage {
 }
 
 /// Only call after the resolver has validated that both operands share one of
-/// the three supported scalar key types. String ordering is UTF-8 lexical.
+/// the supported scalar key types. String ordering is UTF-8 lexical.
 pub(crate) fn key_compare(left: &Value, right: &Value) -> Ordering {
     match (left, right) {
         (Value::Integer(a), Value::Integer(b)) => a.cmp(b),
+        (Value::BigInt(a), Value::BigInt(b)) => a.cmp(b),
         (Value::Boolean(a), Value::Boolean(b)) => a.cmp(b),
         (Value::String(a), Value::String(b)) => a.cmp(b),
         _ => unreachable!("map key type checked by resolver"),
     }
 }
 
-/// Charge comparison work in units of 64 UTF-8 bytes. All values are already
-/// bounded by the existing one-megabyte string limit.
+/// Charge string comparisons per 64 UTF-8 bytes and BigInt comparisons
+/// per magnitude limb. This conservative bound includes equal-length keys.
 pub(crate) fn key_work(left: &Value, right: &Value) -> u64 {
+    if let (Value::BigInt(a), Value::BigInt(b)) = (left, right) {
+        let limbs = a.payload_bytes().max(b.payload_bytes()) / size_of::<u32>();
+        return 1u64.saturating_add(limbs as u64);
+    }
     let bytes = match (left, right) {
         (Value::String(a), Value::String(b)) => a.len().saturating_add(b.len()),
         _ => 0,
@@ -147,5 +152,27 @@ impl fmt::Display for MapValue {
             }
         }
         f.write_str("]")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{bigint::BigInt, diagnostics::Span, limits::Budget};
+
+    #[test]
+    fn exact_keys_charge_limbs_even_for_a_long_shared_prefix() {
+        let mut budget = Budget::new(10_000);
+        let key = |text: &str, budget: &mut Budget| {
+            Value::BigInt(BigInt::parse_decimal(text, budget, Span::default()).unwrap())
+        };
+        let a = key(&format!("{}1", "9".repeat(899)), &mut budget);
+        let b = key(&format!("{}2", "9".repeat(899)), &mut budget);
+        let zero = key("0", &mut budget);
+        assert_eq!(key_work(&a, &b), 101);
+        assert_eq!(key_work(&a, &zero), 101);
+        assert_eq!(key_work(&zero, &zero), 1);
+        assert!(key_compare(&a, &b).is_lt());
+        assert!(key_compare(&a, &a).is_eq());
     }
 }

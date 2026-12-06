@@ -189,12 +189,12 @@ fn exact_kernel_budgets_charge_before_text_scans_and_do_not_allocate_vectors() {
         (
             Builtin::TextFind,
             vec![Value::from("aé🌍"), Value::from("🌍")],
-            39,
+            46,
         ),
         (
             Builtin::TextContains,
             vec![Value::from("aé🌍"), Value::from("🌍")],
-            39,
+            43,
         ),
         (
             Builtin::TextFind,

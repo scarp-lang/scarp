@@ -510,3 +510,176 @@ fn invalidation_snapshots_are_clonable_across_read_only_threads() {
     join.join().unwrap();
     assert_eq!(before.file_count(), 4);
 }
+
+#[test]
+fn sorted_identity_matching_preserves_discovery_order_and_edge_translation() {
+    const Z: &str = "import \"leaf-z.srp\" as leaf; pub bind value=leaf.value;";
+    const A: &str = "import \"leaf-a.srp\" as leaf; pub bind value=leaf.value;";
+    const STABLE: &str = "import \"stable-leaf.srp\" as leaf; pub bind value=leaf.value;";
+    let before = snapshot(&build(&[
+        ("main.srp", "import \"z.srp\" as z; import \"a.srp\" as a; import \"stable.srp\" as s; import \"old.srp\" as o; print(z.value,a.value,s.value,o.value);"),
+        ("z.srp", Z),
+        ("a.srp", A),
+        ("leaf-z.srp", "pub bind value=1;"),
+        ("leaf-a.srp", "pub bind value=2;"),
+        ("stable.srp", STABLE),
+        ("stable-leaf.srp", "pub bind value=3;"),
+        ("old.srp", "pub bind value=4;"),
+    ]).unwrap());
+    let after = snapshot(&build(&[
+        ("main.srp", "import \"new.srp\" as n; import \"a.srp\" as a; import \"stable.srp\" as s; import \"z.srp\" as z; print(n.value,a.value,s.value,z.value);"),
+        ("a.srp", A),
+        ("z.srp", Z),
+        ("leaf-a.srp", "pub bind value=20;"),
+        ("leaf-z.srp", "pub bind value=10;"),
+        ("stable.srp", STABLE),
+        ("stable-leaf.srp", "pub bind value=3;"),
+        ("new.srp", "pub bind value=5;"),
+    ]).unwrap());
+
+    let impact = before.compare(&after);
+    assert_eq!(names(&before, &impact.removed_old), ["old.srp"]);
+    assert_eq!(names(&after, &impact.added_new), ["new.srp"]);
+    // Modified arrays are paired in old discovery order, even when
+    // new IDs run backwards. Affected arrays each use their own order.
+    assert_eq!(
+        names(&before, &impact.modified_old),
+        ["main.srp", "leaf-z.srp", "leaf-a.srp"]
+    );
+    assert_eq!(
+        names(&after, &impact.modified_new),
+        ["main.srp", "leaf-z.srp", "leaf-a.srp"]
+    );
+    assert_eq!(
+        names(&before, &impact.affected_old),
+        [
+            "main.srp",
+            "z.srp",
+            "leaf-z.srp",
+            "a.srp",
+            "leaf-a.srp",
+            "old.srp"
+        ]
+    );
+    assert_eq!(
+        names(&after, &impact.affected_new),
+        [
+            "main.srp",
+            "new.srp",
+            "a.srp",
+            "leaf-a.srp",
+            "z.srp",
+            "leaf-z.srp"
+        ]
+    );
+    assert_eq!(
+        names(
+            &after,
+            &after
+                .plan_edits(&["stable-leaf.srp", "stable.srp", "stable-leaf.srp"])
+                .unwrap()
+                .affected
+        ),
+        ["main.srp", "stable.srp", "stable-leaf.srp"],
+    );
+}
+
+#[test]
+fn diagnostic_qualifier_changes_invalidate_only_that_module_and_transitive_importers() {
+    use modules::{SourceLoadError, SourceLoader};
+
+    struct Qualified<'a> {
+        loader: &'a MemorySourceLoader,
+        qualifier: Option<&'a str>,
+    }
+    impl SourceLoader for Qualified<'_> {
+        fn resolve(
+            &self,
+            importer: Option<&str>,
+            specifier: &str,
+        ) -> Result<String, SourceLoadError> {
+            self.loader.resolve(importer, specifier)
+        }
+        fn load(&self, identity: &str, max_bytes: usize) -> Result<String, SourceLoadError> {
+            self.loader.load(identity, max_bytes)
+        }
+        fn diagnostic_qualifier(&self, identity: &str) -> Option<String> {
+            if identity == "leaf.srp" {
+                self.qualifier.map(str::to_owned)
+            } else {
+                None
+            }
+        }
+    }
+
+    let mut loader = MemorySourceLoader::new();
+    for (path, source) in [
+        (
+            "main.srp",
+            "import \"left.srp\" as a; import \"right.srp\" as b; import \"side.srp\" as unrelated; print(a.read(0), b.read(1), unrelated.value);",
+        ),
+        ("left.srp", "import \"leaf.srp\" as l; pub funcra read(n: integer)->integer {return l.read(n);}"),
+        ("right.srp", "import \"leaf.srp\" as l; pub funcra read(n: integer)->integer {return l.read(n);}"),
+        ("leaf.srp", "pub funcra read(n: integer)->integer { return 10/n; }"),
+        ("side.srp", "pub bind value=42;"),
+    ] {
+        loader.insert(path,source).unwrap();
+    }
+    let compile = |qualifier| {
+        modules::compile_with_loader(
+            "main.srp",
+            &Qualified {
+                loader: &loader,
+                qualifier,
+            },
+            ModuleLimits::default(),
+        )
+        .unwrap()
+    };
+    let old_program = compile(Some("old/leaf.srp"));
+    let next_program = compile(Some("new/leaf.srp"));
+    let old = snapshot(&old_program);
+    let next = snapshot(&next_program);
+    let default = snapshot(&compile(None));
+
+    for (a, b) in [
+        (&old, &next),
+        (&next, &old),
+        (&default, &next),
+        (&next, &default),
+    ] {
+        let impact = a.compare(b);
+        assert!(impact.added_new.is_empty() && impact.removed_old.is_empty());
+        assert_eq!(names(a, &impact.modified_old), ["leaf.srp"]);
+        assert_eq!(names(b, &impact.modified_new), ["leaf.srp"]);
+        assert_eq!(
+            names(a, &impact.affected_old),
+            ["main.srp", "left.srp", "leaf.srp", "right.srp"]
+        );
+        assert_eq!(
+            names(b, &impact.affected_new),
+            ["main.srp", "left.srp", "leaf.srp", "right.srp"]
+        );
+    }
+    assert!(next
+        .compare(&snapshot(&compile(Some("new/leaf.srp"))))
+        .affected_new
+        .is_empty());
+    for (program, qualifier) in [
+        (old_program, "old/leaf.srp"),
+        (next_program, "new/leaf.srp"),
+    ] {
+        let err = program
+            .execute(
+                &mut Vec::new(),
+                &mut Vec::new(),
+                ExecutionOptions::default(),
+            )
+            .unwrap_err();
+        let modules::ModuleRunError::Diagnostic(err) = err else {
+            panic!("expected a runtime diagnostic");
+        };
+        let rendered = err.render();
+        assert!(rendered.contains(qualifier), "{rendered}");
+    }
+}

@@ -260,6 +260,39 @@ fn spelling_repairs_are_deterministic_and_never_suggest_private_members() {
 }
 
 #[test]
+fn qualified_symbol_repair_handles_maximum_eligible_name_length() {
+    let exact = format!("a{}z", "bc".repeat(31));
+    let misspelled = format!("a{}z", "bc".repeat(30));
+    let hidden = format!("a{}z", "bc".repeat(30));
+    let library = format!("pub bind {exact}=4; bind {hidden}=2;");
+    let source = format!("import \"lib.srp\" as lib; print(lib.{misspelled}x);");
+    let error = modules::compile_with_loader(
+        "main.srp",
+        &loader(&[("main.srp", &source), ("lib.srp", &library)]),
+        ModuleLimits::default(),
+    )
+    .unwrap_err();
+    assert_eq!(error.diagnostic.kind, Kind::ModuleSymbol);
+    let help = error.diagnostic.help.unwrap();
+    // This misspelling is three edits from the public declaration but
+    // only one from the private declaration; neither may be suggested.
+    assert!(!help.contains("did you mean"), "{help}");
+    let source = format!("import \"lib.srp\" as lib; print(lib.{misspelled});");
+    let library = format!("pub bind {exact}=4;");
+    let error = modules::compile_with_loader(
+        "main.srp",
+        &loader(&[("main.srp", &source), ("lib.srp", &library)]),
+        ModuleLimits::default(),
+    )
+    .unwrap_err();
+    assert!(error
+        .diagnostic
+        .help
+        .unwrap()
+        .contains(&format!("lib.{exact}")));
+}
+
+#[test]
 fn self_import_cycles_have_only_the_closing_edge() {
     let error = modules::load(
         "main.srp",
@@ -396,4 +429,42 @@ fn cycle_notes_exclude_acyclic_prefixes_and_point_at_actual_imports() {
     assert!(rendered.contains("a.srp:3:8"), "{rendered}");
     assert!(!rendered.contains("prefix.srp:"), "{rendered}");
     assert_eq!(error.diagnostic.related.len(), 1);
+}
+
+#[test]
+fn random_access_spans_match_direct_locations_in_long_utf8_modules() {
+    use scarp::diagnostics::location;
+
+    let mut loader = MemorySourceLoader::new();
+    let comment = format!("//{}🪷\r\n", "x".repeat(4092));
+    let library = format!("{}pub bind value=11;\r\n", comment.repeat(12));
+    let entry = "import \"library.srp\" as lib; print(lib.value);";
+    loader.insert("main.srp", entry).unwrap();
+    loader.insert("library.srp", &library).unwrap();
+    let program =
+        modules::compile_with_loader("main.srp", &loader, ModuleLimits::default()).unwrap();
+    let sources = program.sources();
+    for file in sources.files().iter().rev() {
+        let file_id = usize::from(file.name == "library.srp");
+        let source = sources.source(file_id).unwrap();
+        let base = file.range().start;
+        for center in (0..=source.len() / 4096).rev().map(|i| i * 4096) {
+            for offset in center.saturating_sub(9)..=(center + 9).min(source.len()) {
+                let span = Span::new(base + offset, base + offset);
+                match sources.locate_span(span) {
+                    Some(located) => {
+                        assert!(source.is_char_boundary(offset));
+                        assert_eq!(located.source, file_id);
+                        assert_eq!(located.start, location(source, offset));
+                        assert_eq!(located.end, located.start);
+                    }
+                    None => assert!(!source.is_char_boundary(offset)),
+                }
+            }
+        }
+        let eof = sources
+            .locate_span(Span::new(file.range().end, file.range().end))
+            .unwrap();
+        assert_eq!(eof.start, location(source, source.len()));
+    }
 }

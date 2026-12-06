@@ -205,12 +205,13 @@ fn seeded_independent_scalar_oracle_covers_unicode_combinations() {
 #[test]
 fn exact_work_limits_apply_before_search_and_unicode_materialization() {
     let args = [Value::from("aé🌍"), Value::from("🌍")];
-    // Seven haystack bytes, four needle bytes: 7*4 + 7 + 4 = 39.
-    assert_eq!(host(B::TextRFind, &args, 39, 0).unwrap(), Value::Integer(2));
-    assert_eq!(host(B::TextCount, &args, 39, 0).unwrap(), Value::Integer(1));
-    for function in [B::TextRFind, B::TextCount] {
+    // Four-byte factorization costs 32; scanning and scalar conversion
+    // then charge the actual direction-specific work.
+    assert_eq!(host(B::TextRFind, &args, 40, 0).unwrap(), Value::Integer(2));
+    assert_eq!(host(B::TextCount, &args, 43, 0).unwrap(), Value::Integer(1));
+    for (function, cost) in [(B::TextRFind, 40), (B::TextCount, 43)] {
         assert_eq!(
-            host(function, &args, 38, 0).unwrap_err().kind,
+            host(function, &args, cost - 1, 0).unwrap_err().kind,
             Kind::ExecutionLimit
         );
         let empty = [Value::from("é🌍"), Value::from("")];

@@ -90,13 +90,9 @@ impl LocalStorage {
             let mut occupied = SlotSet::empty();
             for previous in conflicts[group].members().take_while(|id| *id < group) {
                 let base = bases[previous];
-                for lane in base..base + widths[previous] {
-                    occupied.insert(lane);
-                }
+                occupied.insert_range(base, base + widths[previous]);
             }
-            let base = (0..lane_count)
-                .find(|&start| (start..start + width).all(|lane| !occupied.contains(lane)))
-                .unwrap_or(lane_count);
+            let base = first_fit(occupied, lane_count, width);
             bases.push(base);
             lane_count = lane_count.max(base + width);
         }
@@ -110,6 +106,35 @@ impl LocalStorage {
             lane_count,
         }
     }
+}
+
+/// Preserve the old lowest-index first-fit policy, including placements
+/// that start in the current frame and extend past its end. There are
+/// no occupied bits at or beyond lane_count. No placement below a found
+/// blocker can work if the blocker is already inside the earliest
+/// reachable candidate's interval.
+fn first_fit(occupied: SlotSet, lane_count: usize, width: usize) -> usize {
+    debug_assert!(width > 0);
+    if width == 1 {
+        return occupied
+            .next_matching(0, false)
+            .unwrap_or(lane_count)
+            .min(lane_count);
+    }
+    let mut cursor = 0;
+    while cursor < lane_count {
+        let Some(start) = occupied.next_matching(cursor, false) else {
+            break;
+        };
+        if start >= lane_count {
+            break;
+        }
+        match occupied.next_matching(start, true) {
+            Some(blocker) if blocker < start + width => cursor = blocker + 1,
+            _ => return start,
+        }
+    }
+    lane_count
 }
 
 fn interference(program: &ScalarProgramIr, groups: &[usize], count: usize) -> Vec<SlotSet> {
@@ -183,6 +208,69 @@ mod tests {
         let resolved = crate::compile(source).unwrap();
         let program = ScalarProgramIr::lower_bounded_integer_function(&resolved, 16).unwrap();
         LocalStorage::plan(&program)
+    }
+
+    #[test]
+    fn interval_marks_match_per_lane_marks_across_all_word_boundaries() {
+        for lo in [
+            0, 1, 62, 63, 64, 65, 126, 127, 128, 190, 191, 192, 254, 255, 256,
+        ] {
+            for hi in lo..=256 {
+                let mut range = SlotSet::empty();
+                range.insert_range(lo, hi);
+                let mut scalar = SlotSet::empty();
+                for slot in lo..hi {
+                    scalar.insert(slot);
+                }
+                assert_eq!(range, scalar, "{lo}..{hi}");
+            }
+        }
+    }
+
+    #[test]
+    fn lane_search_can_extend_an_existing_frame_and_reject_earlier_holes() {
+        let mut occupied = SlotSet::empty();
+        occupied.insert_range(0, 61);
+        occupied.insert_range(64, 67);
+        assert_eq!(first_fit(occupied, 69, 3), 61);
+        assert_eq!(first_fit(occupied, 69, 4), 67);
+        occupied.insert_range(67, 69);
+        assert_eq!(first_fit(occupied, 69, 4), 69);
+        let mut full = SlotSet::empty();
+        full.insert_range(0, 256);
+        assert_eq!(first_fit(full, 256, 1), 256);
+        assert_eq!(full.next_matching(256, false), None);
+    }
+
+    #[test]
+    fn first_fit_is_identical_to_scalar_scan_for_varied_masks_and_widths() {
+        let mut random = 0x5ada_91e2_200c_f463_u64;
+        let mut next = || {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random
+        };
+        for count in 0..=256 {
+            for density in 0..8 {
+                let mut occupied = SlotSet::empty();
+                for index in 0..count {
+                    if next() % 8 < density {
+                        occupied.insert(index);
+                    }
+                }
+                for width in [1, 2, 3, 7, 17, 31, 32, 64, 65, 128, 255, 256] {
+                    let oracle = (0..count)
+                        .find(|&start| (start..start + width).all(|lane| !occupied.contains(lane)))
+                        .unwrap_or(count);
+                    assert_eq!(
+                        first_fit(occupied, count, width),
+                        oracle,
+                        "count={count}, width={width}, mask={occupied:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

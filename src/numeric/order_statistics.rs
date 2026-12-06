@@ -1,8 +1,8 @@
 //! Bounded order statistics for finite immutable visible vector windows.
 //!
-//! Sorting a single charged copy makes the result independent of the input
-//! layout, avoids mutating Arc-backed vectors, and keeps quantile calculation
-//! deterministic across repeated calls. Only binary64 scalar outputs escape.
+//! Select only the required ranks in a private charged copy. The extrema
+//! and singleton cases need no copy. No operation mutates Arc-backed input
+//! vectors; only binary64 scalar outputs escape.
 
 use super::*;
 
@@ -29,9 +29,27 @@ fn interpolate(lower: f64, upper: f64, fraction: f64) -> f64 {
     }
 }
 
+// A total order preserves the original signed-zero convention. At an
+// integer rank select just one element. Otherwise inspect the smaller
+// partition to find the adjacent rank without fully sorting either side.
+fn select_ranks(values: &mut [f64], lower: usize, fraction: f64) -> f64 {
+    if fraction == 0.0 {
+        return *values.select_nth_unstable_by(lower, f64::total_cmp).1;
+    }
+    if lower < values.len() / 2 {
+        let (before, upper, _) = values.select_nth_unstable_by(lower + 1, f64::total_cmp);
+        let lower = before.iter().copied().max_by(f64::total_cmp).unwrap();
+        interpolate(lower, *upper, fraction)
+    } else {
+        let (_, lower, after) = values.select_nth_unstable_by(lower, f64::total_cmp);
+        let upper = after.iter().copied().min_by(f64::total_cmp).unwrap();
+        interpolate(*lower, upper, fraction)
+    }
+}
+
 /// Median uses the same type-7 linear rank interpolation as quantile(0.5).
-/// Work is prepaid as N * (floor(log2(N)) + 5) for a nonempty input.
-/// One N-element f64 copy is charged to the vector allocation budget.
+/// Interior ranks retain the established prepaid work and copy budget.
+/// An endpoint or singleton precharges one step per value with no copy.
 pub(super) fn evaluate(
     function: Builtin,
     args: &[Value],
@@ -56,17 +74,23 @@ pub(super) fn evaluate(
         ));
     }
     let len = input.len();
+    if len == 1 || fraction == 0.0 || fraction == 1.0 {
+        budget.charge(len as u64, span)?;
+        let values = input.as_slice().iter().map(|value| value.get());
+        let selected = if fraction == 1.0 {
+            values.max_by(f64::total_cmp)
+        } else {
+            values.min_by(f64::total_cmp)
+        };
+        return finite_number(selected.expect("validated nonempty vector"), span).map(Value::Float);
+    }
+
     let levels = u64::from(usize::BITS - len.leading_zeros());
     budget.charge(len as u64 * (levels + 4), span)?;
     let mut ordered = buffer::<f64>(len, budget, span)?;
     ordered.extend(input.as_slice().iter().map(|value| value.get()));
-    // total_cmp gives a reproducible order for signed zero (negative first)
-    // without relying on host sort stability. Every input is finite.
-    ordered.sort_unstable_by(f64::total_cmp);
-
     let position = (len - 1) as f64 * fraction;
     let lower = position.floor() as usize;
-    let upper = (lower + 1).min(len - 1);
-    let result = interpolate(ordered[lower], ordered[upper], position - lower as f64);
+    let result = select_ranks(&mut ordered, lower, position - lower as f64);
     finite_number(result, span).map(Value::Float)
 }

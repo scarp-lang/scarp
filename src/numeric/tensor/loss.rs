@@ -82,6 +82,12 @@ fn validate_target(operation: TensorLoss, target: f64, span: Span) -> Result<(),
 
 fn stable_log_cosh(difference: f64, span: Span) -> Result<f64, Diagnostic> {
     let magnitude = difference.abs();
+    if magnitude <= 1.0 {
+        // cosh(x) = 1 + 2*sinh(x/2)^2. Using log1p avoids
+        // rounding cosh(x) to 1 (or subtracting log(2)) near zero.
+        let half_sinh = (0.5 * magnitude).sinh();
+        return finite_number(((2.0 * half_sinh) * half_sinh).ln_1p(), span).map(FiniteFloat::get);
+    }
     // log(cosh(x)) = |x| + log1p(exp(-2|x|)) - log(2).
     // The exponential argument is never positive, so the intermediate cannot
     // overflow even when the final finite result is near f64::MAX.
@@ -149,13 +155,21 @@ fn local_gradients(
         TensorLoss::Huber => difference.clamp(-1.0, 1.0),
         TensorLoss::LogCosh => difference.tanh(),
         TensorLoss::BinaryCrossEntropyWithLogits => {
-            let sigmoid = if prediction >= 0.0 {
-                1.0 / (1.0 + (-prediction).exp())
+            if prediction.abs() <= 1.0 {
+                // sigmoid(x) = 1/2 + tanh(x/2)/2. Center before
+                // adding, retaining tiny gradients for soft target 1/2.
+                (0.5 - target) + 0.5 * (0.5 * prediction).tanh()
             } else {
-                let exponential = prediction.exp();
-                exponential / (1.0 + exponential)
-            };
-            sigmoid - target
+                let tail = (-prediction.abs()).exp();
+                let tail = tail / (1.0 + tail);
+                if prediction > 0.0 {
+                    // Subtracting target from a rounded sigmoid would
+                    // drop a representable tail on confident positives.
+                    (1.0 - target) - tail
+                } else {
+                    tail - target
+                }
+            }
         }
     };
     let prediction_gradient = finite_number(upstream * derivative, span)?.get();
@@ -598,5 +612,72 @@ mod tests {
             .kind,
             Kind::VectorLength
         );
+    }
+}
+
+#[cfg(test)]
+mod precision_tests {
+    use super::*;
+
+    fn relative(actual: f64, expected: f64, tolerance: f64) {
+        assert_ne!(expected, 0.0);
+        assert!(
+            ((actual - expected) / expected).abs() <= tolerance,
+            "actual {actual:e}, expected {expected:e}"
+        );
+    }
+
+    #[test]
+    fn log_cosh_preserves_the_quadratic_signal_and_even_symmetry() {
+        for x in [1e-9, 1e-20, 1e-80, 1e-155] {
+            // At these magnitudes the O(x^4) correction cannot change
+            // the leading term to the accuracy asserted here.
+            let expected = (0.5 * x) * x;
+            let positive = stable_log_cosh(x, Span::default()).unwrap();
+            let negative = stable_log_cosh(-x, Span::default()).unwrap();
+            relative(positive, expected, 2e-13);
+            assert_eq!(positive.to_bits(), negative.to_bits());
+        }
+        assert_eq!(stable_log_cosh(0.0, Span::default()).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn log_cosh_remains_accurate_on_both_sides_of_the_formula_boundary() {
+        let span = Span::default();
+        for x in [
+            0.75_f64,
+            1.0,
+            f64::from_bits(1.0_f64.to_bits() + 1),
+            2.0,
+            8.0,
+        ] {
+            // Direct cosh is well-conditioned and cannot overflow here.
+            relative(stable_log_cosh(x, span).unwrap(), x.cosh().ln(), 3e-15);
+        }
+        assert_eq!(stable_log_cosh(f64::MAX, span).unwrap(), f64::MAX);
+    }
+
+    #[test]
+    fn bce_gradients_retain_tiny_confident_and_centered_residuals() {
+        let operation = TensorLoss::BinaryCrossEntropyWithLogits;
+        let span = Span::default();
+        for x in [40.0_f64, 100.0, 700.0] {
+            let tail = (-x).exp();
+            let (confident_positive, dy_pos) =
+                local_gradients(operation, x, 1.0, 1.0, span).unwrap();
+            let (confident_negative, dy_neg) =
+                local_gradients(operation, -x, 0.0, 1.0, span).unwrap();
+            // exp(-x) / (1 + exp(-x)) rounds to exp(-x) at these logits.
+            relative(confident_positive, -tail, 2e-15);
+            relative(confident_negative, tail, 2e-15);
+            assert_eq!(dy_pos, -x);
+            assert_eq!(dy_neg, x);
+        }
+        for x in [1e-18, 1e-80, -1e-80, -1e-200] {
+            let (gradient, dy) = local_gradients(operation, x, 0.5, 2.0, span).unwrap();
+            // sigmoid(x)-1/2 = x/4 + O(x^3); the upstream is two.
+            relative(gradient, x * 0.5, 2e-15);
+            assert_eq!(dy, -2.0 * x);
+        }
     }
 }

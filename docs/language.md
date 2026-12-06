@@ -26,8 +26,8 @@ not change this reference until their implementation is accepted.
 
 Source is UTF-8. A single leading UTF-8 byte order mark is accepted and occupies
 three source bytes. A mark elsewhere is an invalid character. The lexer skips
-Unicode whitespace outside string literals and `//` comments through the next
-LF, CR, or end of file. It recognizes comments only outside strings.
+Unicode whitespace outside string literals and recognizes comments only outside
+strings.
 
 Identifiers match the ASCII pattern `[A-Za-z_][A-Za-z0-9_]*`. Statement forms use
 `bind`, `var`, output names, `if`, `while`, and `repeat`, with exact spelling and case. `elif` and `else`
@@ -40,13 +40,21 @@ longest match: `+=`, `-=`, `*=`, `/=`. Arithmetic operator tokens are `+`, `-`,
 and `>=`. Integers contain one or more ASCII decimal digits; leading zeros
 are accepted as decimal. A minus sign is a separate token. Other characters
 outside strings, comments, identifiers, and whitespace are lexical errors.
-`//` starts a comment even immediately after an expression. A single `/` is the
-division operator. There are no block comments.
+`//` starts a line comment, even immediately after an expression, through the
+next LF, CR, or end of file. A single `/` is still the division operator.
+
+**Development syntax:** `/* … */` is a block comment. Block comments can span
+lines and nest; each `/*` needs its own `*/`. Quotes and `//` inside a block
+comment are ordinary text. Comments separate adjacent tokens but do not join
+them: `1/* notes */2` produces two integer tokens, not `12`. An unclosed block
+comment reports `E0092` at its opening delimiter. This is source syntax only,
+not a change to the separate project manifest format. Published v0.0.8-alpha.1
+does not support block comments.
 
 ## Strings
 
-Strings begin and end with `"`. Contents preserve Unicode text without
-normalization. The lexer decodes exactly five escape sequences in v0.0.3:
+Ordinary strings begin and end with `"`. Contents preserve Unicode text
+without normalization. Supported escapes are:
 
 | Source spelling | Decoded character |
 | --- | --- |
@@ -55,15 +63,31 @@ normalization. The lexer decodes exactly five escape sequences in v0.0.3:
 | `\n` | LF line break |
 | `\t` | Tab |
 | `\r` | Carriage return |
+| `\u{HEX}` | A Unicode scalar written with one to six hex digits |
 
 A physical CR or LF, or end of input before a closing quote, produces `E0002`.
-Other escapes, including numeric escapes and Unicode escapes, produce
-`E0003`. Unicode text can be written directly in UTF-8 instead. A final backslash
+Unsupported escapes and invalid scalar escapes produce `E0003`. Unicode text
+can also be written directly in UTF-8. A final backslash
 without another character produces `E0002`.
 
 Empty strings are valid. The characters `//`, `(`, `)`, and `;` inside strings
 are ordinary text. Embedded control characters other than CR and LF are currently
 preserved; token dumps escape string values for readability.
+
+Single-line `r"..."` and multiline `"""..."""` raw forms preserve literal
+text without escape decoding. The development compiler additionally accepts
+`r#"..."#` through fences of sixteen hashes. Use more hashes than appear after
+any quote inside the body. Fenced raw strings preserve the exact source bytes,
+including CRLF, and perform no indentation trimming. For example:
+
+```scarp
+bind payload = r#"{"message":"hello","path":"C:\work"}"#;
+print(payload);
+```
+
+An unclosed fence reports `E0002` at the opening delimiter; a fence longer
+than sixteen hashes reports `E0093`. Published v0.0.8-alpha.1 does not accept
+hash-fenced raw strings; use ordinary escaped strings to target that release.
 
 ## Grammar
 
@@ -207,8 +231,8 @@ the CLI treats a broken output pipe as successful termination.
 ## Spans, locations, and diagnostics
 
 Every token, including EOF, carries a half-open byte span `[start, end)` in the
-original source. String token spans include both quotes and their original
-escape spelling. Decoded text can have a different byte length. A print
+original source. String token spans include their entire original delimiter
+and escape spelling. Decoded text can have a different byte length. A print
 statement span starts at its identifier and ends after its semicolon. EOF is an
 empty span at the source's byte length, including trailing trivia.
 

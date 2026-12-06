@@ -55,6 +55,57 @@ fn lcm_is_nonnegative_reduced_and_zero_safe() {
 }
 
 #[test]
+fn extended_gcd_preserves_bezout_identity_over_signed_inputs() {
+    assert_eq!(
+        run(r#"
+            pure funcra identity(a: bigint, b: bigint) -> boolean {
+                bind bezout: tuple<bigint,bigint,bigint> = bigint_extended_gcd(a,b);
+                if bezout[0] != bigint_gcd(a,b) { return false; }
+                return a*bezout[1]+b*bezout[2] == bezout[0];
+            }
+            print(bigint_extended_gcd(bigint("0"),bigint("0")));
+            print(bigint_extended_gcd(bigint("-17"),bigint("0")));
+            print(bigint_extended_gcd(bigint("0"),bigint("-17")));
+            var a = -12;
+            while a <= 12 {
+                var b = -12;
+                while b <= 12 {
+                    if identity(bigint_from_integer(a),bigint_from_integer(b)) == false {
+                        print(a,b);
+                    }
+                    b += 1;
+                }
+                a += 1;
+            }
+            bind x = bigint("123456789012345678901234567890123456789");
+            bind y = bigint("987654321098765432109876543210987654321");
+            print(identity(x,y),identity(-x,y),identity(-x,-y),identity(x,-y));
+        "#),
+        "(0, 0, 0)\n(17, -1, 0)\n(17, 0, -1)\ntrue true true true\n",
+    );
+}
+
+#[test]
+fn extended_gcd_checks_signature_and_preserves_atomic_output_on_tuple_limit() {
+    let source = r#"print("pending"); print(bigint_extended_gcd(bigint("31"),bigint("12")));"#;
+    failure(
+        source,
+        ExecutionOptions {
+            max_tuple_bytes: 0,
+            ..ExecutionOptions::default()
+        },
+        Kind::TupleAllocation,
+    );
+    for bad in [
+        "bigint_extended_gcd(bigint(\"1\"))",
+        "bigint_extended_gcd(1,bigint(\"2\"))",
+        "bigint_extended_gcd(x:bigint(\"1\"),y:bigint(\"2\"))",
+    ] {
+        assert!(scarp::compile(&format!("print({bad});")).is_err());
+    }
+}
+
+#[test]
 fn integer_sqrt_floors_perfect_squares_and_neighbors() {
     assert_eq!(
         run("print(bigint_sqrt(bigint(\"0\")),bigint_sqrt(bigint(\"1\")),bigint_sqrt(bigint(\"2\")),bigint_sqrt(bigint(\"3\")),bigint_sqrt(bigint(\"4\")),bigint_sqrt(bigint(\"8\")),bigint_sqrt(bigint(\"9\")),bigint_sqrt(bigint(\"15\")),bigint_sqrt(bigint(\"16\")),bigint_sqrt(bigint(\"17\")));"),

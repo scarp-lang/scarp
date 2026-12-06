@@ -9,6 +9,58 @@ enum ModularExponent<'a> {
 }
 
 impl BigInt {
+    /// Merge two congruences and return their canonical residue and period.
+    pub(crate) fn merge_congruences(
+        a: &Self,
+        m: &Self,
+        b: &Self,
+        n: &Self,
+        budget: &mut Budget,
+        span: Span,
+    ) -> Result<(Self, Self), Diagnostic> {
+        if m.is_negative() || m.is_zero() || n.is_negative() || n.is_zero() {
+            return Err(Diagnostic::new(
+                DiagnosticKind::NumericDomain,
+                span,
+                "bigint_crt requires strictly positive moduli",
+            ));
+        }
+        for value in [a, m, b, n] {
+            budget.check_bigint_digits(value.decimal_digits(), span)?;
+        }
+        budget.charge(m.limbs.len().max(n.limbs.len()) as u64, span)?;
+        // Put the larger modulus first so products of two residues mod
+        // n/g fit within the final period m*(n/g).
+        let (a, m, b, n) = if m < n { (b, n, a, m) } else { (a, m, b, n) };
+        let a = Self::modular_remainder(a, m, budget, span)?;
+        let b = Self::modular_remainder(b, n, budget, span)?;
+        let g = m.gcd(n, budget, span)?;
+        let delta = add(&b, &a.negated(), budget, span)?;
+        let (rhs, incompatible) = divmod(&delta, &g, budget, span)?;
+        if !incompatible.is_zero() {
+            return Err(Diagnostic::new(
+                DiagnosticKind::NumericDomain,
+                span,
+                "bigint_crt congruences are inconsistent",
+            )
+            .with_help("the residue difference must be divisible by the moduli's gcd"));
+        }
+        let reduced_n = quotient(n, &g, budget, span)?;
+        if reduced_n.limbs.as_slice() == [1] {
+            return Ok((a, m.clone()));
+        }
+        let period = multiply(m, &reduced_n, budget, span)?;
+        let reduced_m = quotient(m, &g, budget, span)?;
+        let inverse = reduced_m.mod_inverse(&reduced_n, budget, span)?;
+        let rhs = Self::modular_remainder(&rhs, &reduced_n, budget, span)?;
+        let product = multiply(&rhs, &inverse, budget, span)?;
+        let t = remainder(&product, &reduced_n, budget, span)?;
+        // 0 <= a < m and 0 <= t < n/g, so a+m*t is canonical.
+        let offset = multiply(m, &t, budget, span)?;
+        let solution = add(&a, &offset, budget, span)?;
+        Ok((solution, period))
+    }
+
     /// Return the nonnegative residue of a signed integer modulo a positive
     /// modulus, with truncating division internally.
     fn modular_remainder(
@@ -23,6 +75,60 @@ impl BigInt {
         } else {
             Ok(remainder)
         }
+    }
+
+    /// Jacobi symbol for a signed numerator and a positive odd denominator.
+    /// Strip powers of two, apply quadratic reciprocity, and reduce; the
+    /// denominator strictly decreases at each reciprocity step. No prime
+    /// factorization is needed, including when the denominator is composite.
+    pub(crate) fn jacobi(
+        &self,
+        denominator: &Self,
+        budget: &mut Budget,
+        span: Span,
+        denominator_span: Span,
+    ) -> Result<i64, Diagnostic> {
+        if denominator.is_negative() || !denominator.limbs.first().is_some_and(|low| low & 1 == 1) {
+            return Err(Diagnostic::new(
+                DiagnosticKind::NumericDomain,
+                denominator_span,
+                "bigint_jacobi denominator must be positive and odd",
+            ));
+        }
+        budget.check_bigint_digits(self.decimal_digits(), span)?;
+        budget.check_bigint_digits(denominator.decimal_digits(), denominator_span)?;
+        budget.charge(1, span)?;
+        let mut n = denominator.clone();
+        if n.limbs.as_slice() == [1] {
+            return Ok(1);
+        }
+        let mut a = Self::modular_remainder(self, &n, budget, span)?;
+        let mut sign = 1;
+        while !a.is_zero() {
+            budget.charge(1, span)?;
+            // BASE is divisible by 8, so the low limb determines n mod 8.
+            let n_low = n.limbs[0];
+            let flip_on_two = matches!(n_low & 7, 3 | 5);
+            while a.limbs[0] & 1 == 0 {
+                // BASE is divisible by 2^9. A low limb divisible by 2^9
+                // guarantees only that many bits, so inspect again after
+                // dividing instead of using higher low-limb zero bits.
+                let shift = a.limbs[0].trailing_zeros().min(BASE.trailing_zeros());
+                shift_even_magnitude(&mut a, shift, budget, span)?;
+                if flip_on_two && shift & 1 == 1 {
+                    sign = -sign;
+                }
+            }
+            if a.limbs.as_slice() == [1] {
+                return Ok(sign);
+            }
+            if a.limbs[0] & 3 == 3 && n_low & 3 == 3 {
+                sign = -sign;
+            }
+            let next = remainder(&n, &a, budget, span)?;
+            (a, n) = (next, a);
+        }
+        Ok(if n.limbs.as_slice() == [1] { sign } else { 0 })
     }
 
     /// Exact base^exponent mod modulus with repeated squaring and reduction
@@ -173,7 +279,7 @@ impl BigInt {
         Ok(result.expect("nonzero exponent has a set bit"))
     }
 
-    fn modular_product(
+    pub(super) fn modular_product(
         left: &Self,
         right: &Self,
         modulus: &Self,
@@ -192,4 +298,33 @@ fn modular_exponent_error(span: Span) -> Diagnostic {
         "bigint modular exponent must be nonnegative",
     )
     .with_help("provide a nonnegative exponent")
+}
+
+/// Divide a nonzero nonnegative magnitude by an exact power of two. Reuse
+/// uniquely owned reduction scratch. When a remainder aliases an input, make
+/// a charged copy on the first write without changing the input's value.
+fn shift_even_magnitude(
+    value: &mut BigInt,
+    shift: u32,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    debug_assert!((1..=BASE.trailing_zeros()).contains(&shift));
+    budget.charge(value.limbs.len() as u64, span)?;
+    if Arc::get_mut(&mut value.limbs).is_none() {
+        let mut copy = buffer(value.limbs.len(), budget, span)?;
+        copy.extend_from_slice(&value.limbs);
+        value.limbs = Arc::new(copy);
+    }
+    let limbs = Arc::get_mut(&mut value.limbs).expect("unique magnitude storage");
+    let mut remainder = 0;
+    let mask = (1_u64 << shift) - 1;
+    for limb in limbs.iter_mut().rev() {
+        let wide = remainder * BASE + u64::from(*limb);
+        *limb = (wide >> shift) as u32;
+        remainder = wide & mask;
+    }
+    debug_assert_eq!(remainder, 0);
+    normalize(limbs);
+    Ok(())
 }

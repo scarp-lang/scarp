@@ -11,7 +11,8 @@ use crate::{
         Builtin,
     },
     resolver::{
-        self, ArrayIntrinsic, ListIntrinsic, MapIntrinsic, ResolvedCall, ResolvedExpression,
+        self, ArrayIntrinsic, BigIntTupleIntrinsic, ListIntrinsic, MapIntrinsic, ResolvedCall,
+        ResolvedExpression,
     },
     types::{SourceType, MAX_LIST_LENGTH, MAX_MAP_ENTRIES},
     value::{
@@ -59,7 +60,7 @@ enum Task {
     Field(usize, Span),
     Index(usize, Span),
     Builtin(Builtin, usize, Span),
-    BigIntDivMod(usize, Span),
+    BigIntTuple(BigIntTupleIntrinsic, usize, Span),
     ArrayIntrinsic(ArrayIntrinsic, usize, Span),
     ListIntrinsic(ListIntrinsic, usize, Span),
     MapIntrinsic(MapIntrinsic, usize, Span),
@@ -231,7 +232,7 @@ impl Workspace {
                 | Task::BitNot(span)
                 | Task::Index(_, span)
                 | Task::Builtin(_, _, span)
-                | Task::BigIntDivMod(_, span)
+                | Task::BigIntTuple(_, _, span)
                 | Task::ArrayIntrinsic(_, _, span)
                 | Task::ListIntrinsic(_, _, span)
                 | Task::MapIntrinsic(_, _, span)
@@ -281,8 +282,8 @@ impl Workspace {
                                 Some(ResolvedCall::Builtin(builtin)) => {
                                     Task::Builtin(*builtin, index, node.span)
                                 }
-                                Some(ResolvedCall::BigIntDivMod) => {
-                                    Task::BigIntDivMod(index, node.span)
+                                Some(ResolvedCall::BigIntTuple(op)) => {
+                                    Task::BigIntTuple(*op, index, node.span)
                                 }
                                 Some(ResolvedCall::Array(op)) => {
                                     Task::ArrayIntrinsic(*op, index, node.span)
@@ -557,25 +558,9 @@ impl Workspace {
                     let element = empty_element_type
                         .clone()
                         .unwrap_or_else(|| values[start].kind());
-                    budget.charge((count + element.node_count() + 1) as u64, span)?;
-                    let bytes = ArrayValue::allocation_bytes(&element, count).ok_or_else(|| {
-                        Diagnostic::new(
-                            DiagnosticKind::ArrayAllocation,
-                            span,
-                            "fixed array allocation size overflow",
-                        )
-                    })?;
-                    budget.charge_array_allocation(bytes, span)?;
+                    let mut elements = reserve_array_elements(&element, count, budget, span)?;
                     let kind =
                         SourceType::array(element, count).expect("resolved fixed array shape");
-                    let mut elements = Vec::new();
-                    elements.try_reserve_exact(count).map_err(|_| {
-                        Diagnostic::new(
-                            DiagnosticKind::ArrayAllocation,
-                            span,
-                            "could not reserve fixed array storage",
-                        )
-                    })?;
                     elements.extend(values.drain(start..));
                     values.push(Value::Array(ArrayValue::from_checked(kind, elements)));
                 }
@@ -805,28 +790,40 @@ impl Workspace {
                     values.truncate(start);
                     values.push(value);
                 }
-                Task::BigIntDivMod(node, span) => {
+                Task::BigIntTuple(op, node, span) => {
                     let ExpressionKind::UserCall { arguments, .. } =
                         &expression.syntax.nodes()[node].kind
                     else {
-                        unreachable!("resolved bigint_divmod call")
+                        unreachable!("resolved bigint tuple call")
                     };
-                    debug_assert_eq!(arguments.len(), 2);
-                    let start = values.len() - 2;
-                    let (quotient, remainder) = crate::bigint::divmod(
-                        values[start].as_bigint().expect("typed bigint"),
-                        values[start + 1].as_bigint().expect("typed bigint"),
+                    debug_assert_eq!(arguments.len(), op.arity());
+                    evaluate_bigint_tuple(
+                        op,
+                        values,
                         budget,
+                        span,
                         expression.syntax.nodes()[arguments[1].expression].span,
                     )?;
-                    values.truncate(start);
-                    values.extend([Value::BigInt(quotient), Value::BigInt(remainder)]);
-                    finish_tuple(values, 2, budget, span)?;
                 }
                 Task::ArrayIntrinsic(operation, node, span) => {
                     let start = values.len() - operation.arity();
+                    if operation == ArrayIntrinsic::Fill {
+                        let count = usize::try_from(values[start + 1].require_integer(span)?)
+                            .expect("resolved array_fill length");
+                        let element = values[start].kind();
+                        let mut elements = reserve_array_elements(&element, count, budget, span)?;
+                        let kind =
+                            SourceType::array(element, count).expect("resolved array_fill shape");
+                        // Values are immutable; cloning nested values safely
+                        // shares their backing but creates a fresh outer array.
+                        elements.resize(count, values[start].clone());
+                        values.truncate(start);
+                        values.push(Value::Array(ArrayValue::from_checked(kind, elements)));
+                        continue;
+                    }
                     let array = values[start].as_array().expect("checked array argument");
                     let result = match operation {
+                        ArrayIntrinsic::Fill => unreachable!("array_fill evaluated separately"),
                         ArrayIntrinsic::Len => Value::Integer(array.len() as i64),
                         ArrayIntrinsic::Concat => {
                             let right = values[start + 1]
@@ -1595,6 +1592,32 @@ pub(crate) fn apply_binary(
     result.map(Value::Integer).ok_or_else(|| overflow(span))
 }
 
+fn reserve_array_elements(
+    element: &SourceType,
+    count: usize,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Vec<Value>, Diagnostic> {
+    budget.charge((count + element.node_count() + 1) as u64, span)?;
+    let bytes = ArrayValue::allocation_bytes(element, count).ok_or_else(|| {
+        Diagnostic::new(
+            DiagnosticKind::ArrayAllocation,
+            span,
+            "fixed array allocation size overflow",
+        )
+    })?;
+    budget.charge_array_allocation(bytes, span)?;
+    let mut elements = Vec::new();
+    elements.try_reserve_exact(count).map_err(|_| {
+        Diagnostic::new(
+            DiagnosticKind::ArrayAllocation,
+            span,
+            "could not reserve fixed array storage",
+        )
+    })?;
+    Ok(elements)
+}
+
 fn snapshot_array(
     array: &ArrayValue,
     budget: &mut Budget,
@@ -1636,6 +1659,47 @@ fn reserve_array_snapshot(
         )
     })?;
     Ok(elements)
+}
+
+// Keep the specialized BigInt branches out of the shared evaluator loop.
+#[inline(never)]
+fn evaluate_bigint_tuple(
+    op: BigIntTupleIntrinsic,
+    values: &mut Vec<Value>,
+    budget: &mut Budget,
+    span: Span,
+    divisor_span: Span,
+) -> Result<(), Diagnostic> {
+    let start = values.len() - op.arity();
+    let a = values[start].as_bigint().expect("typed bigint");
+    let b = values[start + 1].as_bigint().expect("typed bigint");
+    match op {
+        BigIntTupleIntrinsic::DivMod => {
+            let (q, r) = crate::bigint::divmod(a, b, budget, divisor_span)?;
+            values.truncate(start);
+            values.extend([Value::BigInt(q), Value::BigInt(r)]);
+            finish_tuple(values, 2, budget, span)
+        }
+        BigIntTupleIntrinsic::ExtendedGcd => {
+            let (g, x, y) = a.extended_gcd(b, budget, span)?;
+            values.truncate(start);
+            values.extend([Value::BigInt(g), Value::BigInt(x), Value::BigInt(y)]);
+            finish_tuple(values, 3, budget, span)
+        }
+        BigIntTupleIntrinsic::Crt => {
+            let (solution, period) = crate::bigint::BigInt::merge_congruences(
+                a,
+                b,
+                values[start + 2].as_bigint().expect("typed bigint"),
+                values[start + 3].as_bigint().expect("typed bigint"),
+                budget,
+                span,
+            )?;
+            values.truncate(start);
+            values.extend([Value::BigInt(solution), Value::BigInt(period)]);
+            finish_tuple(values, 2, budget, span)
+        }
+    }
 }
 
 fn finish_tuple(

@@ -16,7 +16,7 @@ pub enum TypeConstraint {
     Comparable,
     Integral,
     Bitwise,
-    /// A key accepted by deterministic maps: integer, boolean or string.
+    /// A key accepted by deterministic maps: integer, bigint, boolean or string.
     MapKey,
 }
 

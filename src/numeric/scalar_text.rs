@@ -1,5 +1,5 @@
 //! Pure scalar/text intrinsics, sharing the existing typed built-in boundary.
-use super::*;
+use super::{text_matcher::TextMatcher, *};
 
 fn conversion(span: Span, message: &str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::NumericConversion, span, message)
@@ -81,49 +81,59 @@ pub(super) fn evaluate(
                 .map(|value| Value::Integer(i64::from(u32::from(value))))
                 .ok_or_else(|| index_error(argument_span(1), index))
         }
-        Builtin::TextFind
-        | Builtin::TextRFind
-        | Builtin::TextCount
-        | Builtin::TextContains
-        | Builtin::TextStartsWith
-        | Builtin::TextEndsWith => {
+        Builtin::TextStartsWith | Builtin::TextEndsWith => {
             let needle = args[1].as_str().expect("checked string argument");
-            let work = if matches!(function, Builtin::TextStartsWith | Builtin::TextEndsWith) {
-                bytes(needle.len()).max(1)
-            } else if needle.is_empty() {
-                // Counting empty matches and reverse-find on empty text both
-                // traverse Unicode scalar boundaries rather than bytes.
-                if matches!(function, Builtin::TextCount | Builtin::TextRFind) {
-                    bytes(text.len()).max(1)
-                } else {
-                    1
-                }
+            budget.charge(bytes(needle.len()).max(1), span)?;
+            Ok(Value::Boolean(if function == Builtin::TextStartsWith {
+                text.starts_with(needle)
             } else {
-                bytes(text.len())
-                    .saturating_mul(bytes(needle.len()))
-                    .saturating_add(bytes(text.len()))
-                    .saturating_add(bytes(needle.len()))
-                    .max(1)
-            };
-            budget.charge(work, span)?;
-            match function {
-                Builtin::TextStartsWith => Ok(Value::Boolean(text.starts_with(needle))),
-                Builtin::TextEndsWith => Ok(Value::Boolean(text.ends_with(needle))),
-                Builtin::TextContains => Ok(Value::Boolean(text.contains(needle))),
-                Builtin::TextCount => {
-                    // Rust's non-overlapping matches respect UTF-8 boundaries.
-                    // The empty needle matches at every scalar boundary,
-                    // including both ends, so its count is text_len + 1.
-                    integer(text.matches(needle).count(), span)
+                text.ends_with(needle)
+            }))
+        }
+        Builtin::TextFind | Builtin::TextRFind | Builtin::TextCount | Builtin::TextContains => {
+            let needle = args[1].as_str().expect("checked string argument");
+            if needle.is_empty() {
+                return match function {
+                    Builtin::TextCount | Builtin::TextRFind => {
+                        budget.charge(bytes(text.len()).max(1), span)?;
+                        let boundaries =
+                            text.chars().count() + usize::from(function == Builtin::TextCount);
+                        integer(boundaries, span)
+                    }
+                    Builtin::TextContains => {
+                        budget.charge(1, span)?;
+                        Ok(Value::Boolean(true))
+                    }
+                    _ => {
+                        budget.charge(1, span)?;
+                        Ok(Value::Integer(0))
+                    }
+                };
+            }
+            if needle.len() > text.len() {
+                budget.charge(1, span)?;
+                return Ok(match function {
+                    Builtin::TextCount => Value::Integer(0),
+                    Builtin::TextContains => Value::Boolean(false),
+                    _ => Value::Integer(-1),
+                });
+            }
+            let matcher = TextMatcher::new(needle, function == Builtin::TextRFind, budget, span)?;
+            if function == Builtin::TextCount {
+                let mut count = 0;
+                matcher.each_match(text, budget, span, |_| count += 1)?;
+                return integer(count, span);
+            }
+            let offset = matcher.find(text, budget, span)?;
+            if function == Builtin::TextContains {
+                return Ok(Value::Boolean(offset.is_some()));
+            }
+            match offset {
+                Some(at) => {
+                    budget.charge(bytes(at), span)?;
+                    integer(text[..at].chars().count(), span)
                 }
-                Builtin::TextRFind => match text.rfind(needle) {
-                    Some(offset) => integer(text[..offset].chars().count(), span),
-                    None => Ok(Value::Integer(-1)),
-                },
-                _ => match text.find(needle) {
-                    Some(offset) => integer(text[..offset].chars().count(), span),
-                    None => Ok(Value::Integer(-1)),
-                },
+                None => Ok(Value::Integer(-1)),
             }
         }
         _ => unreachable!("checked scalar/text dispatch"),

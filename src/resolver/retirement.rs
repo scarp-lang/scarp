@@ -24,6 +24,8 @@ pub(crate) struct RetirementPlan {
     entry: Box<[usize]>,
     edges: Box<[RetirementEdge]>,
     slots: Box<[usize]>,
+    // Sorted (completed contract index, parameter slot) pairs.
+    after_ensures: Box<[(usize, usize)]>,
 }
 
 #[derive(Debug)]
@@ -43,6 +45,12 @@ impl RetirementPlan {
             .binary_search_by_key(&(from, target), |edge| (edge.from, edge.target))
             .ok()
             .map_or(&[], |index| &self.slots[self.edges[index].slots.clone()])
+    }
+
+    pub(crate) fn after_ensure(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        let start = self.after_ensures.partition_point(|&(i, _)| i < index);
+        let end = self.after_ensures.partition_point(|&(i, _)| i <= index);
+        self.after_ensures[start..end].iter().map(|&(_, slot)| slot)
     }
 }
 
@@ -177,13 +185,24 @@ fn plan_frame(
     }
     budget.consume(matrix_len)?;
     let mut pinned = vec![0; words];
-    for contract in contracts.iter().filter(|contract| contract.postcondition) {
+    budget.consume(contracts.len())?;
+    let mut last_ensure = Vec::new();
+    for (index, contract) in contracts
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.postcondition)
+    {
+        if last_ensure.is_empty() && parameters != 0 {
+            budget.consume(parameters)?;
+            last_ensure.resize(parameters, None);
+        }
         // The result is published into its own slot on completion. Only
         // parameters are read from the pre-return environment by ensures.
         budget.consume(contract.expression.slots.len())?;
         for &slot in contract.expression.slots.iter().flatten() {
-            if slot < parameters {
+            if slot < parameters && tracked.by_slot[slot] != UNTRACKED {
                 tracked.insert(&mut pinned, slot);
+                last_ensure[slot] = Some(index);
             }
         }
     }
@@ -195,9 +214,10 @@ fn plan_frame(
     for (pc, operation) in operations.iter().enumerate() {
         budget.consume(1)?;
         let kind = &operation.kind;
-        let flow = Flow::build(kind, pc, budget)?;
-        for edge in &flow.edges {
-            predecessors[edge.target].push(pc);
+        let mut flow = Flow::build(kind, pc, budget)?;
+        flow.normalize_edges(budget)?;
+        for (target, _) in flow.destinations() {
+            predecessors[target].push(pc);
         }
         flows.push(flow);
     }
@@ -213,10 +233,15 @@ fn plan_frame(
         budget.consume(flow.reads.len() + flow.definitions.len() + flow.retired.len())?;
         incoming.fill(0);
         for edge in &flow.edges {
-            previous.copy_from_slice(row(&live, words, edge.target));
-            budget.consume(edge.payload.len())?;
-            for_pattern_slot(edge.payload, |slot| tracked.remove(&mut previous, slot));
-            union(&mut incoming, &previous);
+            let successor = row(&live, words, edge.target);
+            if edge.payload.is_empty() {
+                union(&mut incoming, successor);
+            } else {
+                previous.copy_from_slice(successor);
+                budget.consume(edge.payload.len())?;
+                for_pattern_slot(edge.payload, |slot| tracked.remove(&mut previous, slot));
+                union(&mut incoming, &previous);
+            }
         }
         for &slot in flow.definitions.iter().chain(flow.retired) {
             tracked.remove(&mut incoming, slot);
@@ -264,23 +289,30 @@ fn plan_frame(
         // Several cases can jump to the same destination. Dropping the
         // union of their dead slots is safe because their destination has
         // the same live-in set and an empty handle has no ownership.
-        let mut exits = flow.edges.clone();
-        exits.sort_unstable_by_key(|edge| edge.target);
-        let mut remaining = &exits[..];
-        while let Some(first) = remaining.first() {
-            let same = remaining.partition_point(|edge| edge.target == first.target);
-            let target = first.target;
+        for (target, edges) in flow.destinations() {
             incoming.copy_from_slice(&previous);
-            for FlowEdge { payload, .. } in &remaining[..same] {
+            for FlowEdge { payload, .. } in edges {
                 budget.consume(payload.len())?;
                 for_pattern_slot(payload, |slot| tracked.insert(&mut incoming, slot));
             }
             difference(&mut incoming, row(&live, words, target));
             plan.push_edge(pc, target, tracked.slots_in(&incoming))?;
-            remaining = &remaining[same..];
         }
     }
-    let result = plan.finish(budget)?;
+    let mut after_ensures = Vec::new();
+    for (slot, index) in last_ensure.into_iter().enumerate() {
+        if let Some(index) = index {
+            plan.spend(2)?;
+            after_ensures.push((index, slot));
+        }
+    }
+    budget.consume(
+        after_ensures
+            .len()
+            .saturating_mul(usize::BITS as usize - after_ensures.len().leading_zeros() as usize),
+    )?;
+    after_ensures.sort_unstable();
+    let result = plan.finish(budget, after_ensures)?;
     #[cfg(test)]
     {
         let required = tracked.slots_in(&pinned).collect::<Vec<_>>();
@@ -367,8 +399,12 @@ impl PlanBuilder {
         Some(())
     }
 
-    fn finish(self, budget: &mut AnalysisBudget) -> Option<RetirementPlan> {
-        if self.entry.is_empty() && self.edges.is_empty() {
+    fn finish(
+        self,
+        budget: &mut AnalysisBudget,
+        after_ensures: Vec<(usize, usize)>,
+    ) -> Option<RetirementPlan> {
+        if self.entry.is_empty() && self.edges.is_empty() && after_ensures.is_empty() {
             return None;
         }
         budget.retained = self.remaining;
@@ -376,6 +412,7 @@ impl PlanBuilder {
             entry: self.entry.into_boxed_slice(),
             edges: self.edges.into_boxed_slice(),
             slots: self.slots.into_boxed_slice(),
+            after_ensures: after_ensures.into_boxed_slice(),
         })
     }
 }
@@ -461,5 +498,163 @@ mod tests {
         let plan = program.retirement.as_ref().unwrap();
         let pc = program.statements.len() - 1;
         assert_eq!(plan.on_edge(pc, pc + 1), [0, 126, 128, 254, 256]);
+    }
+
+    fn synthetic_subject() -> super::super::ResolvedExpression {
+        let program =
+            crate::compile("pure funcra get(subject: string) -> string { return subject; }")
+                .unwrap();
+        program.functions[0]
+            .statements
+            .iter()
+            .find_map(|operation| {
+                if let ResolvedStatement::Return { value: Some(value) } = &operation.kind {
+                    Some(value.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap()
+    }
+
+    fn op(kind: ResolvedStatement) -> ResolvedOperation {
+        ResolvedOperation {
+            kind,
+            span: crate::diagnostics::Span::default(),
+        }
+    }
+
+    #[test]
+    fn repeated_literal_destinations_fit_a_bounded_lifetime_analysis() {
+        use crate::ast::MatchLiteral;
+        let subject = synthetic_subject();
+        let cases = (0..4096)
+            .map(|literal| {
+                (
+                    MatchLiteral::Integer(literal),
+                    if literal < 2048 { 1 } else { 2 },
+                )
+            })
+            .collect();
+        let operations = [
+            op(ResolvedStatement::MatchLiteral {
+                value: subject.clone(),
+                cases,
+                otherwise: 2,
+            }),
+            op(ResolvedStatement::Return {
+                value: Some(subject),
+            }),
+            op(ResolvedStatement::Return { value: None }),
+        ];
+        let mut budget = AnalysisBudget {
+            work: 10_000,
+            retained: 32,
+        };
+        let plan = plan_frame(
+            &operations,
+            (0..130).map(|_| Some(ValueType::String)),
+            1,
+            &[],
+            &mut budget,
+        )
+        .expect("a wide dispatch to only two distinct destinations");
+        assert!(plan.on_entry().is_empty());
+        assert!(plan.on_edge(0, 1).is_empty());
+        assert_eq!(plan.on_edge(0, 2), [0]);
+        assert_eq!(plan.edges.len(), 1);
+        assert!(budget.work > 1_000);
+    }
+
+    #[test]
+    fn match_payloads_to_the_same_destination_are_not_collapsed() {
+        use crate::resolver::{variants::MatchPayload, DestructureStep, MatchTarget};
+        let subject = synthetic_subject();
+        let arm = |instruction, slot: Option<usize>| MatchTarget {
+            instruction,
+            payload: slot.map(|slot| MatchPayload {
+                steps: Box::new([DestructureStep::Bind(slot)]),
+                span: crate::diagnostics::Span::default(),
+            }),
+        };
+        let operations = [
+            op(ResolvedStatement::Match {
+                value: subject.clone(),
+                dispatch: Box::new([arm(2, Some(2)), arm(1, None), arm(2, Some(1))]),
+            }),
+            op(ResolvedStatement::Return {
+                value: Some(subject),
+            }),
+            op(ResolvedStatement::Return { value: None }),
+        ];
+        let mut budget = AnalysisBudget {
+            work: 200,
+            retained: 32,
+        };
+        let plan = plan_frame(
+            &operations,
+            (0..3).map(|_| Some(ValueType::String)),
+            1,
+            &[],
+            &mut budget,
+        )
+        .unwrap();
+        assert!(plan.on_edge(0, 1).is_empty());
+        assert_eq!(plan.on_edge(0, 2), [0, 1, 2]);
+        assert_eq!(plan.edges.len(), 1);
+    }
+
+    #[test]
+    fn sorting_consumes_optional_analysis_budget_only_when_needed() {
+        use crate::ast::MatchLiteral;
+        let statement = |targets: &[usize]| ResolvedStatement::MatchLiteral {
+            value: synthetic_subject(),
+            cases: targets
+                .iter()
+                .enumerate()
+                .map(|(i, &target)| (MatchLiteral::Integer(i as i64), target))
+                .collect(),
+            otherwise: 2,
+        };
+        let ordered = statement(&[1, 1, 2]);
+        let unordered = statement(&[2, 1, 1]);
+        let mut extraction = AnalysisBudget {
+            work: 100,
+            retained: 0,
+        };
+        let mut ordered = Flow::build(&ordered, 0, &mut extraction).unwrap();
+        let mut unordered = Flow::build(&unordered, 0, &mut extraction).unwrap();
+        let mut budget = AnalysisBudget {
+            work: 4,
+            retained: 0,
+        };
+        assert_eq!(ordered.normalize_edges(&mut budget), Some(()));
+        assert_eq!(budget.work, 0);
+        assert_eq!(
+            ordered
+                .destinations()
+                .map(|(target, _)| target)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        let mut budget = AnalysisBudget {
+            work: 4,
+            retained: 0,
+        };
+        assert_eq!(unordered.normalize_edges(&mut budget), None);
+        assert_eq!(budget.work, 0);
+        let mut budget = AnalysisBudget {
+            work: 12,
+            retained: 0,
+        };
+        assert_eq!(unordered.normalize_edges(&mut budget), Some(()));
+        assert_eq!(budget.work, 0);
+        assert_eq!(
+            unordered
+                .destinations()
+                .map(|(target, _)| target)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
     }
 }

@@ -168,3 +168,150 @@ fn malformed_manifest_never_falls_back_to_an_unrelated_source() {
         "{malformed_option:?}"
     );
 }
+
+#[test]
+fn explicit_exec_directory_reports_missing_manifest_without_running_any_fallback() {
+    let ws = Workspace::new();
+    ws.write("main.srp", "print(100);");
+    ws.write("selected/main.srp", "print(200);");
+
+    let result = cli(&ws.0, &["exec", "--diagnostic-format=json", "selected"]);
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(result.stdout.is_empty());
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert!(stderr.contains("\"schema_version\":1"), "{stderr}");
+    assert!(stderr.contains("\"code\":null"), "{stderr}");
+    assert!(
+        stderr.contains("could not open scarp.project or Scarp.project"),
+        "{stderr}"
+    );
+    let legacy = cli(&ws.0, &["run", "selected"]);
+    assert_eq!(legacy.status.code(), Some(1), "{legacy:?}");
+    assert!(String::from_utf8(legacy.stderr)
+        .unwrap()
+        .contains("could not read"));
+}
+
+#[test]
+fn option_errors_are_reported_before_target_resolution_with_exec_help() {
+    let ws = Workspace::new();
+    ws.write("scarp.project", "not a manifest");
+    ws.write("src/main.srp", "print(100);");
+    ws.write("1/scarp.project", "also not a manifest");
+    for (args, expected) in [
+        (vec!["--max-steps"], "expected a decimal execution limit"),
+        (
+            vec!["--max-steps", "1", "--max-steps", "1"],
+            "execution limit options cannot be repeated",
+        ),
+        (
+            vec!["--interactive", "--interactive"],
+            "--interactive cannot be repeated",
+        ),
+        (vec!["--input-file", "--"], "--input-file requires a path"),
+        (
+            vec!["--max-steps", "one"],
+            "execution limits must contain decimal digits only",
+        ),
+        (
+            vec!["--", "1", "extra"],
+            "expected a command and a file path",
+        ),
+    ] {
+        let mut command = vec!["exec", "--diagnostic-format=json"];
+        command.extend(args);
+        let result = cli(&ws.0, &command);
+        assert_eq!(result.status.code(), Some(2), "{command:?}: {result:?}");
+        assert!(result.stdout.is_empty());
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+        assert!(stderr.contains("\"code\":null"), "{stderr}");
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(stderr.contains("Usage: scarp exec"), "{stderr}");
+    }
+}
+
+#[test]
+fn option_separator_does_not_reinterpret_native_target_names() {
+    let ws = Workspace::new();
+    ws.write("--interactive", "print(19);");
+    ws.write("--diagnostic-format=json", "print(23);");
+    ws.write("--project/scarp.project",
+        "project \"demo\" { version: \"0.1.0\" entry: \"custom.srp\" type: \"application\" dependencies {} }");
+    ws.write("--project/custom.srp", "print(29);");
+    for (args, stdout) in [
+        (vec!["exec", "--", "--interactive"], &b"19\n"[..]),
+        (vec!["exec", "--", "--diagnostic-format=json"], &b"23\n"[..]),
+        (vec!["exec", "--", "--project"], &b"29\n"[..]),
+        (vec!["run", "--", "--project"], &b"29\n"[..]),
+        (vec!["launch", "--", "--project"], &b"29\n"[..]),
+    ] {
+        let result = cli(&ws.0, &args);
+        assert!(result.status.success(), "{args:?}: {result:?}");
+        assert_eq!(result.stdout, stdout);
+        assert!(result.stderr.is_empty());
+    }
+    fs::remove_file(ws.0.join("--diagnostic-format=json")).unwrap();
+    let result = cli(&ws.0, &["exec", "--", "--diagnostic-format=json"]);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8(result.stderr)
+        .unwrap()
+        .starts_with("error[E0038]"));
+}
+
+#[test]
+fn project_execution_preserves_cwd_relative_input_and_quota() {
+    let ws = Workspace::new();
+    ws.write("project/scarp.project",
+        "project \"demo\" { version: \"0.1.0\" entry: \"main.srp\" type: \"application\" dependencies {} }");
+    ws.write("project/main.srp", "print(input_integer(\"N: \") * 2);");
+    ws.write("project/data.txt", "99\n");
+    ws.write("data.txt", "21\r\n");
+
+    for command in ["exec", "launch", "run"] {
+        let result = cli(
+            &ws.0,
+            &[
+                command,
+                "--interactive",
+                "--input-file",
+                "data.txt",
+                "--max-input-line-bytes",
+                "4",
+                "project",
+            ],
+        );
+        assert!(result.status.success(), "{command}: {result:?}");
+        assert_eq!(result.stdout, b"N: 42\n");
+        assert!(result.stderr.is_empty());
+    }
+    let result = cli(
+        &ws.0,
+        &[
+            "exec",
+            "--input-file",
+            "data.txt",
+            "--max-input-line-bytes",
+            "3",
+            "project",
+        ],
+    );
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert_eq!(result.stdout, b"N: ");
+    assert!(String::from_utf8(result.stderr).unwrap().contains("quota"));
+}
+
+#[test]
+fn default_discovery_does_not_walk_up_to_a_parent_project() {
+    let ws = Workspace::new();
+    ws.write("scarp.project",
+        "project \"demo\" { version: \"0.1.0\" entry: \"main.srp\" type: \"application\" dependencies {} }");
+    ws.write("main.srp", "print(73);");
+    ws.write("child/not-an-entry.srp", "print(59);");
+    let result = cli(&ws.0.join("child"), &["exec", "--max-steps", "10000", "--"]);
+    assert_eq!(result.status.code(), Some(2), "{result:?}");
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8(result.stderr)
+        .unwrap()
+        .contains("no Scarp entrypoint"));
+}

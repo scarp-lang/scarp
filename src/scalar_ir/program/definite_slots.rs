@@ -34,6 +34,49 @@ impl SlotSet {
         }
     }
 
+    /// Occupy a contiguous, bounded stack lane interval using whole words.
+    pub(super) fn insert_range(&mut self, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        if end - start == 1 {
+            self.insert(start);
+            return;
+        }
+        let first = start / 64;
+        let last = (end - 1) / 64;
+        for (index, word) in self
+            .0
+            .iter_mut()
+            .enumerate()
+            .skip(first)
+            .take(last - first + 1)
+        {
+            let origin = index * 64;
+            let lower = start.saturating_sub(origin).min(64);
+            let upper = end.saturating_sub(origin).min(64);
+            if lower < upper {
+                let through_upper = u64::MAX >> (64 - upper);
+                *word |= through_upper & (u64::MAX << lower);
+            }
+        }
+    }
+
+    /// Find the first occupied or vacant lane without examining its
+    /// preceding lanes one by one. The universe is exactly 256 lanes.
+    pub(super) fn next_matching(self, start: usize, occupied: bool) -> Option<usize> {
+        self.0
+            .iter()
+            .enumerate()
+            .skip(start / 64)
+            .find_map(|(index, &word)| {
+                let origin = index * 64;
+                let lower = start.saturating_sub(origin);
+                let candidates = (if occupied { word } else { !word }) & (u64::MAX << lower);
+                (candidates != 0).then(|| origin + candidates.trailing_zeros() as usize)
+            })
+    }
+
     fn remove(&mut self, slot: usize) {
         if let Some(word) = self.0.get_mut(slot / 64) {
             *word &= !(1_u64 << (slot % 64));

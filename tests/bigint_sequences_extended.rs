@@ -146,3 +146,58 @@ fn invalid_domains_types_and_budgets_are_rejected_atomically() {
         assert!(scarp::compile(&format!("print({expression});")).is_err());
     }
 }
+
+#[test]
+fn square_residue_sieve_is_exact_across_decimal_limb_boundaries() {
+    // The reference expectation is established in u128, independently of
+    // Scarp's limb representation and root procedure.
+    let mut expected = String::new();
+    let mut source = String::new();
+    for root in [
+        2_u128,
+        10,
+        31_622,
+        31_623,
+        999_999_999,
+        1_000_000_000,
+        1_000_000_001,
+        u64::MAX as u128,
+    ] {
+        let square = root * root;
+        for (value, is_square) in [(square - 1, false), (square, true), (square + 1, false)] {
+            source.push_str(&format!(
+                "print(bigint_is_perfect_square(bigint(\"{value}\")));\n"
+            ));
+            expected.push_str(if is_square { "true\n" } else { "false\n" });
+        }
+    }
+    assert_eq!(run(&source), expected);
+}
+
+#[test]
+fn square_residue_survivors_still_require_an_exact_root() {
+    // 64 * 4095 is congruent to zero for both sieves but is not a square.
+    assert_eq!(
+        run(r#"print(bigint_is_perfect_square(bigint("262080")));"#),
+        "false\n"
+    );
+}
+
+#[test]
+fn long_nonsquares_are_rejected_before_the_budget_can_fund_a_root() {
+    // Low limb passes modulo 64. Since 10^k ≡ 1 mod 9 for every k,
+    // 10^300 + 64 ≡ 2 mod 9, and is rejected by the full limb pass.
+    let magnitude = format!("1{:0>300}", 64);
+    let source = format!("print(bigint_is_perfect_square(bigint(\"{magnitude}\")));");
+    let options = ExecutionOptions {
+        limits: ExecutionLimits {
+            max_steps: 1_000,
+            ..ExecutionLimits::default()
+        },
+        ..ExecutionOptions::default()
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    scarp::run_with_io_and_options(&source, &mut out, &mut err, options).unwrap();
+    assert_eq!(out, b"false\n");
+    assert!(err.is_empty());
+}

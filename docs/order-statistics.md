@@ -22,9 +22,10 @@ print(quantile(values, 0.75)); // 4.75
 
 Runnable example: [`examples/order_statistics.srp`](../examples/order_statistics.srp).
 
-Both functions sort an **independent, bounded copy** of the visible values
-in ascending numerical order; they never reorder the user's input. The
-definition is the widely used type-7 linear rank interpolation: for
+Both functions select only the required ranks from an **independent, bounded
+copy** of the visible values. Endpoints and singleton vectors do not need a
+copy. Neither function reorders the user's input. The definition is type-7
+linear rank interpolation: for
 `N` sorted values and a fraction `p`, compute
 `rank = (N - 1) * p` and interpolate between the floor/ceiling positions.
 In particular, `median(v)` is equivalent to `quantile(v, 0.5)`.
@@ -44,11 +45,11 @@ always yields its only element for any permitted fraction.
   produces **E0034** at the fraction argument.
 - Wrong types and argument counts use existing **E0015** and **E0024**
   diagnostics. Vector inputs cannot exceed **65,536** elements.
-- Each successful nonempty evaluation precharges
-  `N × (floor(log2(N)) + 5)` work steps, independent of values, ties,
-  or fraction. Only **8 × N bytes** of additional numerical payload are
-  allocated, for one sortable copy; they are charged to
-  `--max-vector-bytes` **before allocation**. Every call uses the same
+- Interior ranks on vectors longer than one precharge
+  `N × (floor(log2(N)) + 5)` work steps, independent of values and ties.
+  The single selection copy costs **8 × N bytes**, charged against
+  `--max-vector-bytes` **before allocation**. Endpoints and singletons
+  precharge `N` steps and need no extra vector bytes. All calls share the
   cumulative execution quota, including calls on views of one shared vector.
 - Work and allocation failures produce **E0017** and **E0036**
   respectively. Errors do not publish partially evaluated output.

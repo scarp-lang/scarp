@@ -177,3 +177,15 @@ fn windows_and_equal_scores_keep_independent_immutable_inputs() {
         "[0.5, 0.5]\n[20.0, 1.0, 1.0, 5.0]\n"
     );
 }
+
+#[test]
+fn tempered_logs_keep_tiny_tail_at_non_initial_maximum() {
+    let scores = [-92.0, 0.0, -90.0, -2000.0];
+    let logs = numbers(Builtin::LogSoftmaxTemp, &scores, 2.0);
+    let tail = (-45.0_f64).exp() + (-46.0_f64).exp();
+    assert_eq!(logs[1], -tail.ln_1p());
+    assert_eq!(logs[3], -1000.0);
+    let ties = numbers(Builtin::LogSoftmaxTemp, &[0.0, -90.0, -0.0], 2.0);
+    assert_eq!(ties[0], -2.0_f64.ln());
+    assert_eq!(ties[2], ties[0]);
+}
