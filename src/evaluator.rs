@@ -38,11 +38,46 @@ pub fn evaluate_value(expression: &Expression) -> Result<Value, Diagnostic> {
     )
 }
 
+const LITERAL_CACHE_SLOTS: usize = 32;
+const MAX_CACHED_LITERAL_BYTES: usize = 256;
+
+/// Keep a bounded number of small literal payloads for one execution. The
+/// identity key is borrowed from the resolved program, so an evicted or
+/// out-of-scope source allocation cannot be mistaken for another string.
+#[derive(Default)]
+pub(crate) struct LiteralCache<'a> {
+    entries: [Option<(&'a str, std::sync::Arc<str>)>; LITERAL_CACHE_SLOTS],
+}
+
+impl<'a> LiteralCache<'a> {
+    fn index(text: &str) -> usize {
+        // Heap addresses are aligned, while the length helps distribute
+        // short neighboring literals. Collisions only affect reuse.
+        ((text.as_ptr() as usize >> 4) ^ text.len()) & (LITERAL_CACHE_SLOTS - 1)
+    }
+
+    fn intern(&mut self, text: &'a str) -> std::sync::Arc<str> {
+        if text.len() > MAX_CACHED_LITERAL_BYTES {
+            return std::sync::Arc::from(text);
+        }
+        let entry = &mut self.entries[Self::index(text)];
+        if let Some((source, value)) = entry {
+            if std::ptr::eq(*source, text) {
+                return value.clone();
+            }
+        }
+        let value: std::sync::Arc<str> = std::sync::Arc::from(text);
+        *entry = Some((text, value.clone()));
+        value
+    }
+}
+
 /// Scratch storage belongs to one execution, never to the immutable program.
 #[derive(Default)]
 pub(crate) struct Workspace {
     values: Vec<Value>,
     tasks: Vec<Task>,
+    map_order: Vec<usize>,
     tensor_tape: Option<Box<numeric::tensor_graph::TapeWorkspace>>,
 }
 
@@ -67,12 +102,60 @@ enum Task {
     UserCall(usize, usize, Span),
     Io(IoBuiltin, Span),
     Visit(usize),
+    VisitSiblings {
+        parent: usize,
+        next: usize,
+        count: usize,
+    },
     Negate(Span),
     Not(Span),
     Boolean(Span),
     Binary(BinaryOperator, Span),
     Logical(LogicalOperator, usize, Span),
     Conditional(usize, usize, Span),
+}
+
+const MAX_EAGER_CHILD_TASKS: usize = 32;
+
+fn schedule_children(
+    tasks: &mut Vec<Task>,
+    parent: usize,
+    count: usize,
+    children: impl DoubleEndedIterator<Item = usize>,
+) {
+    if count > MAX_EAGER_CHILD_TASKS {
+        tasks.push(Task::VisitSiblings {
+            parent,
+            next: 0,
+            count,
+        });
+    } else {
+        for child in children.rev() {
+            tasks.push(Task::Visit(child));
+        }
+    }
+}
+
+fn child_at(parent: &ExpressionKind, index: usize) -> usize {
+    match parent {
+        ExpressionKind::UserCall { arguments, .. } => arguments[index].expression,
+        ExpressionKind::Record { fields, .. } => fields[index].expression,
+        ExpressionKind::Tuple { elements }
+        | ExpressionKind::Tensor { elements, .. }
+        | ExpressionKind::Array { elements, .. }
+        | ExpressionKind::List { elements, .. }
+        | ExpressionKind::Vector { elements }
+        | ExpressionKind::Integers { elements } => elements[index],
+        ExpressionKind::Map { entries, .. } => {
+            let (key, value) = entries[index / 2];
+            if index % 2 == 0 {
+                key
+            } else {
+                value
+            }
+        }
+        _ => unreachable!("only wide ordered expressions have sibling cursors"),
+    }
 }
 
 pub(crate) enum Evaluation {
@@ -85,7 +168,7 @@ pub(crate) enum Evaluation {
     },
     Call {
         node: usize,
-        arguments: Vec<Value>,
+        argument_count: usize,
         span: Span,
     },
 }
@@ -132,6 +215,7 @@ impl Workspace {
     pub(crate) fn clear(&mut self) {
         self.values.clear();
         self.tasks.clear();
+        self.map_order.clear();
         if let Some(tape) = &mut self.tensor_tape {
             tape.clear();
         }
@@ -145,6 +229,9 @@ impl Workspace {
         if self.tasks.capacity() > max_items {
             self.tasks = Vec::new();
         }
+        if self.map_order.capacity() > max_items {
+            self.map_order = Vec::new();
+        }
         if let Some(tape) = &mut self.tensor_tape {
             tape.retire_for_reuse(max_items);
         }
@@ -157,7 +244,7 @@ impl Workspace {
         budget: &mut Budget,
     ) -> Result<Value, Diagnostic> {
         self.start(expression);
-        match self.resume(expression, environment, budget)? {
+        match self.resume(expression, environment, budget, None)? {
             Evaluation::Complete(value) => Ok(value),
             Evaluation::Io {
                 builtin,
@@ -203,20 +290,63 @@ impl Workspace {
         self.values.push(value);
     }
 
-    pub(crate) fn resume(
+    /// Consume only the completed arguments at the end of the operand stack.
+    /// The earlier values belong to the suspended caller expression.
+    pub(crate) fn transfer_call_arguments(
         &mut self,
-        expression: &ResolvedExpression,
+        count: usize,
+        parameters: &[usize],
+        environment: &mut [Value],
+        supplied: &mut [bool],
+    ) {
+        debug_assert_eq!(count, parameters.len());
+        if count == 0 {
+            return;
+        }
+        let start = self.values.len() - count;
+        for (&parameter, value) in parameters.iter().zip(self.values.drain(start..)) {
+            environment[parameter] = value;
+            supplied[parameter] = true;
+        }
+    }
+
+    pub(crate) fn resume<'a>(
+        &mut self,
+        expression: &'a ResolvedExpression,
         environment: &[Value],
         budget: &mut Budget,
+        mut literals: Option<&mut LiteralCache<'a>>,
     ) -> Result<Evaluation, Diagnostic> {
         let Self {
             values,
             tasks,
+            map_order,
             tensor_tape,
         } = self;
         while let Some(task) = tasks.pop() {
+            // A continuation represents an old Visit, not a new source step.
+            // Keep only one cursor for the parent's remaining siblings,
+            // including across input and user-call suspension.
+            let task = match task {
+                Task::VisitSiblings {
+                    parent,
+                    next,
+                    count,
+                } => {
+                    if next + 1 < count {
+                        tasks.push(Task::VisitSiblings {
+                            parent,
+                            next: next + 1,
+                            count,
+                        });
+                    }
+                    Task::Visit(child_at(&expression.syntax.nodes()[parent].kind, next))
+                }
+                task => task,
+            };
             let span = match &task {
                 Task::Visit(index) => expression.syntax.nodes()[*index].span,
+                Task::VisitSiblings { .. } => unreachable!("expanded sibling cursor"),
                 Task::UserCall(_, _, span)
                 | Task::Tuple(_, span)
                 | Task::Numeric(_, span)
@@ -245,6 +375,7 @@ impl Workspace {
             };
             budget.charge(1, span)?;
             match task {
+                Task::VisitSiblings { .. } => unreachable!("expanded sibling cursor"),
                 Task::Visit(index) => {
                     let node = &expression.syntax.nodes()[index];
                     match &node.kind {
@@ -314,9 +445,12 @@ impl Workspace {
                                 }
                                 _ => Task::UserCall(index, arguments.len(), node.span),
                             });
-                            for argument in arguments.iter().rev() {
-                                tasks.push(Task::Visit(argument.expression));
-                            }
+                            schedule_children(
+                                tasks,
+                                index,
+                                arguments.len(),
+                                arguments.iter().map(|argument| argument.expression),
+                            );
                         }
                         ExpressionKind::Variant(constructor) => {
                             tasks.push(Task::Variant(
@@ -330,9 +464,12 @@ impl Workspace {
                         }
                         ExpressionKind::Record { fields, .. } => {
                             tasks.push(Task::Record(index, node.span));
-                            for field in fields.iter().rev() {
-                                tasks.push(Task::Visit(field.expression));
-                            }
+                            schedule_children(
+                                tasks,
+                                index,
+                                fields.len(),
+                                fields.iter().map(|field| field.expression),
+                            );
                         }
                         ExpressionKind::Field { receiver, .. } => {
                             tasks.push(Task::Field(index, node.span));
@@ -340,34 +477,48 @@ impl Workspace {
                         }
                         ExpressionKind::Tuple { elements } => {
                             tasks.push(Task::Tuple(elements.len(), node.span));
-                            for &element in elements.iter().rev() {
-                                tasks.push(Task::Visit(element));
-                            }
+                            schedule_children(
+                                tasks,
+                                index,
+                                elements.len(),
+                                elements.iter().copied(),
+                            );
                         }
                         ExpressionKind::Tensor { elements, .. } => {
                             tasks.push(Task::Numeric(NumericTask::Construct(index), node.span));
-                            for &element in elements.iter().rev() {
-                                tasks.push(Task::Visit(element));
-                            }
+                            schedule_children(
+                                tasks,
+                                index,
+                                elements.len(),
+                                elements.iter().copied(),
+                            );
                         }
                         ExpressionKind::Array { elements, .. } => {
                             tasks.push(Task::Array(index, node.span));
-                            for &element in elements.iter().rev() {
-                                tasks.push(Task::Visit(element));
-                            }
+                            schedule_children(
+                                tasks,
+                                index,
+                                elements.len(),
+                                elements.iter().copied(),
+                            );
                         }
                         ExpressionKind::List { elements, .. } => {
                             tasks.push(Task::List(index, node.span));
-                            for &element in elements.iter().rev() {
-                                tasks.push(Task::Visit(element));
-                            }
+                            schedule_children(
+                                tasks,
+                                index,
+                                elements.len(),
+                                elements.iter().copied(),
+                            );
                         }
                         ExpressionKind::Map { entries, .. } => {
                             tasks.push(Task::Map(index, node.span));
-                            for &(key, value) in entries.iter().rev() {
-                                tasks.push(Task::Visit(value));
-                                tasks.push(Task::Visit(key));
-                            }
+                            schedule_children(
+                                tasks,
+                                index,
+                                2 * entries.len(),
+                                entries.iter().flat_map(|&(key, value)| [key, value]),
+                            );
                         }
                         ExpressionKind::Vector { elements }
                         | ExpressionKind::Integers { elements } => {
@@ -376,9 +527,12 @@ impl Workspace {
                                 matches!(&node.kind, ExpressionKind::Integers { .. }),
                                 node.span,
                             ));
-                            for &element in elements.iter().rev() {
-                                tasks.push(Task::Visit(element));
-                            }
+                            schedule_children(
+                                tasks,
+                                index,
+                                elements.len(),
+                                elements.iter().copied(),
+                            );
                         }
                         ExpressionKind::Index {
                             vector,
@@ -396,7 +550,10 @@ impl Workspace {
                         ExpressionKind::Boolean(value) => values.push(Value::Boolean(*value)),
                         ExpressionKind::String(value) => {
                             budget.charge_text_allocation(value.len(), node.span)?;
-                            values.push(Value::from(value.as_str()));
+                            values.push(match literals.as_deref_mut() {
+                                Some(cache) => Value::String(cache.intern(value)),
+                                None => Value::from(value.as_str()),
+                            });
                         }
                         ExpressionKind::Name(name) => {
                             let value = expression.slots[index]
@@ -446,12 +603,27 @@ impl Workspace {
                             right,
                             operator_span,
                         } => {
-                            tasks.push(match expression.calls[index] {
-                                Some(ResolvedCall::Tensor(operation)) => {
-                                    Task::Numeric(NumericTask::Tensor(operation, 2), *operator_span)
-                                }
-                                _ => Task::Binary(*operator, *operator_span),
-                            });
+                            if let Some(ResolvedCall::Tensor(operation)) = expression.calls[index] {
+                                tasks.push(Task::Numeric(
+                                    NumericTask::Tensor(operation, 2),
+                                    *operator_span,
+                                ));
+                            } else if direct_operand(&expression.syntax.nodes()[*left].kind)
+                                && direct_operand(&expression.syntax.nodes()[*right].kind)
+                            {
+                                values.push(evaluate_direct_binary(
+                                    expression,
+                                    environment,
+                                    *left,
+                                    *right,
+                                    *operator,
+                                    *operator_span,
+                                    budget,
+                                )?);
+                                continue;
+                            } else {
+                                tasks.push(Task::Binary(*operator, *operator_span));
+                            }
                             tasks.push(Task::Visit(*right));
                             tasks.push(Task::Visit(*left));
                         }
@@ -559,8 +731,7 @@ impl Workspace {
                         .clone()
                         .unwrap_or_else(|| values[start].kind());
                     let mut elements = reserve_array_elements(&element, count, budget, span)?;
-                    let kind =
-                        SourceType::array(element, count).expect("resolved fixed array shape");
+                    let kind = array_result_kind(expression, node, &element, count);
                     elements.extend(values.drain(start..));
                     values.push(Value::Array(ArrayValue::from_checked(kind, elements)));
                 }
@@ -586,7 +757,7 @@ impl Workspace {
                         )
                     })?;
                     budget.charge_list_allocation(bytes, span)?;
-                    let kind = SourceType::list(element).expect("resolved list element type");
+                    let kind = list_result_kind(expression, node, &element);
                     let mut items = Vec::new();
                     items.try_reserve_exact(count).map_err(|_| {
                         Diagnostic::new(
@@ -611,8 +782,7 @@ impl Workspace {
                     let (key, value) = empty_types
                         .clone()
                         .unwrap_or_else(|| (values[start].kind(), values[start + 1].kind()));
-                    let kind =
-                        SourceType::map(&key, &value).expect("resolved map key and value types");
+                    let kind = map_result_kind(expression, node, &key, &value);
                     budget.charge(
                         (2 * count + key.node_count() + value.node_count() + 1) as u64,
                         span,
@@ -634,33 +804,48 @@ impl Workspace {
                             "cannot reserve ordered map storage",
                         )
                     })?;
-                    let mut incoming = values.drain(start..);
-                    for _ in 0..count {
-                        let entry_key = incoming.next().expect("resolved key");
-                        let entry_value = incoming.next().expect("resolved value");
-                        let mut low = 0;
-                        let mut high = sorted.len();
-                        while low < high {
-                            let mid = low + (high - low) / 2;
-                            budget.charge(key_work(&entry_key, &sorted[mid].0), span)?;
-                            match key_compare(&entry_key, &sorted[mid].0) {
-                                std::cmp::Ordering::Less => high = mid,
-                                std::cmp::Ordering::Equal => {
-                                    return Err(Diagnostic::new(
-                                        DiagnosticKind::MapKey,
-                                        span,
-                                        "duplicate key in map literal",
-                                    ));
-                                }
-                                std::cmp::Ordering::Greater => low = mid + 1,
-                            }
+                    // Keep large-literal shifts to small offsets instead of
+                    // full pairs of owned values. The previous direct path
+                    // remains cheap for small literals and available if the
+                    // optional scratch allocation fails.
+                    const MIN_INDIRECT_MAP_ENTRIES: usize = 32;
+                    map_order.clear();
+                    if count >= MIN_INDIRECT_MAP_ENTRIES
+                        && map_order.try_reserve_exact(count).is_ok()
+                    {
+                        for source in 0..count {
+                            let position = ordered_map_insert_position(
+                                &values[start + 2 * source],
+                                map_order.len(),
+                                |mid| &values[start + 2 * map_order[mid]],
+                                budget,
+                                span,
+                            )?;
+                            map_order.insert(position, source);
                         }
-                        // Shifting a contiguous suffix is bounded and charged,
-                        // even when keys arrive in descending order.
-                        budget.charge((sorted.len() - low) as u64, span)?;
-                        sorted.insert(low, (entry_key, entry_value));
+                        for source in map_order.drain(..) {
+                            let offset = start + 2 * source;
+                            sorted.push((
+                                std::mem::replace(&mut values[offset], Value::Unit),
+                                std::mem::replace(&mut values[offset + 1], Value::Unit),
+                            ));
+                        }
+                        values.truncate(start);
+                    } else {
+                        let mut incoming = values.drain(start..);
+                        for _ in 0..count {
+                            let entry_key = incoming.next().expect("resolved key");
+                            let entry_value = incoming.next().expect("resolved value");
+                            let position = ordered_map_insert_position(
+                                &entry_key,
+                                sorted.len(),
+                                |mid| &sorted[mid].0,
+                                budget,
+                                span,
+                            )?;
+                            sorted.insert(position, (entry_key, entry_value));
+                        }
                     }
-                    drop(incoming);
                     values.push(Value::Map(MapValue::from_checked(kind, sorted)));
                 }
                 Task::Vector(count, integers, span) => {
@@ -812,8 +997,7 @@ impl Workspace {
                             .expect("resolved array_fill length");
                         let element = values[start].kind();
                         let mut elements = reserve_array_elements(&element, count, budget, span)?;
-                        let kind =
-                            SourceType::array(element, count).expect("resolved array_fill shape");
+                        let kind = array_result_kind(expression, node, &element, count);
                         // Values are immutable; cloning nested values safely
                         // shares their backing but creates a fresh outer array.
                         elements.resize(count, values[start].clone());
@@ -839,8 +1023,12 @@ impl Workspace {
                                     reserve_array_snapshot(array, length, budget, span)?;
                                 elements.extend_from_slice(array.elements());
                                 elements.extend_from_slice(right.elements());
-                                let kind = SourceType::array(array.element_type(), length)
-                                    .expect("resolved concatenated array shape");
+                                let kind = array_result_kind(
+                                    expression,
+                                    node,
+                                    array.element_type(),
+                                    length,
+                                );
                                 Value::Array(ArrayValue::from_checked(kind, elements))
                             }
                         }
@@ -891,14 +1079,30 @@ impl Workspace {
                             let first = check_index(1)?;
                             if operation == ArrayIntrinsic::Swap {
                                 let second = check_index(2)?;
-                                snapshot_array(array, budget, span, |items| {
-                                    items.swap(first, second);
-                                })?
+                                if first == second {
+                                    charge_array_snapshot(array, array.len(), budget, span)?;
+                                    Value::Array(array.clone())
+                                } else {
+                                    snapshot_array(array, budget, span, |items| {
+                                        items.swap(first, second);
+                                    })?
+                                }
                             } else {
-                                snapshot_array(array, budget, span, |items| {
-                                    items[first] = values[start + 2].clone();
-                                })?
+                                let mut items =
+                                    reserve_array_snapshot(array, array.len(), budget, span)?;
+                                copy_snapshot_with_value(
+                                    &mut items,
+                                    array.elements(),
+                                    first,
+                                    true,
+                                    values[start + 2].clone(),
+                                );
+                                Value::Array(ArrayValue::from_checked(array.kind().clone(), items))
                             }
+                        }
+                        ArrayIntrinsic::Reverse if array.len() <= 1 => {
+                            charge_array_snapshot(array, array.len(), budget, span)?;
+                            Value::Array(array.clone())
                         }
                         ArrayIntrinsic::Reverse => snapshot_array(array, budget, span, |items| {
                             items.reverse();
@@ -1000,6 +1204,14 @@ impl Workspace {
                                 )
                             })?;
                         budget.charge_list_allocation(bytes, span)?;
+                        if (operation == ListIntrinsic::Swap && index == second_index)
+                            || (operation == ListIntrinsic::Reverse && length <= 1)
+                        {
+                            let unchanged = Value::List(list.clone());
+                            values.truncate(start);
+                            values.push(unchanged);
+                            continue;
+                        }
                         let mut items = Vec::new();
                         items.try_reserve_exact(length).map_err(|_| {
                             Diagnostic::new(
@@ -1015,9 +1227,13 @@ impl Workspace {
                                 items.push(values[start + 1].clone());
                             }
                             ListIntrinsic::Set => {
-                                items.extend_from_slice(elements);
-                                items[index.expect("checked list index")] =
-                                    values[start + 2].clone();
+                                copy_snapshot_with_value(
+                                    &mut items,
+                                    elements,
+                                    index.expect("checked list index"),
+                                    true,
+                                    values[start + 2].clone(),
+                                );
                             }
                             ListIntrinsic::Remove => {
                                 let index = index.expect("checked list index");
@@ -1117,8 +1333,7 @@ impl Workspace {
                                     value.clone()
                                 });
                             }
-                            let kind = SourceType::list(projected)
-                                .expect("resolver checked projected list type");
+                            let kind = list_result_kind(expression, node, projected);
                             Value::List(ListValue::from_checked(kind, items))
                         }
                         MapIntrinsic::Contains => {
@@ -1197,17 +1412,19 @@ impl Workspace {
                                     entries.extend_from_slice(&previous[index + 1..]);
                                 }
                                 MapIntrinsic::Set => {
-                                    entries.extend_from_slice(map.entries());
-                                    let new_pair =
-                                        (values[start + 1].clone(), values[start + 2].clone());
-                                    if let Some(index) = found {
-                                        entries[index] = new_pair;
-                                    } else {
-                                        // Count the suffix shift, including the
-                                        // worst-case descending-key insertion.
-                                        budget.charge((entries.len() - insertion) as u64, span)?;
-                                        entries.insert(insertion, new_pair);
+                                    let previous = map.entries();
+                                    if found.is_none() {
+                                        // Preserve the logical suffix-work charge even
+                                        // though we now write the sorted suffix once.
+                                        budget.charge((previous.len() - insertion) as u64, span)?;
                                     }
+                                    copy_snapshot_with_value(
+                                        &mut entries,
+                                        previous,
+                                        found.unwrap_or(insertion),
+                                        found.is_some(),
+                                        (values[start + 1].clone(), values[start + 2].clone()),
+                                    );
                                 }
                                 _ => unreachable!("map update operation"),
                             }
@@ -1230,10 +1447,10 @@ impl Workspace {
                     });
                 }
                 Task::UserCall(node, count, span) => {
-                    let arguments = values.split_off(values.len() - count);
+                    // Leave the arguments in their existing workspace buffer.
                     return Ok(Evaluation::Call {
                         node,
-                        arguments,
+                        argument_count: count,
                         span,
                     });
                 }
@@ -1275,19 +1492,7 @@ impl Workspace {
                 Task::Binary(operator, span) => {
                     let right = values.pop().unwrap();
                     let left = values.pop().unwrap();
-                    if let (Some(a), Some(b)) = (left.as_vector(), right.as_vector()) {
-                        budget.charge(a.len().max(b.len()) as u64, span)?;
-                    }
-                    if let (Some(a), Some(b)) = (left.as_tile(), right.as_tile()) {
-                        budget.charge(a.len().max(b.len()) as u64, span)?;
-                    }
-                    if let (Some(a), Some(b)) = (left.as_integers(), right.as_integers()) {
-                        budget.charge(a.len().max(b.len()) as u64, span)?;
-                    }
-                    if let (Some(a), Some(b)) = (left.composite_work(), right.composite_work()) {
-                        budget.charge(a.max(b), span)?;
-                    }
-                    values.push(apply_binary_with_budget(
+                    values.push(evaluate_binary_operands(
                         operator, &left, &right, budget, span,
                     )?);
                 }
@@ -1328,6 +1533,77 @@ impl Workspace {
                 .expect("a resolved expression produces one value"),
         ))
     }
+}
+
+fn direct_operand(kind: &ExpressionKind) -> bool {
+    matches!(
+        kind,
+        ExpressionKind::Integer(_)
+            | ExpressionKind::Float(_)
+            | ExpressionKind::Decimal(_)
+            | ExpressionKind::Boolean(_)
+            | ExpressionKind::Name(_)
+    )
+}
+
+/// Two leaf visits cannot suspend. Keep their original left-to-right charges
+/// and spans, then use the same metering and kernels as the task path.
+#[inline(never)]
+fn evaluate_direct_binary(
+    expression: &ResolvedExpression,
+    environment: &[Value],
+    left: usize,
+    right: usize,
+    operator: BinaryOperator,
+    span: Span,
+    budget: &mut Budget,
+) -> Result<Value, Diagnostic> {
+    let mut read_operand = |index: usize| -> Result<Value, Diagnostic> {
+        let node = &expression.syntax.nodes()[index];
+        budget.charge(1, node.span)?;
+        Ok(match &node.kind {
+            ExpressionKind::Integer(value) => Value::Integer(*value),
+            ExpressionKind::Float(value) => Value::Float(*value),
+            ExpressionKind::Decimal(value) => Value::Decimal(*value),
+            ExpressionKind::Boolean(value) => Value::Boolean(*value),
+            ExpressionKind::Name(name) => expression.slots[index]
+                .and_then(|slot| environment.get(slot))
+                .cloned()
+                .ok_or_else(|| resolver::unknown_name(name, node.span))?,
+            _ => unreachable!("checked direct operand syntax"),
+        })
+    };
+    let left = read_operand(left)?;
+    let right = read_operand(right)?;
+    budget.charge(1, span)?;
+    evaluate_binary_operands(operator, &left, &right, budget, span)
+}
+
+fn evaluate_binary_operands(
+    operator: BinaryOperator,
+    left: &Value,
+    right: &Value,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Value, Diagnostic> {
+    // Plain integers never need composite, text or fixed-width type work
+    // charges. Use the same checked kernel as the general dispatch directly.
+    if let (Value::Integer(left), Value::Integer(right)) = (left, right) {
+        return apply_integer_binary(operator, *left, *right, span);
+    }
+    if let (Some(a), Some(b)) = (left.as_vector(), right.as_vector()) {
+        budget.charge(a.len().max(b.len()) as u64, span)?;
+    }
+    if let (Some(a), Some(b)) = (left.as_tile(), right.as_tile()) {
+        budget.charge(a.len().max(b.len()) as u64, span)?;
+    }
+    if let (Some(a), Some(b)) = (left.as_integers(), right.as_integers()) {
+        budget.charge(a.len().max(b.len()) as u64, span)?;
+    }
+    if let (Some(a), Some(b)) = (left.composite_work(), right.composite_work()) {
+        budget.charge(a.max(b), span)?;
+    }
+    apply_binary_with_budget(operator, left, right, budget, span)
 }
 
 #[inline(never)]
@@ -1545,8 +1821,20 @@ pub(crate) fn apply_binary(
             _ => Err(type_mismatch(span, ValueType::Integer, ValueType::Float)),
         };
     }
-    let left = left.require_integer(span)?;
-    let right = right.require_integer(span)?;
+    apply_integer_binary(
+        operator,
+        left.require_integer(span)?,
+        right.require_integer(span)?,
+        span,
+    )
+}
+
+fn apply_integer_binary(
+    operator: BinaryOperator,
+    left: i64,
+    right: i64,
+    span: Span,
+) -> Result<Value, Diagnostic> {
     let result = match operator {
         BinaryOperator::BitAnd => return Ok(Value::Integer(left & right)),
         BinaryOperator::BitOr => return Ok(Value::Integer(left | right)),
@@ -1587,9 +1875,58 @@ pub(crate) fn apply_binary(
         BinaryOperator::LessEqual => return Ok(Value::Boolean(left <= right)),
         BinaryOperator::Greater => return Ok(Value::Boolean(left > right)),
         BinaryOperator::GreaterEqual => return Ok(Value::Boolean(left >= right)),
-        BinaryOperator::Equal | BinaryOperator::NotEqual => unreachable!("equality handled above"),
+        BinaryOperator::Equal => return Ok(Value::Boolean(left == right)),
+        BinaryOperator::NotEqual => return Ok(Value::Boolean(left != right)),
     };
     result.map(Value::Integer).ok_or_else(|| overflow(span))
+}
+
+/// Only the expression root has a portable resolved result shape. Match it
+/// against the actual input type: a runtime-refined child must keep its own
+/// precise shape, and nested expressions must not reuse a parent hint.
+fn root_collection_kind(
+    expression: &ResolvedExpression,
+    node: usize,
+    matches: impl FnOnce(&SourceType) -> bool,
+) -> Option<SourceType> {
+    (expression.syntax.root() == node && matches(&expression.kind)).then(|| expression.kind.clone())
+}
+
+fn array_result_kind(
+    expression: &ResolvedExpression,
+    node: usize,
+    element: &SourceType,
+    length: usize,
+) -> SourceType {
+    root_collection_kind(expression, node, |kind| {
+        kind.as_array()
+            .is_some_and(|array| array.len() == length && array.element() == element)
+    })
+    .unwrap_or_else(|| SourceType::array(element, length).expect("validated fixed array shape"))
+}
+
+fn list_result_kind(
+    expression: &ResolvedExpression,
+    node: usize,
+    element: &SourceType,
+) -> SourceType {
+    root_collection_kind(expression, node, |kind| {
+        kind.as_list().is_some_and(|list| list.element() == element)
+    })
+    .unwrap_or_else(|| SourceType::list(element).expect("validated dynamic list type"))
+}
+
+fn map_result_kind(
+    expression: &ResolvedExpression,
+    node: usize,
+    key: &SourceType,
+    value: &SourceType,
+) -> SourceType {
+    root_collection_kind(expression, node, |kind| {
+        kind.as_map()
+            .is_some_and(|map| map.key() == key && map.value() == value)
+    })
+    .unwrap_or_else(|| SourceType::map(key, value).expect("validated ordered map type"))
 }
 
 fn reserve_array_elements(
@@ -1618,6 +1955,56 @@ fn reserve_array_elements(
     Ok(elements)
 }
 
+/// Preserve source-order duplicate detection and budget boundaries whether
+/// the backing being sorted contains complete pairs or just source offsets.
+fn ordered_map_insert_position<'a>(
+    key: &Value,
+    length: usize,
+    mut key_at: impl FnMut(usize) -> &'a Value,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<usize, Diagnostic> {
+    let mut low = 0;
+    let mut high = length;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let existing = key_at(mid);
+        budget.charge(key_work(key, existing), span)?;
+        match key_compare(key, existing) {
+            std::cmp::Ordering::Less => high = mid,
+            std::cmp::Ordering::Equal => {
+                return Err(Diagnostic::new(
+                    DiagnosticKind::MapKey,
+                    span,
+                    "duplicate key in map literal",
+                ));
+            }
+            std::cmp::Ordering::Greater => low = mid + 1,
+        }
+    }
+    budget.charge((length - low) as u64, span)?;
+    Ok(low)
+}
+
+/// The caller reserves the exact snapshot before copying. Copy only the
+/// survivors and write them in final order, without a temporary old entry
+/// or a second suffix move.
+fn copy_snapshot_with_value<T: Clone>(
+    output: &mut Vec<T>,
+    original: &[T],
+    index: usize,
+    replace: bool,
+    new: T,
+) {
+    let (prefix, suffix) = original.split_at(index);
+    let suffix = &suffix[usize::from(replace)..];
+    debug_assert!(output.is_empty());
+    debug_assert!(output.capacity() > prefix.len() + suffix.len());
+    output.extend_from_slice(prefix);
+    output.push(new);
+    output.extend_from_slice(suffix);
+}
+
 fn snapshot_array(
     array: &ArrayValue,
     budget: &mut Budget,
@@ -1633,14 +2020,14 @@ fn snapshot_array(
     )))
 }
 
-fn reserve_array_snapshot(
+fn charge_array_snapshot(
     array: &ArrayValue,
     length: usize,
     budget: &mut Budget,
     span: Span,
-) -> Result<Vec<Value>, Diagnostic> {
-    // Each snapshot owns a new immutable backing. Charge work and the shared
-    // array/list/map allocation quota before attempting a fallible reservation.
+) -> Result<(), Diagnostic> {
+    // Work and bytes describe the logical snapshot, regardless of whether
+    // an exact identity reorder has to reserve physical storage.
     budget.charge((length + array.kind().node_count() + 1) as u64, span)?;
     let bytes = ArrayValue::allocation_bytes(array.element_type(), length).ok_or_else(|| {
         Diagnostic::new(
@@ -1649,7 +2036,16 @@ fn reserve_array_snapshot(
             "array snapshot allocation size overflow",
         )
     })?;
-    budget.charge_array_allocation(bytes, span)?;
+    budget.charge_array_allocation(bytes, span)
+}
+
+fn reserve_array_snapshot(
+    array: &ArrayValue,
+    length: usize,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Vec<Value>, Diagnostic> {
+    charge_array_snapshot(array, length, budget, span)?;
     let mut elements = Vec::new();
     elements.try_reserve_exact(length).map_err(|_| {
         Diagnostic::new(
@@ -1811,6 +2207,157 @@ fn numeric_tuple_cmp(left: &TupleValue, right: &TupleValue) -> Option<std::cmp::
 mod workspace_retirement_tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn literal_cache_distinguishes_colliding_sources_and_keeps_old_snapshots() {
+        let sources: Vec<_> = (0..=LITERAL_CACHE_SLOTS)
+            .map(|index| format!("literal {index}"))
+            .collect();
+        let mut by_slot = [None; LITERAL_CACHE_SLOTS];
+        let (first, second) = sources
+            .iter()
+            .find_map(|source| {
+                let slot = LiteralCache::index(source);
+                by_slot[slot].replace(source).map(|first| (first, source))
+            })
+            .expect("one more source than cache slots must collide");
+        let mut cache = LiteralCache::default();
+        let before = cache.intern(first);
+        assert!(Arc::ptr_eq(&before, &cache.intern(first)));
+        let other = cache.intern(second);
+        assert_eq!(other.as_ref(), second);
+        assert_eq!(before.as_ref(), first);
+        let rebuilt = cache.intern(first);
+        assert!(!Arc::ptr_eq(&before, &rebuilt));
+        assert_eq!(before, rebuilt);
+        assert!(!Arc::ptr_eq(
+            &before,
+            &LiteralCache::default().intern(first)
+        ));
+    }
+
+    #[test]
+    fn large_literals_bypass_cache_to_bound_retained_payload() {
+        let text = "é".repeat(MAX_CACHED_LITERAL_BYTES / 2 + 1);
+        let mut cache = LiteralCache::default();
+        let first = cache.intern(&text);
+        let second = cache.intern(&text);
+        assert_eq!(first, second);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(cache.entries.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn argument_transfer_moves_only_the_suffix_and_keeps_caller_storage() {
+        let mut workspace = Workspace::default();
+        let outside: Arc<str> = Arc::from("an operand from the parent expression");
+        let inside: Arc<str> = Arc::from("an owned call argument");
+        let weak = Arc::downgrade(&inside);
+        workspace.accept(Value::String(outside.clone()));
+        workspace.accept(Value::String(inside));
+        workspace.accept(Value::Integer(7));
+        let buffer = workspace.values.as_ptr();
+        let mut environment = [Value::Unit, Value::Unit, Value::Unit];
+        let mut supplied = [false; 3];
+
+        workspace.transfer_call_arguments(0, &[], &mut environment, &mut supplied);
+        assert_eq!(workspace.values.len(), 3);
+        assert_eq!(supplied, [false; 3]);
+        workspace.transfer_call_arguments(2, &[2, 0], &mut environment, &mut supplied);
+        assert_eq!(workspace.values.as_ptr(), buffer);
+        assert_eq!(workspace.values.as_slice(), &[Value::String(outside)]);
+        assert_eq!(supplied, [true, false, true]);
+        assert_eq!(environment[0], Value::Integer(7));
+        assert_eq!(environment[1], Value::Unit);
+        assert_eq!(weak.strong_count(), 1);
+        environment[2] = Value::Unit;
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn wide_input_literal_suspends_with_only_a_bounded_number_of_tasks() {
+        let rest = std::iter::repeat(r#""later""#)
+            .take(512)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let program =
+            crate::compile(&format!("bind values = [list: read_line(), {rest}];")).unwrap();
+        let resolver::ResolvedStatement::Store { value, .. } = &program.statements[0].kind else {
+            panic!("expected parsed binding");
+        };
+        let mut workspace = Workspace::default();
+        workspace.start(value);
+        assert!(matches!(
+            workspace
+                .resume(value, &[], &mut Budget::new(100), None)
+                .unwrap(),
+            Evaluation::Io { .. }
+        ));
+        assert_eq!(workspace.tasks.len(), 2, "only finish and sibling cursor");
+        assert!(workspace.tasks.capacity() <= 8);
+    }
+
+    #[test]
+    fn collection_root_kinds_share_only_matching_resolved_layouts() {
+        let program = crate::compile(
+            r#"bind a = [array: 1, 2]; bind l = [list: 1]; bind m = [map: 1: "x"];"#,
+        )
+        .unwrap();
+        let expression = |index: usize| match &program.statements[index].kind {
+            resolver::ResolvedStatement::Store { value, .. } => value,
+            _ => panic!("expected a resolved binding"),
+        };
+        let (array, list, map) = (expression(0), expression(1), expression(2));
+        let integer = SourceType::from(ValueType::Integer);
+        let string = SourceType::from(ValueType::String);
+        let replacement = SourceType::from(ValueType::Boolean);
+
+        let shared = array_result_kind(array, array.syntax.root(), &integer, 2);
+        assert!(std::ptr::eq(
+            shared.as_array().unwrap(),
+            array.kind.as_array().unwrap(),
+        ));
+        let resized = array_result_kind(array, array.syntax.root(), &integer, 3);
+        assert_eq!(resized.as_array().unwrap().len(), 3);
+        let rerooted = array_result_kind(array, array.syntax.root() ^ 1, &integer, 2);
+        assert_eq!(rerooted, shared);
+        assert!(!std::ptr::eq(
+            rerooted.as_array().unwrap(),
+            shared.as_array().unwrap(),
+        ));
+
+        let shared = list_result_kind(list, list.syntax.root(), &integer);
+        assert!(std::ptr::eq(
+            shared.as_list().unwrap(),
+            list.kind.as_list().unwrap(),
+        ));
+        let retyped = list_result_kind(list, list.syntax.root(), &replacement);
+        assert_eq!(retyped.as_list().unwrap().element(), &replacement);
+
+        let shared = map_result_kind(map, map.syntax.root(), &integer, &string);
+        assert!(std::ptr::eq(
+            shared.as_map().unwrap(),
+            map.kind.as_map().unwrap(),
+        ));
+        let retyped = map_result_kind(map, map.syntax.root(), &integer, &replacement);
+        assert_eq!(retyped.as_map().unwrap().value(), &replacement);
+    }
+
+    #[test]
+    fn retired_workspace_drops_large_map_order_scratch() {
+        let mut workspace = Workspace::default();
+        workspace.map_order.reserve_exact(32);
+        workspace.map_order.extend(0..32);
+        let small = workspace.map_order.capacity();
+        workspace.retire_for_reuse(128);
+        assert!(workspace.map_order.is_empty());
+        assert_eq!(workspace.map_order.capacity(), small);
+        workspace.map_order.reserve_exact(256);
+        workspace.map_order.extend(0..256);
+        workspace.retire_for_reuse(128);
+        assert!(workspace.map_order.is_empty());
+        assert_eq!(workspace.map_order.capacity(), 0);
+    }
 
     #[test]
     fn retirement_drops_values_and_only_keeps_buffers_within_the_cap() {

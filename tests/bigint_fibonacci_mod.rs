@@ -142,10 +142,10 @@ fn word_arithmetic_uses_only_operand_and_result_limbs() {
 }
 
 #[test]
-fn wide_intermediate_products_remain_subject_to_the_digit_limit() {
-    let source = r#"print("pending"); print(bigint_fibonacci_mod(9223372036854775807,bigint("18446744073709551616")));"#;
+fn above_u128_intermediate_products_remain_subject_to_the_digit_limit() {
+    let source = r#"print("pending"); print(bigint_fibonacci_mod(9223372036854775807,bigint("340282366920938463463374607431768211456")));"#;
     let limits = ExecutionOptions {
-        max_bigint_digits: 20,
+        max_bigint_digits: 39,
         ..ExecutionOptions::default()
     };
     reject(source, limits, Kind::BigIntLimit);
@@ -153,10 +153,93 @@ fn wide_intermediate_products_remain_subject_to_the_digit_limit() {
         run(
             source,
             ExecutionOptions {
-                max_bigint_digits: 40,
+                max_bigint_digits: 80,
                 ..limits
             }
         ),
-        "pending\n17645931327057623325\n"
+        "pending\n71711982702422680062330467495900936477\n",
+    );
+}
+
+#[test]
+fn native_u128_results_match_independent_overflowing_linear_recurrence() {
+    for modulus in [
+        (1_u128 << 64) - 1,
+        1 << 64,
+        (1 << 64) + 1,
+        1 << 97,
+        (1 << 127) + 313,
+        u128::MAX - 1,
+        u128::MAX,
+    ] {
+        let (mut a, mut b) = (0_u128, 1_u128);
+        let mut source = String::new();
+        let mut expected = String::new();
+        for n in 0..=1024 {
+            if n % 11 == 0 || n < 4 {
+                writeln!(
+                    source,
+                    "print(bigint_fibonacci_mod({n},bigint(\"{modulus}\")));"
+                )
+                .unwrap();
+                writeln!(expected, "{a}").unwrap();
+            }
+            let (sum, overflow) = a.overflowing_add(b);
+            (a, b) = (
+                b,
+                if overflow {
+                    sum.wrapping_sub(modulus)
+                } else {
+                    sum % modulus
+                },
+            );
+        }
+        let options = ExecutionOptions {
+            max_bigint_digits: modulus.to_string().len(),
+            limits: ExecutionLimits {
+                max_steps: 20_000_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(run(&source, options), expected);
+    }
+}
+
+#[test]
+fn maximum_u128_modulus_needs_only_input_and_output_magnitude_bytes() {
+    let source = r#"print("pending"); print(bigint_fibonacci_mod(9223372036854775807,bigint("340282366920938463463374607431768211455")));"#;
+    let options = ExecutionOptions {
+        max_bigint_digits: 39,
+        max_bigint_bytes: 40,
+        limits: ExecutionLimits {
+            max_steps: 100_000,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // Independently computed by Python matrix powering modulo 2^128-1.
+    assert_eq!(
+        run(source, options),
+        "pending\n142960774115903412804030636849923868643\n"
+    );
+    reject(
+        source,
+        ExecutionOptions {
+            max_bigint_bytes: 39,
+            ..options
+        },
+        Kind::BigIntLimit,
+    );
+    reject(
+        source,
+        ExecutionOptions {
+            limits: ExecutionLimits {
+                max_steps: 100,
+                ..options.limits
+            },
+            ..options
+        },
+        Kind::ExecutionLimit,
     );
 }

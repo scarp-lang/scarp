@@ -1,0 +1,15 @@
+pure funcra entry(numerator: integer, denominator: integer) -> integer {
+    if numerator != -99 {
+        probe(denominator: denominator, numerator: numerator);
+    }
+    return numerator + 7;
+}
+
+pure funcra probe(numerator: integer, denominator: integer) -> integer {
+    quotient(numerator, denominator);
+    return 123;
+}
+
+pure funcra quotient(numerator: integer, denominator: integer) -> integer {
+    return numerator / denominator;
+}

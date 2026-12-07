@@ -65,10 +65,55 @@ impl BigInt {
         budget.charge(1, span)?;
         let mut a = self.absolute();
         let mut b = other.absolute();
+        if a.is_zero() {
+            return Ok(b);
+        }
+        if !b.is_zero() {
+            budget.charge(a.limbs.len().max(b.limbs.len()) as u64, span)?;
+            if a < b {
+                std::mem::swap(&mut a, &mut b);
+            }
+        }
+        // Nonzero b is at most a, and each remainder is strictly below b.
         while !b.is_zero() {
-            let remainder = remainder(&a, &b, budget, span)?;
-            a = b;
-            b = remainder;
+            budget.charge(1, span)?;
+            if b.limbs.len() <= 3 {
+                budget.charge(b.limbs.len() as u64, span)?;
+                if let Some(divisor) = b.magnitude_u64() {
+                    if divisor == 1 {
+                        return Ok(b);
+                    }
+                    let residue = remainder_by_word(&a.limbs, divisor, budget, span)?;
+                    if residue == 0 {
+                        return Ok(b);
+                    }
+                    let (mut x, mut y) = (divisor, residue);
+                    while y != 0 {
+                        budget.charge(1, span)?;
+                        (x, y) = (y, x % y);
+                    }
+                    return Self::from_word_magnitude(x, false, budget, span);
+                }
+            }
+            if quotient_is_one(&a.limbs, &b.limbs) {
+                // Subtract once in place. Two passes cover subtraction and
+                // normalization; an aliased operand needs a separate copy.
+                let count = a.limbs.len();
+                budget.charge((count as u64).saturating_mul(2), span)?;
+                if Arc::get_mut(&mut a.limbs).is_none() {
+                    budget.charge(count as u64, span)?;
+                    let mut copy = buffer(count, budget, span)?;
+                    copy.extend_from_slice(&a.limbs);
+                    a.limbs = Arc::new(copy);
+                }
+                let magnitude = Arc::get_mut(&mut a.limbs).expect("unique remainder scratch");
+                subtract_magnitude(magnitude, &b.limbs);
+                std::mem::swap(&mut a, &mut b);
+            } else {
+                let rest = remainder(&a, &b, budget, span)?;
+                a = b;
+                b = rest;
+            }
         }
         Ok(a)
     }
@@ -143,4 +188,39 @@ impl BigInt {
             current = next;
         }
     }
+}
+
+/// An exact remainder scan without materializing a quotient or remainder
+/// magnitude. Each base-10^9 column is below BASE * divisor.
+fn remainder_by_word(
+    limbs: &[u32],
+    divisor: u64,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<u64, Diagnostic> {
+    budget.charge(limbs.len() as u64, span)?;
+    let divisor = u128::from(divisor);
+    let mut remainder = 0_u128;
+    for &limb in limbs.iter().rev() {
+        remainder = (remainder * u128::from(BASE) + u128::from(limb)) % divisor;
+    }
+    Ok(remainder as u64)
+}
+
+// Let T = BASE^(b.len()-2), a = A*T + x and b = B*T + y,
+// where 0 <= x,y < T. A < 2B implies a < 2B*T <= 2b, so
+// with the caller's ordering invariant the quotient is exactly one.
+// Test at most three high limbs on either side and fall back whenever
+// the prefix is inconclusive. One-limb divisors have cheap long division.
+fn quotient_is_one(a: &[u32], b: &[u32]) -> bool {
+    if b.len() < 2 || a.len() > b.len() + 1 {
+        return false;
+    }
+    let low = b.len() - 2;
+    let prefix = |limbs: &[u32]| {
+        limbs[low..].iter().rev().fold(0_u128, |value, &limb| {
+            value * u128::from(BASE) + u128::from(limb)
+        })
+    };
+    prefix(a) < 2 * prefix(b)
 }

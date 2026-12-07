@@ -34,9 +34,20 @@ struct Lexer<'a> {
 
 impl Lexer<'_> {
     fn error(&self, offset: usize, message: &str) -> String {
-        let prefix = &self.src[..offset];
-        let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
-        let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+        let mut prefix = self.src[..offset].chars().peekable();
+        let (mut line, mut column) = (1, 1);
+        while let Some(ch) = prefix.next() {
+            match ch {
+                '\r' | '\n' => {
+                    if ch == '\r' {
+                        prefix.next_if_eq(&'\n');
+                    }
+                    line += 1;
+                    column = 1;
+                }
+                _ => column += 1,
+            }
+        }
         format!("scarp.project:{line}:{column}: {message}")
     }
 
@@ -54,7 +65,7 @@ impl Lexer<'_> {
                 continue;
             }
             if bytes[self.pos] == b'/' && bytes.get(self.pos + 1) == Some(&b'/') {
-                while self.pos < bytes.len() && bytes[self.pos] != b'\n' {
+                while self.pos < bytes.len() && !matches!(bytes[self.pos], b'\r' | b'\n') {
                     self.pos += 1;
                 }
                 continue;
@@ -325,6 +336,20 @@ mod tests {
         type: "application"
         dependencies {}
     }"#;
+
+    #[test]
+    fn comment_and_coordinate_rules_agree_for_all_manifest_line_endings() {
+        for ending in ["\n", "\r\n", "\r"] {
+            let good = GOOD.replace('\n', ending);
+            let commented = good.replace("version:", &format!("// नमस्ते{ending}version:"));
+            assert_eq!(parse(&commented).unwrap(), parse(GOOD).unwrap());
+            let invalid = format!("project \"a\" {{{ending}entry: \"नमस्ते.srp\" !{ending}}}");
+            assert_eq!(
+                parse(&invalid).unwrap_err(),
+                "scarp.project:2:21: unexpected character in manifest",
+            );
+        }
+    }
 
     #[test]
     fn parses_a_real_project_without_executing_it() {

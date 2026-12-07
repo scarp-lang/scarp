@@ -29,7 +29,12 @@ impl Access {
         }
         match op {
             ProgramOp::Store { slot, .. } => writes.insert(group[*slot]),
-            ProgramOp::Update { slot, .. } => {
+            ProgramOp::Destructure { stores, .. } => {
+                for (slot, _) in stores {
+                    writes.insert(group[*slot]);
+                }
+            }
+            ProgramOp::TupleSet { slot, .. } | ProgramOp::Update { slot, .. } => {
                 reads.insert(group[*slot]);
                 writes.insert(group[*slot]);
             }
@@ -143,7 +148,7 @@ fn interference(program: &ScalarProgramIr, groups: &[usize], count: usize) -> Ve
     let mut access = Vec::with_capacity(len);
     for (pc, step) in program.steps.iter().enumerate() {
         access.push(Access::for_step(&step.kind, groups));
-        for target in step.kind.successors(pc).into_iter().flatten() {
+        for target in step.kind.successors(pc) {
             predecessors[target].push(pc);
         }
     }
@@ -189,8 +194,6 @@ fn live_after(program: &ScalarProgramIr, live_in: &[SlotSet], pc: usize) -> Slot
     program.steps[pc]
         .kind
         .successors(pc)
-        .into_iter()
-        .flatten()
         .fold(SlotSet::empty(), |live, target| live.union(live_in[target]))
 }
 

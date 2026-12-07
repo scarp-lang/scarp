@@ -57,6 +57,21 @@ fn loss_broadcasting_is_inferred_exactly() {
 }
 
 #[test]
+fn explicit_squared_loss_backward_accepts_large_difference_with_small_cotangent() {
+    let source = r#"
+        bind p: tensor<float, 2> = [8.98846567431158e307, -8.98846567431158e307];
+        bind y: tensor<float, 2> = [-8.98846567431158e307, 8.98846567431158e307];
+        bind g: tensor<float, 2> = [9.332636185032189e-302, 9.332636185032189e-302];
+        bind gradients = tensor_squared_error_backward(p,y,g);
+        print(gradients[0][0], gradients[0][1], gradients[1][0], gradients[1][1]);
+    "#;
+    assert_eq!(
+        floats(source),
+        vec![33554432.0, -33554432.0, -33554432.0, 33554432.0]
+    );
+}
+
+#[test]
 fn bce_logits_stays_finite_for_extreme_logits() {
     let source = r#"
         bind p: tensor<float, 4> = [

@@ -38,6 +38,29 @@ impl BigInt {
         if left_sign != right_sign || left_sign == 0 {
             return Ok(left_sign.cmp(&right_sign));
         }
+        // Work with positive magnitudes once the signs are resolved.
+        // A larger numerator and a smaller denominator both increase the
+        // value; if these comparisons agree, no long division is needed.
+        // One equal operand pair also makes the other comparison decisive.
+        let comparison_work =
+            a.limbs.len().max(c.limbs.len()) as u64 + b.limbs.len().max(d.limbs.len()) as u64;
+        budget.charge(comparison_work, span)?;
+        let numerator = magnitude_cmp(&a.limbs, &c.limbs);
+        let denominator = magnitude_cmp(&d.limbs, &b.limbs);
+        let decisive = if numerator == Ordering::Equal {
+            Some(denominator)
+        } else if denominator == Ordering::Equal || denominator == numerator {
+            Some(numerator)
+        } else {
+            None
+        };
+        if let Some(order) = decisive {
+            return Ok(if left_sign < 0 {
+                order.reverse()
+            } else {
+                order
+            });
+        }
         let (mut a, mut b, mut c, mut d) = (a.absolute(), b.absolute(), c.absolute(), d.absolute());
         // For two negatives, greater magnitude means lesser value. Each
         // reciprocal in the shared continued fraction reverses order again.

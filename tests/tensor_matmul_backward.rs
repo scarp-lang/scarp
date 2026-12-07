@@ -273,3 +273,68 @@ fn finite_differences_verify_both_broadcasted_operand_gradients() {
         }
     }
 }
+
+#[test]
+fn exact_broadcast_left_adjoint_recovers_after_individual_products_overflow() {
+    let a = t(&[0.0], &[1, 1]);
+    let b = t(&[f64::MAX, 3.0, -f64::MAX], &[3, 1, 1]);
+    let g = t(&[2.0, 1.0, 2.0], &[3, 1, 1]);
+    let limits = |max_steps, max_vector_bytes| TensorLimits {
+        max_steps,
+        max_vector_bytes,
+    };
+    assert_eq!(
+        matmul_backward(&a, &b, &g, limits(1153, 32)).unwrap(),
+        (t(&[3.0], &[1, 1]), t(&[0.0; 3], &[3, 1, 1])),
+    );
+    assert_eq!(
+        matmul_backward(&a, &b, &g, limits(1152, 32))
+            .unwrap_err()
+            .kind,
+        Kind::ExecutionLimit,
+    );
+    assert_eq!(
+        matmul_backward(&a, &b, &g, limits(1153, 31))
+            .unwrap_err()
+            .kind,
+        Kind::VectorBudget,
+    );
+}
+
+#[test]
+fn exact_right_adjoint_keeps_nonadjacent_broadcast_batch_residuals_separate() {
+    let m = f64::MAX;
+    let tiny = f64::from_bits(1);
+    // Each right operand covers all three first-axis batches, but the
+    // second batch dimension chooses a different trailing output slice.
+    let lhs = t(&[m, m, -m, -m, tiny, 2.0 * tiny], &[3, 2, 1, 1]);
+    let rhs = t(&[0.0; 4], &[1, 2, 1, 2]);
+    let incoming = t(
+        &[2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 1.0, -1.0, 1.0, -1.0],
+        &[3, 2, 1, 2],
+    );
+    let (dl, dr) = matmul_backward(&lhs, &rhs, &incoming, LIMITS).unwrap();
+    assert_eq!(dl, t(&[0.0; 6], &[3, 2, 1, 1]));
+    assert_eq!(
+        dr,
+        t(&[tiny, -tiny, 2.0 * tiny, -2.0 * tiny], &[1, 2, 1, 2])
+    );
+}
+
+#[test]
+fn one_matrix_adjoint_replays_an_overflowing_partial_sum_but_keeps_true_errors() {
+    let m = f64::MAX;
+    let a = t(&[0.0], &[1, 1]);
+    let b = t(&[m, m, -m, -m, 7.0], &[1, 5]);
+    let g = t(&[1.0; 5], &[1, 5]);
+    let (dl, dr) = matmul_backward(&a, &b, &g, LIMITS).unwrap();
+    assert_eq!(dl, t(&[7.0], &[1, 1]));
+    assert_eq!(dr, t(&[0.0; 5], &[1, 5]));
+    let too_large = t(&[m, m, 0.0, 0.0, 7.0], &[1, 5]);
+    assert_eq!(
+        matmul_backward(&a, &too_large, &g, LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber,
+    );
+}

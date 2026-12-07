@@ -468,3 +468,332 @@ fn random_access_spans_match_direct_locations_in_long_utf8_modules() {
         assert_eq!(eof.start, location(source, source.len()));
     }
 }
+
+#[test]
+fn dense_dependency_queries_keep_discovery_order_and_ignore_repeated_targets() {
+    const COUNT: usize = 32;
+    let mut loader = MemorySourceLoader::new();
+    for index in 0..COUNT {
+        let mut source = String::new();
+        // Install the deepest node first to produce a discovery order that
+        // differs from lexical import traversal at every later node.
+        for target in (index + 1..COUNT).rev() {
+            source.push_str(&format!("import \"m{target}.srp\" as m{target};\n"));
+        }
+        if index + 1 < COUNT {
+            source.push_str(&format!("import \"./m{}.srp\" as repeated;\n", index + 1));
+        }
+        loader.insert(format!("m{index}.srp"), source).unwrap();
+    }
+    let program = modules::compile_with_loader("m0.srp", &loader, ModuleLimits::default()).unwrap();
+    let ids: Vec<_> = (0..COUNT).collect();
+    assert_eq!(program.transitive_dependencies(0), Some(ids[1..].to_vec()));
+    assert_eq!(
+        program.transitive_dependents(1),
+        Some(ids.into_iter().filter(|&id| id != 1).collect())
+    );
+    assert_eq!(program.transitive_dependencies(1), Some(vec![]));
+    assert_eq!(program.transitive_dependents(0), Some(vec![]));
+    assert_eq!(program.imports().len(), COUNT * (COUNT - 1) / 2 + COUNT - 1);
+}
+
+#[test]
+fn cycle_notes_skip_completed_siblings_and_keep_active_edges_in_order() {
+    let files = [
+        (
+            "main.srp",
+            "import \"side.srp\" as side;\nimport \"a.srp\" as a;",
+        ),
+        (
+            "a.srp",
+            "import \"side.srp\" as side;\nimport \"b.srp\" as b;",
+        ),
+        (
+            "b.srp",
+            "import \"side.srp\" as side;\n\nimport \"c.srp\" as c;",
+        ),
+        ("c.srp", "import \"a.srp\" as back;"),
+        ("side.srp", ""),
+    ];
+    let error = modules::load("main.srp", &loader(&files), ModuleLimits::default()).unwrap_err();
+    assert_eq!(error.diagnostic.kind, Kind::ModuleCycle);
+    let coordinates = |span| {
+        let location = error.sources.locate_span(span).unwrap();
+        let path = &error.sources.files()[location.source].name;
+        let text = error.sources.source(location.source).unwrap();
+        (
+            path.as_str(),
+            location.start.line,
+            &text[location.span.start..location.span.end],
+        )
+    };
+    assert_eq!(
+        coordinates(error.diagnostic.span),
+        ("c.srp", 1, "\"a.srp\"")
+    );
+    assert_eq!(
+        error
+            .diagnostic
+            .related
+            .iter()
+            .map(|note| coordinates(note.span))
+            .collect::<Vec<_>>(),
+        [("a.srp", 2, "\"b.srp\""), ("b.srp", 3, "\"c.srp\"")]
+    );
+}
+
+#[test]
+fn indexed_module_excerpts_match_single_source_rendering_at_unicode_and_eof_offsets() {
+    use scarp::diagnostics::Diagnostic;
+
+    let mut source = "// é🌍\tन\r\n".repeat(1500);
+    let start = source.len();
+    source.push_str("// 👋 trailing context");
+    let program = compile(&[
+        (
+            "main.srp",
+            "import \"empty.srp\" as empty; import \"long.srp\" as long;",
+        ),
+        ("empty.srp", ""),
+        ("long.srp", &source),
+    ]);
+    let map = program.sources();
+    let file = &map.files()[2];
+    let base = file.range().start;
+    for local in [
+        Span::new(start + 4, start + 7), // Mid-scalar start clamps to the emoji.
+        Span::new(start + 7, start + 3), // Reversed end clamps to the start.
+        Span::new(source.len(), source.len()),
+        Span::new(source.len() + 60, source.len() + 500),
+    ] {
+        let global = Span::new(base + local.start, base + local.end);
+        let plain = Diagnostic::new(Kind::TypeMismatch, local, "excerpt");
+        let mapped = Diagnostic::new(Kind::TypeMismatch, global, "excerpt");
+        assert_eq!(map.render(&mapped), plain.render("long.srp", &source));
+    }
+    let empty = &map.files()[1];
+    let plain = Diagnostic::new(Kind::TypeMismatch, Span::default(), "empty");
+    let mapped = Diagnostic::new(
+        Kind::TypeMismatch,
+        Span::new(empty.range().start, empty.range().start),
+        "empty",
+    );
+    assert_eq!(map.render(&mapped), plain.render("empty.srp", ""));
+}
+
+#[test]
+fn map_owns_loader_buffers_but_keeps_original_file_boundaries_and_virtual_separators() {
+    use scarp::diagnostics::Span;
+    use scarp::modules::{self, MemorySourceLoader, ModuleLimits, SourceLoadError, SourceLoader};
+    use std::cell::RefCell;
+
+    struct Recording {
+        inner: MemorySourceLoader,
+        reads: RefCell<Vec<(String, usize, usize)>>,
+    }
+    impl SourceLoader for Recording {
+        fn resolve(
+            &self,
+            importer: Option<&str>,
+            specifier: &str,
+        ) -> Result<String, SourceLoadError> {
+            self.inner.resolve(importer, specifier)
+        }
+        fn load(&self, identity: &str, max_bytes: usize) -> Result<String, SourceLoadError> {
+            let text = self.inner.load(identity, max_bytes)?;
+            let text = if identity == "overspare.srp" {
+                let mut excess = String::with_capacity(text.len() + 64 * 1024);
+                excess.push_str(&text);
+                excess
+            } else {
+                text
+            };
+            self.reads
+                .borrow_mut()
+                .push((identity.to_owned(), text.as_ptr() as usize, text.len()));
+            Ok(text)
+        }
+    }
+    let root="import \"empty.srp\" as e; import \"normal.srp\" as n; import \"overspare.srp\" as o; print(n.value,o.value);";
+    let source = [
+        ("main.srp", root),
+        ("empty.srp", ""),
+        ("normal.srp", "\u{feff}// λ😀\r\npub bind value=4;"),
+        ("overspare.srp", "pub bind value=7;"),
+    ];
+    let mut loader = Recording {
+        inner: MemorySourceLoader::new(),
+        reads: RefCell::new(Vec::new()),
+    };
+    for (name, text) in source {
+        loader.inner.insert(name, text).unwrap();
+    }
+    let program =
+        modules::compile_with_loader("main.srp", &loader, ModuleLimits::default()).unwrap();
+    let map = program.sources();
+    let mut coordinate = 0;
+    assert_eq!(loader.reads.borrow().len(), source.len());
+    for (id, (name, text)) in source.into_iter().enumerate() {
+        let range = map.files()[id].range();
+        assert_eq!(range, coordinate..coordinate + text.len());
+        let retained = map.source(id).unwrap();
+        assert_eq!(retained, text);
+        let reads = loader.reads.borrow();
+        let (identity, loaded, length) = &reads[id];
+        assert_eq!(identity, name);
+        assert_eq!(*length, text.len());
+        if name == "overspare.srp" {
+            assert_ne!(
+                retained.as_ptr() as usize,
+                *loaded,
+                "excess loader capacity must not be retained"
+            );
+        } else {
+            assert_eq!(
+                retained.as_ptr() as usize,
+                *loaded,
+                "valid buffer should be moved, not copied"
+            );
+        }
+        let eof = map.locate_span(Span::new(range.end, range.end)).unwrap();
+        assert_eq!(eof.source, id);
+        assert_eq!(eof.span, Span::new(text.len(), text.len()));
+        assert!(map
+            .locate_span(Span::new(range.end, range.end + 1))
+            .is_none());
+        coordinate = range.end + 1;
+    }
+    assert!(map.source(source.len()).is_none());
+    use scarp::modules::cache::{CacheLimits, CacheStatus, CompilationCache};
+    let mut cache = CompilationCache::new(CacheLimits {
+        max_entries: 1,
+        max_retained_source_bytes: coordinate - 1,
+    });
+    assert_eq!(
+        cache
+            .compile_with_loader(
+                "main.srp",
+                &loader,
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                &[0; 4]
+            )
+            .unwrap()
+            .status,
+        CacheStatus::Uncached
+    );
+    cache.set_limits(CacheLimits {
+        max_entries: 1,
+        max_retained_source_bytes: coordinate,
+    });
+    assert_eq!(
+        cache
+            .compile_with_loader(
+                "main.srp",
+                &loader,
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                &[0; 4]
+            )
+            .unwrap()
+            .status,
+        CacheStatus::Stored
+    );
+    assert_eq!(cache.stats().retained_source_bytes, coordinate);
+    let mut out = Vec::new();
+    program
+        .execute(&mut out, &mut Vec::new(), Default::default())
+        .unwrap();
+    assert_eq!(out, b"4 7\n");
+}
+
+#[test]
+fn import_routes_choose_shortest_hops_then_first_declarations() {
+    let main = "import \"left.srp\" as left; import \"right.srp\" as right; import \"target.srp\" as direct; import \"target.srp\" as duplicate; print(1/0);";
+    let p = compile(&[
+        ("main.srp", main),
+        ("left.srp", "import \"deep.srp\" as deep; import \"shared.srp\" as first; import \"shared.srp\" as duplicate;"),
+        ("deep.srp","import \"target.srp\" as target;"),
+        ("right.srp","import \"shared.srp\" as second;"),
+        ("shared.srp",""),
+        ("target.srp",""),
+    ]);
+    let id = |path| {
+        p.modules()
+            .iter()
+            .find(|m| m.identity == path)
+            .unwrap()
+            .source
+    };
+    let target = id("target.srp");
+    let left = id("left.srp");
+    let shared = id("shared.srp");
+    let direct = p.import_path(0, target).unwrap();
+    assert_eq!((direct.source(), direct.target()), (0, target));
+    assert_eq!(direct.imports().len(), 1);
+    assert_eq!(direct.imports()[0].alias, "direct");
+    assert!(std::ptr::eq(
+        direct.imports()[0],
+        &p.imports_in(0).unwrap()[2]
+    ));
+    assert_eq!(
+        p.import_path(left, target)
+            .unwrap()
+            .imports()
+            .iter()
+            .map(|edge| edge.alias.as_str())
+            .collect::<Vec<_>>(),
+        ["deep", "target"]
+    );
+    assert_eq!(
+        p.import_path(0, shared)
+            .unwrap()
+            .imports()
+            .iter()
+            .map(|edge| edge.alias.as_str())
+            .collect::<Vec<_>>(),
+        ["left", "first"]
+    );
+    assert!(p.import_path(left, left).unwrap().imports().is_empty());
+    assert!(p.import_path(target, 0).is_none());
+    assert!(p.import_path(0, usize::MAX).is_none());
+    assert!(p.import_path(usize::MAX, 0).is_none());
+}
+
+#[test]
+fn route_json_preserves_file_local_crlf_unicode_spans_for_every_hop() {
+    let main = "// 😀\r\nimport \"a.srp\" as a;";
+    let child = "// नमस्ते\r\nimport \"値.srp\" as nested;";
+    let p = compile(&[("main.srp", main), ("a.srp", child), ("値.srp", "")]);
+    let route = p.import_path(0, 2).unwrap();
+    let mut text = Vec::new();
+    route.write_text(&mut text).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.starts_with("import route [0] \"main.srp\" -> [2] \"値.srp\": 2 hops\n"));
+    assert_eq!(text.matches("@ 2:8").count(), 2);
+    let mut json = Vec::new();
+    route.write_json(&mut json).unwrap();
+    let json = String::from_utf8(json).unwrap();
+    let mut expected = String::from("{\"schema_version\":1,\"kind\":\"scarp.import-route\",\"source\":0,\"target\":2,\"imports\":[");
+    for (i, (source, path, alias)) in [(main, "a.srp", "a"), (child, "値.srp", "nested")]
+        .into_iter()
+        .enumerate()
+    {
+        if i > 0 {
+            expected.push(',');
+        }
+        let start = source.find("import").unwrap();
+        let end = source.len();
+        let quote = source.find('"').unwrap();
+        let alias_start = source.rfind(alias).unwrap();
+        expected.push_str(&format!("{{\"source\":{i},\"target\":{},\"path\":{path:?},\"alias\":{alias:?},\"span\":[{start},{end}],\"path_span\":[{quote},{}],\"alias_span\":[{alias_start},{}]}}",
+                                  i+1,quote+path.len()+2,alias_start+alias.len()));
+    }
+    expected.push_str("]}\n");
+    assert_eq!(json, expected);
+    let mut root = Vec::new();
+    p.import_path(0, 0).unwrap().write_json(&mut root).unwrap();
+    assert_eq!(root,b"{\"schema_version\":1,\"kind\":\"scarp.import-route\",\"source\":0,\"target\":0,\"imports\":[]}\n");
+}

@@ -204,3 +204,159 @@ fn generated_groupings_preserve_shapes_and_finite_values() {
         }
     }
 }
+
+#[test]
+fn grouped_rows_match_reference_for_arbitrary_interleaved_ids() {
+    let x = t(&[1.0, -1.0, 4.0, 3.0, 4.0, 2.0, -5.0, 3.0], &[4, 2]);
+    let dy = t(&[1.0, -1.0, 2.0, -2.0, 3.0, -3.0], &[3, 2]);
+    // Exhaust every row-to-segment assignment for this fixture, including
+    // holes, position-order reversals, duplicate maxima and negative values.
+    for encoded in 0..81 {
+        let ids = std::array::from_fn::<_, 4, _>(|i| encoded / 3_usize.pow(i as u32) % 3);
+        let mut sum = [0.0; 6];
+        let mut mean = [0.0; 6];
+        let mut maximum = [0.0; 6];
+        let mut max_gradient = [0.0; 8];
+        let mut all_nonempty = true;
+        for sid in 0..3 {
+            let members: Vec<_> = (0..4).filter(|&idx| ids[idx] == sid).collect();
+            if members.is_empty() {
+                all_nonempty = false;
+                continue;
+            }
+            for column in 0..2 {
+                let idx = sid * 2 + column;
+                let mut best = members[0];
+                for &row in &members {
+                    let v = x.cells()[row * 2 + column].get();
+                    sum[idx] += v;
+                    if v > x.cells()[best * 2 + column].get() {
+                        best = row;
+                    }
+                }
+                mean[idx] = sum[idx] / members.len() as f64;
+                maximum[idx] = x.cells()[best * 2 + column].get();
+                max_gradient[best * 2 + column] = dy.cells()[idx].get();
+            }
+        }
+        for (op, expected) in [(SegmentReduction::Sum, sum), (SegmentReduction::Mean, mean)] {
+            assert_eq!(
+                segment_reduce(op, &x, &ids, 3, LIMITS).unwrap(),
+                t(&expected, &[3, 2])
+            );
+        }
+        if all_nonempty {
+            assert_eq!(
+                segment_reduce(SegmentReduction::Maximum, &x, &ids, 3, LIMITS).unwrap(),
+                t(&maximum, &[3, 2])
+            );
+            assert_eq!(
+                segment_reduce_backward(SegmentReduction::Maximum, &x, &ids, 3, &dy, LIMITS)
+                    .unwrap(),
+                t(&max_gradient, &[4, 2])
+            );
+        } else {
+            assert_eq!(
+                segment_reduce(SegmentReduction::Maximum, &x, &ids, 3, LIMITS)
+                    .unwrap_err()
+                    .kind,
+                Kind::NumericDomain
+            );
+        }
+    }
+}
+
+#[test]
+fn many_small_groups_keep_original_member_order_and_budget() {
+    let groups = 4_096;
+    let rows = groups * 3;
+    let ids: Vec<_> = (0..rows).map(|i| groups - 1 - i % groups).collect();
+    let values: Vec<_> = (0..rows)
+        .map(|i| [1.0e16, 1.0, -1.0e16][i / groups])
+        .collect();
+    let x = t(&values, &[rows]);
+    let exact = TensorLimits {
+        max_steps: (5 * rows + 2 * groups) as u64,
+        max_vector_bytes: 8 * groups,
+    };
+    assert_eq!(
+        segment_reduce(SegmentReduction::Sum, &x, &ids, groups, exact).unwrap(),
+        t(&vec![1.0; groups], &[groups])
+    );
+    assert_eq!(
+        segment_reduce(
+            SegmentReduction::Sum,
+            &x,
+            &ids,
+            groups,
+            TensorLimits {
+                max_steps: exact.max_steps - 1,
+                ..exact
+            },
+        )
+        .unwrap_err()
+        .kind,
+        Kind::ExecutionLimit
+    );
+}
+
+#[test]
+fn zero_width_segments_still_check_empty_maximum_groups() {
+    let input = t(&[], &[2, 0]);
+    let upstream = t(&[], &[2, 0]);
+    assert_eq!(
+        segment_reduce(SegmentReduction::Maximum, &input, &[1, 0], 2, LIMITS).unwrap(),
+        upstream
+    );
+    assert_eq!(
+        segment_reduce(SegmentReduction::Maximum, &input, &[0, 0], 2, LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::NumericDomain
+    );
+    assert_eq!(
+        segment_reduce_backward(
+            SegmentReduction::Maximum,
+            &input,
+            &[1, 0],
+            2,
+            &upstream,
+            LIMITS
+        )
+        .unwrap(),
+        input
+    );
+}
+
+#[test]
+fn exceptional_grouped_sums_and_means_preserve_strided_cancellation() {
+    let tiny = f64::from_bits(1);
+    let max = f64::MAX;
+    let values = [max, max, -max, -max, tiny, tiny, tiny, tiny, tiny];
+    let mut cells = Vec::new();
+    let mut groups = Vec::new();
+    for (row, &value) in values.iter().enumerate() {
+        cells.extend([value, -value, row as f64, 1.0]);
+        groups.extend([2, 0]);
+    }
+    let input = t(&cells, &[18, 2]);
+    assert_eq!(
+        segment_reduce(SegmentReduction::Sum, &input, &groups, 3, LIMITS).unwrap(),
+        t(&[36.0, 9.0, 0.0, 0.0, 5.0 * tiny, -5.0 * tiny], &[3, 2]),
+    );
+    assert_eq!(
+        segment_reduce(SegmentReduction::Mean, &input, &groups, 3, LIMITS).unwrap(),
+        t(&[4.0, 1.0, 0.0, 0.0, tiny, -tiny], &[3, 2]),
+    );
+    let impossible = t(&[max, max], &[2, 1]);
+    assert_eq!(
+        segment_reduce(SegmentReduction::Sum, &impossible, &[0, 0], 1, LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber,
+    );
+    assert_eq!(
+        segment_reduce(SegmentReduction::Mean, &impossible, &[0, 0], 1, LIMITS).unwrap(),
+        t(&[max], &[1, 1]),
+    );
+}

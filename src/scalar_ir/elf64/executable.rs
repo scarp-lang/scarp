@@ -29,14 +29,27 @@ const START: [u8; 43] = [
     0x0f, 0x0b, // ud2 if the exit syscall returns
 ];
 
-pub(super) fn image(machine: &[u8]) -> Result<Vec<u8>, Diagnostic> {
+pub(super) fn image(mut machine: Vec<u8>) -> Result<Vec<u8>, Diagnostic> {
     if !(1..=MAX_TEXT_BYTES).contains(&machine.len()) {
         return Err(failure());
     }
-    let total = CODE_OFFSET + START.len() + machine.len();
-    let mut image = Vec::new();
-    image.try_reserve_exact(total).map_err(|_| failure())?;
-    image.resize(total, 0);
+    let prefix = CODE_OFFSET + START.len();
+    let total = prefix + machine.len();
+    let mut image = if (total..=total + total / 2).contains(&machine.capacity()) {
+        // Reuse an existing emission buffer without pinning a large
+        // overestimate from code generation in the returned ELF image.
+        let text_len = machine.len();
+        machine.resize(total, 0);
+        machine.copy_within(..text_len, prefix);
+        machine[..prefix].fill(0);
+        machine
+    } else {
+        let mut packed = Vec::new();
+        packed.try_reserve_exact(total).map_err(|_| failure())?;
+        packed.resize(prefix, 0);
+        packed.extend_from_slice(&machine);
+        packed
+    };
     put(&mut image, 0, b"\x7fELF\x02\x01\x01")?;
     u16at(&mut image, 16, 2)?; // ET_EXEC
     u16at(&mut image, 18, 62)?; // EM_X86_64
@@ -61,6 +74,37 @@ pub(super) fn image(machine: &[u8]) -> Result<Vec<u8>, Diagnostic> {
     u32at(stack, 4, 6)?; // PF_R | PF_W
 
     put(&mut image, CODE_OFFSET, &START)?;
-    put(&mut image, CODE_OFFSET + START.len(), machine)?;
     Ok(image)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_image_reuses_near_fit_text_but_not_oversized_or_tight_buffers() {
+        let code: Vec<_> = (0..=u8::MAX).cycle().take(521).collect();
+        let total = CODE_OFFSET + START.len() + code.len();
+        let mut near_fit = Vec::with_capacity(total + 1);
+        near_fit.extend_from_slice(&code);
+        let pointer = near_fit.as_ptr();
+        let reused = image(near_fit).unwrap();
+        assert_eq!(reused.as_ptr(), pointer);
+
+        let mut overprovisioned = Vec::with_capacity(total * 3);
+        overprovisioned.extend_from_slice(&code);
+        let pointer = overprovisioned.as_ptr();
+        let repacked = image(overprovisioned).unwrap();
+        assert_ne!(repacked.as_ptr(), pointer);
+        assert_eq!(repacked, reused);
+
+        let tight = code.clone();
+        let pointer = tight.as_ptr();
+        let expanded = image(tight).unwrap();
+        assert_ne!(expanded.as_ptr(), pointer);
+        assert_eq!(expanded, reused);
+        assert_eq!(&expanded[CODE_OFFSET..CODE_OFFSET + START.len()], START);
+        assert_eq!(&expanded[CODE_OFFSET + START.len()..], code);
+        assert_eq!(expanded.len(), total);
+    }
 }

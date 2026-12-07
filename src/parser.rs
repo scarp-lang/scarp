@@ -4,7 +4,7 @@ use crate::types::{
     SourceType, TypeConstraint, TypeParameter, MAX_ARRAY_LENGTH, MAX_COMPOSITE_DEPTH,
     MAX_LIST_LENGTH, MAX_MAP_ENTRIES, MAX_SOURCE_TYPE_NODES, MAX_TUPLE_ARITY,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 
 mod patterns;
 mod variants;
@@ -14,7 +14,7 @@ use crate::{
         AssignmentOperator, BinaryOperator, CallArgument, ConditionalBranch,
         ConditionalExpressionBranch, Contract, Expression, ExpressionKind, ExpressionNode,
         FunctionDeclaration, GenericParameter, LogicalOperator, OutputTarget, Parameter,
-        PrintArgument, Program, Statement, MAX_ASSERT_MESSAGE_BYTES,
+        PrintArgument, Program, Statement, MAX_ASSERT_MESSAGE_BYTES, MAX_FUNCTION_PARAMETERS,
     },
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     lexer::{Token, TokenKind},
@@ -37,10 +37,11 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Diagnostic> {
     Parser {
         tokens,
         cursor: 0,
-        pending: VecDeque::new(),
+        pending: None,
         type_end: 0,
         builtin_variants: BTreeMap::new(),
         type_parameters: Vec::new(),
+        last_delimiter_match: None,
     }
     .program()
     .map_err(|error| *error.0)
@@ -63,49 +64,95 @@ impl ParseError {
 struct Parser<'a> {
     tokens: &'a [Token],
     cursor: usize,
-    pending: VecDeque<Token>,
+    pending: Option<TypeCloseTail>,
     type_end: usize,
     builtin_variants: BTreeMap<String, crate::ast::VariantDeclaration>,
     type_parameters: Vec<(GenericParameter, SourceType)>,
+    last_delimiter_match: Option<(usize, Option<usize>)>,
+}
+
+// A physical >-family token can leave at most two more '>' bytes followed
+// by '='. Keep only the current virtual token and the count still behind it.
+struct TypeCloseTail {
+    token: Token,
+    more_closers: u8,
+    assignment: bool,
+}
+
+impl TypeCloseTail {
+    fn new(start: usize, closers: u8, assignment: bool) -> Option<Self> {
+        let (kind, more_closers, assignment) = if closers != 0 {
+            (TokenKind::Greater, closers - 1, assignment)
+        } else if assignment {
+            (TokenKind::Equal, 0, false)
+        } else {
+            return None;
+        };
+        Some(Self {
+            token: Token {
+                kind,
+                span: Span::new(start, start + 1),
+            },
+            more_closers,
+            assignment,
+        })
+    }
+
+    fn advance(&mut self) -> bool {
+        if self.more_closers != 0 {
+            self.more_closers -= 1;
+        } else if self.assignment {
+            self.token.kind = TokenKind::Equal;
+            self.assignment = false;
+        } else {
+            return false;
+        }
+        self.token.span = Span::new(self.token.span.end, self.token.span.end + 1);
+        true
+    }
 }
 
 impl Parser<'_> {
     fn current(&self) -> Option<&Token> {
         self.pending
-            .front()
+            .as_ref()
+            .map(|tail| &tail.token)
             .or_else(|| self.tokens.get(self.cursor))
     }
 
     fn advance(&mut self) {
-        if self.pending.pop_front().is_none() {
+        if let Some(tail) = &mut self.pending {
+            if !tail.advance() {
+                self.pending = None;
+            }
+        } else {
             self.cursor += 1;
         }
     }
+
     fn type_close(&mut self) -> Result<Span, ParseError> {
         let token = self
             .current()
-            .cloned()
             .ok_or_else(|| self.expected("'>' after a type"))?;
-        let remainder = match token.kind {
-            TokenKind::Greater => Vec::new(),
-            TokenKind::ShiftRight => vec![TokenKind::Greater],
-            TokenKind::UnsignedRight => vec![TokenKind::Greater, TokenKind::Greater],
-            TokenKind::GreaterEqual => vec![TokenKind::Equal],
-            TokenKind::RightEqual => vec![TokenKind::Greater, TokenKind::Equal],
-            TokenKind::UnsignedEqual => {
-                vec![TokenKind::Greater, TokenKind::Greater, TokenKind::Equal]
-            }
+        let (closers, assignment) = match token.kind {
+            TokenKind::Greater => (0, false),
+            TokenKind::ShiftRight => (1, false),
+            TokenKind::UnsignedRight => (2, false),
+            TokenKind::GreaterEqual => (0, true),
+            TokenKind::RightEqual => (1, true),
+            TokenKind::UnsignedEqual => (2, true),
             _ => return Err(self.expected("'>' after a type")),
         };
+        let start = token.span.start;
         self.advance();
-        for (offset, kind) in remainder.into_iter().enumerate().rev() {
-            self.pending.push_front(Token {
-                kind,
-                span: Span::new(token.span.start + offset + 1, token.span.start + offset + 2),
-            });
+        if let Some(tail) = TypeCloseTail::new(start + 1, closers, assignment) {
+            // Only a physical token has a tail. For a virtual '>', advance()
+            // already moved within the existing tail and no replacement occurs.
+            debug_assert!(self.pending.is_none());
+            self.pending = Some(tail);
         }
-        self.type_end = token.span.start + 1;
-        Ok(Span::new(token.span.start, self.type_end))
+        self.type_end = start + 1;
+        Ok(Span::new(start, self.type_end))
     }
 
     fn expected(&self, expected: &str) -> ParseError {
@@ -208,18 +255,50 @@ impl Parser<'_> {
             Some(TokenKind::LeftBrace) => true,
             Some(TokenKind::Identifier(name)) => match name.as_str() {
                 "funcra" | "pure" | "if" | "while" => true,
-                "repeat" => !self.tokens.get(self.cursor + 1).is_some_and(|token| {
-                    assignment_operator(&token.kind).is_some()
-                        || token.kind == TokenKind::LeftBracket
-                }),
+                "repeat" => !self.repeat_is_assignment(),
                 _ => false,
             },
             _ => false,
         }
     }
 
+    // The contextual name `repeat` is also a valid assignment target. A
+    // bracket may instead be the first primary of a loop's count expression;
+    // only a complete indexed target followed by an assignment owns it.
+    fn repeat_is_assignment(&self) -> bool {
+        let Some(first) = self.tokens.get(self.cursor + 1) else {
+            return false;
+        };
+        if first.kind != TokenKind::LeftBracket {
+            return assignment_operator(&first.kind).is_some();
+        }
+
+        let mut nesting = 1;
+        let mut following = self.tokens[self.cursor + 2..].iter();
+        while let Some(token) = following.next() {
+            match token.kind {
+                TokenKind::LeftBracket => nesting += 1,
+                TokenKind::RightBracket => {
+                    nesting -= 1;
+                    if nesting == 0 {
+                        return following
+                            .next()
+                            .is_some_and(|next| assignment_operator(&next.kind).is_some());
+                    }
+                }
+                // An index is one expression, never a statement list.
+                TokenKind::Semicolon | TokenKind::Eof => break,
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn module_start(&self) -> bool {
         (self.keyword("import") || self.keyword("pub"))
+            // An explicit type argument list is call syntax, even when the
+            // callable's name also serves as a contextual module keyword.
+            && !self.explicit_type_arguments_at(self.cursor + 1)
             && !self.tokens.get(self.cursor + 1).is_some_and(|token| {
                 matches!(token.kind, TokenKind::LeftParen | TokenKind::Dot)
                     || token.kind == TokenKind::LeftBracket
@@ -459,6 +538,16 @@ impl Parser<'_> {
                 && third.kind == TokenKind::Less)
     }
 
+    // A single colon after the first name is a collection tag. The '::<'
+    // sequence belongs to a generic call used as the first element instead.
+    fn collection_tag_at(&self, name_cursor: usize) -> bool {
+        let colon = name_cursor + 1;
+        self.tokens
+            .get(colon)
+            .is_some_and(|token| token.kind == TokenKind::Colon)
+            && !self.explicit_type_arguments_at(colon)
+    }
+
     fn qualified_atom(
         &mut self,
         nodes: &mut Vec<ExpressionNode>,
@@ -488,7 +577,7 @@ impl Parser<'_> {
     /// statements after the child block, fall back to the general parser.
     #[inline(never)]
     fn compact_block_chain(&mut self, depth: usize) -> Result<Option<Statement>, ParseError> {
-        if !self.pending.is_empty() {
+        if !self.pending.is_none() {
             return Ok(None);
         }
         let start = self.cursor;
@@ -506,23 +595,13 @@ impl Parser<'_> {
         if count < 2 {
             return Ok(None);
         }
-        let mut balance = 0usize;
-        let mut inner_close = None;
-        for (position, token) in self.tokens.iter().enumerate().skip(start + count - 1) {
-            match token.kind {
-                TokenKind::LeftBrace => balance += 1,
-                TokenKind::RightBrace => {
-                    balance -= 1;
-                    if balance == 0 {
-                        inner_close = Some(position);
-                        break;
-                    }
-                }
-                TokenKind::Eof => return Ok(None),
-                _ => {}
-            }
+        // Every brace in this consecutive run immediately begins a block.
+        // Thus excessive depth is the first error, independent of the body.
+        if depth + count > MAX_BLOCK_DEPTH {
+            let opening = self.tokens[start + MAX_BLOCK_DEPTH - depth].span;
+            return Err(Self::block_nesting_error(opening));
         }
-        let Some(inner_close) = inner_close else {
+        let Some(inner_close) = self.match_compact_inner_brace(start + count - 1) else {
             return Ok(None);
         };
         // A string with an unmatched parent block is still handled by the
@@ -534,19 +613,6 @@ impl Parser<'_> {
             )
         }) {
             return Ok(None);
-        }
-        // Check the same nesting limit as one-by-one block() calls, before
-        // advancing cursor or allocating any AST nodes.
-        for offset in 0..count {
-            if depth + offset >= MAX_BLOCK_DEPTH {
-                let opening = self.tokens[start + offset].span;
-                return Err(ParseError::new(
-                    DiagnosticKind::BlockNesting,
-                    opening,
-                    format!("block nesting exceeds {MAX_BLOCK_DEPTH} levels"),
-                )
-                .with_help("reduce the number of nested statement blocks"));
-            }
         }
         self.cursor += count;
         let mut body = self.statement_list(depth + count, true)?;
@@ -560,6 +626,36 @@ impl Parser<'_> {
             body = vec![node];
         }
         Ok(body.pop())
+    }
+
+    fn match_compact_inner_brace(&mut self, opening: usize) -> Option<usize> {
+        // When a consecutive opening run has a sibling after its deepest
+        // child, fallback visits shorter suffixes of the same run. Those
+        // suffixes have the same inner opener. Keep only its last match (or
+        // failed match) rather than scanning a large body once per parent.
+        if let Some((cached_opening, closing)) = self.last_delimiter_match {
+            if cached_opening == opening {
+                return closing;
+            }
+        }
+        let mut balance = 1;
+        let mut closing = None;
+        for (offset, token) in self.tokens[opening + 1..].iter().enumerate() {
+            match token.kind {
+                TokenKind::LeftBrace => balance += 1,
+                TokenKind::RightBrace => {
+                    balance -= 1;
+                    if balance == 0 {
+                        closing = Some(opening + 1 + offset);
+                        break;
+                    }
+                }
+                TokenKind::Eof => break,
+                _ => {}
+            }
+        }
+        self.last_delimiter_match = Some((opening, closing));
+        closing
     }
 
     fn container_statement(
@@ -967,10 +1063,7 @@ impl Parser<'_> {
                 .as_tensor()
                 .is_some_and(|tensor| !tensor.dimensions().is_empty())
                 && self.at(&TokenKind::LeftBracket)
-                && !self
-                    .tokens
-                    .get(self.cursor + 2)
-                    .is_some_and(|t| t.kind == TokenKind::Colon)
+                && !self.collection_tag_at(self.cursor + 1)
         });
         if let Some(type_) = bare_tensor {
             let opening = self.current().expect("opening tensor bracket").span;
@@ -1269,41 +1362,54 @@ impl Parser<'_> {
             ));
         }
         self.punctuation(TokenKind::Less, "'<' after the type constructor")?;
-        let first_span = self
+        let first_start = self
             .current()
             .ok_or_else(|| self.expected("the first type argument"))?
-            .span;
+            .span
+            .start;
         let first = self.source_type(false, depth + 1, remaining, inside_array)?;
+        let first_span = Span::new(first_start, self.type_end);
         let second = if family == "result" {
             self.punctuation(TokenKind::Comma, "',' between result type arguments")?;
-            Some(self.source_type(false, depth + 1, remaining, inside_array)?)
+            let start = self
+                .current()
+                .ok_or_else(|| self.expected("the second type argument"))?
+                .span
+                .start;
+            let kind = self.source_type(false, depth + 1, remaining, inside_array)?;
+            Some((kind, Span::new(start, self.type_end)))
         } else {
             None
         };
         let end = self.type_close()?.end;
-        if first == ValueType::Unit || second.as_ref().is_some_and(|ty| ty == &ValueType::Unit) {
+        if first == ValueType::Unit
+            || second
+                .as_ref()
+                .is_some_and(|(ty, _)| ty == &ValueType::Unit)
+        {
             return Err(ParseError::new(
                 DiagnosticKind::VariantDefinition,
                 Span::new(opening.start, end),
                 "option and result payload types cannot be unit",
             ));
         }
-        if first.has_parameter() || second.as_ref().is_some_and(SourceType::has_parameter) {
+        if first.has_parameter() || second.as_ref().is_some_and(|(ty, _)| ty.has_parameter()) {
             let family = if family == "option" {
                 crate::types::BuiltinVariant::Option
             } else {
                 crate::types::BuiltinVariant::Result
             };
-            return SourceType::variant_application(family, first, second).ok_or_else(|| {
-                ParseError::new(
-                    DiagnosticKind::VariantDefinition,
-                    Span::new(opening.start, end),
-                    "option or result application exceeds type shape limits",
-                )
-            });
+            return SourceType::variant_application(family, first, second.map(|(ty, _)| ty))
+                .ok_or_else(|| {
+                    ParseError::new(
+                        DiagnosticKind::VariantDefinition,
+                        Span::new(opening.start, end),
+                        "option or result application exceeds type shape limits",
+                    )
+                });
         }
         let name = match &second {
-            Some(error) => format!("result<{first}, {error}>"),
+            Some((error, _)) => format!("result<{first}, {error}>"),
             None => format!("option<{first}>"),
         };
         if name.len() > 4096 {
@@ -1322,17 +1428,17 @@ impl Parser<'_> {
                 ));
             }
             let span = Span::new(opening.start, end);
-            let case = |tag: &str, payload: Option<SourceType>| crate::ast::VariantCase {
+            let case = |tag: &str, payload: Option<(SourceType, Span)>| crate::ast::VariantCase {
                 name: tag.to_owned(),
                 span: opening,
-                payload: payload.map(|kind| crate::ast::TypeAnnotation {
-                    kind,
-                    span: first_span,
-                }),
+                payload: payload.map(|(kind, span)| crate::ast::TypeAnnotation { kind, span }),
             };
             let cases = match second {
-                Some(error) => vec![case("Ok", Some(first)), case("Err", Some(error))],
-                None => vec![case("None", None), case("Some", Some(first))],
+                Some(error) => vec![
+                    case("Ok", Some((first, first_span))),
+                    case("Err", Some(error)),
+                ],
+                None => vec![case("None", None), case("Some", Some((first, first_span)))],
             };
             self.builtin_variants.insert(
                 name.clone(),
@@ -1460,7 +1566,7 @@ impl Parser<'_> {
             let end = self.tokens.last().map_or(0, |token| token.span.end);
             Span::new(end, end)
         });
-        if self.pending.is_empty() {
+        if self.pending.is_none() {
             for token in &self.tokens[self.cursor..] {
                 if is_type_close(&token.kind)
                     || matches!(
@@ -1590,6 +1696,22 @@ impl Parser<'_> {
         self.punctuation(TokenKind::LeftParen, "'('")?;
         let mut parameters = Vec::new();
         while !self.at(&TokenKind::RightParen) {
+            // Stop at the excess name, before allocating its type or default.
+            // A punctuation error still belongs to the identifier parser.
+            if parameters.len() == MAX_FUNCTION_PARAMETERS {
+                if let Some(Token {
+                    kind: TokenKind::Identifier(_),
+                    span,
+                }) = self.current()
+                {
+                    return Err(ParseError::new(
+                        DiagnosticKind::FunctionDefinition,
+                        *span,
+                        format!("function supports at most {MAX_FUNCTION_PARAMETERS} parameters"),
+                    )
+                    .with_help("remove parameters or group related inputs into a record"));
+                }
+            }
             let (name, span) = self.identifier()?;
             self.punctuation(TokenKind::Colon, "':' before the parameter type")?;
             let kind = self.value_type(false)?;
@@ -1655,20 +1777,22 @@ impl Parser<'_> {
         let condition = self.expression()?;
         let message = if self.at(&TokenKind::Comma) {
             self.advance();
-            let text = match self.current() {
+            let (text, span) = match self.current() {
                 Some(Token {
                     kind: TokenKind::String(text),
-                    ..
-                }) => text.clone(),
+                    span,
+                }) => (text, *span),
                 _ => return Err(self.expected("a quoted assertion message")),
             };
             if text.len() > MAX_ASSERT_MESSAGE_BYTES {
                 return Err(ParseError::new(
                     DiagnosticKind::CallArguments,
-                    self.current().expect("quoted message is present").span,
+                    span,
                     format!("assertion message exceeds {MAX_ASSERT_MESSAGE_BYTES} UTF-8 bytes"),
                 ));
             }
+            // Only a message that fits the AST budget needs owned storage.
+            let text = text.clone();
             self.advance();
             Some(text)
         } else {
@@ -1781,15 +1905,19 @@ impl Parser<'_> {
         })
     }
 
+    fn block_nesting_error(opening: Span) -> ParseError {
+        ParseError::new(
+            DiagnosticKind::BlockNesting,
+            opening,
+            format!("block nesting exceeds {MAX_BLOCK_DEPTH} levels"),
+        )
+        .with_help("reduce the number of nested statement blocks")
+    }
+
     fn block(&mut self, depth: usize) -> Result<(Vec<Statement>, Span), ParseError> {
         let opening = self.punctuation(TokenKind::LeftBrace, "'{'")?;
         if depth >= MAX_BLOCK_DEPTH {
-            return Err(ParseError::new(
-                DiagnosticKind::BlockNesting,
-                opening,
-                format!("block nesting exceeds {MAX_BLOCK_DEPTH} levels"),
-            )
-            .with_help("reduce the number of nested statement blocks"));
+            return Err(Self::block_nesting_error(opening));
         }
         let inner = self.statement_list(depth + 1, true)?;
         let end = self.punctuation(TokenKind::RightBrace, "'}'")?.end;
@@ -1867,13 +1995,16 @@ impl Parser<'_> {
         nodes: &mut Vec<ExpressionNode>,
         depth: usize,
     ) -> Result<usize, ParseError> {
-        let mut operators = Vec::new();
+        // Keyword tokens cannot come from the virtual type-closer tail.
+        // Their immutable token range already stores all the original spans.
+        let prefix_start = self.cursor;
         while self.keyword("not") {
-            operators.push(self.current().unwrap().span);
             self.advance();
         }
+        let prefix_end = self.cursor;
         let mut operand = self.comparison(nodes, depth)?;
-        for operator_span in operators.into_iter().rev() {
+        for token in self.tokens[prefix_start..prefix_end].iter().rev() {
+            let operator_span = token.span;
             let span = Span::new(operator_span.start, nodes[operand].span.end);
             operand = push(
                 nodes,
@@ -1919,27 +2050,45 @@ impl Parser<'_> {
         nodes: &mut Vec<ExpressionNode>,
         depth: usize,
     ) -> Result<usize, ParseError> {
-        let first = self.unary(nodes, depth)?;
-        if self
-            .current()
-            .and_then(|token| infix_operator(&token.kind))
-            .is_none()
+        let mut left = self.unary(nodes, depth)?;
+        while let Some((operator, precedence)) =
+            self.current().and_then(|token| infix_operator(&token.kind))
         {
-            return Ok(first);
+            let span = self.current().unwrap().span;
+            self.advance();
+            let right = self.unary(nodes, depth)?;
+            if self
+                .current()
+                .and_then(|token| infix_operator(&token.kind))
+                .is_some_and(|(_, incoming)| incoming > precedence)
+            {
+                return self.infix_chain(nodes, depth, left, (operator, span, precedence), right);
+            }
+            // Equal or weaker incoming operators cannot bind to the right
+            // operand before this one. Keep these common left-associative
+            // chains allocation-free apart from the shared expression arena.
+            left = binary(nodes, left, operator, right, span);
         }
-        self.infix_chain(nodes, depth, first)
+        Ok(left)
     }
 
-    // Keep operator-stack locals off the recursive path for groups, calls and
-    // collection literals that contain no infix operator at this level.
+    // Allocate operator/operand stacks only when precedence rises. Keep their
+    // storage out of simple terms nested under calls, groups and collections.
+    #[inline(never)]
     fn infix_chain(
         &mut self,
         nodes: &mut Vec<ExpressionNode>,
         depth: usize,
-        first: usize,
+        left: usize,
+        pending: (BinaryOperator, Span, u8),
+        right: usize,
     ) -> Result<usize, ParseError> {
-        let mut operands = vec![first];
-        let mut operators: Vec<(BinaryOperator, Span, u8)> = Vec::new();
+        // Both stacks are about to receive another operator/operand pair.
+        // A small initial capacity avoids reallocating immediately on entry.
+        let mut operands = Vec::with_capacity(4);
+        operands.extend([left, right]);
+        let mut operators = Vec::with_capacity(4);
+        operators.push(pending);
         while let Some((operator, precedence)) =
             self.current().and_then(|token| infix_operator(&token.kind))
         {
@@ -2097,11 +2246,7 @@ impl Parser<'_> {
         self.expression_depth(depth, opening)?;
         // This prefix extends previously invalid syntax; [integer] still reads
         // a normal binding named integer and does not change float vectors.
-        let tagged = self
-            .tokens
-            .get(self.cursor + 1)
-            .is_some_and(|token| token.kind == TokenKind::Colon)
-            && !self.explicit_type_arguments_at(self.cursor + 1);
+        let tagged = self.collection_tag_at(self.cursor);
         if tagged && self.keyword("tensor") {
             self.advance();
             self.advance();
@@ -2201,38 +2346,64 @@ impl Parser<'_> {
         shape: &[usize],
         elements: &mut Vec<usize>,
     ) -> Result<(), ParseError> {
-        let Some((&extent, inner)) = shape.split_first() else {
+        if shape.is_empty() {
             elements.push(self.logical_or(nodes, depth)?);
             return Ok(());
-        };
-        let opening = self.punctuation(TokenKind::LeftBracket, "'[' opening a tensor axis")?;
-        self.expression_depth(depth, opening)?;
-        for i in 0..extent {
-            if i != 0 && !self.at(&TokenKind::RightBracket) {
+        }
+        // The tensor type has already validated rank and extents. Brackets
+        // walk those dimensions iteratively; only a cell expression calls
+        // back into the expression grammar, not every intervening axis.
+        debug_assert!(shape.len() <= MAX_TENSOR_RANK);
+        let mut axes = [(Span::new(0, 0), 0); MAX_TENSOR_RANK];
+        axes[0].0 = self.open_tensor_axis(depth)?;
+        let mut axis = 0;
+        loop {
+            let (opening, parsed) = axes[axis];
+            let extent = shape[axis];
+            if parsed == extent {
+                if self.at(&TokenKind::Comma) {
+                    self.advance();
+                }
+                if !self.at(&TokenKind::RightBracket) {
+                    let span = self.current().map_or(opening, |token| token.span);
+                    return Err(ParseError::new(
+                        DiagnosticKind::TensorShape,
+                        span,
+                        format!("tensor axis requires exactly {extent} entries"),
+                    ));
+                }
+                self.advance();
+                if axis == 0 {
+                    return Ok(());
+                }
+                axis -= 1;
+                continue;
+            }
+            if parsed != 0 && !self.at(&TokenKind::RightBracket) {
                 self.punctuation(TokenKind::Comma, "',' between tensor cells or rows")?;
             }
             if self.at(&TokenKind::RightBracket) {
                 return Err(ParseError::new(
                     DiagnosticKind::TensorShape,
                     opening,
-                    format!("tensor axis requires {extent} entries, found {i}"),
+                    format!("tensor axis requires {extent} entries, found {parsed}"),
                 ));
             }
-            self.tensor_cells(nodes, depth + 1, inner, elements)?;
+            axes[axis].1 += 1;
+            let next_axis = axis + 1;
+            if next_axis == shape.len() {
+                elements.push(self.logical_or(nodes, depth + next_axis)?);
+            } else {
+                axes[next_axis] = (self.open_tensor_axis(depth + next_axis)?, 0);
+                axis = next_axis;
+            }
         }
-        if self.at(&TokenKind::Comma) {
-            self.advance();
-        }
-        if !self.at(&TokenKind::RightBracket) {
-            let span = self.current().map_or(opening, |token| token.span);
-            return Err(ParseError::new(
-                DiagnosticKind::TensorShape,
-                span,
-                format!("tensor axis requires exactly {extent} entries"),
-            ));
-        }
-        self.advance();
-        Ok(())
+    }
+
+    fn open_tensor_axis(&mut self, depth: usize) -> Result<Span, ParseError> {
+        let opening = self.punctuation(TokenKind::LeftBracket, "'[' opening a tensor axis")?;
+        self.expression_depth(depth, opening)?;
+        Ok(opening)
     }
 
     fn array_literal(
@@ -2592,7 +2763,7 @@ impl Parser<'_> {
         nodes: &mut Vec<ExpressionNode>,
         depth: usize,
     ) -> Result<Option<usize>, ParseError> {
-        if !self.pending.is_empty() {
+        if !self.pending.is_none() {
             return Ok(None);
         }
         let start = self.cursor;
@@ -2632,19 +2803,14 @@ impl Parser<'_> {
         }
         let mut operators: Vec<Operator> = Vec::new();
         let mut operands: Vec<usize> = Vec::new();
+        let mut open_groups = 0;
         while self.cursor <= final_position {
             let token = self.current().expect("preflight validated expression");
             match &token.kind {
                 TokenKind::LeftParen => {
                     let span = token.span;
-                    self.expression_depth(
-                        depth
-                            + operators
-                                .iter()
-                                .filter(|op| matches!(op, Operator::Opening(_)))
-                                .count(),
-                        span,
-                    )?;
+                    self.expression_depth(depth + open_groups, span)?;
+                    open_groups += 1;
                     operators.push(Operator::Opening(span));
                     self.advance();
                 }
@@ -2652,6 +2818,7 @@ impl Parser<'_> {
                     operands.push(self.atom(nodes)?);
                 }
                 TokenKind::RightParen => {
+                    open_groups -= 1;
                     let closing = token.span;
                     self.advance();
                     loop {
@@ -2695,6 +2862,96 @@ impl Parser<'_> {
         Ok(operands.pop())
     }
 
+    // Compact a chain whose enclosing groups contain only their next group.
+    // The innermost grammar still handles any expression (including tuples,
+    // calls, and collections); the outer shapes and exact spans stay intact.
+    #[inline(never)]
+    fn compact_group_chain(
+        &mut self,
+        nodes: &mut Vec<ExpressionNode>,
+        depth: usize,
+    ) -> Result<Option<usize>, ParseError> {
+        if self.pending.is_some() {
+            return Ok(None);
+        }
+        let start = self.cursor;
+        // Skip preflight entirely on ordinary expressions with <4 openers.
+        if !self.tokens.get(start..start + 4).is_some_and(|tokens| {
+            tokens
+                .iter()
+                .all(|token| token.kind == TokenKind::LeftParen)
+        }) {
+            return Ok(None);
+        }
+        let mut count = 4;
+        while count <= MAX_EXPRESSION_DEPTH
+            && self
+                .tokens
+                .get(start + count)
+                .is_some_and(|token| token.kind == TokenKind::LeftParen)
+        {
+            count += 1;
+        }
+        if depth + count > MAX_EXPRESSION_DEPTH {
+            let excess = MAX_EXPRESSION_DEPTH.saturating_sub(depth);
+            self.expression_depth(depth + excess, self.tokens[start + excess].span)?;
+        }
+        let wrappers = count - 1;
+        let Some(close) = self.match_inner_group(start + wrappers) else {
+            return Ok(None);
+        };
+        if !self
+            .tokens
+            .get(close + 1..close + count)
+            .is_some_and(|tokens| {
+                tokens
+                    .iter()
+                    .all(|token| token.kind == TokenKind::RightParen)
+            })
+        {
+            return Ok(None);
+        }
+        self.cursor += wrappers;
+        let mut expression = self.group_expression(nodes, depth + wrappers)?;
+        for offset in (0..wrappers).rev() {
+            let end = self.punctuation(TokenKind::RightParen, "')'")?.end;
+            expression = push(
+                nodes,
+                ExpressionKind::Group { expression },
+                Span::new(self.tokens[start + offset].span.start, end),
+            );
+        }
+        Ok(Some(expression))
+    }
+
+    fn match_inner_group(&mut self, opening: usize) -> Option<usize> {
+        // A chain with siblings falls back through shorter opening suffixes
+        // with the same innermost opener. Reuse its match on that path.
+        if let Some((cached_opening, closing)) = self.last_delimiter_match {
+            if cached_opening == opening {
+                return closing;
+            }
+        }
+        let mut balance = 1;
+        let mut closing = None;
+        for (offset, token) in self.tokens[opening + 1..].iter().enumerate() {
+            match token.kind {
+                TokenKind::LeftParen => balance += 1,
+                TokenKind::RightParen => {
+                    balance -= 1;
+                    if balance == 0 {
+                        closing = Some(opening + 1 + offset);
+                        break;
+                    }
+                }
+                TokenKind::Eof => break,
+                _ => {}
+            }
+        }
+        self.last_delimiter_match = Some((opening, closing));
+        closing
+    }
+
     // Keep the nested expression stack bounded even with 64 nested groups.
     #[inline(never)]
     fn group_expression(
@@ -2702,6 +2959,15 @@ impl Parser<'_> {
         nodes: &mut Vec<ExpressionNode>,
         depth: usize,
     ) -> Result<usize, ParseError> {
+        if self
+            .tokens
+            .get(self.cursor + 3)
+            .is_some_and(|token| token.kind == TokenKind::LeftParen)
+        {
+            if let Some(compact) = self.compact_group_chain(nodes, depth)? {
+                return Ok(compact);
+            }
+        }
         if let Some(compact) = self.grouped_integer_infix(nodes, depth)? {
             return Ok(compact);
         }

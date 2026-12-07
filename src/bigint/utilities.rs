@@ -222,10 +222,28 @@ fn domain(span: Span, message: &str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::NumericDomain, span, message)
 }
 
-fn product_range(lo: i64, hi: i64, budget: &mut Budget, span: Span) -> Result<BigInt, Diagnostic> {
+/// Balanced product tree shared by factorial and permutation. Small
+/// ranges become one native word before materializing any BigInt limbs.
+pub(super) fn product_range(
+    lo: i64,
+    hi: i64,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<BigInt, Diagnostic> {
+    debug_assert!(lo > 0 && lo <= hi);
     budget.charge(1, span)?;
-    if lo == hi {
-        return BigInt::from_integer(lo, budget, span);
+    let width = (hi - lo + 1) as u64;
+    let factor_bits = u64::BITS - (hi as u64).leading_zeros();
+    if width <= u64::from(u64::BITS / factor_bits) {
+        // Every factor is strictly below 2^factor_bits, so the
+        // product is strictly below 2^64, including the equality case
+        // of the exponent bound. Reserve the complete scan first.
+        budget.charge(width, span)?;
+        let mut product = 1_u64;
+        for factor in lo..=hi {
+            product *= factor as u64;
+        }
+        return BigInt::from_word_magnitude(product, false, budget, span);
     }
     let mid = lo + (hi - lo) / 2;
     let left = product_range(lo, mid, budget, span)?;
@@ -343,7 +361,7 @@ fn pow_mod_u64(mut base: u64, mut exponent: u64, modulus: u64) -> u64 {
 
 // Deterministic Miller-Rabin for every u64, using the proven seven-base set.
 // Prepay a conservative bound for all modular squarings and products.
-fn prime_u64(n: u64, budget: &mut Budget, span: Span) -> Result<bool, Diagnostic> {
+pub(super) fn prime_u64(n: u64, budget: &mut Budget, span: Span) -> Result<bool, Diagnostic> {
     budget.charge(12, span)?;
     if n < 2 {
         return Ok(false);

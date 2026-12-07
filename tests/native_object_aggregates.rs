@@ -225,3 +225,174 @@ int main(int argc, char **argv) {
     }
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn wide_stack_lane_inventories_emit_one_indexed_load_after_a_bounds_check() {
+    // The live left operand keeps R11 occupied while the array lanes are
+    // loaded into consecutive stack slots. A direct return also exercises
+    // the fallback where one lane is held in R11.
+    let lanes = (0..32)
+        .map(|lane| (lane * 3).to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let emit = |expression| {
+        let source = format!(
+            "pure funcra entry(index: integer, x: integer) -> integer {{
+                bind lanes = [array: {lanes}];
+                return {expression};
+            }}"
+        );
+        emit_elf64_bounded_integer_entry_with_layout(
+            &source,
+            "entry",
+            200,
+            BOUNDED_INTEGER_ENTRY_MAX_STACK_BYTES,
+        )
+        .unwrap()
+        .kernel
+    };
+    let indexed = emit("x + lanes[index]");
+    let fallback = emit("lanes[index]");
+    let has_indexed_load = |object: &[u8]| {
+        object
+            .windows(4)
+            .any(|bytes| bytes == [0x48, 0x8b, 0x84, 0xcc])
+    };
+    assert!(has_indexed_load(&indexed.object));
+    assert!(!has_indexed_load(&fallback.object));
+    assert!(indexed.object.len() + 200 < fallback.object.len());
+}
+
+#[test]
+fn multi_lane_index_checks_once_only_when_every_lane_has_the_same_entry() {
+    let emit = |selection: &str| {
+        let source = format!(
+            "pure funcra entry(index: integer, toggle: integer) -> integer {{
+                bind rows = [array: (1, 2, 3, 4), (5, 6, 7, 8), (9, 10, 11, 12), (13, 14, 15, 16)];
+                bind row = {selection};
+                return row[0] + row[1] + row[2] + row[3];
+            }}"
+        );
+        emit_elf64_bounded_integer_entry_with_layout(
+            &source,
+            "entry",
+            200,
+            BOUNDED_INTEGER_ENTRY_MAX_STACK_BYTES,
+        )
+        .unwrap()
+        .kernel
+    };
+    let checks = |object: &[u8]| {
+        object
+            .windows(4)
+            .filter(|bytes| *bytes == [0x48, 0x83, 0xf9, 4])
+            .count()
+    };
+    assert_eq!(checks(&emit("rows[index]").object), 1);
+    assert_eq!(
+        checks(&emit("if toggle > 0 { rows[index] } else { rows[0] }").object),
+        4
+    );
+}
+
+#[test]
+fn native_flat_patterns_bind_stack_lanes() {
+    let example = include_str!("../examples/native_flat_patterns.srp");
+    let source = example.split_once("\nprint(").unwrap().0;
+    let artifact = emit_elf64_bounded_integer_entry_with_layout(
+        source,
+        "entry",
+        200,
+        BOUNDED_INTEGER_ENTRY_MAX_STACK_BYTES,
+    )
+    .unwrap();
+    assert_eq!(artifact.max_active_frames, 1);
+    assert!(emit_elf64_bounded_integer_function(source, 200).is_ok());
+    let mut stdout = Vec::new();
+    scarp::run(example, &mut stdout).unwrap();
+    assert_eq!(
+        stdout,
+        include_bytes!("../examples/native_flat_patterns.stdout")
+    );
+}
+
+#[test]
+fn native_nested_patterns_bind_named_and_positional_lanes() {
+    let example = include_str!("../examples/native_nested_patterns.srp");
+    let source = example.split_once("\nprint(").unwrap().0;
+    let artifact = emit_elf64_bounded_integer_entry_with_layout(
+        source,
+        "entry",
+        500,
+        BOUNDED_INTEGER_ENTRY_MAX_STACK_BYTES,
+    )
+    .unwrap();
+    assert_eq!(artifact.max_active_frames, 1);
+    assert_eq!(
+        emit_elf64_checked_integer_function(source)
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::NativeUnsupported,
+    );
+    let mut stdout = Vec::new();
+    scarp::run(example, &mut stdout).unwrap();
+    assert_eq!(
+        stdout,
+        include_bytes!("../examples/native_nested_patterns.stdout"),
+    );
+}
+
+#[test]
+fn native_pattern_work_counts_visits_not_only_scalar_leaves() {
+    let pattern = std::iter::once("(first, _)")
+        .chain(["(_, _)"; 15])
+        .collect::<Vec<_>>()
+        .join(", ");
+    let values = ["(n, 0)"; 16].join(", ");
+    let source = format!(
+        "pure funcra entry(n: integer) -> integer {{
+            var [{pattern}] = [array: {values}];
+            first += 3;
+            return first;
+        }}"
+    );
+    // 48 pattern visits over exactly 32 scalar leaves.
+    let artifact = emit_elf64_bounded_integer_entry_with_layout(
+        &source,
+        "entry",
+        500,
+        BOUNDED_INTEGER_ENTRY_MAX_STACK_BYTES,
+    )
+    .unwrap();
+    assert_eq!(artifact.max_active_frames, 1);
+    let mut output = Vec::new();
+    scarp::run(&format!("{source} print(entry(39));"), &mut output).unwrap();
+    assert_eq!(output, b"42\n");
+}
+
+#[test]
+fn native_tuple_updates_preserve_old_nested_stack_snapshots() {
+    let example = include_str!("../examples/native_tuple_member_updates.srp");
+    let source = example.split_once("\nprint(").unwrap().0;
+    let artifact = emit_elf64_bounded_integer_entry_with_layout(
+        source,
+        "entry",
+        200,
+        BOUNDED_INTEGER_ENTRY_MAX_STACK_BYTES,
+    )
+    .unwrap();
+    assert_eq!(artifact.max_active_frames, 1);
+    assert!(emit_elf64_bounded_integer_function(source, 200).is_ok());
+    let mut output = Vec::new();
+    scarp::run(example, &mut output).unwrap();
+    assert_eq!(
+        output,
+        include_bytes!("../examples/native_tuple_member_updates.stdout")
+    );
+    assert_eq!(
+        emit_elf64_checked_integer_function(source)
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::NativeUnsupported,
+    );
+}

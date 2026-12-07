@@ -35,6 +35,10 @@ impl TupleValue {
             types.push(element.kind());
         }
         let kind = SourceType::tuple(types)?;
+        Some(Self::from_validated_parts(kind, elements))
+    }
+
+    fn from_validated_parts(kind: SourceType, elements: Vec<Value>) -> Self {
         // A mixed tuple also traverses array type metadata during equality.
         let metadata_work = if kind.contains_array() {
             2 * kind.node_count() as u64
@@ -51,14 +55,38 @@ impl TupleValue {
                 .saturating_add(std::mem::size_of::<Value>());
             utf8_bytes = utf8_bytes.saturating_add(value.host_utf8_bytes());
         }
-        Some(Self(Arc::new(TupleStorage {
+        Self(Arc::new(TupleStorage {
             elements: elements.into_boxed_slice(),
             kind,
             work,
             capture,
             utf8_bytes,
-        })))
+        }))
     }
+
+    /// The caller checked the index and charged and reserved a fresh outer
+    /// snapshot. Reuse the immutable type only if the runtime member type
+    /// agrees; a value with a refined shape still uses full validation.
+    pub(crate) fn replace_checked(
+        &self,
+        index: usize,
+        replacement: Value,
+        mut elements: Vec<Value>,
+    ) -> Option<Self> {
+        let matches_type = self.kind().tuple_elements()?[index] == replacement.kind();
+        let (before, rest) = self.elements().split_at(index);
+        let after = &rest[1..];
+        debug_assert!(elements.is_empty() && elements.capacity() >= self.len());
+        elements.extend_from_slice(before);
+        elements.push(replacement);
+        elements.extend_from_slice(after);
+        if matches_type {
+            Some(Self::from_validated_parts(self.kind().clone(), elements))
+        } else {
+            Self::new(elements)
+        }
+    }
+
     pub fn elements(&self) -> &[Value] {
         &self.0.elements
     }
@@ -182,6 +210,52 @@ impl fmt::Display for TupleValue {
 mod bigint_tuple_budgets {
     use super::{TupleValue, Value};
     use crate::numeric::{self, Builtin};
+
+    #[test]
+    fn replacement_reuses_type_and_recomputes_payload_accounting() {
+        let old_nested = TupleValue::new(vec![Value::from("café"), Value::Integer(1)]).unwrap();
+        let new_nested =
+            TupleValue::new(vec![Value::from("much longer हिन्दी"), Value::Integer(2)]).unwrap();
+        let original = TupleValue::new(vec![Value::Tuple(old_nested), Value::Integer(7)]).unwrap();
+        let aliases = original.clone();
+        let replacement = Value::Tuple(new_nested);
+        let updated = original
+            .replace_checked(0, replacement.clone(), Vec::with_capacity(2))
+            .unwrap();
+        let rebuilt = TupleValue::new(vec![replacement, Value::Integer(7)]).unwrap();
+        assert_eq!(updated, rebuilt);
+        assert_eq!(updated.work(), rebuilt.work());
+        assert_eq!(updated.capture_bytes(), rebuilt.capture_bytes());
+        assert_eq!(updated.host_utf8_bytes(), rebuilt.host_utf8_bytes());
+        assert_ne!(original.work(), updated.work());
+        assert_ne!(original.capture_bytes(), updated.capture_bytes());
+        assert_ne!(original.host_utf8_bytes(), updated.host_utf8_bytes());
+        assert_eq!(original, aliases);
+        assert_ne!(original, updated);
+        assert_eq!(
+            original.kind().tuple_elements().unwrap().as_ptr(),
+            updated.kind().tuple_elements().unwrap().as_ptr()
+        );
+        assert_ne!(original.elements().as_ptr(), updated.elements().as_ptr());
+    }
+
+    #[test]
+    fn replacement_with_different_runtime_shape_rechecks_type() {
+        let original = TupleValue::new(vec![Value::Integer(1)]).unwrap();
+        let rebuilt = original
+            .replace_checked(0, Value::from("different"), Vec::with_capacity(1))
+            .unwrap();
+        assert_ne!(original.kind(), rebuilt.kind());
+        assert_eq!(
+            rebuilt.kind(),
+            TupleValue::new(vec![Value::from("different")])
+                .unwrap()
+                .kind()
+        );
+        assert!(original
+            .replace_checked(0, Value::Unit, Vec::with_capacity(1))
+            .is_none());
+    }
 
     #[test]
     fn nested_bigint_is_charged_by_magnitude_not_scalar_placeholder() {

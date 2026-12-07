@@ -226,6 +226,45 @@ impl MapType {
     }
 }
 
+/// Name-sorted declaration slots. Larger nominal declarations share a
+/// compact index across expressions; small declarations keep a linear scan.
+#[derive(Debug)]
+struct NominalNameIndex(Box<[u8]>);
+
+impl NominalNameIndex {
+    const LINEAR_LIMIT: usize = 6;
+
+    fn new<T>(entries: &[(String, T)]) -> Self {
+        if entries.len() <= Self::LINEAR_LIMIT {
+            return Self(Box::default());
+        }
+        debug_assert!(entries.len() <= usize::from(u8::MAX) + 1);
+        let mut slots = (0..entries.len())
+            .map(|slot| slot as u8)
+            .collect::<Vec<_>>();
+        slots.sort_unstable_by(|&a, &b| {
+            entries[usize::from(a)]
+                .0
+                .cmp(&entries[usize::from(b)].0)
+                .then_with(|| a.cmp(&b))
+        });
+        Self(slots.into_boxed_slice())
+    }
+
+    fn find<T>(&self, entries: &[(String, T)], name: &str) -> Option<usize> {
+        if self.0.is_empty() {
+            return entries.iter().position(|(candidate, _)| candidate == name);
+        }
+        // Lower bound preserves the first declaration slot even if a
+        // caller uses this index before its duplicate checks.
+        let sorted = self
+            .0
+            .partition_point(|&slot| entries[usize::from(slot)].0.as_str() < name);
+        let slot = usize::from(*self.0.get(sorted)?);
+        (entries[slot].0 == name).then_some(slot)
+    }
+}
+
 /// Immutable layout owned by one resolved program.
 #[derive(Debug)]
 pub struct RecordType {
@@ -233,6 +272,7 @@ pub struct RecordType {
     declaration: crate::diagnostics::Span,
     name: Arc<str>,
     fields: Box<[(String, SourceType)]>,
+    field_index: NominalNameIndex,
     shape: Shape,
 }
 impl RecordType {
@@ -241,6 +281,9 @@ impl RecordType {
     }
     pub fn fields(&self) -> &[(String, SourceType)] {
         &self.fields
+    }
+    pub(crate) fn field_offset(&self, name: &str) -> Option<usize> {
+        self.field_index.find(&self.fields, name)
     }
     pub(crate) fn declaration_span(&self) -> crate::diagnostics::Span {
         self.declaration
@@ -268,6 +311,7 @@ pub struct VariantType {
     declaration: crate::diagnostics::Span,
     name: Arc<str>,
     cases: Box<[(String, Option<SourceType>)]>,
+    case_index: NominalNameIndex,
     shape: Shape,
 }
 impl VariantType {
@@ -276,6 +320,9 @@ impl VariantType {
     }
     pub fn cases(&self) -> &[(String, Option<SourceType>)] {
         &self.cases
+    }
+    pub(crate) fn case_offset(&self, name: &str) -> Option<usize> {
+        self.case_index.find(&self.cases, name)
     }
     pub fn type_id(&self) -> TypeId {
         self.id
@@ -376,6 +423,7 @@ impl SourceType {
             id,
             declaration,
             name,
+            case_index: NominalNameIndex::new(&cases),
             cases: cases.into_boxed_slice(),
             shape: shape.checked()?,
         })))
@@ -425,6 +473,7 @@ impl SourceType {
             id,
             declaration,
             name,
+            field_index: NominalNameIndex::new(&fields),
             fields: fields.into_boxed_slice(),
             shape: shape.checked()?,
         })))
@@ -948,6 +997,36 @@ impl fmt::Display for SourceType {
             }
             Self::List(l) => write!(f, "list<{}>", l.element),
             Self::Map(map) => write!(f, "map<{}, {}>", map.key, map.value),
+        }
+    }
+}
+
+#[cfg(test)]
+mod nominal_name_index_tests {
+    use super::{NominalNameIndex, MAX_RECORD_FIELDS, MAX_VARIANT_CASES};
+
+    #[test]
+    fn every_layout_size_matches_first_linear_position() {
+        for size in 0..=MAX_RECORD_FIELDS.max(MAX_VARIANT_CASES) {
+            for turn in 0..19 {
+                // Nonlexical physical order, duplicates and shared UTF-8
+                // prefixes exercise both the linear and indexed routes.
+                let fields: Vec<_> = (0..size)
+                    .map(|slot| (format!("नोड_{:02}", (slot * 13 + turn) % 17), slot))
+                    .collect();
+                let index = NominalNameIndex::new(&fields);
+                assert_eq!(index.0.len(), if size > 6 { size } else { 0 });
+                for q in 0..22 {
+                    let name = format!("नोड_{q:02}");
+                    assert_eq!(
+                        index.find(&fields, &name),
+                        fields.iter().position(|(field, _)| field == &name)
+                    );
+                }
+                for name in ["", "नोड", "much_later", "नोड_01_suffix"] {
+                    assert_eq!(index.find(&fields, name), None);
+                }
+            }
         }
     }
 }

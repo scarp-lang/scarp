@@ -114,8 +114,9 @@ impl BigInt {
     }
 
     /// Magnitude bit width, including negative values; zero has width zero.
-    /// Divide decimal limbs by 2^32, not by 2 bit by bit. Work and scratch
-    /// capacity are prepaid using an integer upper bound (4 bits per digit).
+    /// Remove a fixed-width binary word per division pass. Wide 64-bit
+    /// targets use double-width intermediates for large magnitudes, with an
+    /// integer bound on both the number of rounds and the scratch payload.
     pub(crate) fn bit_length(&self, budget: &mut Budget, span: Span) -> Result<i64, Diagnostic> {
         budget.check_bigint_digits(self.decimal_digits(), span)?;
         let n = self.limbs.len();
@@ -126,6 +127,10 @@ impl BigInt {
                 magnitude = magnitude * BASE + u64::from(limb);
             }
             return Ok(i64::from(64 - magnitude.leading_zeros()));
+        }
+
+        if cfg!(target_pointer_width = "64") && n >= 16 {
+            return self.bit_length_wide(budget, span);
         }
 
         let upper_rounds = self.decimal_digits().saturating_mul(4).div_ceil(32);
@@ -151,6 +156,39 @@ impl BigInt {
                 return Ok(bits + i64::from(64 - rem.leading_zeros()));
             }
             bits += 32;
+        }
+    }
+
+    fn bit_length_wide(&self, budget: &mut Budget, span: Span) -> Result<i64, Diagnostic> {
+        let n = self.limbs.len();
+        let top = *self.limbs.last().expect("wide magnitude has a high limb");
+        // N < 2^width(top) * BASE^(n - 1), and BASE < 2^30. This
+        // bounds the scan even for an input immediately below a power of two.
+        let top_width = u64::from(32 - top.leading_zeros());
+        let bit_bound = (n as u64 - 1) * 30 + top_width;
+        budget.charge(
+            (n as u64)
+                .saturating_mul(bit_bound.div_ceil(64))
+                .saturating_add(1),
+            span,
+        )?;
+        let mut scratch = buffer(n, budget, span)?;
+        scratch.extend_from_slice(&self.limbs);
+        let mut bits = 0_i64;
+        loop {
+            let mut rem = 0_u64;
+            for limb in scratch.iter_mut().rev() {
+                // This is a packed long-division step: the input is less
+                // than 2^64 * BASE, so the quotient always fits a base limb.
+                let current = u128::from(rem) * u128::from(BASE) + u128::from(*limb);
+                *limb = (current >> 64) as u32;
+                rem = current as u64;
+            }
+            normalize(&mut scratch);
+            if scratch.is_empty() {
+                return Ok(bits + i64::from(64 - rem.leading_zeros()));
+            }
+            bits += 64;
         }
     }
 

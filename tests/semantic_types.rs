@@ -300,3 +300,48 @@ fn default_type_limits_preserve_the_existing_function_parameter_boundary() {
     );
     assert_eq!(program.function_binding_type_ids(0).unwrap().len(), 1025);
 }
+
+#[test]
+fn assertion_conditions_expose_typed_nodes_and_builtin_signatures() {
+    let source = r#"
+        pure funcra positive(value: integer) -> integer {
+            assert(integer_abs(value) == value, "must be nonnegative");
+            return value;
+        }
+        assert(to_float(positive(4)) == 4.0, "conversion preserves four");
+        print("ok");
+    "#;
+    let program = scarp::compile(source).unwrap();
+    let mut covered = Vec::new();
+    for expression in program.typed_expressions() {
+        let span = expression.span();
+        let text = &source[span.start..span.end];
+        let (context, builtin, kind) = match text {
+            "to_float(positive(4)) == 4.0" => {
+                (ExpressionContext::Entry, Builtin::ToFloat, P::Float)
+            }
+            "integer_abs(value) == value" => (
+                ExpressionContext::FunctionBody { function: 0 },
+                Builtin::IntegerAbs,
+                P::Integer,
+            ),
+            _ => continue,
+        };
+        assert_eq!(expression.context(), context);
+        assert_eq!(expression.root_type(), P::Boolean.id());
+        let signature = program.builtin_type_id_for_arity(builtin, 1).unwrap();
+        assert!(expression
+            .nodes()
+            .any(|node| node.kind == kind.id() && node.call_signature == Some(signature)));
+        assert!(matches!(
+            program.type_registry().get(signature),
+            Some(TypeKind::Function {
+                parameters,
+                result,
+                effect: FunctionEffect::Pure,
+            }) if parameters.as_ref() == [P::Integer.id()] && *result == kind.id()
+        ));
+        covered.push(builtin);
+    }
+    assert_eq!(covered, [Builtin::ToFloat, Builtin::IntegerAbs]);
+}

@@ -589,7 +589,7 @@ impl CompilationCache {
             }
         }
 
-        let source_bytes = graph.sources.text.len();
+        let source_bytes = graph.sources.retained_bytes();
         // Normal compiler semantics run on ALL misses and bypasses. This call
         // can fail: do not overwrite any previous entry on errors.
         let compiled = Arc::new(resolve_with_compiler_limits(

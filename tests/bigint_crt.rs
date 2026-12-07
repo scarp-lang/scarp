@@ -125,3 +125,77 @@ fn rejects_invalid_inputs_and_resource_exhaustion_atomically() {
         assert!(scarp::compile(&format!("print({expr});")).is_err());
     }
 }
+
+#[test]
+fn redundant_wide_congruences_do_not_build_intermediate_magnitudes() {
+    let magnitude = format!("2{}", "0".repeat(8999));
+    let period = format!("8{}", "0".repeat(8999));
+    let source = format!(
+        "print(\"pending\"); bind a=bigint(\"{magnitude}\"); bind m=bigint(\"{period}\"); print(bigint_crt(a,m,a,m));"
+    );
+    let options = ExecutionOptions {
+        max_bigint_bytes: 8_000,
+        limits: ExecutionLimits {
+            max_steps: 42_000,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut output = Vec::new();
+    scarp::run_with_options(&source, &mut output, options).unwrap();
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        format!("pending\n({magnitude}, {period})\n")
+    );
+    let mut output = Vec::new();
+    let too_low = ExecutionOptions {
+        limits: ExecutionLimits {
+            max_steps: 21_500,
+            ..options.limits
+        },
+        ..options
+    };
+    let Err(RunError::Diagnostic(error)) = scarp::run_with_options(&source, &mut output, too_low)
+    else {
+        panic!("expected prepaid comparison error");
+    };
+    assert_eq!(error.kind, Kind::ExecutionLimit);
+    assert!(output.is_empty());
+    assert_eq!(
+        scarp::check_with_options(&source, too_low).unwrap_err(),
+        error
+    );
+}
+
+#[test]
+fn redundant_periods_keep_order_signs_inconsistency_and_unit_semantics() {
+    for (m, n) in [
+        (97_i128, 97_i128),
+        (97 * 5, 97),
+        (97, 97 * 5),
+        (97, 1),
+        (1, 97),
+    ] {
+        for value in [-600_i128, -1, 0, 88, 600] {
+            let period = m.max(n);
+            let a = value - 12 * m;
+            let b = value + 21 * n;
+            let source = format!("print(bigint_crt(bigint(\"{a}\"),bigint(\"{m}\"),bigint(\"{b}\"),bigint(\"{n}\")));");
+            assert_eq!(
+                run(&source, 6),
+                format!("({}, {period})\n", value.rem_euclid(period))
+            );
+            if m.min(n) > 1 {
+                let inconsistent = format!(
+                    "bigint_crt(bigint(\"{a}\"),bigint(\"{m}\"),bigint(\"{}\"),bigint(\"{n}\"))",
+                    b + 1
+                );
+                reject(
+                    &inconsistent,
+                    ExecutionOptions::default(),
+                    Kind::NumericDomain,
+                );
+            }
+        }
+    }
+}

@@ -154,6 +154,8 @@ pub enum Builtin {
     BigIntPow,
     BigIntPowBig,
     BigIntBitLength,
+    BigIntPopcount,
+    BigIntTrailingZeroBits,
     BigIntToText,
     BigIntGcd,
     BigIntJacobi,
@@ -247,6 +249,8 @@ impl Builtin {
             "bigint_pow" => Self::BigIntPow,
             "bigint_pow_big" => Self::BigIntPowBig,
             "bigint_bit_length" => Self::BigIntBitLength,
+            "bigint_popcount" => Self::BigIntPopcount,
+            "bigint_trailing_zero_bits" => Self::BigIntTrailingZeroBits,
             "bigint_to_text" => Self::BigIntToText,
             "bigint_gcd" => Self::BigIntGcd,
             "bigint_jacobi" => Self::BigIntJacobi,
@@ -452,6 +456,8 @@ impl Builtin {
             Self::BigIntToInteger
             | Self::BigIntAbs
             | Self::BigIntBitLength
+            | Self::BigIntPopcount
+            | Self::BigIntTrailingZeroBits
             | Self::BigIntToText => &[ValueType::BigInt],
             Self::BigIntDigits
             | Self::BigIntDigitSum
@@ -617,6 +623,8 @@ impl Builtin {
             | Self::BigIntShl
             | Self::BigIntShr => ValueType::BigInt,
             Self::BigIntBitLength
+            | Self::BigIntPopcount
+            | Self::BigIntTrailingZeroBits
             | Self::BigIntJacobi
             | Self::BigIntDigits
             | Self::BigIntDigitSum
@@ -769,6 +777,8 @@ impl Builtin {
                 | Self::BigIntPow
                 | Self::BigIntPowBig
                 | Self::BigIntBitLength
+                | Self::BigIntPopcount
+                | Self::BigIntTrailingZeroBits
                 | Self::BigIntToText
                 | Self::BigIntGcd
                 | Self::BigIntJacobi
@@ -953,24 +963,46 @@ pub(crate) fn vector(values: Vec<FiniteFloat>, span: Span) -> Result<Value, Diag
 
 // Neumaier's ordered compensation keeps small cancellation terms. Every stored
 // intermediate stays finite; this is not an exact or overflow-proof sum.
+#[derive(Default)]
+struct CompensatedSum {
+    sum: f64,
+    correction: f64,
+}
+
+impl CompensatedSum {
+    fn add<const CHECK: bool>(&mut self, value: f64, span: Span) -> Result<(), Diagnostic> {
+        let next = self.sum + value;
+        if CHECK {
+            finite_number(next, span)?;
+        }
+        let delta = if self.sum.abs() >= value.abs() {
+            (self.sum - next) + value
+        } else {
+            (value - next) + self.sum
+        };
+        let correction = self.correction + delta;
+        if CHECK {
+            finite_number(correction, span)?;
+        }
+        self.correction = correction;
+        self.sum = next;
+        Ok(())
+    }
+
+    fn finish(self, span: Span) -> Result<f64, Diagnostic> {
+        Ok(finite_number(self.sum + self.correction, span)?.get())
+    }
+}
+
 fn compensated(
     values: impl Iterator<Item = Result<f64, Diagnostic>>,
     span: Span,
 ) -> Result<f64, Diagnostic> {
-    let mut sum: f64 = 0.0;
-    let mut correction = 0.0;
+    let mut sum = CompensatedSum::default();
     for value in values {
-        let value = value?;
-        let next = finite_number(sum + value, span)?.get();
-        let delta = if sum.abs() >= value.abs() {
-            (sum - next) + value
-        } else {
-            (value - next) + sum
-        };
-        correction = finite_number(correction + delta, span)?.get();
-        sum = next;
+        sum.add::<true>(value?, span)?;
     }
-    Ok(finite_number(sum + correction, span)?.get())
+    sum.finish(span)
 }
 
 fn mean(values: &NumericVector, span: Span) -> Result<f64, Diagnostic> {
@@ -1568,6 +1600,8 @@ pub(crate) fn evaluate_with_spans(
         | Builtin::BigIntPow
         | Builtin::BigIntPowBig
         | Builtin::BigIntBitLength
+        | Builtin::BigIntPopcount
+        | Builtin::BigIntTrailingZeroBits
         | Builtin::BigIntToText
         | Builtin::BigIntGcd
         | Builtin::BigIntJacobi

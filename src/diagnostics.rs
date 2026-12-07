@@ -1,6 +1,6 @@
 //! Byte spans and source diagnostics. Columns count Unicode scalar values.
 
-use std::fmt;
+use std::fmt::{self, Write};
 
 mod json;
 mod location_index;
@@ -50,6 +50,7 @@ pub struct LocationTracker<'a> {
     source: &'a str,
     offset: usize,
     position: Location,
+    index: Option<&'a LocationIndex>,
 }
 
 impl<'a> LocationTracker<'a> {
@@ -58,12 +59,24 @@ impl<'a> LocationTracker<'a> {
             source,
             offset: 0,
             position: Location { line: 1, column: 1 },
+            index: None,
+        }
+    }
+
+    pub(crate) fn with_index(source: &'a str, index: &'a LocationIndex) -> Self {
+        Self {
+            index: Some(index),
+            ..Self::new(source)
         }
     }
 
     pub fn at(&mut self, offset: usize) -> Location {
         let offset = boundary(self.source, offset);
-        if offset < self.offset {
+        if let Some(index) = self.index {
+            if index.should_seek(self.offset, offset) {
+                (self.offset, self.position) = index.anchor(offset);
+            }
+        } else if offset < self.offset {
             self.offset = 0;
             self.position = Location { line: 1, column: 1 };
         }
@@ -71,14 +84,45 @@ impl<'a> LocationTracker<'a> {
         self.offset = offset;
         self.position
     }
+
+    /// Advance the cursor only to this span's start. Ordered spans can
+    /// overlap, so advancing the main cursor to each end could force a
+    /// backwards scan before the next start.
+    pub(crate) fn span_positions(&mut self, span: Span) -> (Location, Location) {
+        let start = self.at(span.start);
+        let end_offset = boundary(self.source, span.end);
+        let end = if let Some(index) = self
+            .index
+            .filter(|index| index.should_seek(self.offset, end_offset))
+        {
+            index.at(self.source, end_offset)
+        } else if end_offset >= self.offset {
+            advance(start, &self.source[self.offset..end_offset])
+        } else {
+            location(self.source, end_offset)
+        };
+        (start, end)
+    }
 }
 
 fn advance(mut position: Location, fragment: &str) -> Location {
-    for character in fragment.chars() {
-        if character == '\n' {
+    let bytes = fragment.as_bytes();
+    // Large line fragments are common in generated sources and log-sized
+    // comments. Count leading UTF-8 bytes, not decoded scalars; CR is
+    // deliberately an ordinary scalar here, unlike editor line splitting.
+    if bytes.len() >= 64 && !bytes.contains(&b'\n') {
+        position.column += if fragment.is_ascii() {
+            bytes.len()
+        } else {
+            bytes.iter().filter(|&&byte| byte & 0xc0 != 0x80).count()
+        };
+        return position;
+    }
+    for &byte in bytes {
+        if byte == b'\n' {
             position.line += 1;
             position.column = 1;
-        } else {
+        } else if byte & 0xc0 != 0x80 {
             position.column += 1;
         }
     }
@@ -261,9 +305,27 @@ impl Diagnostic {
 }
 
 pub(crate) fn excerpt(span: Span, filename: &str, source: &str) -> String {
+    excerpt_at(span, filename, source, |start| location(source, start))
+}
+
+pub(crate) fn indexed_excerpt(
+    span: Span,
+    filename: &str,
+    source: &str,
+    index: &LocationIndex,
+) -> String {
+    excerpt_at(span, filename, source, |start| index.at(source, start))
+}
+
+fn excerpt_at(
+    span: Span,
+    filename: &str,
+    source: &str,
+    position_of: impl FnOnce(usize) -> Location,
+) -> String {
     let start = boundary(source, span.start);
     let end = boundary(source, span.end).max(start);
-    let position = location(source, start);
+    let position = position_of(start);
     let line_start = source[..start].rfind('\n').map_or(0, |index| index + 1);
     let line_end = source[start..]
         .find('\n')
@@ -275,30 +337,63 @@ pub(crate) fn excerpt(span: Span, filename: &str, source: &str) -> String {
     let width = display_width(&source[visible_start..visible_end]).max(1);
     let gutter = position.line.to_string().len();
     format!(
-        " --> {filename}:{}:{}\n{:gutter$} |\n{} | {}\n{:gutter$} | {}{}",
+        " --> {}:{}:{}\n{:gutter$} |\n{} | {}\n{:gutter$} | {}{}",
+        DiagnosticPath(filename),
         position.line,
         position.column,
         "",
         position.line,
-        display_text(line),
+        DisplayText(line),
         "",
         " ".repeat(indent),
         "^".repeat(width),
     )
 }
 
-fn display_text(text: &str) -> String {
-    text.chars()
-        .map(|character| match character {
-            '\t' => "    ".to_string(),
-            ch if ch.is_control() => ch.escape_default().to_string(),
-            ch => ch.to_string(),
-        })
-        .collect()
+struct DisplayText<'a>(&'a str);
+
+/// Text-report location labels stay on one line even when a valid native
+/// filename contains control characters. JSON still serializes the raw path.
+pub(crate) struct DiagnosticPath<'a>(pub(crate) &'a str);
+
+impl fmt::Display for DiagnosticPath<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_visible(self.0, formatter, false)
+    }
+}
+
+impl fmt::Display for DisplayText<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_visible(self.0, formatter, true)
+    }
+}
+
+fn write_visible(text: &str, formatter: &mut fmt::Formatter<'_>, expand_tab: bool) -> fmt::Result {
+    // Copy ordinary spans in batches. Only controls need a replacement,
+    // and neither a scalar nor its escape needs its own heap string.
+    let mut start = 0;
+    for (offset, character) in text.char_indices().filter(|(_, ch)| ch.is_control()) {
+        formatter.write_str(&text[start..offset])?;
+        if expand_tab && character == '\t' {
+            formatter.write_str("    ")?;
+        } else {
+            for escaped in character.escape_default() {
+                formatter.write_char(escaped)?;
+            }
+        }
+        start = offset + character.len_utf8();
+    }
+    formatter.write_str(&text[start..])
 }
 
 fn display_width(text: &str) -> usize {
-    display_text(text).chars().count()
+    text.chars()
+        .map(|character| match character {
+            '\t' => 4,
+            ch if ch.is_control() => ch.escape_default().count(),
+            _ => 1,
+        })
+        .sum()
 }
 
 impl fmt::Display for Diagnostic {

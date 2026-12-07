@@ -119,6 +119,120 @@ fn extreme_opposite_values_normalize_without_square_overflow() {
 }
 
 #[test]
+fn affine_forward_recovers_opposing_bias_after_product_overflow() {
+    let two_to_1023 = f64::from_bits(2046_u64 << 52);
+    let two_to_1022 = two_to_1023 / 2.0;
+    for sign in [-1.0, 1.0] {
+        let values = [0.0, 0.0, 0.0, 0.0, sign * 4.0];
+        let scales = [two_to_1023; 5];
+        let biases = [-sign * two_to_1022; 5];
+        let mut expected = [-sign * two_to_1023; 5];
+        expected[4] = sign * (two_to_1023 + two_to_1022);
+        let exact = TensorLimits {
+            max_steps: 68,
+            max_vector_bytes: 40,
+        };
+        let batch = |limits, bias| {
+            batch_norm(
+                &t(&values, &[5, 1]),
+                &t(&scales[..1], &[1]),
+                &t(&[bias], &[1]),
+                f64::MIN_POSITIVE,
+                limits,
+            )
+        };
+        assert_eq!(batch(exact, biases[0]).unwrap(), t(&expected, &[5, 1]));
+        assert_eq!(batch(exact, 0.0).unwrap_err().kind, Kind::NonFiniteNumber);
+        assert_eq!(
+            batch(
+                TensorLimits {
+                    max_steps: 67,
+                    ..exact
+                },
+                biases[0]
+            )
+            .unwrap_err()
+            .kind,
+            Kind::ExecutionLimit
+        );
+        assert_eq!(
+            batch(
+                TensorLimits {
+                    max_vector_bytes: 39,
+                    ..exact
+                },
+                biases[0]
+            )
+            .unwrap_err()
+            .kind,
+            Kind::VectorBudget
+        );
+        assert_eq!(
+            layer_norm(
+                &t(&values, &[1, 5]),
+                &t(&scales, &[5]),
+                &t(&biases, &[5]),
+                f64::MIN_POSITIVE,
+                exact,
+            )
+            .unwrap(),
+            t(&expected, &[1, 5])
+        );
+    }
+}
+
+#[test]
+fn batch_backward_keeps_range_of_the_final_weighted_gradient() {
+    for (scale, epsilon, g, expected) in [
+        (
+            2.0_f64.powi(1023),
+            0.0625,
+            2.0_f64.powi(-900),
+            2.0_f64.powi(125),
+        ),
+        (
+            2.0_f64.powi(-600),
+            2.0_f64.powi(1022),
+            2.0_f64.powi(961),
+            2.0_f64.powi(-150),
+        ),
+    ] {
+        let x = t(&[1.0, 1.0], &[2, 1]);
+        let bias = t(&[0.0], &[1]);
+        let upstream = t(&[g, -g], &[2, 1]);
+        let limits = TensorLimits {
+            max_steps: 72,
+            max_vector_bytes: 32,
+        };
+        for sign in [-1.0, 1.0] {
+            let scale = t(&[sign * scale], &[1]);
+            let (dx, dscale, dbias) =
+                batch_norm_backward(&x, &scale, &bias, epsilon, &upstream, limits).unwrap();
+            assert_eq!(dx, t(&[sign * expected, -sign * expected], &[2, 1]));
+            assert_eq!(dscale, bias);
+            assert_eq!(dbias, bias);
+        }
+    }
+    let x = t(&[0.0, 0.0], &[2, 1]);
+    let scale = t(&[2.0_f64.powi(1023)], &[1]);
+    let bias = t(&[0.0], &[1]);
+    let equal = t(&[1.0, 1.0], &[2, 1]);
+    let opposite = t(&[1.0, -1.0], &[2, 1]);
+    assert_eq!(
+        batch_norm_backward(&x, &scale, &bias, 0.0625, &equal, LIMITS)
+            .unwrap()
+            .0,
+        x
+    );
+    assert_eq!(
+        batch_norm_backward(&x, &scale, &bias, 0.0625, &opposite, LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber
+    );
+}
+
+#[test]
 fn batch_norm_backward_matches_centered_finite_differences() {
     let x_values = [1.0, -2.0, 3.5, 4.0, -1.0, 0.5];
     let scale_values = [1.25, -0.75];

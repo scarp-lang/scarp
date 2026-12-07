@@ -28,22 +28,21 @@ impl BigInt {
             ));
         }
         budget.check_bigint_digits(modulus.decimal_digits(), modulus_span)?;
-        // A modulus that fits a u64 has at most three decimal limbs.
-        budget.charge(4, span)?;
+        // A modulus that fits u128 has at most five decimal limbs.
+        budget.charge(5, span)?;
         if n == 0 || modulus.limbs.as_slice() == [1] {
             return Self::from_integer(0, budget, span);
         }
         if n == 1 {
             return Self::from_integer(1, budget, span);
         }
-        if modulus.limbs.len() <= 3 {
-            if let Some(word) = modulus
-                .magnitude_as_u128()
-                .and_then(|m| u64::try_from(m).ok())
-            {
+        if let Some(native) = modulus.magnitude_as_u128() {
+            if let Ok(word) = u64::try_from(native) {
                 let residue = word_fibonacci_mod(n, word, budget, span)?;
                 return Self::from_word_magnitude(residue, false, budget, span);
             }
+            let residue = wide_fibonacci_mod(n, native, budget, span)?;
+            return native_residue(residue, budget, span);
         }
 
         let one = Self::from_integer(1, budget, span)?;
@@ -102,6 +101,91 @@ fn word_fibonacci_mod(
         };
     }
     Ok(a as u64)
+}
+
+fn wide_fibonacci_mod(
+    n: u64,
+    modulus: u128,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<u128, Diagnostic> {
+    let (mut a, mut b) = (1, 1);
+    for shift in (0..lower_bits(n)).rev() {
+        budget.charge(4, span)?;
+        let twice_b = native_add_mod(b, b, modulus);
+        let delta = if twice_b >= a {
+            twice_b - a
+        } else {
+            modulus - (a - twice_b)
+        };
+        let even = native_mul_mod(a, delta, modulus, budget, span)?;
+        let aa = native_mul_mod(a, a, modulus, budget, span)?;
+        let bb = native_mul_mod(b, b, modulus, budget, span)?;
+        let odd = native_add_mod(aa, bb, modulus);
+        (a, b) = if (n >> shift) & 1 != 0 {
+            (odd, native_add_mod(even, odd, modulus))
+        } else {
+            (even, odd)
+        };
+    }
+    Ok(a)
+}
+
+fn native_add_mod(a: u128, b: u128, modulus: u128) -> u128 {
+    let gap = modulus - b;
+    if a >= gap {
+        a - gap
+    } else {
+        a + b
+    }
+}
+
+fn native_mul_mod(
+    a: u128,
+    b: u128,
+    modulus: u128,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<u128, Diagnostic> {
+    budget.charge(1, span)?;
+    if modulus.is_power_of_two() {
+        return Ok(a.wrapping_mul(b) & (modulus - 1));
+    }
+    if let Some(product) = a.checked_mul(b) {
+        return Ok(product % modulus);
+    }
+    // Scan the smaller residue's bits. Every addition/doubling remains
+    // a reduced residue, so no 256-bit product or BigInt is needed.
+    let (mut factor, mut multiplier) = (a.max(b), a.min(b));
+    let width = u128::BITS - multiplier.leading_zeros();
+    budget.charge(2 * u64::from(width), span)?;
+    let mut product = 0;
+    while multiplier != 0 {
+        if multiplier & 1 != 0 {
+            product = native_add_mod(product, factor, modulus);
+        }
+        multiplier >>= 1;
+        if multiplier != 0 {
+            factor = native_add_mod(factor, factor, modulus);
+        }
+    }
+    Ok(product)
+}
+
+fn native_residue(mut value: u128, budget: &mut Budget, span: Span) -> Result<BigInt, Diagnostic> {
+    // u128 has at most 39 decimal digits (five base-10^9 limbs).
+    budget.charge(5, span)?;
+    let mut digits = [0_u32; 5];
+    let mut len = 0;
+    let radix = u128::from(BASE);
+    while value != 0 {
+        digits[len] = (value % radix) as u32;
+        value /= radix;
+        len += 1;
+    }
+    let mut limbs = buffer(len, budget, span)?;
+    limbs.extend_from_slice(&digits[..len]);
+    finish(limbs, false, budget, span)
 }
 
 fn odd_residue(

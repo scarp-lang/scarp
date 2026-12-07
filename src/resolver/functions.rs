@@ -82,8 +82,9 @@ pub(super) fn resolve_function(
                 );
             }
         }
-        let expression = resolver.expression(contract.expression)?;
-        require_type(&expression.kind, ValueType::Boolean, contract.span)?;
+        let expression = resolver.condition_expression(contract.expression)?;
+        let predicate_span = expression.syntax.nodes()[expression.syntax.root()].span;
+        require_type(&expression.kind, ValueType::Boolean, predicate_span)?;
         resolver.scopes[0].remove("result");
         contracts.push(ResolvedContract {
             expression,
@@ -91,7 +92,9 @@ pub(super) fn resolve_function(
             span: contract.span,
         });
     }
-    if signature.result != ValueType::Unit && !definitely_returns(&function.statements, 0) {
+    resolver.pure = function.pure;
+    resolver.scoped_statements(function.statements, function.span)?;
+    if signature.result != ValueType::Unit && can_reach_function_end(&resolver.statements) {
         return Err(Diagnostic::new(
             DiagnosticKind::MissingReturn,
             function.span,
@@ -102,8 +105,6 @@ pub(super) fn resolve_function(
         )
         .with_help("provide a return after loops and cover every conditional branch"));
     }
-    resolver.pure = function.pure;
-    resolver.scoped_statements(function.statements, function.span)?;
     Ok(ResolvedFunction {
         statements: resolver.statements,
         retirement: None,
@@ -122,43 +123,49 @@ pub(super) fn resolve_function(
     })
 }
 
-// Loops deliberately do not establish return, even for a literal true guard.
-fn definitely_returns(statements: &[Statement], depth: usize) -> bool {
-    // Also bound manually constructed public ASTs before descending into them.
-    if depth >= MAX_BLOCK_DEPTH {
-        return false;
-    }
-    for statement in statements {
-        match statement {
-            Statement::Return { .. } => return true,
-            Statement::Block { statements, .. } if definitely_returns(statements, depth + 1) => {
-                return true
+// The typed plan already proves match exhaustiveness and resolves transfers
+// to concrete instruction positions. Inspect the plan instead of guessing
+// coverage from source syntax before the branch bodies have been checked.
+// Branches deliberately retain both edges even for constant loop/if guards.
+fn can_reach_function_end(statements: &[ResolvedOperation]) -> bool {
+    let mut pending = vec![0];
+    let mut visited = vec![false; statements.len()];
+    while let Some(index) = pending.pop() {
+        if index == statements.len() {
+            return true;
+        }
+        if std::mem::replace(&mut visited[index], true) {
+            continue;
+        }
+        match &statements[index].kind {
+            ResolvedStatement::Return { .. } => {}
+            ResolvedStatement::Jump { target } | ResolvedStatement::LoopControl { target, .. } => {
+                pending.push(*target);
             }
-            Statement::If {
-                branches,
-                otherwise,
-                ..
-            } if !branches.is_empty()
-                && !otherwise.is_empty()
-                && branches
-                    .iter()
-                    .all(|b| definitely_returns(&b.statements, depth + 1))
-                && definitely_returns(otherwise, depth + 1) =>
-            {
-                return true
+            ResolvedStatement::JumpIfFalse { target, .. }
+            | ResolvedStatement::RepeatGuard { target, .. } => {
+                pending.extend([*target, index + 1]);
             }
-            Statement::Match(statement)
-                if !statement.arms.is_empty()
-                    && statement
-                        .arms
-                        .iter()
-                        .all(|arm| definitely_returns(&arm.statements, depth + 1)) =>
-            {
-                return true
+            ResolvedStatement::Match { dispatch, .. } => {
+                pending.extend(dispatch.iter().map(|arm| arm.instruction));
             }
-            // A break/continue makes subsequent statements unreachable in this list.
-            Statement::Break { .. } | Statement::Continue { .. } => return false,
-            _ => {}
+            ResolvedStatement::MatchLiteral {
+                cases, otherwise, ..
+            } => {
+                pending.push(*otherwise);
+                pending.extend(cases.iter().map(|(_, target)| *target));
+            }
+            ResolvedStatement::Assert { .. }
+            | ResolvedStatement::Call { .. }
+            | ResolvedStatement::RepeatInit { .. }
+            | ResolvedStatement::RepeatNext { .. }
+            | ResolvedStatement::Retire { .. }
+            | ResolvedStatement::Store { .. }
+            | ResolvedStatement::Propagate { .. }
+            | ResolvedStatement::Destructure { .. }
+            | ResolvedStatement::Update { .. }
+            | ResolvedStatement::TupleSet { .. }
+            | ResolvedStatement::Output { .. } => pending.push(index + 1),
         }
     }
     false

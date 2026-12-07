@@ -21,6 +21,7 @@ enum PrintValue<'a> {
 struct OutputEvent<'a> {
     target: OutputTarget,
     value: PrintValue<'a>,
+    leading_space: bool,
     newline: bool,
 }
 
@@ -29,6 +30,7 @@ impl OutputEvent<'_> {
         Self {
             target,
             value: PrintValue::Flush,
+            leading_space: false,
             newline: false,
         }
     }
@@ -46,12 +48,21 @@ impl OutputEvent<'_> {
     }
 
     fn has_effect(&self) -> bool {
-        self.is_flush() || self.newline || self.has_text()
+        self.is_flush() || self.leading_space || self.newline || self.has_text()
+    }
+
+    /// A spacer is still a separate logical snapshot and flush-work item,
+    /// even though it shares storage with the value it precedes.
+    fn logical_count(&self) -> usize {
+        1 + usize::from(self.leading_space)
     }
 
     fn write_to(&self, output: &mut dyn Write) -> io::Result<()> {
         if self.is_flush() {
             return output.flush();
+        }
+        if self.leading_space {
+            output.write_all(b" ")?;
         }
         if self.has_text() {
             match &self.value {

@@ -112,6 +112,102 @@ fn legacy_v1_manifest_has_unspecified_version_and_same_entry() {
 }
 
 #[test]
+fn project_consumers_accept_one_leading_utf8_bom_for_both_formats() {
+    let ws = Workspace::new();
+    let root = init(&ws, "bom-नमस्ते");
+    let modern = root.join("scarp.project");
+    let plain = fs::read_to_string(&modern).unwrap();
+    fs::write(&modern, format!("\u{feff}{plain}")).unwrap();
+
+    for args in [
+        &["verify"][..],
+        &["exec"][..],
+        &["project", "info", "--json"][..],
+    ] {
+        let result = cli(args, &root);
+        assert!(result.status.success(), "{args:?}: {result:?}");
+        assert!(result.stderr.is_empty());
+    }
+    let info = cli(&["project", "info", "--json"], &root);
+    let text = std::str::from_utf8(&info.stdout).unwrap();
+    assert!(text.contains("\"name\":\"bom-नमस्ते\""));
+    assert!(text.contains("\"format\":\"v2\""));
+
+    fs::remove_file(modern).unwrap();
+    fs::write(
+        root.join("Scarp.project"),
+        "\u{feff}scarp-project: 1\r\nname: legacy\r\nentry: src/main.srp\r\n",
+    )
+    .unwrap();
+    let info = cli(&["project", "info", "--json"], &root);
+    assert!(info.status.success(), "{info:?}");
+    assert!(String::from_utf8_lossy(&info.stdout).contains("\"format\":\"legacy-v1\""));
+    assert_eq!(cli(&["exec"], &root).stdout, b"Hello from Scarp!\n");
+}
+
+#[test]
+fn a_bom_counts_against_manifest_size_and_is_not_general_whitespace() {
+    let ws = Workspace::new();
+    let root = init(&ws, "bom-limits");
+    let manifest = root.join("scarp.project");
+    let plain = fs::read_to_string(&manifest).unwrap();
+    let mut exact = format!("\u{feff}{plain}").into_bytes();
+    exact.resize(4096, b' ');
+    fs::write(&manifest, &exact).unwrap();
+    assert!(cli(&["verify"], &root).status.success());
+    exact.push(b' ');
+    fs::write(&manifest, &exact).unwrap();
+    let oversized = cli(&["verify"], &root);
+    assert_eq!(oversized.status.code(), Some(1), "{oversized:?}");
+    assert!(String::from_utf8_lossy(&oversized.stderr).contains("exceeds 4096 bytes"));
+
+    for malformed in [
+        format!("\u{feff}\u{feff}{plain}"),
+        format!(" \u{feff}{plain}"),
+    ] {
+        fs::write(&manifest, malformed).unwrap();
+        let result = cli(&["project", "info", "--json"], &root);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(result.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("unexpected character in manifest")
+        );
+    }
+}
+
+#[test]
+fn declarative_manifests_keep_comments_and_diagnostic_locations_across_newlines() {
+    let ws = Workspace::new();
+    let root = init(&ws, "line-endings");
+    let path = root.join("scarp.project");
+    let text = "project \"नमस्ते\" {\n// editor comment\nversion: \"1.2.3\"\nentry: \"src/main.srp\"\ntype: \"application\"\n}\n// trailing comment";
+    let mut expected = None;
+    for newline in ["\n", "\r\n", "\r"] {
+        fs::write(&path, text.replace('\n', newline)).unwrap();
+        let inspected = cli(&["project", "info", "--json"], &root);
+        assert!(inspected.status.success(), "{newline:?}: {inspected:?}");
+        assert!(inspected.stderr.is_empty());
+        assert!(cli(&["verify"], &root).status.success());
+        if let Some(previous) = &expected {
+            assert_eq!(&inspected.stdout, previous);
+        } else {
+            expected = Some(inspected.stdout);
+        }
+    }
+
+    fs::write(
+        path,
+        "project \"नमस्ते\" {\r\n// CR-only comment ending\rentry: \"नमस्ते.srp\" !\n}",
+    )
+    .unwrap();
+    let invalid = cli(&["verify", "--diagnostic-format=json"], &root);
+    assert_eq!(invalid.status.code(), Some(1), "{invalid:?}");
+    assert!(invalid.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&invalid.stderr)
+        .contains("scarp.project:3:21: unexpected character in manifest"));
+}
+
+#[test]
 fn json_metadata_escapes_quotes_and_keeps_unicode_readable() {
     let ws = Workspace::new();
     let root = init(&ws, "quoted");
@@ -217,4 +313,157 @@ fn rejects_symlinked_manifests_and_outside_entrypoints() {
     let linked = cli(&["project", "info"], &root);
     assert_eq!(linked.status.code(), Some(1), "{linked:?}");
     assert!(linked.stdout.is_empty());
+}
+
+#[test]
+fn info_diagnostics_select_stderr_independently_of_metadata_stdout() {
+    let ws = Workspace::new();
+    let root = init(&ws, "structured");
+    for metadata in [None, Some("--json")] {
+        let mut args = vec!["project", "info"];
+        args.extend(metadata);
+        let prior = cli(&args, &root);
+        args.push("--diagnostic-format=json");
+        let opted_in = cli(&args, &root);
+        assert!(opted_in.status.success(), "{opted_in:?}");
+        assert_eq!(opted_in.stdout, prior.stdout);
+        assert!(opted_in.stderr.is_empty());
+    }
+
+    // A manifest error is the same structured diagnostic as verify, not a
+    // metadata object or a usage error; no successful payload may be printed.
+    fs::write(root.join("scarp.project"), "project \"नमस्ते\" { ! }").unwrap();
+    let default = cli(&["project", "info", "--json"], &root);
+    let explicit = cli(
+        &["project", "info", "--json", "--diagnostic-format=text"],
+        &root,
+    );
+    assert_eq!(default.status.code(), Some(1));
+    assert_eq!(default.stderr, explicit.stderr);
+    let opted_in = cli(
+        &["project", "info", "--json", "--diagnostic-format=json"],
+        &root,
+    );
+    let verify = cli(&["verify", "--diagnostic-format=json"], &root);
+    assert_eq!(opted_in.status.code(), Some(1));
+    assert!(opted_in.stdout.is_empty());
+    assert_eq!(opted_in.stderr, verify.stderr);
+    let diagnostic = std::str::from_utf8(&opted_in.stderr).unwrap();
+    assert!(diagnostic.starts_with("{\"schema_version\":1,"));
+    assert!(diagnostic.contains("unexpected character in manifest"));
+    assert_eq!(diagnostic.lines().count(), 1);
+}
+
+#[test]
+fn info_json_usage_rejects_bad_options_without_crossing_separator() {
+    let ws = Workspace::new();
+    init(&ws, "--diagnostic-format=json");
+    for (flags, message) in [
+        (
+            &["--unknown", "--diagnostic-format=json"][..],
+            "expected at most one project directory",
+        ),
+        (
+            &["--diagnostic-format=text", "--diagnostic-format=json"][..],
+            "diagnostic format cannot be repeated",
+        ),
+        (
+            &["--diagnostic-format=xml", "--diagnostic-format=json"][..],
+            "diagnostic format must be json or text",
+        ),
+    ] {
+        let mut args = vec!["project", "info"];
+        args.extend(flags);
+        let result = cli(&args, &ws.0);
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        assert!(result.stdout.is_empty());
+        let diagnostic = std::str::from_utf8(&result.stderr).unwrap();
+        assert!(diagnostic.starts_with("{\"schema_version\":1,"));
+        assert!(diagnostic.contains(message), "{diagnostic}");
+        assert!(diagnostic.contains("Usage:"), "{diagnostic}");
+        assert_eq!(diagnostic.lines().count(), 1);
+    }
+    let result = cli(
+        &["project", "info", "--", "--diagnostic-format=json"],
+        &ws.0,
+    );
+    assert!(result.status.success(), "{result:?}");
+    assert!(result.stdout.starts_with(b"Name: --diagnostic-format=json"));
+    assert!(result.stderr.is_empty());
+    let invalid = cli(
+        &[
+            "project",
+            "info",
+            "--unknown",
+            "--",
+            "--diagnostic-format=json",
+        ],
+        &ws.0,
+    );
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(invalid.stderr.starts_with(b"error: "));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn buffered_output_failures_use_each_projects_parsed_diagnostic_format() {
+    use std::process::Stdio;
+
+    let ws = Workspace::new();
+    let root = init(&ws, "buffered");
+    init(&ws, "--diagnostic-format=json");
+    fs::write(root.join("tests/only.srp"), "assert(true);").unwrap();
+    for (cwd, args, expect_json) in [
+        (
+            &root,
+            &["project", "info", "--json", "--diagnostic-format=json"][..],
+            true,
+        ),
+        (
+            &ws.0,
+            &["project", "info", "--", "--diagnostic-format=json"][..],
+            false,
+        ),
+        (
+            &root,
+            &[
+                "test",
+                "--list",
+                "--case",
+                "tests/only.srp",
+                "--diagnostic-format=json",
+            ][..],
+            true,
+        ),
+        (
+            &root,
+            &["test", "--list", "--diagnostic-format=text"][..],
+            false,
+        ),
+    ] {
+        // A small successful payload stays buffered. /dev/full causes its
+        // first actual write to fail in main's final output flush.
+        let result = Command::new(env!("CARGO_BIN_EXE_scarp"))
+            .args(args)
+            .current_dir(cwd)
+            .stdout(Stdio::from(
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open("/dev/full")
+                    .unwrap(),
+            ))
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1), "{args:?}: {result:?}");
+        let diagnostic = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            diagnostic.contains("could not write output"),
+            "{diagnostic}"
+        );
+        assert_eq!(
+            diagnostic.starts_with("{\"schema_version\":1,"),
+            expect_json
+        );
+        assert_eq!(diagnostic.lines().count(), 1, "{diagnostic}");
+    }
 }

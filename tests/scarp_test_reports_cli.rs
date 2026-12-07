@@ -75,6 +75,52 @@ fn machine_report_has_sorted_results_with_bounded_failure_details() {
 }
 
 #[test]
+#[cfg(unix)]
+fn schema_two_keeps_every_failure_inside_the_studio_capture_budget() {
+    let ws = Workspace::new();
+    let root = project(&ws, "budgeted-report");
+    let lib_parent = format!("src/{}/{}", "d".repeat(180), "e".repeat(180));
+    fs::create_dir_all(root.join(&lib_parent)).unwrap();
+    fs::write(
+        root.join(&lib_parent).join("library.srp"),
+        r#"pub pure funcra depth(n: integer) -> integer {
+            if n == 0 { assert(false, "deep failure"); return 0; }
+            return 1 + depth(n - 1);
+        }"#,
+    )
+    .unwrap();
+    for index in 0..64 {
+        fs::write(
+            root.join(format!("tests/test-{index:02}.srp")),
+            format!("import \"../{lib_parent}/library.srp\" as lib;\nprint(lib.depth(18));\n"),
+        )
+        .unwrap();
+    }
+
+    let report = cli(&["test", "--json=v2"], &root);
+    assert_eq!(report.status.code(), Some(1), "{report:?}");
+    assert!(report.stderr.is_empty());
+    assert!(report.stdout.len() <= 256 * 1024, "{}", report.stdout.len());
+    let text = std::str::from_utf8(&report.stdout).unwrap();
+    assert!(text.starts_with(
+        "{\"schema_version\":2,\"mode\":\"run\",\"discovered\":64,\"passed\":0,\"failed\":64,\"tests\":["
+    ));
+    assert_eq!(text.matches("\"status\":\"failed\"").count(), 64);
+    assert_eq!(text.matches("\"phase\":\"runtime\"").count(), 64);
+    assert_eq!(text.matches("\"code\":\"E0065\"").count(), 64);
+    assert_eq!(text.matches("/library.srp").count(), 64);
+    assert!(text.ends_with("]}\n"));
+    for index in 0..64 {
+        assert!(text.contains(&format!("\"path\":\"tests/test-{index:02}.srp\"")));
+    }
+
+    // The same failure retains rich call notes in a selected, small report.
+    let one = cli(&["test", "--json=v2", "--filter", "test-42.srp"], &root);
+    assert_eq!(one.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&one.stdout).contains("\"related\":[{"));
+}
+
+#[test]
 fn v2_report_classifies_failures_and_keeps_unicode_source_coordinates() {
     let ws = Workspace::new();
     let root = project(&ws, "structured हिंदी");
@@ -397,4 +443,98 @@ fn listing_observes_the_same_symlink_safety_rules_as_execution() {
     let listed = cli(&["test", "--list", "--json"], &root);
     assert_eq!(listed.status.code(), Some(1), "{listed:?}");
     assert!(listed.stdout.is_empty());
+}
+
+#[test]
+fn opt_in_json_test_diagnostics_cover_setup_and_usage_without_partial_stdout() {
+    let workspace = Workspace::new();
+    let root = project(&workspace, "json-setup");
+    let manifest = root.join("scarp.project");
+    let valid = fs::read(&manifest).unwrap();
+    fs::write(&manifest, "not a manifest").unwrap();
+
+    let setup = cli(&["test", "--json=v2", "--diagnostic-format=json"], &root);
+    assert_eq!(setup.status.code(), Some(1));
+    assert!(setup.stdout.is_empty());
+    let diagnostic = String::from_utf8(setup.stderr).unwrap();
+    assert!(diagnostic.starts_with("{\"schema_version\":1,\"severity\":\"error\",\"code\":null,"));
+    assert!(diagnostic.contains("scarp.project:1:1"));
+    assert_eq!(diagnostic.lines().count(), 1);
+
+    let default = cli(&["test", "--json=v2"], &root);
+    let explicit_text = cli(&["test", "--json=v2", "--diagnostic-format=text"], &root);
+    assert_eq!(default.status.code(), Some(1));
+    assert_eq!(default.stderr, explicit_text.stderr);
+    assert!(default.stderr.starts_with(b"error: scarp.project:1:1"));
+
+    let usage = cli(
+        &["test", "--list", "--diagnostic-format=json", "--unknown"],
+        &root,
+    );
+    assert_eq!(usage.status.code(), Some(2));
+    assert!(usage.stdout.is_empty());
+    assert!(usage.stderr.starts_with(b"{\"schema_version\":1,"));
+    assert!(String::from_utf8_lossy(&usage.stderr).contains("Usage: scarp test"));
+
+    for args in [
+        &[
+            "test",
+            "--diagnostic-format=json",
+            "--diagnostic-format=json",
+        ][..],
+        &[
+            "test",
+            "--diagnostic-format=json",
+            "--diagnostic-format=custom",
+        ][..],
+    ] {
+        let duplicate = cli(args, &root);
+        assert_eq!(duplicate.status.code(), Some(2));
+        assert!(duplicate.stdout.is_empty());
+        assert!(duplicate.stderr.starts_with(b"{\"schema_version\":1,"));
+        assert!(String::from_utf8_lossy(&duplicate.stderr).contains("cannot be repeated"));
+    }
+    let bad_value = cli(&["test", "--diagnostic-format=custom"], &root);
+    assert_eq!(bad_value.status.code(), Some(2));
+    assert!(bad_value.stdout.is_empty());
+    assert!(bad_value
+        .stderr
+        .starts_with(b"error: diagnostic format must be json or text"));
+
+    fs::write(manifest, valid).unwrap();
+    fs::write(root.join("tests/failing.srp"), "assert(false);").unwrap();
+    let default = cli(&["test", "--json=v2"], &root);
+    let explicit = cli(&["test", "--diagnostic-format=json", "--json=v2"], &root);
+    assert_eq!(default.status.code(), Some(1));
+    assert_eq!(default.status, explicit.status);
+    assert_eq!(default.stdout, explicit.stdout);
+    assert!(explicit.stderr.is_empty());
+}
+
+#[test]
+fn json_test_diagnostic_flag_after_separator_is_an_explicit_directory() {
+    let workspace = Workspace::new();
+    let target = workspace.child("--diagnostic-format=json");
+    let initialized = Command::new(env!("CARGO_BIN_EXE_scarp"))
+        .arg("init")
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(initialized.status.success(), "{initialized:?}");
+    let result = cli(
+        &["test", "--json=v2", "--", "--diagnostic-format=json"],
+        &workspace.0,
+    );
+    assert!(result.status.success(), "{result:?}");
+    assert!(result.stderr.is_empty());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("\"discovered\":0"));
+
+    fs::remove_file(target.join("scarp.project")).unwrap();
+    let invalid = cli(
+        &["test", "--json=v2", "--", "--diagnostic-format=json"],
+        &workspace.0,
+    );
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(invalid.stdout.is_empty());
+    assert!(invalid.stderr.starts_with(b"error: "));
 }

@@ -78,38 +78,13 @@ impl Parser<'_> {
             return false;
         }
         let mut after_name = self.cursor + 2;
-        let builtin = self.tokens.get(self.cursor + 1).is_some_and(|token| {
-            matches!(&token.kind, TokenKind::Identifier(name) if name == "option" || name == "result")
-        });
-        if builtin
-            && self
-                .tokens
-                .get(after_name)
-                .is_some_and(|t| t.kind == TokenKind::Less)
-        {
-            // Recognize a fully closed, potentially nested type argument
-            // group without confusing the case separator with type syntax.
-            let mut nesting = 0usize;
-            let mut closed = false;
-            for (index, token) in self.tokens.iter().enumerate().skip(after_name).take(4096) {
-                match token.kind {
-                    TokenKind::Less => nesting += 1,
-                    TokenKind::Greater if nesting > 0 => nesting -= 1,
-                    TokenKind::ShiftRight if nesting >= 2 => nesting -= 2,
-                    TokenKind::UnsignedRight if nesting >= 3 => nesting -= 3,
-                    _ if nesting == 0 => return false,
-                    _ => {}
-                }
-                if nesting == 0 {
-                    after_name = index + 1;
-                    closed = true;
-                    break;
-                }
-            }
-            if !closed {
-                return false;
-            }
-        } else if self
+        if self.builtin_variant_annotation_at(self.cursor + 1) {
+            // The prefix is unambiguous: a nominal record constructor needs
+            // '{', and a nominal variant needs '::'. Let the real type parser
+            // enforce its structural limits rather than scanning to the '>'.
+            return true;
+        }
+        if self
             .tokens
             .get(after_name)
             .is_some_and(|t| t.kind == TokenKind::Dot)
@@ -125,6 +100,12 @@ impl Parser<'_> {
             })
     }
 
+    fn builtin_variant_annotation_at(&self, cursor: usize) -> bool {
+        matches!(self.tokens.get(cursor..cursor + 2), Some([name, next])
+            if matches!(&name.kind, TokenKind::Identifier(name) if name == "option" || name == "result")
+                && next.kind == TokenKind::Less)
+    }
+
     #[inline(never)]
     pub(super) fn variant_literal(
         &mut self,
@@ -134,9 +115,7 @@ impl Parser<'_> {
         let opening = self.current().unwrap().span;
         self.expression_depth(depth, opening)?;
         self.advance();
-        let built_in = self.current().is_some_and(|token| {
-            matches!(&token.kind, TokenKind::Identifier(name) if name == "option" || name == "result")
-        }) && self.tokens.get(self.cursor + 1).is_some_and(|token| token.kind == TokenKind::Less);
+        let built_in = self.builtin_variant_annotation_at(self.cursor);
         let (name, name_span, application) = if built_in {
             let start = self
                 .current()
@@ -154,8 +133,14 @@ impl Parser<'_> {
             let (name, span) = self.qualified_identifier()?;
             (name, span, None)
         };
-        self.punctuation(TokenKind::Colon, "'::' before the variant case")?;
-        self.punctuation(TokenKind::Colon, "'::' before the variant case")?;
+        let colon = self.punctuation(TokenKind::Colon, "'::' before the variant case")?;
+        if !self
+            .current()
+            .is_some_and(|token| token.kind == TokenKind::Colon && token.span.start == colon.end)
+        {
+            return Err(self.expected("adjacent ':' completing '::' before the variant case"));
+        }
+        self.advance();
         let (tag, tag_span) = self.identifier()?;
         self.punctuation(TokenKind::LeftParen, "'(' after the variant case")?;
         let payload = if self.at(&TokenKind::RightParen) {
@@ -203,72 +188,17 @@ impl Parser<'_> {
         while self.keyword("case") {
             let arm_start = self.current().unwrap().span.start;
             self.advance();
-            let (tag, tag_span, literal) = match self.current().cloned() {
-                Some(Token {
-                    kind: TokenKind::Integer(digits),
-                    span,
-                }) => {
-                    let value = integer_magnitude(&digits)
-                        .and_then(|value| i64::try_from(value).ok())
-                        .ok_or_else(|| {
-                            ParseError::new(
-                                DiagnosticKind::InvalidInteger,
-                                span,
-                                "match literal is outside the signed 64-bit integer range",
-                            )
-                        })?;
-                    self.advance();
-                    (String::new(), span, Some(MatchLiteral::Integer(value)))
-                }
-                Some(Token {
-                    kind: TokenKind::Minus,
-                    span: minus,
-                }) => {
-                    self.advance();
-                    let Some(Token {
-                        kind: TokenKind::Integer(digits),
-                        span,
-                    }) = self.current().cloned()
-                    else {
-                        return Err(self.expected("an integer literal after '-' in a match case"));
-                    };
-                    let value = integer_magnitude(&digits).and_then(|magnitude| {
-                        if magnitude == (1_u64 << 63) {
-                            Some(i64::MIN)
-                        } else {
-                            i64::try_from(magnitude).ok().map(|number| -number)
-                        }
-                    });
-                    let whole = Span::new(minus.start, span.end);
-                    let value = value.ok_or_else(|| {
-                        ParseError::new(
-                            DiagnosticKind::InvalidInteger,
-                            whole,
-                            "match literal is outside the signed 64-bit integer range",
-                        )
-                    })?;
-                    self.advance();
-                    (String::new(), whole, Some(MatchLiteral::Integer(value)))
-                }
-                Some(Token {
-                    kind: TokenKind::String(value),
-                    span,
-                }) => {
-                    self.advance();
-                    (String::new(), span, Some(MatchLiteral::Text(value)))
-                }
-                _ => {
-                    let (name, span) = self.identifier()?;
-                    (name, span, None)
-                }
-            };
+            // The arm cap is already decided by the 'case' token. Do not
+            // clone a large decoded text label or parse a number past it.
             if arms.len() > MAX_VARIANT_CASES {
+                let span = self.match_arm_label_span(arm_start);
                 return Err(ParseError::new(
                     DiagnosticKind::MatchCoverage,
-                    tag_span,
+                    span,
                     "match supports at most 33 arms",
                 ));
             }
+            let (tag, tag_span, literal) = self.match_arm_label()?;
             let payload = if self.at(&TokenKind::LeftParen) {
                 self.advance();
                 let pattern = self.binding_pattern()?;
@@ -303,5 +233,82 @@ impl Parser<'_> {
             span: Span::new(start, end),
         })));
         Ok(())
+    }
+    fn match_arm_label_span(&self, arm_start: usize) -> Span {
+        let Some(token) = self.current() else {
+            return Span::new(arm_start, arm_start);
+        };
+        // A signed integer label is two tokens with one logical span.
+        if token.kind == TokenKind::Minus {
+            if let Some(Token {
+                kind: TokenKind::Integer(_),
+                span,
+            }) = self.tokens.get(self.cursor + 1)
+            {
+                return Span::new(token.span.start, span.end);
+            }
+        }
+        token.span
+    }
+
+    fn match_arm_label(&mut self) -> Result<(String, Span, Option<MatchLiteral>), ParseError> {
+        let label = match self.current() {
+            Some(Token {
+                kind: TokenKind::Integer(digits),
+                span,
+            }) => {
+                let value = integer_magnitude(digits)
+                    .and_then(|value| i64::try_from(value).ok())
+                    .ok_or_else(|| Self::invalid_match_integer(*span))?;
+                (String::new(), *span, Some(MatchLiteral::Integer(value)))
+            }
+            Some(Token {
+                kind: TokenKind::Minus,
+                span,
+            }) => {
+                let start = span.start;
+                self.advance();
+                let Some(Token {
+                    kind: TokenKind::Integer(digits),
+                    span,
+                }) = self.current()
+                else {
+                    return Err(self.expected("an integer literal after '-' in a match case"));
+                };
+                let whole = Span::new(start, span.end);
+                let value = integer_magnitude(digits)
+                    .and_then(|magnitude| {
+                        if magnitude == (1_u64 << 63) {
+                            Some(i64::MIN)
+                        } else {
+                            i64::try_from(magnitude).ok().map(|number| -number)
+                        }
+                    })
+                    .ok_or_else(|| Self::invalid_match_integer(whole))?;
+                (String::new(), whole, Some(MatchLiteral::Integer(value)))
+            }
+            Some(Token {
+                kind: TokenKind::String(value),
+                span,
+            }) => (
+                String::new(),
+                *span,
+                Some(MatchLiteral::Text(value.clone())),
+            ),
+            _ => {
+                let (name, span) = self.identifier()?;
+                return Ok((name, span, None));
+            }
+        };
+        self.advance();
+        Ok(label)
+    }
+
+    fn invalid_match_integer(span: Span) -> ParseError {
+        ParseError::new(
+            DiagnosticKind::InvalidInteger,
+            span,
+            "match literal is outside the signed 64-bit integer range",
+        )
     }
 }

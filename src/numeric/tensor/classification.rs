@@ -7,11 +7,15 @@
 use crate::{
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     limits::Budget,
-    numeric::{buffer, compensated, domain},
+    numeric::{buffer, compensated, domain, CompensatedSum},
     value::{finite_number, FiniteFloat, NumericTensor},
 };
 
-use super::{finish, TensorLimits};
+use super::{
+    finish,
+    variance::{weighted_exponential_tail, MIN_WEIGHTED_SHIFT},
+    TensorLimits,
+};
 
 fn shape_error(message: &str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::VectorLength, Span::default(), message)
@@ -185,6 +189,11 @@ pub(crate) fn softmax_cross_entropy_backward_with_budget(
         let uniform = smooth / classes as f64;
         let non_target =
             |value: FiniteFloat| partition.probability(value.get(), denominator) - uniform;
+        let allow_weighted_tail = smooth == 0.0
+            && g.abs() > 1.0
+            && denominator == 1.0
+            && cells[target].get() == partition.maximum;
+        let mut needs_weighted_tail = false;
         // Compute the target component by conservation, not p(target)-1:
         // p(target) may round to 1 even with nonzero off-target gradients.
         let target_gradient = -compensated(
@@ -192,9 +201,46 @@ pub(crate) fn softmax_cross_entropy_backward_with_budget(
                 .iter()
                 .enumerate()
                 .filter(|(class, _)| *class != target)
-                .map(|(_, value)| Ok(non_target(*value))),
+                .map(|(_, value)| {
+                    let gradient = non_target(*value);
+                    if allow_weighted_tail
+                        && !gradient.is_normal()
+                        && value.get() - partition.maximum >= MIN_WEIGHTED_SHIFT
+                    {
+                        needs_weighted_tail = true;
+                    }
+                    Ok(gradient)
+                }),
             Span::default(),
         )?;
+        if needs_weighted_tail {
+            // In this rare confident row, even the sum of the absolute
+            // weighted off-target components is bounded by half an ULP of
+            // one times |g|. Conserve the target in weighted coordinates.
+            budget.charge(classes as u64 * 8, Span::default())?;
+            let mut sum = CompensatedSum::default();
+            for (class, value) in cells.iter().enumerate() {
+                let gradient = if class == target {
+                    0.0
+                } else {
+                    let shift = value.get() - partition.maximum;
+                    let probability = partition.probability(value.get(), denominator);
+                    let weighted = if !probability.is_normal() && shift >= MIN_WEIGHTED_SHIFT {
+                        weighted_exponential_tail(shift, denominator, g)
+                    } else {
+                        g * probability
+                    };
+                    sum.add::<false>(weighted, Span::default())?;
+                    weighted
+                };
+                output.push(finite_number(gradient, Span::default())?);
+            }
+            let residual = sum.finish(Span::default())?;
+            if residual != 0.0 {
+                output[start + target] = finite_number(-residual, Span::default())?;
+            }
+            continue;
+        }
         for (class, value) in cells.iter().enumerate() {
             let gradient = if class == target {
                 target_gradient

@@ -12,7 +12,67 @@ use crate::{
     value::{finite_number, FiniteFloat, NumericTensor, MAX_TENSOR_RANK},
 };
 
-use super::{checked_shape, finish, shape_error, TensorLimits};
+use super::{checked_shape, finish, linear::exact_products, shape_error, TensorLimits};
+
+fn contraction(
+    pairs: impl Iterator<Item = (f64, f64)> + Clone,
+    replay_bound: usize,
+    span: Span,
+    budget: &mut Budget,
+) -> Result<FiniteFloat, Diagnostic> {
+    let ordinary = pairs
+        .clone()
+        .map(|(left, right)| finite_number(left * right, span).map(FiniteFloat::get));
+    let value = match compensated(ordinary, span) {
+        Ok(sum) => sum,
+        Err(_) => exact_products::bounded_dot_terms(pairs, replay_bound, budget)?,
+    };
+    finite_number(value, span)
+}
+
+// Find the indices of an increasing affine sequence inside an inclusive
+// window. Sequence extents have already been checked when creating the plan.
+fn intersect_steps(
+    origin: usize,
+    step: usize,
+    count: usize,
+    first: usize,
+    last: usize,
+) -> std::ops::Range<usize> {
+    if count == 0 || origin > last {
+        return 0..0;
+    }
+    let final_position = origin + (count - 1) * step;
+    if final_position < first {
+        return 0..0;
+    }
+    // Most interior windows need neither division.
+    let start = if origin >= first {
+        0
+    } else {
+        (first - origin).div_ceil(step)
+    };
+    let end = if final_position <= last {
+        count
+    } else {
+        (last - origin) / step + 1
+    };
+    start..end
+}
+
+fn intersect_signal(
+    origin: usize,
+    step: usize,
+    count: usize,
+    padding: usize,
+    length: usize,
+) -> std::ops::Range<usize> {
+    if length == 0 {
+        0..0
+    } else {
+        intersect_steps(origin, step, count, padding, padding + length - 1)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Conv1dPlan {
@@ -124,6 +184,26 @@ impl Conv1dPlan {
         (source < self.input_len).then_some(source)
     }
 
+    fn valid_taps(&self, output_base: usize) -> std::ops::Range<usize> {
+        intersect_signal(
+            output_base,
+            self.dilation,
+            self.kernel_len,
+            self.pad_left,
+            self.input_len,
+        )
+    }
+
+    fn valid_windows(&self, kernel_offset: usize) -> std::ops::Range<usize> {
+        intersect_signal(
+            kernel_offset,
+            self.stride,
+            self.output_len,
+            self.pad_left,
+            self.input_len,
+        )
+    }
+
     fn output_for_input_kernel(&self, input: usize, kernel: usize) -> Option<usize> {
         let padded_input = input.checked_add(self.pad_left)?;
         let kernel_offset = kernel.checked_mul(self.dilation)?;
@@ -230,17 +310,17 @@ pub(crate) fn conv1d_with_budget(
     for batch in 0..plan.batches {
         let input_base = batch * plan.input_len;
         for out in 0..plan.output_len {
-            let terms = (0..plan.kernel_len).filter_map(|k| {
-                let source = plan.source_position(out, k)?;
-                Some(
-                    finite_number(
-                        input.cells()[input_base + source].get() * kernel.cells()[k].get(),
-                        span,
-                    )
-                    .map(FiniteFloat::get),
+            let output_base = out * plan.stride;
+            let taps = plan.valid_taps(output_base);
+            let length = taps.len();
+            let pairs = taps.map(|k| {
+                let source = (output_base + k * plan.dilation) - plan.pad_left;
+                (
+                    input.cells()[input_base + source].get(),
+                    kernel.cells()[k].get(),
                 )
             });
-            output.push(finite_number(compensated(terms, span)?, span)?);
+            output.push(contraction(pairs, length, span, budget)?);
         }
     }
     finish(output, &shape[..rank])
@@ -323,38 +403,38 @@ pub(crate) fn conv1d_backward_with_budget(
         let input_base = batch * plan.input_len;
         let output_base = batch * plan.output_len;
         for input_index in 0..plan.input_len {
-            let terms = (0..plan.kernel_len).filter_map(|k| {
+            let pairs = (0..plan.kernel_len).filter_map(|k| {
                 let output = plan.output_for_input_kernel(input_index, k)?;
-                Some(
-                    finite_number(
-                        upstream.cells()[output_base + output].get() * kernel.cells()[k].get(),
-                        span,
-                    )
-                    .map(FiniteFloat::get),
-                )
+                Some((
+                    upstream.cells()[output_base + output].get(),
+                    kernel.cells()[k].get(),
+                ))
             });
-            input_gradient.push(finite_number(compensated(terms, span)?, span)?);
+            input_gradient.push(contraction(pairs, plan.kernel_len, span, budget)?);
         }
         debug_assert_eq!(input_gradient.len(), input_base + plan.input_len);
     }
 
     for k in 0..plan.kernel_len {
-        let terms = (0..plan.batches).flat_map(|batch| {
+        let kernel_offset = k * plan.dilation;
+        let windows = plan.valid_windows(kernel_offset);
+        let pairs = (0..plan.batches).flat_map(|batch| {
             let input_base = batch * plan.input_len;
             let output_base = batch * plan.output_len;
-            (0..plan.output_len).filter_map(move |out| {
-                let source = plan.source_position(out, k)?;
-                Some(
-                    finite_number(
-                        upstream.cells()[output_base + out].get()
-                            * input.cells()[input_base + source].get(),
-                        span,
-                    )
-                    .map(FiniteFloat::get),
+            windows.clone().map(move |out| {
+                let source = (kernel_offset + out * plan.stride) - plan.pad_left;
+                (
+                    upstream.cells()[output_base + out].get(),
+                    input.cells()[input_base + source].get(),
                 )
             })
         });
-        kernel_gradient.push(finite_number(compensated(terms, span)?, span)?);
+        kernel_gradient.push(contraction(
+            pairs,
+            plan.batches * windows.len(),
+            span,
+            budget,
+        )?);
     }
 
     Ok((
@@ -435,17 +515,14 @@ pub(crate) fn conv_transpose1d_with_budget(
     for batch in 0..plan.batches {
         let upstream_base = batch * plan.output_len;
         for destination in 0..output_len {
-            let terms = (0..plan.kernel_len).filter_map(|k| {
+            let pairs = (0..plan.kernel_len).filter_map(|k| {
                 let upstream = plan.output_for_input_kernel(destination, k)?;
-                Some(
-                    finite_number(
-                        input.cells()[upstream_base + upstream].get() * kernel.cells()[k].get(),
-                        span,
-                    )
-                    .map(FiniteFloat::get),
-                )
+                Some((
+                    input.cells()[upstream_base + upstream].get(),
+                    kernel.cells()[k].get(),
+                ))
             });
-            output.push(finite_number(compensated(terms, span)?, span)?);
+            output.push(contraction(pairs, plan.kernel_len, span, budget)?);
         }
     }
     finish(output, &original_shape[..input.rank()])
@@ -726,24 +803,37 @@ pub(crate) fn conv2d_with_budget(
     for batch in 0..plan.batches {
         let input_base = batch * plan.input_plane();
         for output_y in 0..plan.output_height {
+            let ybase = output_y * plan.stride_y;
+            let rows = intersect_signal(
+                ybase,
+                plan.dilation_y,
+                plan.kernel_height,
+                plan.pad_top,
+                plan.input_height,
+            );
             for output_x in 0..plan.output_width {
-                let terms = (0..plan.kernel_height).flat_map(|kernel_y| {
-                    (0..plan.kernel_width).filter_map(move |kernel_x| {
-                        let source_y = plan.source_y(output_y, kernel_y)?;
-                        let source_x = plan.source_x(output_x, kernel_x)?;
-                        let input_index = input_base + source_y * plan.input_width + source_x;
+                let xbase = output_x * plan.stride_x;
+                let cols = intersect_signal(
+                    xbase,
+                    plan.dilation_x,
+                    plan.kernel_width,
+                    plan.pad_left,
+                    plan.input_width,
+                );
+                let pairs = rows.clone().flat_map(|kernel_y| {
+                    let source_y = ybase + kernel_y * plan.dilation_y - plan.pad_top;
+                    let input_row = input_base + source_y * plan.input_width;
+                    cols.clone().map(move |kernel_x| {
+                        let source_x = xbase + kernel_x * plan.dilation_x - plan.pad_left;
+                        let input_index = input_row + source_x;
                         let kernel_index = kernel_y * plan.kernel_width + kernel_x;
-                        Some(
-                            finite_number(
-                                input.cells()[input_index].get()
-                                    * kernel.cells()[kernel_index].get(),
-                                span,
-                            )
-                            .map(FiniteFloat::get),
+                        (
+                            input.cells()[input_index].get(),
+                            kernel.cells()[kernel_index].get(),
                         )
                     })
                 });
-                output.push(finite_number(compensated(terms, span)?, span)?);
+                output.push(contraction(pairs, rows.len() * cols.len(), span, budget)?);
             }
         }
     }
@@ -834,52 +924,61 @@ pub(crate) fn conv2d_backward_with_budget(
         let upstream_base = batch * plan.output_plane();
         for input_y in 0..plan.input_height {
             for input_x in 0..plan.input_width {
-                let terms = (0..plan.kernel_height).flat_map(|kernel_y| {
+                let pairs = (0..plan.kernel_height).flat_map(|kernel_y| {
                     (0..plan.kernel_width).filter_map(move |kernel_x| {
                         let output_y = plan.output_y_for_input_kernel(input_y, kernel_y)?;
                         let output_x = plan.output_x_for_input_kernel(input_x, kernel_x)?;
                         let upstream_index =
                             upstream_base + output_y * plan.output_width + output_x;
                         let kernel_index = kernel_y * plan.kernel_width + kernel_x;
-                        Some(
-                            finite_number(
-                                upstream.cells()[upstream_index].get()
-                                    * kernel.cells()[kernel_index].get(),
-                                span,
-                            )
-                            .map(FiniteFloat::get),
-                        )
+                        Some((
+                            upstream.cells()[upstream_index].get(),
+                            kernel.cells()[kernel_index].get(),
+                        ))
                     })
                 });
-                input_gradient.push(finite_number(compensated(terms, span)?, span)?);
+                input_gradient.push(contraction(pairs, kernel.len(), span, budget)?);
             }
         }
     }
 
     for kernel_y in 0..plan.kernel_height {
+        let yoffset = kernel_y * plan.dilation_y;
+        let rows = intersect_signal(
+            yoffset,
+            plan.stride_y,
+            plan.output_height,
+            plan.pad_top,
+            plan.input_height,
+        );
         for kernel_x in 0..plan.kernel_width {
-            let terms = (0..plan.batches).flat_map(|batch| {
+            let xoffset = kernel_x * plan.dilation_x;
+            let cols = intersect_signal(
+                xoffset,
+                plan.stride_x,
+                plan.output_width,
+                plan.pad_left,
+                plan.input_width,
+            );
+            let pairs = (0..plan.batches).flat_map(|batch| {
                 let input_base = batch * plan.input_plane();
                 let upstream_base = batch * plan.output_plane();
-                (0..plan.output_height).flat_map(move |output_y| {
-                    (0..plan.output_width).filter_map(move |output_x| {
-                        let source_y = plan.source_y(output_y, kernel_y)?;
-                        let source_x = plan.source_x(output_x, kernel_x)?;
-                        let input_index = input_base + source_y * plan.input_width + source_x;
-                        let upstream_index =
-                            upstream_base + output_y * plan.output_width + output_x;
-                        Some(
-                            finite_number(
-                                upstream.cells()[upstream_index].get()
-                                    * input.cells()[input_index].get(),
-                                span,
-                            )
-                            .map(FiniteFloat::get),
+                let cols = cols.clone();
+                rows.clone().flat_map(move |output_y| {
+                    let source_y = yoffset + output_y * plan.stride_y - plan.pad_top;
+                    let input_row = input_base + source_y * plan.input_width;
+                    let upstream_row = upstream_base + output_y * plan.output_width;
+                    cols.clone().map(move |output_x| {
+                        let source_x = xoffset + output_x * plan.stride_x - plan.pad_left;
+                        (
+                            upstream.cells()[upstream_row + output_x].get(),
+                            input.cells()[input_row + source_x].get(),
                         )
                     })
                 })
             });
-            kernel_gradient.push(finite_number(compensated(terms, span)?, span)?);
+            let contributing_windows = plan.batches * rows.len() * cols.len();
+            kernel_gradient.push(contraction(pairs, contributing_windows, span, budget)?);
         }
     }
 

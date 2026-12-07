@@ -456,6 +456,58 @@ fn logsumexp_backward_matches_finite_differences() {
 }
 
 #[test]
+fn logsumexp_backward_weights_exponential_tails_before_underflow() {
+    let x = t(&[0.0, -800.0, -1400.0, -1600.0], &[4]);
+    let upstream = 2.0_f64.powi(1000);
+    let limits = TensorLimits {
+        max_steps: 64,
+        max_vector_bytes: 32,
+    };
+    for sign in [-1.0, 1.0] {
+        let g = t(&[sign * upstream], &[]);
+        let grad = values(&logsumexp_axis_backward(&x, 0, false, &g, limits).unwrap());
+        assert_eq!(grad[0], sign * upstream);
+        // Decimal reference: 2^1000 * exp(-x), rounded to binary64.
+        // The denominator differs from one by less than 10^-347.
+        assert_eq!(grad[1].signum(), sign);
+        assert_eq!(grad[2].signum(), sign);
+        assert!(grad[1].abs().to_bits().abs_diff(0x364c_b83c_5252_2378) <= 7);
+        assert!(grad[2].abs().to_bits().abs_diff(0x0032_b9c3_3b18_b060) <= 7);
+        assert_eq!(grad[3], 0.0);
+        assert_eq!(
+            logsumexp_axis_backward(
+                &x,
+                0,
+                false,
+                &g,
+                TensorLimits {
+                    max_steps: 63,
+                    ..limits
+                }
+            )
+            .unwrap_err()
+            .kind,
+            Kind::ExecutionLimit
+        );
+        assert_eq!(
+            logsumexp_axis_backward(
+                &x,
+                0,
+                false,
+                &g,
+                TensorLimits {
+                    max_vector_bytes: 31,
+                    ..limits
+                }
+            )
+            .unwrap_err()
+            .kind,
+            Kind::VectorBudget
+        );
+    }
+}
+
+#[test]
 fn backward_reductions_require_exact_upstream_shape() {
     let input = t(&[1.0; 6], &[2, 3]);
     let wrong = t(&[1.0, 1.0], &[2, 1]);
@@ -556,6 +608,140 @@ fn softmax_backward_annihilates_constant_upstream() {
     for value in gradient.cells() {
         close(value.get() / f64::MAX, 0.0, 1e-15);
     }
+}
+
+#[test]
+fn axis_log_softmax_stays_in_shifted_coordinates_at_huge_offsets() {
+    let huge = t(
+        &[1e200, f64::MAX, 1e200, f64::MAX, 1e200, f64::MAX],
+        &[3, 2],
+    );
+    for v in values(&log_softmax_axis(&huge, 0, LIMITS).unwrap()) {
+        close(v, -3.0_f64.ln(), 2e-15);
+    }
+    // Both axes must preserve normalization where adding the log partition
+    // to the maximum rounds it away, including at the finite endpoint.
+    let rows = t(&[1e200; 6], &[2, 3]);
+    for v in values(&log_softmax_axis(&rows, 1, LIMITS).unwrap()) {
+        close(v, -3.0_f64.ln(), 2e-15);
+    }
+}
+
+#[test]
+fn axis_softmax_backward_preserves_dominant_residual_on_strided_groups() {
+    let x = t(&[0.0, 1.0e200, -40.0, 1.0e200, -75.0, 1.0e200], &[3, 2]);
+    let g = t(&[1.0, f64::MAX, -1.0, f64::MAX, 2.0, f64::MAX], &[3, 2]);
+    let limits = TensorLimits {
+        max_steps: 192,
+        max_vector_bytes: 96,
+    };
+    let grad = values(&softmax_axis_backward(&x, 0, &g, limits).unwrap());
+    assert_eq!(grad[0], -grad[2] - grad[4]);
+    assert!(grad[0] > 0.0);
+    assert!((grad[0] / 8.496708510583176e-18_f64 - 1.0).abs() < 6e-16);
+    assert_eq!([grad[1], grad[3], grad[5]], [0.0; 3]);
+    assert_eq!(
+        softmax_axis_backward(
+            &x,
+            0,
+            &g,
+            TensorLimits {
+                max_steps: 191,
+                ..limits
+            }
+        )
+        .unwrap_err()
+        .kind,
+        Kind::ExecutionLimit
+    );
+    assert_eq!(
+        softmax_axis_backward(
+            &x,
+            0,
+            &g,
+            TensorLimits {
+                max_vector_bytes: 95,
+                ..limits
+            }
+        )
+        .unwrap_err()
+        .kind,
+        Kind::VectorBudget
+    );
+}
+
+#[test]
+fn axis_softmax_backward_weights_before_unrepresentable_subtraction() {
+    let x = t(&[0.0; 3], &[1, 3]);
+    let g = t(&[f64::MAX, f64::MAX, -f64::MAX], &[1, 3]);
+    let grad = values(&softmax_axis_backward(&x, 1, &g, LIMITS).unwrap());
+    close(grad[0] / f64::MAX, 2.0 / 9.0, 5e-16);
+    close(grad[1] / f64::MAX, 2.0 / 9.0, 5e-16);
+    close(grad[2] / f64::MAX, -4.0 / 9.0, 5e-16);
+}
+
+#[test]
+fn axis_log_softmax_backward_scales_overflowing_gradient_sums() {
+    let x = t(&[0.0, -3.0_f64.ln()], &[1, 2]);
+    let upstream = t(&[f64::MAX, f64::MAX], &[1, 2]);
+    let limits = TensorLimits {
+        max_steps: 76,
+        max_vector_bytes: 32,
+    };
+    let output = values(&log_softmax_axis_backward(&x, 1, &upstream, limits).unwrap());
+    close(output[0] / f64::MAX, -0.5, 1e-15);
+    close(output[1] / f64::MAX, 0.5, 1e-15);
+    assert_eq!(
+        log_softmax_axis_backward(
+            &x,
+            1,
+            &upstream,
+            TensorLimits {
+                max_steps: 75,
+                ..limits
+            }
+        )
+        .unwrap_err()
+        .kind,
+        Kind::ExecutionLimit
+    );
+    assert_eq!(
+        log_softmax_axis_backward(
+            &x,
+            1,
+            &upstream,
+            TensorLimits {
+                max_vector_bytes: 31,
+                ..limits
+            }
+        )
+        .unwrap_err()
+        .kind,
+        Kind::VectorBudget
+    );
+}
+
+#[test]
+fn axis_log_softmax_backward_does_not_amplify_uniform_roundoff() {
+    let x = t(&[1e200; 3], &[3]);
+    let g = t(&[f64::MAX; 3], &[3]);
+    assert_eq!(
+        log_softmax_axis_backward(&x, 0, &g, LIMITS).unwrap(),
+        t(&[0.0; 3], &[3])
+    );
+    let cancelled = t(&[f64::MAX, f64::MAX, -f64::MAX, -f64::MAX], &[2, 2]);
+    let equal_logits = t(&[0.0; 4], &[2, 2]);
+    // On axis zero, the exact sum cancels without needing a retry.
+    assert_eq!(
+        log_softmax_axis_backward(&equal_logits, 0, &cancelled, LIMITS).unwrap(),
+        cancelled
+    );
+    let cancelled = t(&[f64::MAX, f64::MAX, -f64::MAX, -f64::MAX], &[4]);
+    // In contiguous order, the partial sum overflows before cancellation.
+    assert_eq!(
+        log_softmax_axis_backward(&t(&[0.0; 4], &[4]), 0, &cancelled, LIMITS).unwrap(),
+        cancelled
+    );
 }
 
 #[test]
@@ -1095,4 +1281,49 @@ fn strided_partitions_keep_confident_tails_independently() {
     assert_eq!(values(&reduced), [a, b]);
     let log_probs = values(&log_softmax_axis(&input, 0, LIMITS).unwrap());
     assert_eq!(log_probs, [-46.0, -b, -a, -50.0, -1000.0, -51.0]);
+}
+
+#[test]
+fn exact_mean_replays_overflow_and_does_not_round_each_subnormal_term_first() {
+    let max = f64::MAX;
+    let tiny = f64::from_bits(1);
+    let input = t(
+        &[
+            max, max, -max, -max, tiny, tiny, tiny, tiny, tiny, -max, -max, max, max, -tiny, -tiny,
+            -tiny, -tiny, -tiny,
+        ],
+        &[2, 9],
+    );
+    let output = mean_axis(&input, 1, false, LIMITS).unwrap();
+    assert_eq!(output, t(&[tiny, -tiny], &[2]));
+    assert_eq!(
+        mean_axis(&t(&[max, max, max], &[3]), 0, false, LIMITS).unwrap(),
+        t(&[max], &[]),
+    );
+}
+
+#[test]
+fn exact_mean_replay_charges_work_without_allocating_additional_vectors() {
+    let max = f64::MAX;
+    let input = t(&[max, max, -max, -max, 2.0], &[5]);
+    let limits = |max_steps, max_vector_bytes| TensorLimits {
+        max_steps,
+        max_vector_bytes,
+    };
+    assert_eq!(
+        mean_axis(&input, 0, false, limits(1774, 8)).unwrap(),
+        t(&[0.4], &[]),
+    );
+    assert_eq!(
+        mean_axis(&input, 0, false, limits(1773, 8))
+            .unwrap_err()
+            .kind,
+        Kind::ExecutionLimit,
+    );
+    assert_eq!(
+        mean_axis(&input, 0, false, limits(1774, 7))
+            .unwrap_err()
+            .kind,
+        Kind::VectorBudget,
+    );
 }

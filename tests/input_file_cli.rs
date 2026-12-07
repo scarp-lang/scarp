@@ -155,3 +155,72 @@ fn project_execution_accepts_the_same_explicit_input_file() {
         assert!(result.stderr.is_empty());
     }
 }
+
+#[test]
+fn explicit_input_directory_fails_before_even_an_input_free_program() {
+    let fixture = Fixture::new();
+    let source = fixture.file("app.srp", b"print(\"must not execute\");");
+    let not_a_file = fixture.0.join("directory");
+    fs::create_dir(&not_a_file).unwrap();
+    for verb in ["exec", "run"] {
+        for format in ["text", "json"] {
+            let result = Command::new(env!("CARGO_BIN_EXE_scarp"))
+                .arg(verb)
+                .arg(format!("--diagnostic-format={format}"))
+                .arg("--input-file")
+                .arg(&not_a_file)
+                .arg(&source)
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(1), "{result:?}");
+            assert!(result.stdout.is_empty());
+            let stderr = String::from_utf8(result.stderr).unwrap();
+            assert!(stderr.contains("expected a regular file"), "{stderr}");
+            assert_eq!(
+                stderr.starts_with("{\"schema_version\":1,"),
+                format == "json"
+            );
+        }
+    }
+
+    fs::write(&source, b"print(;").unwrap();
+    let parse_error = Command::new(env!("CARGO_BIN_EXE_scarp"))
+        .arg("exec")
+        .arg("--input-file")
+        .arg(&not_a_file)
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert_eq!(parse_error.status.code(), Some(1));
+    let stderr = String::from_utf8(parse_error.stderr).unwrap();
+    assert!(stderr.contains("app.srp"), "{stderr}");
+    assert!(!stderr.contains("expected a regular file"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_input_accepts_regular_symlink_but_rejects_special_file() {
+    use std::{os::unix::fs::symlink, path::Path};
+
+    let fixture = Fixture::new();
+    let source = fixture.file("app.srp", b"print(read_line());");
+    let input = fixture.file("input.txt", b"regular input\n");
+    let link = fixture.0.join("link.txt");
+    symlink(input, &link).unwrap();
+    let run = |path: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_scarp"))
+            .args(["exec", "--input-file"])
+            .arg(path)
+            .arg(&source)
+            .output()
+            .unwrap()
+    };
+    let linked = run(&link);
+    assert!(linked.status.success(), "{linked:?}");
+    assert_eq!(linked.stdout, b"regular input\n");
+
+    let result = run(Path::new("/dev/null"));
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("expected a regular file"));
+}

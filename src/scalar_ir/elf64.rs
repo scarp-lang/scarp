@@ -25,13 +25,13 @@ use crate::{
     native_object::{
         CheckedElf64Kernel, FlatEntry, FreestandingCallLayout, FreestandingEntry, LinuxExecutable,
         UefiApplication, UefiKernel, UefiKernelError, CHECKED_KERNEL_ARRAY_INDEX,
-        CHECKED_KERNEL_CALL_DEPTH, CHECKED_KERNEL_DIVISION_BY_ZERO,
-        CHECKED_KERNEL_INTEGER_OVERFLOW, CHECKED_KERNEL_INVALID_SHIFT, CHECKED_KERNEL_REPEAT_COUNT,
-        CHECKED_KERNEL_WORK_LIMIT,
+        CHECKED_KERNEL_ASSERTION_FAILURE, CHECKED_KERNEL_CALL_DEPTH,
+        CHECKED_KERNEL_DIVISION_BY_ZERO, CHECKED_KERNEL_INTEGER_OVERFLOW,
+        CHECKED_KERNEL_INVALID_SHIFT, CHECKED_KERNEL_REPEAT_COUNT, CHECKED_KERNEL_WORK_LIMIT,
     },
     native_platform::{NativeIntrinsic, NativeProfile, NativeStatement},
 };
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range};
 
 // Bound both the public signature and the number of caller-stack loads.
 pub(super) const MAX_INTEGER_ARGUMENTS: usize = 16;
@@ -141,6 +141,14 @@ impl Code {
         self.stack_operand(0x8b, 1, slot_offset(src)?)
     }
 
+    fn load_indexed_rax(&mut self, first_slot: usize) -> Result<(), Diagnostic> {
+        // mov rax, [rsp + rcx*8 + disp32]; the caller already checked the
+        // original lane count and verified contiguous stack homes.
+        let displacement = slot_offset(first_slot)?;
+        self.push(&[0x48, 0x8b, 0x84, 0xcc])?;
+        self.push(&displacement)
+    }
+
     fn move_register(&mut self, destination: u8, source: u8) -> Result<(), Diagnostic> {
         if destination >= 16 || source >= 16 {
             return Err(failure());
@@ -164,6 +172,23 @@ impl Code {
         }
     }
 
+    fn store_literal(&mut self, home: TemporaryHome, value: i64) -> Result<(), Diagnostic> {
+        match home {
+            TemporaryHome::R11 => self.integer_register(TEMPORARY_REGISTER, value),
+            TemporaryHome::Stack(slot) => {
+                if let Ok(signed) = i32::try_from(value) {
+                    // MOV r/m64, imm32 sign-extends the immediate. A value
+                    // that does not fit i32 still needs a register first.
+                    self.stack_operand(0xc7, 0, slot_offset(slot)?)?;
+                    self.push(&signed.to_le_bytes())
+                } else {
+                    self.integer_rax(value)?;
+                    self.store_rax(slot)
+                }
+            }
+        }
+    }
+
     fn store_rax(&mut self, dst: usize) -> Result<(), Diagnostic> {
         self.stack_operand(0x89, 0, slot_offset(dst)?)
     }
@@ -182,20 +207,29 @@ impl Code {
         self.store_rax(index)
     }
 
-    /// MOV does not change arithmetic flags. Writing EAX zero-extends; C7
-    /// with REX.W sign-extends its immediate. All other values need imm64.
     fn integer_rax(&mut self, value: i64) -> Result<(), Diagnostic> {
+        self.integer_register(0, value)
+    }
+
+    /// MOV does not change flags. A 32-bit register write zero-extends; C7
+    /// with REX.W sign-extends its immediate. Other values need imm64.
+    fn integer_register(&mut self, register: u8, value: i64) -> Result<(), Diagnostic> {
         if self.compact_function {
+            let extension = register >> 3;
+            let low = register & 7;
             if let Ok(unsigned) = u32::try_from(value) {
-                self.push(&[0xb8])?; // mov eax, imm32
+                if extension != 0 {
+                    self.push(&[0x40 | extension])?;
+                }
+                self.push(&[0xb8 + low])?;
                 return self.push(&unsigned.to_le_bytes());
             }
             if let Ok(signed) = i32::try_from(value) {
-                self.push(&[0x48, 0xc7, 0xc0])?; // mov rax, sign-extended imm32
+                self.push(&[0x48 | extension, 0xc7, 0xc0 | low])?;
                 return self.push(&signed.to_le_bytes());
             }
         }
-        self.immediate64(0, value as u64)
+        self.immediate64(register, value as u64)
     }
 
     fn immediate64(&mut self, register: u8, value: u64) -> Result<(), Diagnostic> {
@@ -275,13 +309,20 @@ impl Code {
     }
 
     fn charge_work(&mut self, span: Span) -> Result<(), Diagnostic> {
+        self.charge_work_units(1, span)
+    }
+
+    fn charge_work_units(&mut self, units: u8, span: Span) -> Result<(), Diagnostic> {
         if !self.metered {
             return Ok(());
         }
         let id = self.record_failure_span(span)?;
-        // Unsigned subtraction borrows exactly when the old allowance was zero.
-        // The failure branch preserves CF and returns before the wrapped value is used.
-        self.push(&[0x41, 0x83, 0xea, 0x01])?; // sub r10d, 1
+        if !(1..=127).contains(&units) {
+            return Err(invalid(span));
+        }
+        // Borrow means the remaining allowance was smaller than this event.
+        // The failure branch returns before the wrapped value can be used.
+        self.push(&[0x41, 0x83, 0xea, units])?; // sub r10d, units
         self.branch_to_failure(Condition::Below, CHECKED_KERNEL_WORK_LIMIT, id)
     }
 
@@ -515,7 +556,14 @@ fn text(program: &ScalarProgramIr, checked_arithmetic: bool) -> Result<Code, Dia
         packed: None,
     };
     for (slot, expr) in program.integer_stores() {
-        expression(&mut code, expr, &slots, checked_arithmetic, None, None)?;
+        expression(
+            &mut code,
+            expr,
+            &slots,
+            checked_arithmetic,
+            None,
+            ExpressionOutput::Register,
+        )?;
         code.store_rax(slot)?;
     }
 
@@ -526,19 +574,57 @@ fn text(program: &ScalarProgramIr, checked_arithmetic: bool) -> Result<Code, Dia
     Ok(code)
 }
 
+fn consecutive_stack_lanes(
+    elements: &[usize],
+    home: impl Fn(usize) -> Result<TemporaryHome, Diagnostic>,
+) -> Result<Option<usize>, Diagnostic> {
+    if elements.len() < 2 {
+        return Ok(None);
+    }
+    let TemporaryHome::Stack(first) = home(elements[0])? else {
+        return Ok(None);
+    };
+    for (position, &element) in elements.iter().enumerate().skip(1) {
+        let expected = first.checked_add(position).ok_or_else(failure)?;
+        if home(element)? != TemporaryHome::Stack(expected) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(first))
+}
+
+enum ExpressionOutput<'a> {
+    Register,
+    Local {
+        first: usize,
+        debit: Option<(u8, Span)>,
+    },
+    Pattern {
+        stores: &'a [(usize, Range<usize>)],
+        work: u8,
+        span: Span,
+    },
+}
+
 fn expression(
     code: &mut Code,
     expr: &ScalarExpressionIr,
     slots: &StackSlots,
     checked: bool,
     layout: Option<&TemporaryLayout>,
-    destination: Option<usize>,
+    destination: ExpressionOutput<'_>,
 ) -> Result<(), Diagnostic> {
     let mut offsets = Vec::new();
     let mut branches = Vec::new();
     // Binding-only kernels keep their original byte-for-byte layout. Only
     // the function backends opt in to verified temporary slot reuse.
     let control_flow = layout.is_some();
+    let needs_labels = layout.is_some_and(TemporaryLayout::has_branches);
+    if needs_labels {
+        offsets
+            .try_reserve_exact(expr.steps.len() + 1)
+            .map_err(|_| failure())?;
+    }
     let home = |index| {
         let home = match layout {
             Some(layout) => layout.home(index)?,
@@ -549,19 +635,26 @@ fn expression(
             TemporaryHome::R11 => Ok(TemporaryHome::R11),
         }
     };
+    let mut checked_subscript = None;
     for step in &expr.steps {
-        if control_flow {
+        // A non-index instruction invalidates the cached RCX value. We
+        // likewise avoid carrying a check across any possible branch entry.
+        let prior_subscript = checked_subscript.take();
+        if needs_labels {
             offsets.push(code.data.len());
         }
         match step.kind {
             Operation::Work => code.charge_work(step.span)?,
+            Operation::Integer { dst, value } if control_flow => {
+                code.store_literal(home(dst)?, value)?;
+            }
             Operation::Integer { dst, value } => {
+                // Preserve the binding-only kernel encoding.
                 code.integer_rax(value)?;
                 code.store_temporary(home(dst)?)?;
             }
             Operation::Boolean { dst, value } if control_flow => {
-                code.push(&[0xb8, u8::from(value), 0, 0, 0])?; // mov eax, imm32
-                code.store_temporary(home(dst)?)?;
+                code.store_literal(home(dst)?, i64::from(value))?;
             }
             Operation::Load { dst, slot } => {
                 code.load_rax(slots.local(slot)?)?;
@@ -640,24 +733,42 @@ fn expression(
                 index,
                 ref elements,
             } if code.metered => {
-                code.load_temporary(home(index)?, 1)?;
-                // Unsigned comparison also rejects negative signed indices.
-                code.push(&[0x48, 0x83, 0xf9, elements.len() as u8])?; // cmp rcx, len
+                let subscript = (index, elements.len());
+                // Keep failure metadata indices unchanged even when a
+                // preceding lane already performed the identical check.
                 let span_id = code.record_failure_span(step.span)?;
-                code.branch_to_failure(Condition::AboveEqual, CHECKED_KERNEL_ARRAY_INDEX, span_id)?;
-                code.load_temporary(home(elements[0])?, 0)?;
-                for (position, &element) in elements.iter().enumerate().skip(1) {
-                    code.load_temporary(home(element)?, 2)?;
-                    code.push(&[0x48, 0x83, 0xf9, position as u8])?; // cmp rcx, position
-                    code.push(&[0x48, 0x0f, 0x44, 0xc2])?; // cmove rax, rdx
+                if prior_subscript != Some(subscript) {
+                    code.load_temporary(home(index)?, 1)?;
+                    // Unsigned comparison also rejects negative signed indices.
+                    code.push(&[0x48, 0x83, 0xf9, elements.len() as u8])?; // cmp rcx, len
+                    code.branch_to_failure(
+                        Condition::AboveEqual,
+                        CHECKED_KERNEL_ARRAY_INDEX,
+                        span_id,
+                    )?;
+                }
+                if let Some(first) = consecutive_stack_lanes(elements, home)? {
+                    code.load_indexed_rax(first)?;
+                } else {
+                    code.load_temporary(home(elements[0])?, 0)?;
+                    for (position, &element) in elements.iter().enumerate().skip(1) {
+                        code.load_temporary(home(element)?, 2)?;
+                        code.push(&[0x48, 0x83, 0xf9, position as u8])?; // cmp rcx, position
+                        code.push(&[0x48, 0x0f, 0x44, 0xc2])?; // cmove rax, rdx
+                    }
                 }
                 code.store_temporary(home(dst)?)?;
+                // Neither lane selection sequence touches RCX. Reuse it only
+                // when storing this lane did not overwrite the IR subscript.
+                if !needs_labels && dst != index {
+                    checked_subscript = Some(subscript);
+                }
             }
             Operation::Branch {
                 condition,
                 when_true,
                 target,
-            } if control_flow => {
+            } if needs_labels => {
                 code.load_temporary(home(condition)?, 0)?;
                 code.push(&[0x48, 0x85, 0xc0])?; // test rax, rax
                 let condition = if when_true {
@@ -667,7 +778,7 @@ fn expression(
                 };
                 branches.push((code.near_branch(condition)?, target));
             }
-            Operation::Jump { target } if control_flow => {
+            Operation::Jump { target } if needs_labels => {
                 branches.push((code.jump()?, target));
             }
             Operation::Call {
@@ -716,18 +827,38 @@ fn expression(
             _ => return Err(invalid(step.span)),
         }
     }
-    if control_flow {
+    if needs_labels {
         offsets.push(code.data.len());
         resolve_branches(&mut code.data, &offsets, branches)?;
     }
-    if let Some(destination) = destination {
-        for (offset, register) in expr.results().enumerate() {
+    let publish = |code: &mut Code, destination, source: Range<usize>| -> Result<(), Diagnostic> {
+        for (offset, register) in source.enumerate() {
             code.load_temporary(home(register)?, 0)?;
             code.store_rax(slots.local(destination + offset)?)?;
         }
         Ok(())
-    } else {
-        code.load_temporary(home(expr.root)?, 0)
+    };
+    match destination {
+        ExpressionOutput::Register => code.load_temporary(home(expr.root)?, 0),
+        ExpressionOutput::Local { first, debit } => {
+            if let Some((units, span)) = debit {
+                code.charge_work_units(units, span)?;
+            }
+            publish(code, first, expr.results())
+        }
+        ExpressionOutput::Pattern { stores, work, span } => {
+            // Evaluate and check all payloads before charging for the pattern
+            // or publishing any of its local bindings.
+            code.charge_work_units(work, span)?;
+            for (destination, source) in stores {
+                publish(
+                    code,
+                    *destination,
+                    expr.root + source.start..expr.root + source.end,
+                )?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -849,14 +980,34 @@ fn append_function(
             code.charge_work(step.span)?;
         }
         if let Some((value, layout)) = planned {
-            let destination = match step.kind {
-                ProgramOp::Store { slot, .. } => Some(slot),
-                _ => None,
+            let destination = match &step.kind {
+                ProgramOp::Store { slot, .. } => ExpressionOutput::Local {
+                    first: *slot,
+                    debit: None,
+                },
+                ProgramOp::TupleSet {
+                    slot,
+                    member,
+                    index_span,
+                    work,
+                    ..
+                } => ExpressionOutput::Local {
+                    first: *slot + member.start,
+                    debit: Some((*work, *index_span)),
+                },
+                ProgramOp::Destructure { stores, work, .. } => ExpressionOutput::Pattern {
+                    stores,
+                    work: *work,
+                    span: step.span,
+                },
+                _ => ExpressionOutput::Register,
             };
             expression(code, value, slots, true, Some(layout), destination)?;
         }
         match &step.kind {
-            ProgramOp::Store { .. } => {}
+            ProgramOp::Store { .. }
+            | ProgramOp::Destructure { .. }
+            | ProgramOp::TupleSet { .. } => {}
             ProgramOp::Update {
                 slot,
                 operator,
@@ -882,6 +1033,28 @@ fn append_function(
             ProgramOp::JumpIfFalse { target, .. } => {
                 code.push(&[0x48, 0x85, 0xc0])?; // test rax, rax
                 branches.push((code.near_branch(Condition::Equal)?, *target));
+            }
+            ProgramOp::MatchInteger {
+                cases, otherwise, ..
+            } if code.metered && code.profile == NativeProfile::Scalar => {
+                // Keep the subject in RAX. The meter only clobbers RDX;
+                // each attempted literal charges the original match span.
+                for &(number, target) in cases {
+                    code.charge_work(step.span)?;
+                    code.integer_register(1, number)?;
+                    code.push(&[0x48, 0x39, 0xc8])?; // cmp rax, rcx
+                    branches.push((code.near_branch(Condition::Equal)?, target));
+                }
+                branches.push((code.jump()?, *otherwise));
+            }
+            ProgramOp::Assert { .. } if code.metered && code.profile == NativeProfile::Scalar => {
+                code.push(&[0x48, 0x85, 0xc0])?; // test rax, rax
+                let span_id = code.record_failure_span(step.span)?;
+                code.branch_to_failure(
+                    Condition::Equal,
+                    CHECKED_KERNEL_ASSERTION_FAILURE,
+                    span_id,
+                )?;
             }
             ProgramOp::Jump { target } => branches.push((code.jump()?, *target)),
             ProgramOp::RepeatInit {
@@ -930,7 +1103,13 @@ fn append_function(
                     NativeStatement::Breakpoint => code.push(&[0xcc])?,        // int3
                 }
             }
-            ProgramOp::Evaluate { .. } if code.profile == NativeProfile::Kernel => {}
+            ProgramOp::Evaluate { .. }
+                if code.profile == NativeProfile::Kernel
+                    || (code.profile == NativeProfile::Scalar && code.metered) =>
+            {
+                // Expression emission has executed the checked call. Its
+                // value is intentionally not stored into a caller slot.
+            }
             _ => return Err(invalid(step.span)),
         }
     }
@@ -1097,7 +1276,7 @@ pub(super) fn emit_linux_executable(
         ));
     }
     Ok(LinuxExecutable {
-        image: executable::image(&lowered.code.data)?,
+        image: executable::image(lowered.code.data)?,
         max_active_frames: lowered.stack.frames,
         peak_stack_bytes: lowered.stack.bytes,
     })
@@ -1447,6 +1626,48 @@ mod encoding_tests {
         let mut code = Code::new(1, false).unwrap();
         code.load_rax(0).unwrap();
         assert_eq!(code.data, [0x48, 0x8b, 0x84, 0x24, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn literal_definitions_choose_width_correct_direct_or_fallback_stores() {
+        let cases: &[(TemporaryHome, i64, &[u8])] = &[
+            (
+                TemporaryHome::Stack(0),
+                -1,
+                &[0x48, 0xc7, 0x04, 0x24, 255, 255, 255, 255],
+            ),
+            (
+                TemporaryHome::Stack(16),
+                1,
+                &[0x48, 0xc7, 0x84, 0x24, 128, 0, 0, 0, 1, 0, 0, 0],
+            ),
+            // In memory, C7 must not sign-extend this positive value.
+            (
+                TemporaryHome::Stack(0),
+                2147483648,
+                &[0xb8, 0, 0, 0, 128, 0x48, 0x89, 0x04, 0x24],
+            ),
+            (
+                TemporaryHome::R11,
+                4294967295,
+                &[0x41, 0xbb, 255, 255, 255, 255],
+            ),
+            (
+                TemporaryHome::R11,
+                -2147483648,
+                &[0x49, 0xc7, 0xc3, 0, 0, 0, 128],
+            ),
+            (
+                TemporaryHome::R11,
+                4294967296,
+                &[0x49, 0xbb, 0, 0, 0, 0, 1, 0, 0, 0],
+            ),
+        ];
+        for &(home, value, expected) in cases {
+            let mut code = Code::new(1, true).unwrap();
+            code.store_literal(home, value).unwrap();
+            assert_eq!(code.data, expected, "{home:?}={value}");
+        }
     }
 
     #[test]

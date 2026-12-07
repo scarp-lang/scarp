@@ -19,9 +19,14 @@ struct Centered<'a> {
 impl<'a> Centered<'a> {
     fn new(values: &'a [FiniteFloat], span: Span) -> Result<Option<Self>, Diagnostic> {
         let anchor = values[0].get();
-        let half = values
-            .iter()
-            .any(|value| (value.get() - anchor).is_infinite());
+        let (mut low, mut high) = (anchor, anchor);
+        for value in &values[1..] {
+            low = low.min(value.get());
+            high = high.max(value.get());
+        }
+        // Subtraction (or subtracting halved values) is monotone. Its
+        // extreme magnitudes and any overflow are witnessed at the endpoints.
+        let half = (low - anchor).is_infinite() || (high - anchor).is_infinite();
         let deviation = |value: f64| {
             if half {
                 value * 0.5 - anchor * 0.5
@@ -29,10 +34,7 @@ impl<'a> Centered<'a> {
                 value - anchor
             }
         };
-        let scale = values
-            .iter()
-            .map(|value| deviation(value.get()).abs())
-            .fold(0.0_f64, f64::max);
+        let scale = deviation(low).abs().max(deviation(high).abs());
         if scale == 0.0 {
             return Ok(None);
         }
@@ -61,16 +63,6 @@ impl<'a> Centered<'a> {
             value.get() - self.anchor
         };
         difference / self.scale - self.mean
-    }
-
-    fn squares(&self, span: Span) -> Result<f64, Diagnostic> {
-        compensated(
-            self.values.iter().map(|value| {
-                let centered = self.centered(*value);
-                Ok(centered * centered)
-            }),
-            span,
-        )
     }
 }
 
@@ -109,8 +101,24 @@ pub(super) fn evaluate(
         )
     })?;
 
-    let xx = x.squares(span)?;
-    let yy = y.squares(span)?;
+    // Each accumulator still visits observations in order. One pass shares
+    // the centered differences without storing another numerical vector.
+    // The bounded terms (absolute value <= 4) cannot overflow these sums;
+    // interleaving cannot change which diagnostic reaches the user first.
+    let (mut xx, mut yy, mut xy) = (
+        CompensatedSum::default(),
+        CompensatedSum::default(),
+        CompensatedSum::default(),
+    );
+    for (&left, &right) in x.values.iter().zip(y.values) {
+        let a = x.centered(left);
+        let b = y.centered(right);
+        xx.add::<false>(a * a, span)?;
+        yy.add::<false>(b * b, span)?;
+        xy.add::<false>(a * b, span)?;
+    }
+    let xx = xx.finish(span)?;
+    let yy = yy.finish(span)?;
     if xx == 0.0 {
         return Err(domain(
             at(0),
@@ -126,13 +134,7 @@ pub(super) fn evaluate(
 
     // Centered values are in [-2, 2], so the numerator and both squared
     // norms are finite under the fixed 65536-element source-vector limit.
-    let xy = compensated(
-        x.values
-            .iter()
-            .zip(y.values)
-            .map(|(left, right)| Ok(x.centered(*left) * y.centered(*right))),
-        span,
-    )?;
+    let xy = xy.finish(span)?;
     // The product of centered squared norms is <= (4 * 65536)^2,
     // so taking one square root avoids a second rounding and remains finite.
     let result = (xy / (xx * yy).sqrt()).clamp(-1.0, 1.0);

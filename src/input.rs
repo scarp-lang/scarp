@@ -166,6 +166,11 @@ pub(crate) fn prompt_unavailable(span: Span) -> Diagnostic {
     )
 }
 
+pub(crate) fn end_of_input(span: Span) -> Diagnostic {
+    Diagnostic::new(Kind::InputEof, span, "end of input before a new line")
+        .with_help("supply another line; an empty line needs an LF or CRLF terminator")
+}
+
 fn limit(span: Span, message: &str) -> Diagnostic {
     Diagnostic::new(Kind::InputLimit, span, message).with_help(
         "reduce input or raise the relevant InputLimits / --max-input-* quota; line limits include CR/LF and the string ceiling still applies",
@@ -244,7 +249,7 @@ impl<'a> InputState<'a> {
         prompt: &str,
         budget: &mut Budget,
         span: Span,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Option<Value>, Diagnostic> {
         if self.reader.is_none() || self.prompt_writer.is_none() {
             return Err(prompt_unavailable(span));
         }
@@ -291,7 +296,7 @@ impl<'a> InputState<'a> {
         &mut self,
         budget: &mut Budget,
         span: Span,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Option<Value>, Diagnostic> {
         if self.reader.is_none() {
             return Err(unavailable(span));
         }
@@ -318,14 +323,9 @@ impl<'a> InputState<'a> {
             };
             if available.is_empty() {
                 if bytes.is_empty() {
-                    return Err(Diagnostic::new(
-                        Kind::InputEof,
-                        span,
-                        "end of input before a new line",
-                    )
-                    .with_help(
-                        "supply another line; an empty line needs an LF or CRLF terminator",
-                    ));
+                    // A caller may handle EOF as an ordinary result. Only
+                    // required reads construct a diagnostic for it.
+                    return Ok(None);
                 }
                 break;
             }
@@ -336,20 +336,24 @@ impl<'a> InputState<'a> {
                 return Err(limit(span, "input line or cumulative byte quota exceeded"));
             }
             let scan = &available[..available.len().min(allowance)];
-            // Prepay each inspected byte without charging future lines that
-            // happen to be present in the host buffer.
-            let mut newline = None;
-            for (index, &byte) in scan.iter().enumerate() {
-                budget.charge(3, span)?;
-                if byte == b'\n' {
-                    newline = Some(index);
-                    break;
-                }
-            }
-            let count = newline.map_or(scan.len(), |index| index + 1);
+            let (newline, count) = metered_line_prefix(scan, budget, span)?;
             // Charge raw payload before reserving, including terminators. This
             // bounds temporary input storage, not just the final shared string.
             budget.charge_text_allocation(count, span)?;
+            if let Some(index) = newline.filter(|_| bytes.is_empty()) {
+                // The first bounded chunk already contains a complete line.
+                // The old scratch growth would charge zero existing bytes.
+                // Copy directly into the immutable string; raw consumption
+                // still happens on UTF-8 errors, just as for chunked input.
+                let payload = &scan[..index];
+                let payload = payload.strip_suffix(b"\r").unwrap_or(payload);
+                let line = std::str::from_utf8(payload)
+                    .map(|text| Some(Value::from(text)))
+                    .map_err(|_| invalid_line_encoding(span));
+                reader.consume(count);
+                self.consumed += count;
+                return line;
+            }
             let needed = bytes.len() + count;
             if needed > bytes.capacity() {
                 // Bounded geometric growth avoids quadratic reallocation with
@@ -376,16 +380,39 @@ impl<'a> InputState<'a> {
                 break;
             }
         }
-        let text = String::from_utf8(bytes).map_err(|_| {
-            Diagnostic::new(
-                Kind::InputEncoding,
-                span,
-                "program input line is not valid UTF-8",
-            )
-            .with_help("encode program input as UTF-8; invalid bytes are never replaced silently")
-        })?;
-        Ok(Value::from(text))
+        let text = String::from_utf8(bytes).map_err(|_| invalid_line_encoding(span))?;
+        Ok(Some(Value::from(text)))
     }
+}
+
+/// Inspect only bytes that the meter can pay for. Combine successful charges
+/// without charging past the first LF or losing charges before a failed step.
+fn metered_line_prefix(
+    scan: &[u8],
+    budget: &mut Budget,
+    span: Span,
+) -> Result<(Option<usize>, usize), Diagnostic> {
+    const BYTE_STEPS: u64 = 3;
+    let affordable = (budget.remaining_steps() / BYTE_STEPS).min(scan.len() as u64) as usize;
+    let newline = scan[..affordable].iter().position(|&byte| byte == b'\n');
+    let count = newline.map_or(affordable, |index| index + 1);
+    budget.charge(count as u64 * BYTE_STEPS, span)?;
+    if newline.is_none() && affordable < scan.len() {
+        // Match the failing next charge in the old byte-by-byte path. No part
+        // of this scan has been consumed from the host reader yet.
+        budget.charge(BYTE_STEPS, span)?;
+        unreachable!("remaining work cannot pay for the next input byte");
+    }
+    Ok((newline, count))
+}
+
+fn invalid_line_encoding(span: Span) -> Diagnostic {
+    Diagnostic::new(
+        Kind::InputEncoding,
+        span,
+        "program input line is not valid UTF-8",
+    )
+    .with_help("encode program input as UTF-8; invalid bytes are never replaced silently")
 }
 
 fn prompt_io(span: Span) -> Diagnostic {
@@ -401,6 +428,69 @@ fn prompt_io(span: Span) -> Diagnostic {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn bulk_scan_matches_incremental_charges_and_first_error() {
+        fn per_byte(
+            bytes: &[u8],
+            budget: &mut Budget,
+            span: Span,
+        ) -> Result<(Option<usize>, usize), Diagnostic> {
+            for (index, &byte) in bytes.iter().enumerate() {
+                budget.charge(3, span)?;
+                if byte == b'\n' {
+                    return Ok((Some(index), index + 1));
+                }
+            }
+            Ok((None, bytes.len()))
+        }
+        let span = Span::default();
+        for width in [0usize, 1, 2, 15, 32, 63, 4096] {
+            for delimiter in [0, width / 2, width.saturating_sub(1), width] {
+                let mut bytes = vec![b'x'; width];
+                if let Some(byte) = bytes.get_mut(delimiter) {
+                    *byte = b'\n';
+                }
+                let full = 3 * width as u64;
+                for steps in [
+                    0,
+                    1,
+                    2,
+                    3,
+                    4,
+                    full / 2,
+                    full.saturating_sub(1),
+                    full,
+                    full + 1,
+                ] {
+                    let (mut reference, mut bulk) = (Budget::new(steps), Budget::new(steps));
+                    assert_eq!(
+                        metered_line_prefix(&bytes, &mut bulk, span),
+                        per_byte(&bytes, &mut reference, span),
+                        "width {width}, delimiter {delimiter}, steps {steps}"
+                    );
+                    assert_eq!(bulk.usage().steps, reference.usage().steps);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_chunk_budget_failure_preserves_prior_consumption_and_failing_scan_charges() {
+        let mut bytes = vec![b'x'; 5000];
+        bytes.push(b'\n');
+        let mut reader = Cursor::new(bytes);
+        let mut input = InputState::new(Some(&mut reader), InputLimits::default());
+        let first_chunk = 1 + 3 * 4096;
+        let second_chunk_prefix = 1 + 3 * 2;
+        let mut budget = Budget::new(first_chunk + second_chunk_prefix + 1);
+
+        let error = input.read_line(&mut budget, Span::default()).unwrap_err();
+        assert_eq!(error.kind, Kind::ExecutionLimit);
+        assert_eq!(input.usage(), (1, 4096));
+        assert_eq!(budget.usage().steps, first_chunk + second_chunk_prefix);
+        assert_eq!(reader.position(), 4096);
+    }
 
     #[test]
     fn prompt_is_not_exposed_without_work_for_first_read() {
@@ -427,8 +517,8 @@ mod tests {
         {
             let mut input =
                 InputState::interactive(&mut reader, &mut stdout, InputLimits::default());
-            let error = input.ask(">", &mut budget, span).unwrap_err();
-            assert_eq!(error.kind, Kind::InputEof);
+            assert!(input.ask(">", &mut budget, span).unwrap().is_none());
+            assert_eq!(input.usage(), (1, 0));
         }
         assert_eq!(stdout, b">");
         assert_eq!(reader.position(), 0);
@@ -489,10 +579,11 @@ mod tests {
 
         let mut writer = InterruptOnce(Vec::new(), false);
         let mut input = InputState::interactive(&mut reader, &mut writer, InputLimits::default());
-        let error = input
+        assert!(input
             .ask(">", &mut Budget::new(3), Span::default())
-            .unwrap_err();
-        assert_eq!(error.kind, Kind::InputEof);
+            .unwrap()
+            .is_none());
+        assert_eq!(input.usage(), (1, 0));
         assert_eq!(writer.0, b">");
     }
 
@@ -529,7 +620,8 @@ mod tests {
                 InputState::interactive(&mut reader, &mut writer, InputLimits::default());
             let result = input
                 .ask("Name: ", &mut Budget::new(64), Span::default())
-                .unwrap();
+                .unwrap()
+                .expect("a terminated input line");
             assert_eq!(result.as_str(), Some("Ada"));
         }
         assert_eq!(writer.bytes, b"Name: ");

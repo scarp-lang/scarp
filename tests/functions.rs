@@ -211,6 +211,73 @@ fn function_names_are_collected_file_wide_and_bindings_are_not_callable() {
 }
 
 #[test]
+fn typed_control_flow_reports_invalid_guards_and_match_coverage_before_fallthrough() {
+    for (body, kind, message) in [
+        (
+            "if 42 { bind local = 1; }",
+            Kind::TypeMismatch,
+            "expected boolean",
+        ),
+        (
+            "match on flag { case true {} }",
+            Kind::MatchCoverage,
+            "missing false",
+        ),
+        (
+            "match on 1 { case 1 {} }",
+            Kind::MatchCoverage,
+            "requires case _",
+        ),
+        (
+            "match on flag { case true { return 1; } case false {} }",
+            Kind::MissingReturn,
+            "every path",
+        ),
+        (
+            "repeat 1 as step { continue; return 1; }",
+            Kind::MissingReturn,
+            "every path",
+        ),
+        (
+            "while true { break; return 1; }",
+            Kind::MissingReturn,
+            "every path",
+        ),
+    ] {
+        let source = format!("pure funcra f(flag: boolean) -> integer {{ {body} }}");
+        let error = invalid(&source, kind);
+        assert!(error.message.contains(message), "{source}: {error}");
+    }
+}
+
+#[test]
+fn typed_return_flow_handles_exhaustive_matches_loops_and_followup_returns() {
+    let source = r#"
+        pure funcra choose(flag: boolean) -> integer {
+            match on flag { case true { return 1; } case false { bind ignored = 0; } }
+            return 2;
+        }
+        pure funcra count(n: integer) -> integer {
+            repeat n as step {
+                if n == 1 { break; }
+                if n == 2 { continue; }
+                match on n { case 3 { return 3; } case _ { return 4; } }
+            }
+            return 0;
+        }
+        pure funcra label(n: integer) -> string {
+            match on n { case 4 { return "four"; } case _ { return "other"; } }
+        }
+        print(choose(true), choose(false), count(1), count(2), count(3), count(4));
+        print(label(4), label(5));
+    "#;
+    assert_eq!(
+        output(source),
+        ("1 2 0 0 3 4\nfour other\n".into(), "".into())
+    );
+}
+
+#[test]
 fn named_arguments_evaluate_once_in_source_order_before_defaults() {
     assert_eq!(
         output(

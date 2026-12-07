@@ -315,3 +315,60 @@ fn default_discovery_does_not_walk_up_to_a_parent_project() {
         .unwrap()
         .contains("no Scarp entrypoint"));
 }
+
+#[test]
+fn invalid_preferred_implicit_entry_does_not_execute_another_source() {
+    let ws = Workspace::new();
+    ws.write("main.srp", "print(\"root\");");
+    fs::create_dir_all(ws.0.join("src/main.srp")).unwrap();
+
+    let bad = cli(&ws.0, &["exec"]);
+    assert_eq!(bad.status.code(), Some(1), "{bad:?}");
+    assert!(bad.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("src/main.srp must be a regular file"));
+
+    let json = cli(&ws.0, &["exec", "--diagnostic-format=json"]);
+    assert_eq!(json.status.code(), Some(1), "{json:?}");
+    assert!(json.stdout.is_empty());
+    assert!(json.stderr.starts_with(b"{\"schema_version\":1,"));
+    assert_eq!(String::from_utf8_lossy(&json.stderr).lines().count(), 1);
+
+    let explicit = cli(&ws.0, &["exec", "main.srp"]);
+    assert!(explicit.status.success(), "{explicit:?}");
+    assert_eq!(explicit.stdout, b"root\n");
+
+    // A real manifest still determines the entry before a standalone check.
+    ws.write(
+        "scarp.project",
+        "project \"demo\" { version: \"0.1.0\" entry: \"main.srp\" type: \"application\" }",
+    );
+    let project = cli(&ws.0, &["exec"]);
+    assert!(project.status.success(), "{project:?}");
+    assert_eq!(project.stdout, b"root\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn implicit_entry_accepts_a_file_symlink_but_not_a_dangling_one() {
+    use std::os::unix::fs::symlink;
+
+    let ws = Workspace::new();
+    ws.write("src/entry.srp", "print(\"linked\");");
+    ws.write("main.srp", "print(\"root\");");
+    symlink("entry.srp", ws.0.join("src/main.srp")).unwrap();
+
+    let linked = cli(&ws.0, &["exec"]);
+    assert!(linked.status.success(), "{linked:?}");
+    assert_eq!(linked.stdout, b"linked\n");
+
+    fs::remove_file(ws.0.join("src/entry.srp")).unwrap();
+    let dangling = cli(&ws.0, &["exec", "--max-steps", "10000"]);
+    assert_eq!(dangling.status.code(), Some(1), "{dangling:?}");
+    assert!(dangling.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&dangling.stderr).contains("could not resolve src/main.srp"));
+
+    fs::remove_file(ws.0.join("src/main.srp")).unwrap();
+    let fallback = cli(&ws.0, &["exec"]);
+    assert!(fallback.status.success(), "{fallback:?}");
+    assert_eq!(fallback.stdout, b"root\n");
+}

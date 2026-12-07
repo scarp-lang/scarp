@@ -106,7 +106,8 @@ impl ArrayValue {
 
 impl PartialEq for ArrayValue {
     fn eq(&self, other: &Self) -> bool {
-        self.kind() == other.kind() && self.elements() == other.elements()
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.kind() == other.kind() && self.elements() == other.elements())
     }
 }
 impl Eq for ArrayValue {}

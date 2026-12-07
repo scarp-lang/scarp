@@ -391,3 +391,59 @@ fn token_syntax_and_semantics_caches_can_be_combined_without_stale_results() {
     assert_eq!(tokens.stats().misses, 3); // first two modules + changed entry
     assert_eq!(semantics.stats().hits, 1);
 }
+
+#[test]
+fn identity_bucket_versions_obey_global_fifo_purge_and_exact_logical_quotas() {
+    let quota = SyntaxCacheLimits {
+        max_entries: 3,
+        ..SyntaxCacheLimits::default()
+    };
+    let mut cache = SyntaxCache::new(quota);
+    let step = |cache: &mut SyntaxCache, identity: &str, text: &str, expected: &[u8]| {
+        let source = loader(&[(identity, text)]);
+        let graph =
+            modules::load_with_syntax_cache(identity, &source, ModuleLimits::default(), cache)
+                .unwrap();
+        let program = modules::resolve(graph).unwrap();
+        assert_eq!(run(&program), expected);
+    };
+    let (alpha, beta, gamma) = ("café.srp", "café.srp", "sub/界.srp");
+    step(&mut cache, alpha, "print(1);", b"1\n");
+    step(&mut cache, beta, "print(1);", b"1\n");
+    step(&mut cache, alpha, "print(2);", b"2\n");
+    step(&mut cache, alpha, "print(1);", b"1\n");
+    assert_eq!(cache.stats().hits, 1);
+    step(&mut cache, gamma, "print(3);", b"3\n");
+    assert_eq!(cache.stats().evictions, 1);
+    assert_eq!(
+        cache.stats().retained_identity_bytes,
+        alpha.len() + beta.len() + gamma.len()
+    );
+    assert_eq!(cache.evict_identity("missing.srp"), 0);
+    step(&mut cache, alpha, "print(2);", b"2\n");
+    step(&mut cache, beta, "print(1);", b"1\n");
+    assert_eq!(cache.stats().hits, 3);
+    // Alpha's first source was evicted in global order despite being hit.
+    step(&mut cache, alpha, "print(1);", b"1\n");
+    assert_eq!(cache.stats().hits, 3);
+    assert_eq!(cache.stats().misses, 5);
+    assert_eq!(cache.evict_identity(alpha), 2);
+    assert_eq!(cache.stats().entries, 1);
+    assert_eq!(cache.stats().retained_identity_bytes, gamma.len());
+
+    cache.set_limits(SyntaxCacheLimits {
+        max_entries: 1,
+        ..quota
+    });
+    step(&mut cache, gamma, "print(9);", b"9\n");
+    step(&mut cache, gamma, "print(9);", b"9\n");
+    assert_eq!(cache.stats().entries, 1);
+    assert_eq!(cache.stats().hits, 4);
+    cache.clear();
+    assert_eq!(
+        (cache.stats().entries, cache.stats().retained_identity_bytes),
+        (0, 0)
+    );
+    step(&mut cache, gamma, "print(9);", b"9\n");
+    assert_eq!(cache.stats().misses, 7);
+}

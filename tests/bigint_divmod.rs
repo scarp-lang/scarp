@@ -201,3 +201,88 @@ fn imported_divmod_preserves_tuple_type_and_conditional_evaluation() {
     assert_eq!(out, b"(-2, -1)\n");
     assert!(err.is_empty());
 }
+
+#[test]
+fn dividing_by_a_signed_unit_reuses_a_wide_dividend_under_input_only_quota() {
+    let wide = "947261035".repeat(1000);
+    let cases = [
+        ("", "1", ""),
+        ("", "-1", "-"),
+        ("-", "1", "-"),
+        ("-", "-1", ""),
+    ];
+    for (dividend, unit, quotient) in cases {
+        let source = format!(
+            "bind a=bigint(\"{dividend}{wide}\"); bind d=bigint(\"{unit}\"); print(bigint_divmod(a,d));"
+        );
+        let options = ExecutionOptions {
+            max_bigint_bytes: 4 * (1000 + 1),
+            limits: ExecutionLimits {
+                max_steps: 19_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut output = Vec::new();
+        scarp::run_with_options(&source, &mut output, options).unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            format!("({quotient}{wide}, 0)\n")
+        );
+        fails_atomically(
+            &format!("print(\"pending\"); {source}"),
+            ExecutionOptions {
+                max_bigint_bytes: options.max_bigint_bytes - 4,
+                ..options
+            },
+            Kind::BigIntLimit,
+        );
+    }
+    assert_eq!(
+        run("print(bigint_divmod(bigint(\"-0\"),bigint(\"-1\")));"),
+        "(0, 0)\n",
+    );
+}
+
+#[test]
+fn equal_wide_magnitudes_allocate_only_unit_quotients() {
+    let wide = "947261035".repeat(1000);
+    let prefix = format!("bind a=bigint(\"-{wide}\"); bind b=bigint(\"{wide}\");");
+    let options = ExecutionOptions {
+        max_bigint_bytes: 8_000,
+        limits: ExecutionLimits {
+            max_steps: 19_500,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut remainder = Vec::new();
+    scarp::run_with_options(&format!("{prefix} print(a%b);"), &mut remainder, options).unwrap();
+    assert_eq!(remainder, b"0\n");
+    for expression in ["a/b", "bigint_divmod(a,b)"] {
+        fails_atomically(
+            &format!("print(\"pending\"); {prefix} print({expression});"),
+            options,
+            Kind::BigIntLimit,
+        );
+    }
+    let source = format!("print(\"pending\"); {prefix} print(bigint_divmod(a,b));");
+    let enough = ExecutionOptions {
+        max_bigint_bytes: 8_004,
+        ..options
+    };
+    let mut pair = Vec::new();
+    scarp::run_with_options(&source, &mut pair, enough).unwrap();
+    assert_eq!(pair, b"pending\n(-1, 0)\n");
+    fails_atomically(
+        &source,
+        ExecutionOptions {
+            limits: ExecutionLimits {
+                max_steps: 18_500,
+                ..enough.limits
+            },
+            ..enough
+        },
+        Kind::ExecutionLimit,
+    );
+}

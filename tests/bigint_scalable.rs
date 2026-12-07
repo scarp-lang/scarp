@@ -275,3 +275,95 @@ fn billion_digit_decimal_power_streams_exact_output() {
     .unwrap();
     assert_eq!(out.seen, 1_000_000_001);
 }
+
+// Independent decimal-digit multiplication (Scarp works on groups of nine).
+fn decimal_product_by_word(decimal: &str, factor: u128) -> String {
+    let mut reversed = Vec::new();
+    let mut carry = 0;
+    for digit in decimal.bytes().rev() {
+        carry += u128::from(digit - b'0') * factor;
+        reversed.push(b'0' + (carry % 10) as u8);
+        carry /= 10;
+    }
+    while carry != 0 {
+        reversed.push(b'0' + (carry % 10) as u8);
+        carry /= 10;
+    }
+    reversed.reverse();
+    String::from_utf8(reversed).unwrap()
+}
+
+#[test]
+fn dense_word_product_matches_decimal_oracle_across_width_and_u64_boundaries() {
+    for width in [567, 576, 585, 900] {
+        let decimal = "918273645".repeat(width / 9);
+        for factor in [
+            1_000_000_001_u128,
+            1_000_000_000_000_000_001,
+            u128::from(u64::MAX),
+            u128::from(u64::MAX) + 1,
+            u128::from(u64::MAX) * 100,
+        ] {
+            let expected = decimal_product_by_word(&decimal, factor);
+            let source = format!(
+                "bind a=bigint(\"-{decimal}\"); bind b=bigint(\"{factor}\"); print(a*b,b*a);"
+            );
+            assert_eq!(
+                run(&source, options(expected.len())),
+                format!("-{expected} -{expected}\n"),
+            );
+        }
+    }
+}
+
+#[test]
+fn dense_word_product_prepays_work_and_limb_limits_atomically() {
+    let decimal = "918273645".repeat(1000);
+    let factor = u64::MAX;
+    let expected = decimal_product_by_word(&decimal, u128::from(factor));
+    let source = format!("print(\"pending\"); print(bigint(\"{decimal}\")*bigint(\"-{factor}\"));");
+    let opts = ExecutionOptions {
+        max_bigint_bytes: 4 * (1000 + 3 + 1003),
+        limits: ExecutionLimits {
+            max_steps: 21_000,
+            ..Default::default()
+        },
+        ..options(expected.len())
+    };
+    assert_eq!(run(&source, opts), format!("pending\n-{expected}\n"));
+    for (test, kind) in [
+        (
+            ExecutionOptions {
+                max_bigint_bytes: opts.max_bigint_bytes - 4,
+                ..opts
+            },
+            Kind::BigIntLimit,
+        ),
+        (
+            ExecutionOptions {
+                max_bigint_digits: expected.len() - 2,
+                ..opts
+            },
+            Kind::BigIntLimit,
+        ),
+        (
+            ExecutionOptions {
+                limits: ExecutionLimits {
+                    max_steps: 10_000,
+                    ..opts.limits
+                },
+                ..opts
+            },
+            Kind::ExecutionLimit,
+        ),
+    ] {
+        let mut stdout = Vec::new();
+        let Err(RunError::Diagnostic(error)) = scarp::run_with_options(&source, &mut stdout, test)
+        else {
+            panic!("expected a prepaid resource error");
+        };
+        assert_eq!(error.kind, kind);
+        assert!(stdout.is_empty());
+        assert_eq!(scarp::check_with_options(&source, test).unwrap_err(), error);
+    }
+}

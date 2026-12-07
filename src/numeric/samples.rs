@@ -11,13 +11,13 @@ fn interval_area(x: &[FiniteFloat], y: &[FiniteFloat], span: Span) -> Result<f64
     let width = x[1].get() - x[0].get();
     let first = y[0].get();
     let second = y[1].get();
-    // Multiplication order matters at binary64 extremes: large widths must
-    // be halved before subnormal ordinates; tiny widths are multiplied after
-    // halving the ordinate sum. Avoid overflow in a finite pair's sum.
+    // Halve the width if halving the ordinate sum can lose subnormal
+    // bits. If both candidates are that small, the area rounds to zero
+    // regardless. Otherwise the old route keeps narrow widths intact.
     let sum = first + second;
     let area = if !sum.is_finite() {
         width * (first * 0.5 + second * 0.5)
-    } else if width >= 1.0 {
+    } else if width >= 1.0 || sum.abs() < 2.0 * f64::MIN_POSITIVE {
         (width * 0.5) * sum
     } else {
         width * (sum * 0.5)

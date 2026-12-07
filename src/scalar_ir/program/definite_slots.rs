@@ -193,6 +193,11 @@ impl ScalarProgramIr {
                         next.insert(local);
                     }
                 }
+                ProgramOp::Destructure { stores, .. } => {
+                    for (slot, source) in stores {
+                        next.insert_range(*slot, *slot + source.len());
+                    }
+                }
                 ProgramOp::Update { slot, .. } => {
                     next.insert(*slot);
                 }
@@ -214,7 +219,7 @@ impl ScalarProgramIr {
                 }
                 _ => {}
             }
-            for target in step.successors(pc).into_iter().flatten() {
+            for target in step.successors(pc) {
                 join(target, next, &mut states, &mut queued, &mut pending);
             }
         }
@@ -234,9 +239,18 @@ impl ScalarProgramIr {
             match &instruction.kind {
                 ProgramOp::Return { value }
                 | ProgramOp::Store { value, .. }
+                | ProgramOp::Destructure { value, .. }
                 | ProgramOp::RepeatInit { count: value, .. }
+                | ProgramOp::Assert { condition: value }
+                | ProgramOp::MatchInteger { value, .. }
                 | ProgramOp::PrintValue { value }
                 | ProgramOp::Evaluate { value } => needs_expression(known, value)?,
+                ProgramOp::TupleSet { slot, value, .. } => {
+                    for lane in *slot..*slot + self.slot_widths[*slot] {
+                        needs_slot(known, lane, span)?;
+                    }
+                    needs_expression(known, value)?;
+                }
                 ProgramOp::Update { slot, value, .. } => {
                     needs_slot(known, *slot, span)?;
                     needs_expression(known, value)?;

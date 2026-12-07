@@ -182,6 +182,51 @@ fn filter_keeps_global_test_limit_and_help_contracts() {
     }
 }
 
+#[test]
+fn non_source_files_count_toward_the_directory_scan_limit() {
+    let ws = Workspace::new();
+    let root = ws.project();
+    let test_dir = root.join("tests");
+    fs::write(test_dir.join("selected.srp"), "assert(true);").unwrap();
+    for n in 0..4095 {
+        fs::write(test_dir.join(format!("ignored-{n:04}.txt")), []).unwrap();
+    }
+    let at_limit = run(
+        &root,
+        &["test", "--list", "--json=v2", "--filter", "selected"],
+    );
+    assert!(at_limit.status.success(), "{at_limit:?}");
+    assert!(at_limit.stderr.is_empty());
+    assert_eq!(
+        at_limit.stdout,
+        b"{\"schema_version\":2,\"mode\":\"list\",\"discovered\":1,\"passed\":0,\"failed\":0,\"tests\":[{\"path\":\"tests/selected.srp\",\"status\":\"discovered\"}]}\n"
+    );
+
+    // A non-.srp directory also counts as one immediate entry. Discovery
+    // never descends into it, even for the filter matching its name.
+    let extra = test_dir.join("selected-directory");
+    fs::create_dir(&extra).unwrap();
+    fs::write(extra.join("ignored.srp"), "assert(false);").unwrap();
+    for args in [
+        &["test", "--list"][..],
+        &["test", "--list", "--json", "--filter", "selected"][..],
+        &["test", "--json=v2", "--filter", "no-match"][..],
+        &["test", "--filter", "selected"][..],
+    ] {
+        let rejected = run(&root, args);
+        assert_eq!(rejected.status.code(), Some(1), "{args:?}: {rejected:?}");
+        assert!(rejected.stdout.is_empty(), "{args:?}: {rejected:?}");
+        assert_eq!(
+            rejected.stderr,
+            b"error: too many entries in project tests/ (scan limit 4096)\n"
+        );
+    }
+    fs::remove_file(test_dir.join("ignored-0000.txt")).unwrap();
+    let admitted = run(&root, &["test", "--list", "--filter", "selected"]);
+    assert!(admitted.status.success(), "{admitted:?}");
+    assert_eq!(admitted.stdout, b"tests/selected.srp\n1 tests discovered\n");
+}
+
 #[cfg(unix)]
 #[test]
 fn unmatched_symlink_still_fails_discovery_without_running_sources() {
@@ -195,4 +240,93 @@ fn unmatched_symlink_still_fails_discovery_without_running_sources() {
     let output = run(&root, &["test", "--list", "--filter", "selected", "--json"]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn exact_report_label_selects_one_result_with_the_same_fixtures_and_schema() {
+    let ws = Workspace::new();
+    let root = ws.project();
+    let label = "tests/math जोड़.srp";
+    fs::write(root.join(label), "print(42);").unwrap();
+    fs::write(root.join(label).with_extension("stdout"), "42\n").unwrap();
+    fs::write(root.join("tests/math जोड़.srp.extra.srp"), "assert(false);").unwrap();
+
+    let substring = run(&root, &["test", "--filter", "math जोड़.srp"]);
+    assert_eq!(substring.status.code(), Some(1), "{substring:?}");
+    let expected = b"{\"schema_version\":1,\"mode\":\"run\",\"discovered\":1,\"passed\":1,\"failed\":0,\"tests\":[{\"path\":\"tests/math ";
+    let only = run(&root, &["test", "--case", label, "--json"]);
+    assert!(only.status.success(), "{only:?}");
+    assert!(only.stderr.is_empty());
+    assert!(only.stdout.starts_with(expected));
+    assert!(String::from_utf8_lossy(&only.stdout).contains(label));
+    assert!(!String::from_utf8_lossy(&only.stdout).contains("extra.srp"));
+
+    let listing = run(&root, &["test", "--json=v2", "--list", "--case", label]);
+    assert!(listing.status.success(), "{listing:?}");
+    let report = String::from_utf8(listing.stdout).unwrap();
+    assert!(report.contains("\"schema_version\":2"));
+    assert!(report.contains("\"mode\":\"list\""));
+    assert!(report.contains(label));
+    assert!(!report.contains("extra.srp"));
+
+    fs::write(root.join(label).with_extension("stdout"), "41\n").unwrap();
+    let mismatch = run(&root, &["test", "--case", label, "--json"]);
+    assert_eq!(mismatch.status.code(), Some(1), "{mismatch:?}");
+    assert!(mismatch.stderr.is_empty());
+    assert!(String::from_utf8_lossy(&mismatch.stdout).contains("\"failed\":1"));
+}
+
+#[test]
+fn missing_case_is_an_error_in_run_list_and_structured_diagnostics() {
+    let ws = Workspace::new();
+    let root = ws.project();
+    fs::write(root.join("tests/math.srp"), "assert(true);").unwrap();
+    for label in ["tests/Math.srp", "tests/absent.srp"] {
+        for flags in [&["--json"][..], &["--list", "--json=v2"][..]] {
+            let mut args = vec!["test", "--case", label, "--diagnostic-format=json"];
+            args.extend(flags);
+            let result = run(&root, &args);
+            assert_eq!(result.status.code(), Some(1), "{result:?}");
+            assert!(result.stdout.is_empty());
+            let diagnostic = String::from_utf8(result.stderr).unwrap();
+            assert!(diagnostic.starts_with("{\"schema_version\":1,"));
+            assert!(diagnostic.contains(&format!("no discovered test has the label '{label}'")));
+        }
+    }
+}
+
+#[test]
+fn exact_case_is_a_single_literal_report_label_and_not_a_directory() {
+    let ws = Workspace::new();
+    let root = ws.project();
+    let label = "tests/math.srp";
+    for invalid in [
+        &["--case"][..],
+        &["--case", "math.srp"][..],
+        &["--case", "./tests/math.srp"][..],
+        &["--case", "tests/../math.srp"][..],
+        &["--case", "tests/folder/math.srp"][..],
+        &["--case", "tests/.srp"][..],
+        &["--case", "tests/math.SRP"][..],
+        &["--case", "tests\\math.srp"][..],
+        &["--case", "tests/math\n.srp"][..],
+        &["--case", label, "--case", label][..],
+        &["--case", label, "--filter", "math"][..],
+        &["--filter", "math", "--case", label][..],
+    ] {
+        let mut args = vec!["test"];
+        args.extend(invalid);
+        args.push("--diagnostic-format=json");
+        let result = run(&root, &args);
+        assert_eq!(result.status.code(), Some(2), "{args:?}: {result:?}");
+        assert!(result.stdout.is_empty());
+        assert!(result.stderr.starts_with(b"{\"schema_version\":1,"));
+    }
+
+    fs::write(root.join(label), "assert(true);").unwrap();
+    fs::create_dir(root.join("tests/unselected.srp")).unwrap();
+    let unsafe_suite = run(&root, &["test", "--case", label, "--list"]);
+    assert_eq!(unsafe_suite.status.code(), Some(1), "{unsafe_suite:?}");
+    assert!(unsafe_suite.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&unsafe_suite.stderr).contains("must be a regular .srp file"));
 }

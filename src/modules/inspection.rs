@@ -4,7 +4,10 @@ use crate::{
     diagnostics::{Location, LocationTracker},
     resolver::FunctionInfo,
 };
-use std::{collections::HashSet, ops::Range};
+use std::{
+    collections::{HashSet, VecDeque},
+    ops::Range,
+};
 
 /// A validated import declaration. All spans use the program's source map.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +19,63 @@ pub struct ImportInfo {
     pub span: Span,
     pub path_span: Span,
     pub alias_span: Span,
+}
+
+/// A shortest directed import route through one already-validated graph.
+///
+/// Each hop borrows the original resolved import declaration, including its
+/// alias, raw path, and source spans. Routes do not execute Scarp or access
+/// the loader. If several shortest routes exist, the first declaration
+/// encountered in breadth-first order wins.
+#[derive(Debug)]
+pub struct ImportPath<'a> {
+    pub(super) program: &'a ModuleProgram,
+    source: SourceId,
+    target: SourceId,
+    imports: Vec<&'a ImportInfo>,
+}
+
+impl<'a> ImportPath<'a> {
+    pub fn source(&self) -> SourceId {
+        self.source
+    }
+    pub fn target(&self) -> SourceId {
+        self.target
+    }
+    pub fn imports(&self) -> &[&'a ImportInfo] {
+        &self.imports
+    }
+    /// Write an escaped, deterministic inventory of the route and declarations.
+    pub fn write_text(&self, out: &mut impl io::Write) -> io::Result<()> {
+        let files = self.program.sources.files();
+        let count = self.imports.len();
+        let unit = if count == 1 { "hop" } else { "hops" };
+        writeln!(
+            out,
+            "import route [{}] {:?} -> [{}] {:?}: {count} {unit}",
+            self.source, files[self.source].name, self.target, files[self.target].name
+        )?;
+        for import in &self.imports {
+            let span = self
+                .program
+                .sources
+                .locate_span(import.path_span)
+                .expect("validated import has a source span");
+            writeln!(
+                out,
+                "  [{}] {:?} imports {:?} as {} -> [{}] {:?} @ {}:{}",
+                import.source,
+                files[import.source].name,
+                import.path,
+                import.alias,
+                import.target,
+                files[import.target].name,
+                span.start.line,
+                span.start.column
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Validated file-local span and one-based Unicode-scalar locations.
@@ -108,6 +168,49 @@ impl ModuleProgram {
     /// Reachable importers in source discovery order, excluding the queried file.
     pub fn transitive_dependents(&self, source: SourceId) -> Option<Vec<SourceId>> {
         closure(&self.inspection.reverse, source)
+    }
+    /// Explain reachability between two source IDs in this compiled graph.
+    ///
+    /// Returns None for unknown IDs or an unreachable target. A source is
+    /// reachable from itself at zero hops, with no import declarations.
+    pub fn import_path(&self, source: SourceId, target: SourceId) -> Option<ImportPath<'_>> {
+        if source >= self.modules.len() || target >= self.modules.len() {
+            return None;
+        }
+        let mut route = ImportPath {
+            program: self,
+            source,
+            target,
+            imports: Vec::new(),
+        };
+        if source == target {
+            return Some(route);
+        }
+        let mut previous = vec![None::<&ImportInfo>; self.modules.len()];
+        let mut queue = VecDeque::from([source]);
+        while let Some(module) = queue.pop_front() {
+            for edge in self
+                .imports_in(module)
+                .expect("compiled source has import ranges")
+            {
+                if edge.target == source || previous[edge.target].is_some() {
+                    continue;
+                }
+                previous[edge.target] = Some(edge);
+                if edge.target == target {
+                    let mut cursor = target;
+                    while cursor != source {
+                        let hop = previous[cursor].expect("route member has a predecessor");
+                        route.imports.push(hop);
+                        cursor = hop.source;
+                    }
+                    route.imports.reverse();
+                    return Some(route);
+                }
+                queue.push_back(edge.target);
+            }
+        }
+        None
     }
     /// Pair original module symbols with borrowed resolved function metadata.
     /// FunctionInfo.name is an internal execution identity; use SymbolInfo.name
@@ -242,15 +345,19 @@ impl ModuleProgram {
 }
 
 fn closure(links: &[Vec<SourceId>], source: SourceId) -> Option<Vec<SourceId>> {
-    let mut stack = links.get(source)?.clone();
+    links.get(source)?;
     let mut seen = vec![false; links.len()];
+    let mut stack = vec![source];
     seen[source] = true;
     while let Some(id) = stack.pop() {
-        if seen[id] {
-            continue;
+        // Mark on discovery, not removal. Dense overlapping branches can
+        // otherwise queue the same target repeatedly before visiting it.
+        for &next in &links[id] {
+            if !seen[next] {
+                seen[next] = true;
+                stack.push(next);
+            }
         }
-        seen[id] = true;
-        stack.extend(links[id].iter().copied().filter(|&next| !seen[next]));
     }
     Some(
         seen.into_iter()

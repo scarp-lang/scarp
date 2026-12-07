@@ -202,7 +202,10 @@ fn collect(
                         return Err(syntax(*name_span, "library variables cannot be mutable"));
                     }
                     let cached = cache.as_deref_mut().map(|cache| {
-                        let declaration = &graph.sources.text[span.start..span.end];
+                        let declaration = graph
+                            .sources
+                            .source_span(id, *span)
+                            .expect("constant declaration belongs to its source");
                         (cache, module.identity.as_str(), declaration)
                     });
                     let value = work

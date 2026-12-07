@@ -8,7 +8,7 @@ declarative and legacy project manifests.
 ```sh
 scarp project info
 scarp project info calculator
-scarp project info --json calculator
+scarp project info --json --diagnostic-format=json calculator
 scarp guide project
 ```
 
@@ -72,7 +72,12 @@ A legacy project returns:
 
 For invalid project metadata, missing entries or unsafe paths, the command
 returns status 1, reports a message to stderr, and writes **no JSON stdout**.
-Incorrect command usage returns status 2. With `--json`, these errors
-still use human-readable stderr; JSON formatting currently applies only
-to successful metadata. Commands such as `scarp run`, `scarp verify`,
+Incorrect arguments to `project info` return status 2. By default, stderr
+uses human-readable text even with `--json`. To parse failures, pass
+`--diagnostic-format=json`; stderr then carries one schema-version-1 JSON
+diagnostic, with a message and (for usage errors) a help note. Parse
+successful metadata from stdout and diagnostics from stderr independently.
+The explicit `--diagnostic-format=text` preserves the default format.
+Place either option before `--` so it is not interpreted as a directory.
+Commands such as `scarp run`, `scarp verify`,
 `scarp test`, `scarp init` and `scarp launch` retain their interfaces.
