@@ -102,9 +102,23 @@ impl BigInt {
         if self.is_negative() || self.is_zero() || self.limbs.as_slice() == [1] {
             return Self::from_integer(2, budget, span);
         }
+        let mut start = self.clone();
+        if self.limbs.len() <= 3 {
+            budget.charge(self.limbs.len() as u64, span)?;
+            if let Some(word) = self.magnitude_u64() {
+                if let Some(prime) = next_prime_word(word, budget, span)? {
+                    return Self::from_word_magnitude(prime, false, budget, span);
+                }
+                if word < u64::MAX {
+                    // All remaining word candidates have been ruled out.
+                    // Resume after the boundary, not at the original input.
+                    start = Self::from_word_magnitude(u64::MAX, false, budget, span)?;
+                }
+            }
+        }
         let one = Self::from_integer(1, budget, span)?;
         let two = Self::from_integer(2, budget, span)?;
-        let mut candidate = add(self, &one, budget, span)?;
+        let mut candidate = add(&start, &one, budget, span)?;
         if candidate.is_even() {
             candidate = add(&candidate, &one, budget, span)?;
         }
@@ -278,6 +292,12 @@ impl BigInt {
                 "bigint_mod_inverse requires a modulus greater than one",
             ));
         }
+        if modulus.limbs.len() <= 3 {
+            budget.charge(modulus.limbs.len() as u64, span)?;
+            if let Some(word) = modulus.magnitude_u64() {
+                return self.mod_inverse_word(word, budget, span);
+            }
+        }
         let zero = Self::from_integer(0, budget, span)?;
         let one = Self::from_integer(1, budget, span)?;
         let mut old_r = modulus.clone();
@@ -306,6 +326,62 @@ impl BigInt {
         } else {
             Ok(inverse)
         }
+    }
+    /// Run Euclid on fixed-width remainders with coefficients modulo m,
+    /// avoiding large intermediate coefficients even near the u64 limit.
+    fn mod_inverse_word(
+        &self,
+        modulus: u64,
+        budget: &mut Budget,
+        span: Span,
+    ) -> Result<Self, Diagnostic> {
+        let m = u128::from(modulus);
+        budget.charge(self.limbs.len() as u64, span)?;
+        let residue = self.limbs.iter().rev().fold(0_u128, |residue, &limb| {
+            (residue * u128::from(BASE) + u128::from(limb)) % m
+        });
+        let canonical = if self.is_negative() && residue != 0 {
+            m - residue
+        } else {
+            residue
+        };
+        let (mut old_r, mut r) = (m, canonical);
+        let (mut old_t, mut t) = (0, 1);
+        while r != 0 {
+            budget.charge(1, span)?;
+            // old_r <= m and t < m fit a double-width product.
+            let correction = (old_r / r) * t % m;
+            (old_r, r) = (r, old_r % r);
+            (old_t, t) = (t, (old_t + m - correction) % m);
+        }
+        if old_r != 1 {
+            return Err(domain(span, "bigint_mod_inverse requires coprime operands"));
+        }
+        Self::from_word_magnitude(old_t as u64, false, budget, span)
+    }
+}
+
+/// Exhaust exactly the remaining native-width candidates. The digit
+/// quota also applies to candidates, as in the arbitrary-width search.
+fn next_prime_word(n: u64, budget: &mut Budget, span: Span) -> Result<Option<u64>, Diagnostic> {
+    let Some(next) = n.checked_add(1) else {
+        return Ok(None);
+    };
+    let mut word = next | 1; // first odd number strictly larger than n
+    loop {
+        budget.charge(1, span)?;
+        budget.check_bigint_digits(word.ilog10() as usize + 1, span)?;
+        // Every prime above seven avoids these small factors. Keep the
+        // original deterministic test as the only source of a true result.
+        if (word <= 7 || (word % 3 != 0 && word % 5 != 0 && word % 7 != 0))
+            && super::utilities::prime_u64(word, budget, span)?
+        {
+            return Ok(Some(word));
+        }
+        let Some(next) = word.checked_add(2) else {
+            return Ok(None);
+        };
+        word = next;
     }
 }
 

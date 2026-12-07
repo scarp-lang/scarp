@@ -141,3 +141,12 @@ pub(super) fn exponent_product<const N: usize>(factors: [f64; N]) -> f64 {
         magnitude
     }
 }
+
+// Even MAX * exp(-1456) is below half the least binary64 subnormal.
+pub(super) const MIN_WEIGHTED_SHIFT: f64 = -1456.0;
+
+/// Compute a weighted exponential tail without first rounding it to zero.
+pub(super) fn weighted_exponential_tail(shift: f64, denominator: f64, weight: f64) -> f64 {
+    let factor = (shift * 0.25).exp();
+    exponent_product([weight / denominator, factor, factor, factor, factor])
+}

@@ -7,6 +7,55 @@ use scarp::{
     value::NumericTensor,
 };
 
+#[test]
+fn confident_cross_entropy_weights_vanishing_tails_before_target_conservation() {
+    let logits = t(&[0.0, -800.0, -1400.0, -1600.0], &[1, 4]);
+    let weight = 2.0_f64.powi(1000);
+    let exact = TensorLimits {
+        max_steps: 88,
+        max_vector_bytes: 32,
+    };
+    for sign in [-1.0, 1.0] {
+        let upstream = t(&[sign * weight], &[1]);
+        let out = softmax_cross_entropy_backward(&logits, &[0], 0.0, &upstream, exact).unwrap();
+        let grad = out.cells().iter().map(|v| v.get()).collect::<Vec<_>>();
+        // Decimal references use 2^1000 * exp(-x). The tiny total
+        // partition correction cannot change these binary64 results.
+        assert_eq!(grad[1].signum(), sign);
+        assert_eq!(grad[2].signum(), sign);
+        assert!(grad[1].abs().to_bits().abs_diff(0x364c_b83c_5252_2378) <= 7);
+        assert!(grad[2].abs().to_bits().abs_diff(0x0032_b9c3_3b18_b060) <= 7);
+        assert_eq!(grad[3], 0.0);
+        assert_eq!(grad[0], -(grad[1] + grad[2]));
+        assert_eq!(
+            softmax_cross_entropy_backward(
+                &logits,
+                &[0],
+                0.0,
+                &upstream,
+                TensorLimits {
+                    max_steps: 87,
+                    ..exact
+                },
+            )
+            .unwrap_err()
+            .kind,
+            Kind::ExecutionLimit
+        );
+    }
+    // A unit cotangent cannot rescue these tails. The existing work cap
+    // and all-zero answer remain sufficient without the retry.
+    let one = t(&[1.0], &[1]);
+    let ordinary = TensorLimits {
+        max_steps: 56,
+        ..exact
+    };
+    assert_eq!(
+        softmax_cross_entropy_backward(&logits, &[0], 0.0, &one, ordinary).unwrap(),
+        t(&[0.0; 4], &[1, 4])
+    );
+}
+
 const LIMITS: TensorLimits = TensorLimits {
     max_steps: 8_000_000,
     max_vector_bytes: 2_000_000,
