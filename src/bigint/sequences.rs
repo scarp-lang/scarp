@@ -160,6 +160,23 @@ impl BigInt {
         if self.is_negative() || self.is_zero() || !self.is_even() {
             return Ok(!self.is_negative() && self.limbs.as_slice() == [1]);
         }
+        if self.limbs.len() <= 3 {
+            budget.charge(self.limbs.len() as u64, span)?;
+            if let Some(word) = self.magnitude_u64() {
+                return Ok(word.is_power_of_two());
+            }
+        }
+        // Modulo 2^31 - 1, every 2^k reduces to 2^(k % 31), so
+        // a different residue proves this is not a power of two.
+        // A surviving residue is necessary, not sufficient.
+        const MODULUS: u64 = (1_u64 << 31) - 1;
+        budget.charge(self.limbs.len() as u64, span)?;
+        let residue = self.limbs.iter().rev().fold(0_u64, |value, &limb| {
+            (value * BASE + u64::from(limb)) % MODULUS
+        });
+        if !residue.is_power_of_two() {
+            return Ok(false);
+        }
         let words = self.magnitude_words(budget, span)?;
         budget.charge(words.len() as u64, span)?;
         let mut seen = false;
@@ -205,14 +222,44 @@ impl BigInt {
         budget: &mut Budget,
         span: Span,
     ) -> Result<bool, Diagnostic> {
-        budget.check_bigint_digits(self.decimal_digits(), span)?;
+        let digits = self.decimal_digits();
+        budget.check_bigint_digits(digits, span)?;
         budget.charge(1, span)?;
-        if self.is_negative() {
-            return Ok(false);
+        if self.is_negative() || digits == 1 {
+            return Ok(!self.is_negative());
         }
-        let reversed = self.reverse_digits(budget, span)?;
-        budget.charge(self.limbs.len() as u64 + 1, span)?;
-        Ok(&reversed == self)
+        let mut leading = self.limbs.iter().rev();
+        let mut trailing = self.limbs.iter();
+        let mut high = *leading.next().expect("nonzero magnitude");
+        let mut low = *trailing.next().expect("nonzero magnitude");
+        // The high limb is just its significant decimal digits. Every
+        // other limb is zero-padded to exactly nine digits in the value.
+        let mut place = 10_u32.pow(((digits - 1) % 9) as u32);
+        let mut low_digits = 9;
+        for _ in 0..digits / 2 {
+            budget.charge(1, span)?;
+            if high / place != low % 10 {
+                return Ok(false);
+            }
+            high %= place;
+            low /= 10;
+            low_digits -= 1;
+            if place == 1 {
+                high = *leading
+                    .next()
+                    .expect("more high digits before the midpoint");
+                place = (BASE / 10) as u32;
+            } else {
+                place /= 10;
+            }
+            if low_digits == 0 {
+                low = *trailing
+                    .next()
+                    .expect("more low digits before the midpoint");
+                low_digits = 9;
+            }
+        }
+        Ok(true)
     }
 
     /// Extended Euclidean algorithm. Return the least nonnegative inverse.

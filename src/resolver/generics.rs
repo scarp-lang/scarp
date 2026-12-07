@@ -664,6 +664,12 @@ fn parameter_expectations(
     else {
         return Vec::new();
     };
+    if let Some(expected) = expected {
+        let projected = collection_expectations(name, arguments, expected);
+        if !projected.is_empty() {
+            return projected;
+        }
+    }
     let Some(&id) = resolver.names.get(name) else {
         return Vec::new();
     };
@@ -714,4 +720,80 @@ fn parameter_expectations(
             Some((argument.expression, kind))
         })
         .collect()
+}
+
+// These intrinsic results uniquely determine the associated input collection
+// and/or element types. Shape and legality of the call are still checked in
+// collection resolution; this pre-pass does not admit or execute arguments.
+fn collection_expectations(
+    name: &str,
+    arguments: &[crate::ast::CallArgument],
+    expected: &SourceType,
+) -> Vec<(usize, SourceType)> {
+    if arguments.iter().any(|arg| arg.label.is_some()) {
+        return Vec::new();
+    }
+    let mut projections = Vec::new();
+    let mut project = |index: usize, kind: &SourceType| {
+        projections.push((arguments[index].expression, kind.clone()));
+    };
+    match expected {
+        SourceType::Array(array) => {
+            let Some(op) = ArrayIntrinsic::from_name(name) else {
+                return projections;
+            };
+            if arguments.len() == op.arity() {
+                match op {
+                    ArrayIntrinsic::Fill => project(0, array.element()),
+                    ArrayIntrinsic::Reverse | ArrayIntrinsic::Swap => project(0, expected),
+                    ArrayIntrinsic::Set => {
+                        project(0, expected);
+                        project(2, array.element());
+                    }
+                    // A concatenated length does not identify its input lengths.
+                    _ => {}
+                }
+            }
+        }
+        SourceType::List(list) => {
+            let Some(op) = ListIntrinsic::from_name(name) else {
+                return projections;
+            };
+            if arguments.len() == op.arity() {
+                match op {
+                    ListIntrinsic::Remove | ListIntrinsic::Reverse | ListIntrinsic::Swap => {
+                        project(0, expected);
+                    }
+                    ListIntrinsic::Push => {
+                        project(0, expected);
+                        project(1, list.element());
+                    }
+                    ListIntrinsic::Set => {
+                        project(0, expected);
+                        project(2, list.element());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        SourceType::Map(map) => {
+            let Some(op) = MapIntrinsic::from_name(name) else {
+                return projections;
+            };
+            if arguments.len() == op.arity() {
+                match op {
+                    MapIntrinsic::Set | MapIntrinsic::Remove => {
+                        project(0, expected);
+                        project(1, map.key());
+                        if op == MapIntrinsic::Set {
+                            project(2, map.value());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    projections
 }

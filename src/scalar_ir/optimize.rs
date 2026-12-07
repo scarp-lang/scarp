@@ -1,6 +1,6 @@
 //! Constant propagation and dead definitions in verified native expressions.
 
-use super::{invalid, Diagnostic, Operation, ScalarExpressionIr, Span, Unary};
+use super::{Diagnostic, Operation, ScalarExpressionIr, Span, Unary};
 use crate::{evaluator, value::Value};
 use std::borrow::Cow;
 
@@ -113,7 +113,7 @@ fn join(destination: &mut Option<Vec<Option<Constant>>>, incoming: Cow<'_, [Opti
 
 impl ScalarExpressionIr {
     /// The original expression has passed preflight and IR verification.
-    /// Keep both branch edges during propagation, then compact proven unreachable arms.
+    /// Narrow proven branches during propagation, then compact unreachable arms.
     /// Statement slots and results of calls are treated as unknown.
     pub(super) fn optimize_verified(
         &self,
@@ -132,7 +132,11 @@ impl ScalarExpressionIr {
             if let Some(incoming) = branch_inputs.get_mut(pc).and_then(Option::take) {
                 join(&mut fallthrough, Cow::Owned(incoming));
             }
-            let known = fallthrough.as_mut().ok_or_else(|| invalid(step.span))?;
+            let Some(known) = &mut fallthrough else {
+                // The full original graph was verified; only a proven branch
+                // can remove every incoming edge during this forward pass.
+                continue;
+            };
             let (writes, _, _) = step.kind.register_accesses();
             match writes {
                 [Some(dst), None] => {
@@ -160,11 +164,13 @@ impl ScalarExpressionIr {
                 }
                 _ => {}
             }
-            if let Some(target) = constant_branch_target(&step.kind, known, pc) {
-                rewrites.push((pc, Operation::Jump { target }));
-            }
-            // Propagate facts on the original CFG; compact only after rewriting.
-            let (next, alternative) = step.kind.successors(pc);
+            let (next, alternative) =
+                if let Some(target) = constant_branch_target(&step.kind, known, pc) {
+                    rewrites.push((pc, Operation::Jump { target }));
+                    (target, None)
+                } else {
+                    step.kind.successors(pc)
+                };
             let alternative = alternative.filter(|&target| target != next);
             if next == pc + 1 && alternative.is_none() {
                 continue;
@@ -211,7 +217,7 @@ impl ScalarExpressionIr {
         if reachable[..len].iter().all(|&keep| keep) {
             return;
         }
-        self.compact(&reachable[..len]);
+        self.compact(&mut reachable[..len]);
     }
 
     fn remove_unused_definitions(&mut self) {
@@ -241,15 +247,29 @@ impl ScalarExpressionIr {
             }
         }
 
-        self.compact(&kept);
+        self.compact(&mut kept);
     }
 
-    fn compact(&mut self, kept: &[bool]) {
+    fn compact(&mut self, kept: &mut [bool]) {
+        // A forward jump to the next live boundary is now a fallthrough.
+        // Work backward so a jump whose target is itself erased can also
+        // disappear. The original label still maps to its next retained step.
+        let mut next = kept.len();
+        for (pc, (step, keep)) in self.steps.iter().zip(kept.iter_mut()).enumerate().rev() {
+            if *keep {
+                if matches!(step.kind, Operation::Jump { target } if target <= next) {
+                    *keep = false;
+                } else {
+                    next = pc;
+                }
+            }
+        }
+
         // Map each original instruction boundary to its compacted boundary,
         // including jump labels on a removed definition or at the end.
         let mut offsets = Vec::with_capacity(kept.len() + 1);
         let mut offset = 0;
-        for &keep in kept {
+        for &keep in kept.iter() {
             offsets.push(offset);
             offset += usize::from(keep);
         }
@@ -340,6 +360,61 @@ mod tests {
                 (expected, operation) => panic!("expected {expected:?}, got {operation:?}"),
             }
         }
+    }
+
+    #[test]
+    fn constant_branches_propagate_only_reachable_values_through_joins() {
+        for (test, left, right) in [("2 < 3", "2 * 3", "1 / 0"), ("2 > 3", "1 / 0", "2 * 3")] {
+            let expression = format!(
+                "if ((if {test} {{ {left} }} else {{ {right} }}) + 4) == 10 {{ 21 }} else {{ 1 / 0 }}"
+            );
+            let ir = lower(&expression);
+            let optimized = ir.optimize_verified(None).unwrap();
+            assert!(optimized.steps.iter().any(|step| matches!(
+                step.kind,
+                Operation::Integer { dst, value: 21 } if dst == ir.root
+            )));
+            assert!(!optimized.steps.iter().any(|step| matches!(
+                step.kind,
+                Operation::Branch { .. } | Operation::Binary { .. }
+            )));
+            assert!(work_spans(&optimized).len() < work_spans(&ir).len());
+        }
+    }
+
+    #[test]
+    fn compact_drops_fallthrough_jumps_but_keeps_dynamic_branch_edges() {
+        let static_choice = lower("if 1 < 2 { 42 } else { 1 / 0 }");
+        let static_choice = static_choice.optimize_verified(None).unwrap();
+        assert!(!static_choice
+            .steps
+            .iter()
+            .any(|step| matches!(step.kind, Operation::Branch { .. } | Operation::Jump { .. })));
+
+        let dynamic_choice =
+            lower("if x == 0 { if true { 7 } else { 8 } } else { if false { 9 } else { 10 } }");
+        let optimized = dynamic_choice.optimize_verified(None).unwrap();
+        assert_eq!(
+            optimized
+                .steps
+                .iter()
+                .filter(|step| matches!(step.kind, Operation::Branch { .. }))
+                .count(),
+            1,
+        );
+        let mut jumps =
+            optimized
+                .steps
+                .iter()
+                .enumerate()
+                .filter_map(|(pc, step)| match step.kind {
+                    Operation::Jump { target } => Some((pc, target)),
+                    _ => None,
+                });
+        let (pc, target) = jumps.next().unwrap();
+        assert!(target > pc + 1);
+        assert_eq!(jumps.next(), None);
+        optimized.verify().unwrap();
     }
 
     #[test]

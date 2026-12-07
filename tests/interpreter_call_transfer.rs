@@ -144,3 +144,40 @@ fn return_boundary_keeps_only_needed_storage_without_changing_ensures_results() 
     assert!(check.status.success(), "{check:?}");
     assert!(check.stdout.is_empty() && check.stderr.is_empty());
 }
+
+#[test]
+fn nested_pattern_parent_cursors_resume_after_inline_and_spilled_levels() {
+    // Every level has a following sibling to keep its parent cursor live
+    // simultaneously with the deeper cursors.
+    let mut pattern = "first".to_owned();
+    let mut value = "1".to_owned();
+    for level in 2..=10 {
+        pattern = format!("({pattern}, v{level})");
+        value = format!("({value}, {level})");
+    }
+    let program = Program::new(&format!(
+        "bind {pattern} = {value}; print(first, v2, v3, v4, v5, v6, v7, v8, v9, v10);"
+    ));
+    let run = program.invoke("run", &[]);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(run.stdout, b"1 2 3 4 5 6 7 8 9 10\n");
+    assert!(run.stderr.is_empty());
+    let check = program.invoke("check", &[]);
+    assert!(check.status.success(), "{check:?}");
+    assert!(check.stdout.is_empty() && check.stderr.is_empty());
+}
+
+#[test]
+fn terminal_child_groups_resume_an_earlier_parent() {
+    let program = Program::new(
+        r#"
+        bind ((head, ((last,),)), middle, [array_tail]) =
+            ((1, ((2,),)), 3, [array: 4]);
+        print(head, last, middle, array_tail);
+        "#,
+    );
+    let run = program.invoke("run", &[]);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(run.stdout, b"1 2 3 4\n");
+    assert!(run.stderr.is_empty());
+}

@@ -144,6 +144,59 @@ fn softmax_backward_handles_extreme_logits_and_gradients() {
 }
 
 #[test]
+fn concentrated_softmax_keeps_the_dominant_derivative_and_exact_quotas() {
+    let first = [0.0_f64, -40.0, -75.0];
+    let second = [1.0_f64, -1.0, 2.0];
+    for shift in 0..3 {
+        let mut logits = first;
+        let mut upstream = second;
+        logits.rotate_right(shift);
+        upstream.rotate_right(shift);
+        let xs = NumericVector::new(&[f64::MAX, logits[0], logits[1], logits[2]]).unwrap();
+        let gs = NumericVector::new(&[f64::MAX, upstream[0], upstream[1], upstream[2]]).unwrap();
+        let args = [
+            Value::Vector(xs.window(1, 3).unwrap()),
+            Value::Vector(gs.window(1, 3).unwrap()),
+        ];
+        let exact =
+            numeric::evaluate_with_vector_limit(Builtin::SoftmaxBackward, &args, 36, 24).unwrap();
+        let mut result = elements(&exact);
+        result.rotate_left(shift);
+        assert_eq!(result[0], -result[1] - result[2]);
+        assert!(result[0] > 0.0);
+        assert!((result[0] / 8.496708510583176e-18_f64 - 1.0).abs() < 6.0e-16);
+        assert_eq!(
+            numeric::evaluate_with_vector_limit(Builtin::SoftmaxBackward, &args, 35, 24)
+                .unwrap_err()
+                .kind,
+            Kind::ExecutionLimit
+        );
+        assert_eq!(
+            numeric::evaluate_with_vector_limit(Builtin::SoftmaxBackward, &args, 36, 23)
+                .unwrap_err()
+                .kind,
+            Kind::VectorBudget
+        );
+    }
+}
+
+#[test]
+fn concentrated_softmax_conserves_extreme_gradient_tails() {
+    let out = call(
+        Builtin::SoftmaxBackward,
+        &[
+            v(&[-f64::MAX, -40.0, 0.0]),
+            v(&[f64::MAX, f64::MAX, -f64::MAX]),
+        ],
+    );
+    let grad = elements(&out);
+    assert_eq!(grad[0], 0.0);
+    assert!(grad[1].is_finite() && grad[1] > 0.0);
+    assert_eq!(grad[2], -grad[1]);
+    assert!((grad[1] / f64::MAX / (2.0 * (-40.0_f64).exp()) - 1.0).abs() < 5e-16);
+}
+
+#[test]
 fn sgd_step_matches_composed_kernels_and_preserves_inputs() {
     let weights = v(&[2.0, -4.0]);
     let gradients = v(&[1.0, -2.0]);

@@ -1,6 +1,6 @@
 //! Temporary storage for verified scalar expressions.
 use super::{failure, Diagnostic, Operation, ScalarExpressionIr};
-use crate::scalar_ir::MAX_IR_REGISTERS;
+use crate::scalar_ir::register_set::RegisterSet;
 use std::collections::BTreeSet;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -25,56 +25,6 @@ impl TemporaryHome {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Interval {
-    first: usize,
-    last: usize,
-    register: usize,
-}
-
-#[derive(Clone, Copy)]
-struct RegisterSet([u64; MAX_IR_REGISTERS.div_ceil(64)]);
-
-impl RegisterSet {
-    const EMPTY: Self = Self([0; MAX_IR_REGISTERS.div_ceil(64)]);
-
-    fn insert(&mut self, register: usize) {
-        self.0[register / 64] |= 1 << (register % 64);
-    }
-
-    fn remove(&mut self, register: usize) {
-        self.0[register / 64] &= !(1 << (register % 64));
-    }
-
-    fn union(&mut self, other: Self) {
-        for (word, other_word) in self.0.iter_mut().zip(other.0) {
-            *word |= other_word;
-        }
-    }
-
-    fn members(self) -> impl Iterator<Item = usize> {
-        self.0
-            .into_iter()
-            .enumerate()
-            .flat_map(|(index, mut word)| {
-                std::iter::from_fn(move || {
-                    if word == 0 {
-                        return None;
-                    }
-                    let bit = word.trailing_zeros() as usize;
-                    word &= word - 1;
-                    Some(index * 64 + bit)
-                })
-            })
-    }
-
-    fn first_free(self) -> Option<usize> {
-        self.0.iter().enumerate().find_map(|(index, word)| {
-            (*word != u64::MAX).then_some(index * 64 + word.trailing_ones() as usize)
-        })
-    }
-}
-
 fn register_sets(len: usize) -> Result<Vec<RegisterSet>, Diagnostic> {
     let mut sets = Vec::new();
     sets.try_reserve_exact(len).map_err(|_| failure())?;
@@ -94,52 +44,46 @@ impl TemporaryLayout {
             return Self::plan_branches(expression);
         }
 
-        let mut intervals = vec![None; expression.registers.len()];
+        let mut last_use = vec![None; expression.registers.len()];
+        let mut starts = Vec::new();
         for (pc, step) in expression.steps.iter().enumerate() {
-            let mut touch = |register: usize| -> Result<(), Diagnostic> {
-                let interval = intervals.get_mut(register).ok_or_else(failure)?;
-                match interval {
-                    Some(Interval { last, .. }) => *last = pc,
-                    None => {
-                        *interval = Some(Interval {
-                            first: pc,
-                            last: pc,
-                            register,
-                        });
-                    }
+            let (mut writes, reads, arguments) = step.kind.register_accesses();
+            for register in reads.into_iter().flatten().chain(arguments.iter().copied()) {
+                *last_use
+                    .get_mut(register)
+                    .and_then(Option::as_mut)
+                    .ok_or_else(failure)? = pc;
+            }
+            // All first touches are definitions in this verified straight-line
+            // expression. The only tie is a dual write; order those two slots
+            // by register number to keep emitted frame layouts deterministic.
+            if writes[0] > writes[1] {
+                writes.swap(0, 1);
+            }
+            for register in writes.into_iter().flatten() {
+                let end = last_use.get_mut(register).ok_or_else(failure)?;
+                if end.replace(pc).is_none() {
+                    starts.push((pc, register));
                 }
-                Ok(())
-            };
-            let (writes, reads, arguments) = step.kind.register_accesses();
-            for register in reads
-                .into_iter()
-                .flatten()
-                .chain(arguments.iter().copied())
-                .chain(writes.into_iter().flatten())
-            {
-                touch(register)?;
             }
         }
         for register in expression.results() {
-            intervals
+            *last_use
                 .get_mut(register)
                 .and_then(Option::as_mut)
-                .ok_or_else(failure)?
-                .last = expression.steps.len();
+                .ok_or_else(failure)? = expression.steps.len();
         }
 
-        let mut ordered = intervals.into_iter().flatten().collect::<Vec<_>>();
-        ordered.sort_unstable_by_key(|interval| (interval.first, interval.register));
         let mut slots = vec![usize::MAX; expression.registers.len()];
         // Active intervals ordered by their last use, then physical slot.
         let mut active = BTreeSet::<(usize, usize)>::new();
         let mut available = BTreeSet::<usize>::new();
         let mut count = 0usize;
-        for interval in ordered {
+        for (first, register) in starts {
             while let Some(&(last, slot)) = active.first() {
                 // Keep both source and destination live at the same IR
                 // instruction: allocation never assumes an operand order.
-                if last >= interval.first {
+                if last >= first {
                     break;
                 }
                 active.remove(&(last, slot));
@@ -152,8 +96,9 @@ impl TemporaryLayout {
                 count = count.checked_add(1).ok_or_else(failure)?;
                 slot
             };
-            slots[interval.register] = slot;
-            active.insert((interval.last, slot));
+            slots[register] = slot;
+            let last = last_use[register].ok_or_else(failure)?;
+            active.insert((last, slot));
         }
         Ok(Self {
             slots,
@@ -358,6 +303,46 @@ mod tests {
         assert_eq!(layout, plan(&expression).unwrap());
         assert!(layout.slot(expression.root).is_ok());
         assert!(layout.slot(usize::MAX).is_err());
+    }
+
+    #[test]
+    fn straight_line_definition_ties_keep_register_order_for_dual_writes() {
+        let ir = ScalarExpressionIr {
+            registers: vec![
+                ValueType::Integer,
+                ValueType::Boolean,
+                ValueType::U8,
+                ValueType::U8,
+                ValueType::U8,
+            ],
+            slots: Vec::new(),
+            root: 2,
+            result_width: 1,
+            steps: [
+                Operation::Integer { dst: 0, value: 8 },
+                Operation::FixedCast { dst: 3, src: 0 },
+                Operation::FixedCast { dst: 4, src: 0 },
+                Operation::FixedIntrinsic {
+                    dst: 2,
+                    overflow: Some(1),
+                    left: 3,
+                    right: Some(4),
+                    op: crate::value::fixed_integer::intrinsics::Intrinsic::named(
+                        "overflowing_add",
+                    )
+                    .unwrap(),
+                },
+            ]
+            .into_iter()
+            .map(|kind| Instruction {
+                kind,
+                span: Span::default(),
+            })
+            .collect(),
+        };
+        let layout = plan(&ir).unwrap();
+        assert_eq!(layout.slots, [0, 0, 3, 1, 2]);
+        assert_eq!(layout.count(), 4);
     }
 
     #[test]

@@ -153,7 +153,7 @@ pub(crate) fn pairwise_with_budget(
 
 /// Evaluate 2 * upstream * (left - right) without requiring either the
 /// doubled upstream or the unweighted subtraction to be representable.
-fn squared_distance_contribution(left: f64, right: f64, upstream: f64) -> f64 {
+pub(super) fn squared_distance_contribution(left: f64, right: f64, upstream: f64) -> f64 {
     let difference = left - right;
     let twice_upstream = 2.0 * upstream;
     if !difference.is_finite() {

@@ -163,6 +163,36 @@ fn bag_shape(table: &NumericTensor, bags: usize) -> Result<[usize; MAX_TENSOR_RA
     lookup_shape(table, bags)
 }
 
+fn bag_cell_mean<I: Iterator<Item = f64>>(
+    values: impl Fn() -> I,
+    members: usize,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<f64, Diagnostic> {
+    if members == 0 {
+        return Ok(0.0);
+    }
+    let divisor = members as f64;
+    if let Ok(sum) = compensated(values().map(Ok), span) {
+        // Preserve the previous rounding and small subnormal contributions
+        // whenever the unscaled accumulator succeeds.
+        return Ok(sum / divisor);
+    }
+    budget.charge(members as u64 * 4, span)?;
+    if let Ok(mean) = compensated(values().map(|value| Ok(value / divisor)), span) {
+        return Ok(mean);
+    }
+
+    // Near the upper binary64 limit, rounding each divided term can
+    // still push a partial sum beyond the range. Normalized terms are
+    // bounded; clamp only possible roundoff outside the exact mean range.
+    budget.charge(members as u64 * 5, span)?;
+    let scale = values().map(f64::abs).fold(0.0, f64::max);
+    debug_assert!(scale > 0.0);
+    let normalized_sum = compensated(values().map(|value| Ok(value / scale)), span)?;
+    Ok((normalized_sum / divisor).clamp(-1.0, 1.0) * scale)
+}
+
 pub fn embedding_bag(
     table: &NumericTensor,
     indices: &[usize],
@@ -194,18 +224,21 @@ pub(crate) fn embedding_bag_with_budget(
         Span::default(),
     )?;
     let mut output = buffer(count, budget, Span::default())?;
+    let span = Span::default();
     for bag in 0..bags {
         let range = offsets[bag]..offsets[bag + 1];
         let members = range.len();
         for cell in 0..row {
-            let terms = range
-                .clone()
-                .map(|selection| Ok(table.cells()[indices[selection] * row + cell].get()));
-            let mut value = compensated(terms, Span::default())?;
-            if mode == EmbeddingBagMode::Mean && members != 0 {
-                value /= members as f64;
-            }
-            output.push(finite_number(value, Span::default())?);
+            let terms = || {
+                range
+                    .clone()
+                    .map(|selection| table.cells()[indices[selection] * row + cell].get())
+            };
+            let value = match mode {
+                EmbeddingBagMode::Mean => bag_cell_mean(terms, members, budget, span)?,
+                EmbeddingBagMode::Sum => compensated(terms().map(Ok), span)?,
+            };
+            output.push(finite_number(value, span)?);
         }
     }
     finish(output, &shape[..table.rank()])

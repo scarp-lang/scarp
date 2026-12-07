@@ -421,3 +421,61 @@ fn linux_process_results_match_interpreter_and_checked_failures() {
     );
     assert_eq!(fs::read(&binary).unwrap(), bytes);
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn constant_branch_join_matches_interpreter_and_preserves_controlled_failures() {
+    use scarp::native_object::write_elf64_linux_executable_new;
+    use std::process::Command;
+
+    let directory = NativeProcessTest::new("constant-branch-join");
+    for (index, (expression, expected, failure)) in [
+        ("(if 2 < 3 { 2 * 3 } else { 1 / 0 }) + 4", 10, None),
+        (
+            "(if 2 > 3 { 2 * 3 } else { 1 / 0 }) + 4",
+            130,
+            Some(DiagnosticKind::DivisionByZero),
+        ),
+        (
+            "(if 3 > 1 { 9223372036854775807 } else { 0 }) + 1",
+            129,
+            Some(DiagnosticKind::ArithmeticOverflow),
+        ),
+        (
+            "if (if 1 != 2 { 2 * 3 } else { -1 }) == 6 { 21 } else { 1 / 0 }",
+            21,
+            None,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!("pure funcra main() -> integer {{ return {expression}; }}");
+        let interpreted = format!("{source}\nprint(main());");
+        let mut stdout = Vec::new();
+        match failure {
+            Some(kind) => {
+                assert!(matches!(
+                    scarp::run(&interpreted, &mut stdout),
+                    Err(scarp::RunError::Diagnostic(error)) if error.kind == kind
+                ));
+                assert!(stdout.is_empty());
+            }
+            None => {
+                scarp::run(&interpreted, &mut stdout).unwrap();
+                assert_eq!(stdout, format!("{expected}\n").as_bytes());
+            }
+        }
+        let image = emit_elf64_linux_executable(&source, 100, 4096).unwrap();
+        let path = directory.path.join(format!("branch-{index}"));
+        write_elf64_linux_executable_new(&path, &image.image).unwrap();
+        let execution = Command::new(&path).output().unwrap();
+        assert_eq!(execution.status.code(), Some(expected), "{expression}");
+        assert!(execution.stdout.is_empty() && execution.stderr.is_empty());
+
+        let starved = emit_elf64_linux_executable(&source, 0, 4096).unwrap();
+        let path = directory.path.join(format!("starved-{index}"));
+        write_elf64_linux_executable_new(&path, &starved.image).unwrap();
+        assert_eq!(Command::new(path).status().unwrap().code(), Some(132));
+    }
+}

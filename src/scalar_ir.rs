@@ -8,6 +8,7 @@ mod elf64;
 mod integer_width;
 mod optimize;
 mod program;
+mod register_set;
 
 use crate::{
     ast::{BinaryOperator, ExpressionKind, LogicalOperator, Statement},
@@ -18,7 +19,8 @@ use crate::{
     value::{fixed_integer::intrinsics::Intrinsic as FixedIntrinsic, ValueType},
 };
 use integer_width::IntegerWidth;
-use std::{borrow::Cow, ops::Range};
+use register_set::RegisterSet;
+use std::{collections::BTreeMap, ops::Range};
 
 const MAX_IR_REGISTERS: usize = 1024;
 const MAX_IR_STEPS: usize = 8192;
@@ -222,29 +224,36 @@ fn register_type(
 }
 
 fn require_read(
-    initialized: &[bool],
+    initialized: &RegisterSet,
     types: &[ValueType],
     index: usize,
     expected: ValueType,
     span: Span,
 ) -> Result<(), Diagnostic> {
     register_type(types, index, expected, span)?;
-    if initialized.get(index).copied() == Some(true) {
+    if initialized.contains(index) {
         Ok(())
     } else {
         Err(invalid(span))
     }
 }
 
-fn join(destination: &mut Option<Vec<bool>>, incoming: Cow<'_, [bool]>) {
+fn meet(destination: &mut Option<RegisterSet>, incoming: RegisterSet) {
     match destination {
-        Some(existing) => {
-            for (bit, other) in existing.iter_mut().zip(incoming.iter()) {
-                *bit &= *other;
-            }
-        }
-        None => *destination = Some(incoming.into_owned()),
+        Some(existing) => existing.intersect(incoming),
+        None => *destination = Some(incoming),
     }
+}
+
+fn remember_branch(
+    pending: &mut BTreeMap<usize, RegisterSet>,
+    target: usize,
+    incoming: RegisterSet,
+) {
+    pending
+        .entry(target)
+        .and_modify(|existing| existing.intersect(incoming))
+        .or_insert(incoming);
 }
 
 impl ScalarExpressionIr {
@@ -780,14 +789,19 @@ impl ScalarExpressionIr {
         {
             return Err(invalid(Span::default()));
         }
-        let mut incoming: Vec<Option<Vec<bool>>> = vec![None; self.steps.len() + 1];
-        incoming[0] = Some(vec![false; self.registers.len()]);
+        // Carry ordinary fallthrough on the stack; save only outstanding
+        // non-fallthrough branch targets. Straight-line verification needs
+        // neither a step-sized table nor heap-allocated register snapshots.
+        let mut fallthrough = Some(RegisterSet::EMPTY);
+        let mut pending = BTreeMap::new();
         for (pc, instruction) in self.steps.iter().enumerate() {
             if instruction.span.start > instruction.span.end {
                 return Err(invalid(instruction.span));
             }
-            // Every edge moves forward, so this state has reached its last use.
-            let mut initialized = incoming[pc]
+            if let Some(incoming) = pending.remove(&pc) {
+                meet(&mut fallthrough, incoming);
+            }
+            let mut initialized = fallthrough
                 .take()
                 .ok_or_else(|| invalid(instruction.span))?;
             let types = &self.registers;
@@ -796,21 +810,21 @@ impl ScalarExpressionIr {
                 Operation::Work | Operation::Jump { .. } => {}
                 Operation::Integer { dst, .. } => {
                     register_type(types, *dst, ValueType::Integer, span)?;
-                    initialized[*dst] = true;
+                    initialized.insert(*dst);
                 }
                 Operation::Boolean { dst, .. } => {
                     register_type(types, *dst, ValueType::Boolean, span)?;
-                    initialized[*dst] = true;
+                    initialized.insert(*dst);
                 }
                 Operation::Load { dst, slot } => {
                     let kind = *self.slots.get(*slot).ok_or_else(|| invalid(span))?;
                     register_type(types, *dst, kind, span)?;
-                    initialized[*dst] = true;
+                    initialized.insert(*dst);
                 }
                 Operation::Move { dst, src } => {
                     let kind = *types.get(*dst).ok_or_else(|| invalid(span))?;
                     require_read(&initialized, types, *src, kind, span)?;
-                    initialized[*dst] = true;
+                    initialized.insert(*dst);
                 }
                 Operation::FixedCast { dst, src } => {
                     let from = *types.get(*src).ok_or_else(|| invalid(span))?;
@@ -819,7 +833,7 @@ impl ScalarExpressionIr {
                         return Err(invalid(span));
                     }
                     require_read(&initialized, types, *src, from, span)?;
-                    initialized[*dst] = true;
+                    initialized.insert(*dst);
                 }
                 Operation::FixedIntrinsic {
                     dst,
@@ -850,10 +864,10 @@ impl ScalarExpressionIr {
                         kind
                     };
                     register_type(types, *dst, result, span)?;
-                    initialized[*dst] = true;
+                    initialized.insert(*dst);
                     if let Some(overflow) = *overflow {
                         register_type(types, overflow, ValueType::Boolean, span)?;
-                        initialized[overflow] = true;
+                        initialized.insert(overflow);
                     }
                 }
                 Operation::Unary { dst, src, op } => {
@@ -865,7 +879,7 @@ impl ScalarExpressionIr {
                     }
                     register_type(types, *dst, kind, span)?;
                     require_read(&initialized, types, *src, kind, span)?;
-                    initialized[*dst] = true;
+                    initialized.insert(*dst);
                 }
                 Operation::Binary {
                     dst,
@@ -892,7 +906,7 @@ impl ScalarExpressionIr {
                         kind
                     };
                     register_type(types, *dst, result_kind, span)?;
-                    initialized[*dst] = true;
+                    initialized.insert(*dst);
                 }
                 Operation::Branch { condition, .. } => {
                     require_read(&initialized, types, *condition, ValueType::Boolean, span)?;
@@ -910,7 +924,7 @@ impl ScalarExpressionIr {
                     for &element in elements {
                         require_read(&initialized, types, element, kind, span)?;
                     }
-                    initialized[*dst] = true;
+                    initialized.insert(*dst);
                 }
                 Operation::Call {
                     dst,
@@ -925,7 +939,7 @@ impl ScalarExpressionIr {
                         require_read(&initialized, types, argument, ValueType::Integer, span)?;
                     }
                     register_type(types, *dst, ValueType::Integer, span)?;
-                    initialized[*dst] = true;
+                    initialized.insert(*dst);
                 }
                 Operation::Native { dst, op, arguments } => {
                     if arguments.len() != op.arity() {
@@ -941,7 +955,7 @@ impl ScalarExpressionIr {
                         )?;
                     }
                     register_type(types, *dst, op.result_type(), span)?;
-                    initialized[*dst] = true;
+                    initialized.insert(*dst);
                 }
             }
             let (next, alternative) = instruction.kind.successors(pc);
@@ -950,14 +964,18 @@ impl ScalarExpressionIr {
                 return Err(invalid(span));
             }
             if let Some(target) = alternative.filter(|&target| target != next) {
-                join(&mut incoming[target], Cow::Borrowed(&initialized));
+                remember_branch(&mut pending, target, initialized);
             }
-            join(&mut incoming[next], Cow::Owned(initialized));
+            if next == pc + 1 {
+                fallthrough = Some(initialized);
+            } else {
+                remember_branch(&mut pending, next, initialized);
+            }
         }
-        if !incoming[self.steps.len()]
-            .as_ref()
-            .is_some_and(|known| known[self.results()].iter().all(|&initialized| initialized))
-        {
+        if let Some(incoming) = pending.remove(&self.steps.len()) {
+            meet(&mut fallthrough, incoming);
+        }
+        if !fallthrough.is_some_and(|known| self.results().all(|reg| known.contains(reg))) {
             return Err(invalid(Span::default()));
         }
         Ok(())
@@ -1267,6 +1285,63 @@ mod tests {
         };
         *target = 2;
         ir.verify().unwrap();
+    }
+
+    #[test]
+    fn packed_join_checks_both_result_words_and_the_highest_source_register() {
+        let highest = MAX_IR_REGISTERS - 1;
+        let span = Span::new(2, 3);
+        let mut registers = vec![ValueType::Integer; MAX_IR_REGISTERS];
+        registers[0] = ValueType::Boolean;
+        let mut ir = ScalarExpressionIr {
+            registers,
+            slots: Vec::new(),
+            root: 63,
+            result_width: 2,
+            steps: [
+                Operation::Boolean {
+                    dst: 0,
+                    value: true,
+                },
+                Operation::Integer {
+                    dst: highest,
+                    value: 7,
+                },
+                Operation::Integer { dst: 63, value: 2 },
+                Operation::Branch {
+                    condition: 0,
+                    when_true: true,
+                    target: 6,
+                },
+                Operation::Move {
+                    dst: 64,
+                    src: highest,
+                },
+                Operation::Jump { target: 7 },
+                Operation::Move {
+                    dst: 64,
+                    src: highest,
+                },
+            ]
+            .into_iter()
+            .map(|kind| Instruction { kind, span })
+            .collect(),
+        };
+        ir.verify().unwrap();
+
+        ir.steps[6].kind = Operation::Move {
+            dst: 64,
+            src: MAX_IR_REGISTERS,
+        };
+        assert_eq!(ir.verify().unwrap_err().span, span);
+        ir.steps[6].kind = Operation::Work;
+        assert_eq!(ir.verify().unwrap_err().span, Span::default());
+        ir.steps[6].kind = Operation::Move {
+            dst: 64,
+            src: highest,
+        };
+        ir.steps[1].kind = Operation::Work;
+        assert_eq!(ir.verify().unwrap_err().span, span);
     }
 
     #[test]

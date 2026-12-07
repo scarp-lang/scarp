@@ -201,3 +201,143 @@ fn long_nonsquares_are_rejected_before_the_budget_can_fund_a_root() {
     assert_eq!(out, b"false\n");
     assert!(err.is_empty());
 }
+
+#[test]
+fn palindrome_stream_matches_text_oracle_across_decimal_limb_boundaries() {
+    use std::fmt::Write;
+
+    let mut source = String::new();
+    let mut expected = String::new();
+    let mut state = 9_u64;
+    for half_width in 0..75 {
+        let mut head = String::new();
+        for i in 0..half_width {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let digit = ((state >> 32) % 10) as u8;
+            head.push(char::from(b'0' + if i == 0 { digit.max(1) } else { digit }));
+        }
+        let tail: String = head.chars().rev().collect();
+        for mid in ["", "0", "56", "505"] {
+            let text = format!("{head}{mid}{tail}");
+            let canonical = text.trim_start_matches('0');
+            let canonical = if canonical.is_empty() { "0" } else { canonical };
+            for sign in ["", "-"] {
+                let positive = sign.is_empty() || canonical == "0";
+                let palindrome = positive && canonical.bytes().eq(canonical.bytes().rev());
+                writeln!(
+                    source,
+                    "print(bigint_is_palindrome(bigint(\"{sign}000{canonical}\")));"
+                )
+                .unwrap();
+                writeln!(expected, "{palindrome}").unwrap();
+            }
+        }
+    }
+    let mut output = Vec::new();
+    scarp::run_with_options(
+        &source,
+        &mut output,
+        ExecutionOptions {
+            limits: scarp::ExecutionLimits {
+                max_steps: 1_000_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(String::from_utf8(output).unwrap(), expected);
+}
+
+#[test]
+fn palindrome_has_no_magnitude_scratch_and_prepays_each_compared_pair() {
+    let head = format!("10{}", "012345678".repeat(499));
+    let tail: String = head.chars().rev().collect();
+    let palindrome = format!("{head}0{tail}");
+    let not_palindrome = format!("{head}0{}2", &tail[..tail.len() - 1]);
+    let raw = |input: &str| {
+        format!("print(\"pending\"); print(bigint_is_palindrome(bigint(\"{input}\")));")
+    };
+    let options = |steps| ExecutionOptions {
+        max_bigint_bytes: 4 * palindrome.len().div_ceil(9),
+        limits: scarp::ExecutionLimits {
+            max_steps: steps,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for (input, steps, expected) in [
+        (&palindrome, 14_000, "pending\ntrue\n"),
+        (&not_palindrome, 9_100, "pending\nfalse\n"),
+    ] {
+        let mut output = Vec::new();
+        scarp::run_with_options(&raw(input), &mut output, options(steps)).unwrap();
+        assert_eq!(String::from_utf8(output).unwrap(), expected);
+    }
+    let mut output = Vec::new();
+    let Err(RunError::Diagnostic(error)) =
+        scarp::run_with_options(&raw(&palindrome), &mut output, options(9_100))
+    else {
+        panic!("must prepay the palindrome scan");
+    };
+    assert_eq!(error.kind, Kind::ExecutionLimit);
+    assert!(output.is_empty());
+}
+
+#[test]
+fn power_of_two_residue_survivors_are_still_checked_exactly() {
+    use std::fmt::Write;
+    let mut source = String::new();
+    let mut expected = String::new();
+    const PERIOD: u128 = (1_u128 << 31) - 1;
+    for k in [
+        1, 8, 9, 29, 31, 32, 60, 61, 62, 63, 64, 65, 69, 74, 92, 93, 94, 123,
+    ] {
+        let power = 1_u128 << k;
+        for n in [
+            power - 1,
+            power,
+            power + 1,
+            power + 2,
+            power + PERIOD * 2,
+            power + PERIOD * (1 << 20),
+        ] {
+            writeln!(source, "print(bigint_is_power_of_two(bigint(\"{n}\")));").unwrap();
+            writeln!(expected, "{}", n.is_power_of_two()).unwrap();
+        }
+    }
+    for n in ["0", "-1", "-2", "-18446744073709551616"] {
+        writeln!(source, "print(bigint_is_power_of_two(bigint(\"{n}\")));").unwrap();
+        writeln!(expected, "false").unwrap();
+    }
+    assert_eq!(run(&source), expected);
+}
+
+#[test]
+fn power_of_two_residue_screen_rejects_wide_values_with_no_scratch() {
+    let numeral = format!("1{}6", "0".repeat(8999));
+    let source =
+        format!("print(\"pending\"); print(bigint_is_power_of_two(bigint(\"{numeral}\")));");
+    let options = ExecutionOptions {
+        max_bigint_bytes: 4 * numeral.len().div_ceil(9),
+        limits: ExecutionLimits {
+            max_steps: 10_200,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    scarp::run_with_options(&source, &mut out, options).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "pending\nfalse\n");
+    fails(
+        &source,
+        ExecutionOptions {
+            limits: ExecutionLimits {
+                max_steps: 9_500,
+                ..options.limits
+            },
+            ..options
+        },
+        Kind::ExecutionLimit,
+    );
+}

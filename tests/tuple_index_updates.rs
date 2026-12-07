@@ -206,3 +206,19 @@ fn indexed_updates_in_imported_modules_preserve_snapshots_and_source_spans() {
     let rendered = diagnostic.render();
     assert!(rendered.contains("lib.srp:2:"), "{rendered}");
 }
+
+#[test]
+fn nested_tuple_replacement_preserves_old_text_and_array_snapshot() {
+    let source = r#"
+        var payload = (([array: 1, 2], "café"), false);
+        bind saved = payload;
+        payload[0] = ([array: 3, 4], "हिन्दी");
+        print(payload, saved);
+        print(payload[0][0][1], saved[0][0][1]);
+    "#;
+    let result = output(source);
+    assert!(result.contains("हिन्दी"));
+    assert!(result.contains("café"));
+    assert!(result.ends_with("4 2\n"), "{result}");
+    scarp::check(source).expect("checked snapshot follows the same typed path");
+}

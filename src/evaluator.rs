@@ -43,6 +43,7 @@ pub fn evaluate_value(expression: &Expression) -> Result<Value, Diagnostic> {
 pub(crate) struct Workspace {
     values: Vec<Value>,
     tasks: Vec<Task>,
+    map_order: Vec<usize>,
     tensor_tape: Option<Box<numeric::tensor_graph::TapeWorkspace>>,
 }
 
@@ -132,6 +133,7 @@ impl Workspace {
     pub(crate) fn clear(&mut self) {
         self.values.clear();
         self.tasks.clear();
+        self.map_order.clear();
         if let Some(tape) = &mut self.tensor_tape {
             tape.clear();
         }
@@ -144,6 +146,9 @@ impl Workspace {
         }
         if self.tasks.capacity() > max_items {
             self.tasks = Vec::new();
+        }
+        if self.map_order.capacity() > max_items {
+            self.map_order = Vec::new();
         }
         if let Some(tape) = &mut self.tensor_tape {
             tape.retire_for_reuse(max_items);
@@ -232,6 +237,7 @@ impl Workspace {
         let Self {
             values,
             tasks,
+            map_order,
             tensor_tape,
         } = self;
         while let Some(task) = tasks.pop() {
@@ -654,33 +660,48 @@ impl Workspace {
                             "cannot reserve ordered map storage",
                         )
                     })?;
-                    let mut incoming = values.drain(start..);
-                    for _ in 0..count {
-                        let entry_key = incoming.next().expect("resolved key");
-                        let entry_value = incoming.next().expect("resolved value");
-                        let mut low = 0;
-                        let mut high = sorted.len();
-                        while low < high {
-                            let mid = low + (high - low) / 2;
-                            budget.charge(key_work(&entry_key, &sorted[mid].0), span)?;
-                            match key_compare(&entry_key, &sorted[mid].0) {
-                                std::cmp::Ordering::Less => high = mid,
-                                std::cmp::Ordering::Equal => {
-                                    return Err(Diagnostic::new(
-                                        DiagnosticKind::MapKey,
-                                        span,
-                                        "duplicate key in map literal",
-                                    ));
-                                }
-                                std::cmp::Ordering::Greater => low = mid + 1,
-                            }
+                    // Keep large-literal shifts to small offsets instead of
+                    // full pairs of owned values. The previous direct path
+                    // remains cheap for small literals and available if the
+                    // optional scratch allocation fails.
+                    const MIN_INDIRECT_MAP_ENTRIES: usize = 32;
+                    map_order.clear();
+                    if count >= MIN_INDIRECT_MAP_ENTRIES
+                        && map_order.try_reserve_exact(count).is_ok()
+                    {
+                        for source in 0..count {
+                            let position = ordered_map_insert_position(
+                                &values[start + 2 * source],
+                                map_order.len(),
+                                |mid| &values[start + 2 * map_order[mid]],
+                                budget,
+                                span,
+                            )?;
+                            map_order.insert(position, source);
                         }
-                        // Shifting a contiguous suffix is bounded and charged,
-                        // even when keys arrive in descending order.
-                        budget.charge((sorted.len() - low) as u64, span)?;
-                        sorted.insert(low, (entry_key, entry_value));
+                        for source in map_order.drain(..) {
+                            let offset = start + 2 * source;
+                            sorted.push((
+                                std::mem::replace(&mut values[offset], Value::Unit),
+                                std::mem::replace(&mut values[offset + 1], Value::Unit),
+                            ));
+                        }
+                        values.truncate(start);
+                    } else {
+                        let mut incoming = values.drain(start..);
+                        for _ in 0..count {
+                            let entry_key = incoming.next().expect("resolved key");
+                            let entry_value = incoming.next().expect("resolved value");
+                            let position = ordered_map_insert_position(
+                                &entry_key,
+                                sorted.len(),
+                                |mid| &sorted[mid].0,
+                                budget,
+                                span,
+                            )?;
+                            sorted.insert(position, (entry_key, entry_value));
+                        }
                     }
-                    drop(incoming);
                     values.push(Value::Map(MapValue::from_checked(kind, sorted)));
                 }
                 Task::Vector(count, integers, span) => {
@@ -915,9 +936,16 @@ impl Workspace {
                                     items.swap(first, second);
                                 })?
                             } else {
-                                snapshot_array(array, budget, span, |items| {
-                                    items[first] = values[start + 2].clone();
-                                })?
+                                let mut items =
+                                    reserve_array_snapshot(array, array.len(), budget, span)?;
+                                copy_snapshot_with_value(
+                                    &mut items,
+                                    array.elements(),
+                                    first,
+                                    true,
+                                    values[start + 2].clone(),
+                                );
+                                Value::Array(ArrayValue::from_checked(array.kind().clone(), items))
                             }
                         }
                         ArrayIntrinsic::Reverse => snapshot_array(array, budget, span, |items| {
@@ -1035,9 +1063,13 @@ impl Workspace {
                                 items.push(values[start + 1].clone());
                             }
                             ListIntrinsic::Set => {
-                                items.extend_from_slice(elements);
-                                items[index.expect("checked list index")] =
-                                    values[start + 2].clone();
+                                copy_snapshot_with_value(
+                                    &mut items,
+                                    elements,
+                                    index.expect("checked list index"),
+                                    true,
+                                    values[start + 2].clone(),
+                                );
                             }
                             ListIntrinsic::Remove => {
                                 let index = index.expect("checked list index");
@@ -1217,17 +1249,19 @@ impl Workspace {
                                     entries.extend_from_slice(&previous[index + 1..]);
                                 }
                                 MapIntrinsic::Set => {
-                                    entries.extend_from_slice(map.entries());
-                                    let new_pair =
-                                        (values[start + 1].clone(), values[start + 2].clone());
-                                    if let Some(index) = found {
-                                        entries[index] = new_pair;
-                                    } else {
-                                        // Count the suffix shift, including the
-                                        // worst-case descending-key insertion.
-                                        budget.charge((entries.len() - insertion) as u64, span)?;
-                                        entries.insert(insertion, new_pair);
+                                    let previous = map.entries();
+                                    if found.is_none() {
+                                        // Preserve the logical suffix-work charge even
+                                        // though we now write the sorted suffix once.
+                                        budget.charge((previous.len() - insertion) as u64, span)?;
                                     }
+                                    copy_snapshot_with_value(
+                                        &mut entries,
+                                        previous,
+                                        found.unwrap_or(insertion),
+                                        found.is_some(),
+                                        (values[start + 1].clone(), values[start + 2].clone()),
+                                    );
                                 }
                                 _ => unreachable!("map update operation"),
                             }
@@ -1638,6 +1672,56 @@ fn reserve_array_elements(
     Ok(elements)
 }
 
+/// Preserve source-order duplicate detection and budget boundaries whether
+/// the backing being sorted contains complete pairs or just source offsets.
+fn ordered_map_insert_position<'a>(
+    key: &Value,
+    length: usize,
+    mut key_at: impl FnMut(usize) -> &'a Value,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<usize, Diagnostic> {
+    let mut low = 0;
+    let mut high = length;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let existing = key_at(mid);
+        budget.charge(key_work(key, existing), span)?;
+        match key_compare(key, existing) {
+            std::cmp::Ordering::Less => high = mid,
+            std::cmp::Ordering::Equal => {
+                return Err(Diagnostic::new(
+                    DiagnosticKind::MapKey,
+                    span,
+                    "duplicate key in map literal",
+                ));
+            }
+            std::cmp::Ordering::Greater => low = mid + 1,
+        }
+    }
+    budget.charge((length - low) as u64, span)?;
+    Ok(low)
+}
+
+/// The caller reserves the exact snapshot before copying. Copy only the
+/// survivors and write them in final order, without a temporary old entry
+/// or a second suffix move.
+fn copy_snapshot_with_value<T: Clone>(
+    output: &mut Vec<T>,
+    original: &[T],
+    index: usize,
+    replace: bool,
+    new: T,
+) {
+    let (prefix, suffix) = original.split_at(index);
+    let suffix = &suffix[usize::from(replace)..];
+    debug_assert!(output.is_empty());
+    debug_assert!(output.capacity() > prefix.len() + suffix.len());
+    output.extend_from_slice(prefix);
+    output.push(new);
+    output.extend_from_slice(suffix);
+}
+
 fn snapshot_array(
     array: &ArrayValue,
     budget: &mut Budget,
@@ -1857,6 +1941,22 @@ mod workspace_retirement_tests {
         assert_eq!(weak.strong_count(), 1);
         environment[2] = Value::Unit;
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn retired_workspace_drops_large_map_order_scratch() {
+        let mut workspace = Workspace::default();
+        workspace.map_order.reserve_exact(32);
+        workspace.map_order.extend(0..32);
+        let small = workspace.map_order.capacity();
+        workspace.retire_for_reuse(128);
+        assert!(workspace.map_order.is_empty());
+        assert_eq!(workspace.map_order.capacity(), small);
+        workspace.map_order.reserve_exact(256);
+        workspace.map_order.extend(0..256);
+        workspace.retire_for_reuse(128);
+        assert!(workspace.map_order.is_empty());
+        assert_eq!(workspace.map_order.capacity(), 0);
     }
 
     #[test]

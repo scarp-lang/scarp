@@ -55,6 +55,49 @@ fn expected_type_and_defaults_select_a_specialization() {
 }
 
 #[test]
+fn collection_results_contextualize_nested_generic_calls_and_defaults() {
+    let source = r#"
+        pure funcra vacant<T>() -> list<T> { return [list: <T>]; }
+        pure funcra lists<T>() -> list<list<T>> { return [list: <list<T>>]; }
+        pure funcra mapping<K: MapKey, T>() -> map<K, list<T>> {
+            return [map: <K, list<T>>];
+        }
+        pure funcra with_default<T>(v: T, items: array<list<T>, 1> = array_fill(vacant(), 1))
+            -> array<list<T>, 1> { return items; }
+        bind items: array<list<integer>, 2> = array_set(array_fill(vacant(), (2)), 0, vacant());
+        bind pushed: list<list<string>> = list_push(lists(), vacant());
+        bind keyed: map<string, list<boolean>> = map_set(mapping(), "usable", vacant());
+        bind reversed: array<list<string>, 1> = array_reverse(array_fill(vacant(), 1));
+        print(array_len(items), list_len(pushed), map_contains(keyed, "usable"), array_len(reversed));
+        print(with_default(7)[0]);
+    "#;
+    assert_eq!(run(source), "2 1 true 1\n[list: <integer>]\n");
+}
+
+#[test]
+fn collection_context_does_not_invent_lengths_or_bypass_shape_checking() {
+    let prefix = "pure funcra vacant<T>() -> list<T> { return [list: <T>]; } ";
+    for (expression, kind) in [
+        (
+            "bind a: array<list<integer>, 2> = array_fill(vacant(), 3);",
+            Kind::TypeMismatch,
+        ),
+        (
+            "bind a: array<list<integer>, 2> = array_fill(vacant(), 1 + 1);",
+            Kind::ArrayLimit,
+        ),
+        (
+            "bind a: array<list<integer>, 2> = array_fill(vacant::<string>(), 2);",
+            Kind::TypeMismatch,
+        ),
+        ("bind a = array_fill(vacant(), 2);", Kind::GenericArguments),
+    ] {
+        let error = scarp::compile(&format!("{prefix}{expression}")).unwrap_err();
+        assert_eq!(error.kind, kind, "{expression}: {error}");
+    }
+}
+
+#[test]
 fn constraints_keep_existing_precision_ordering_and_runtime_budget_rules() {
     let source = r#"
         pure funcra square<T: Numeric>(x: T) -> T { return x * x; }

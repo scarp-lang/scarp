@@ -56,6 +56,46 @@ impl<'a> PatternChildren<'a> {
     }
 }
 
+/// A cursor whose siblings are already exhausted needn't be suspended.
+impl PatternChildren<'_> {
+    fn has_next(&self) -> bool {
+        match self {
+            Self::Sequence(values) => values.len() != 0,
+            Self::Fields(_, offsets) => offsets.len() != 0,
+        }
+    }
+}
+
+const INLINE_PATTERN_PARENTS: usize = 4;
+
+/// Cursor-only storage: neither the inline path nor an unusual deep spill
+/// takes ownership of visited payloads.
+#[derive(Default)]
+struct PatternParents<'a> {
+    inline: [Option<PatternChildren<'a>>; INLINE_PATTERN_PARENTS],
+    used: usize,
+    spill: Vec<PatternChildren<'a>>,
+}
+
+impl<'a> PatternParents<'a> {
+    fn push(&mut self, parent: PatternChildren<'a>) {
+        if let Some(slot) = self.inline.get_mut(self.used) {
+            *slot = Some(parent);
+            self.used += 1;
+        } else {
+            self.spill.push(parent);
+        }
+    }
+
+    fn pop(&mut self) -> Option<PatternChildren<'a>> {
+        if let Some(parent) = self.spill.pop() {
+            return Some(parent);
+        }
+        self.used = self.used.checked_sub(1)?;
+        self.inline[self.used].take()
+    }
+}
+
 fn destructure(
     value: &Value,
     steps: &[DestructureStep],
@@ -75,7 +115,7 @@ fn destructure(
         DestructureStep::Discard => return Ok(()),
         _ => destructure_children(value, root, span)?,
     };
-    let mut parents = Vec::new();
+    let mut parents = PatternParents::default();
     for step in members {
         let element = loop {
             if let Some(element) = elements.next() {
@@ -89,7 +129,9 @@ fn destructure(
             DestructureStep::Bind(slot) => environment[*slot] = element.clone(),
             DestructureStep::Discard => {}
             _ => {
-                parents.push(elements);
+                if elements.has_next() {
+                    parents.push(elements);
+                }
                 elements = destructure_children(element, step, span)?;
             }
         }
@@ -127,6 +169,8 @@ fn destructure_children<'a>(
         })
 }
 
+const MAX_SPARE_OUTPUT_VALUES: usize = 32;
+
 /// Delay outer print events until its arguments finish evaluating. An argument
 /// may start another function that writes or flushes first. Most output
 /// statements have at most one argument and need no temporary allocation.
@@ -139,7 +183,7 @@ enum OutputValues<'a> {
 }
 
 impl<'a> OutputValues<'a> {
-    fn push(&mut self, value: PrintValue<'a>) {
+    fn push(&mut self, value: PrintValue<'a>, spare: &mut Vec<PrintValue<'a>>) {
         if let Self::Several(values) = self {
             values.push(value);
         } else {
@@ -148,7 +192,12 @@ impl<'a> OutputValues<'a> {
                 Self::One(first) => {
                     // Match the usual first buffer growth so three- and
                     // four-argument output does not allocate twice.
-                    let mut values = Vec::with_capacity(4);
+                    let mut values = if spare.capacity() >= 4 {
+                        std::mem::take(spare)
+                    } else {
+                        Vec::with_capacity(4)
+                    };
+                    debug_assert!(values.is_empty());
                     values.extend([first, value]);
                     Self::Several(values)
                 }
@@ -157,16 +206,39 @@ impl<'a> OutputValues<'a> {
         }
     }
 
-    fn into_values(self) -> (usize, impl Iterator<Item = PrintValue<'a>>) {
-        let (first, rest) = match self {
+    fn finish(
+        self,
+        target: OutputTarget,
+        newline: bool,
+        events: &mut Vec<OutputEvent<'a>>,
+        spare: &mut Vec<PrintValue<'a>>,
+    ) {
+        let (first, mut rest) = match self {
             Self::Empty => (None, Vec::new()),
             Self::One(value) => (Some(value), Vec::new()),
             Self::Several(values) => (None, values),
         };
-        (
-            usize::from(first.is_some()) + rest.len(),
-            first.into_iter().chain(rest),
-        )
+        let length = usize::from(first.is_some()) + rest.len();
+        for (index, value) in first.into_iter().chain(rest.drain(..)).enumerate() {
+            if index > 0 {
+                events.push(OutputEvent {
+                    target,
+                    value: PrintValue::String(" "),
+                    newline: false,
+                });
+            }
+            events.push(OutputEvent {
+                target,
+                value,
+                newline: newline && index + 1 == length,
+            });
+        }
+        // Retain just one empty, bounded buffer for this execution. Nested
+        // prints cannot borrow a pending caller's buffer; its values have not
+        // yet been atomically ordered into the event stream.
+        if rest.capacity() > spare.capacity() && rest.capacity() <= MAX_SPARE_OUTPUT_VALUES {
+            *spare = rest;
+        }
     }
 }
 
@@ -516,6 +588,7 @@ fn run_plan<'a>(
     let mut frames = vec![initial];
     let mut spares = FrameStoragePool::default();
     let mut events: Vec<OutputEvent> = Vec::new();
+    let mut output_spare = Vec::new();
     let mut calls = u64::from(is_host_call);
     let mut prints = 0;
     let mut captured = 0_usize;
@@ -749,16 +822,16 @@ fn run_plan<'a>(
                                         "could not reserve tuple replacement storage",
                                     )
                                 })?;
-                                replacement.extend(members.iter().cloned());
-                                let member = replacement.get_mut(index).ok_or_else(|| {
-                                    Diagnostic::new(
+                                if index >= members.len() {
+                                    return Err(Diagnostic::new(
                                         DiagnosticKind::TupleIndex,
                                         span,
                                         "resolved tuple assignment index is out of bounds",
-                                    )
-                                })?;
-                                *member = value;
-                                let updated = TupleValue::new(replacement).ok_or_else(|| {
+                                    ));
+                                }
+                                let updated = original
+                                    .replace_checked(index, value, replacement)
+                                    .ok_or_else(|| {
                                     Diagnostic::new(
                                         DiagnosticKind::TupleLimit,
                                         span,
@@ -937,7 +1010,7 @@ fn run_plan<'a>(
                                 let value = PrintValue::Value(value);
                                 charge_capture(&value, &mut captured, options, output.span)?;
                                 if capture {
-                                    output.values.push(value);
+                                    output.values.push(value, &mut output_spare);
                                 }
                             }
                         }
@@ -962,7 +1035,7 @@ fn run_plan<'a>(
                             let value = PrintValue::String(text);
                             charge_capture(&value, &mut captured, options, output.span)?;
                             if capture {
-                                output.values.push(value);
+                                output.values.push(value, &mut output_spare);
                             }
                         }
                         ResolvedArgument::Expression(expression) => {
@@ -986,21 +1059,12 @@ fn run_plan<'a>(
                             });
                         }
                     }
-                    let (length, values) = output.values.into_values();
-                    for (index, value) in values.enumerate() {
-                        if index > 0 {
-                            events.push(OutputEvent {
-                                target: output.target,
-                                value: PrintValue::String(" "),
-                                newline: false,
-                            });
-                        }
-                        events.push(OutputEvent {
-                            target: output.target,
-                            value,
-                            newline: output.newline && index + 1 == length,
-                        });
-                    }
+                    output.values.finish(
+                        output.target,
+                        output.newline,
+                        &mut events,
+                        &mut output_spare,
+                    );
                 }
                 continue;
             }
@@ -1329,6 +1393,47 @@ mod retirement_runtime_tests {
     use super::{Completion, Frame, Stage, Workspace};
     use crate::{diagnostics::Span, value::Value};
     use std::sync::Arc;
+
+    #[test]
+    fn output_spare_is_empty_reused_and_bounded() {
+        use super::{OutputTarget, OutputValues, PrintValue, MAX_SPARE_OUTPUT_VALUES};
+
+        let mut spare = Vec::new();
+        let mut events = Vec::new();
+        let text: Arc<str> = Arc::from("capture belongs to the output, not the spare");
+        let weak = Arc::downgrade(&text);
+        let mut first = OutputValues::default();
+        first.push(PrintValue::Value(Value::String(text)), &mut spare);
+        first.push(PrintValue::String("another"), &mut spare);
+        first.finish(OutputTarget::Stdout, true, &mut events, &mut spare);
+        assert!(spare.is_empty() && spare.capacity() >= 4);
+        assert!(weak.upgrade().is_some());
+        events.clear();
+        assert!(weak.upgrade().is_none());
+
+        let mut second = OutputValues::default();
+        for _ in 0..=MAX_SPARE_OUTPUT_VALUES {
+            second.push(PrintValue::String("x"), &mut spare);
+        }
+        assert!(spare.is_empty() && spare.capacity() == 0);
+        second.finish(OutputTarget::Stdout, false, &mut events, &mut spare);
+        assert_eq!(spare.capacity(), 0, "oversized scratch was not retained");
+        assert_eq!(events.len(), 2 * (MAX_SPARE_OUTPUT_VALUES + 1) - 1);
+
+        events.clear();
+        let mut third = OutputValues::default();
+        third.push(PrintValue::String("a"), &mut spare);
+        third.push(PrintValue::String("b"), &mut spare);
+        third.finish(OutputTarget::Stdout, false, &mut events, &mut spare);
+        let buffer = spare.as_ptr();
+        let mut fourth = OutputValues::default();
+        fourth.push(PrintValue::String("c"), &mut spare);
+        fourth.push(PrintValue::String("d"), &mut spare);
+        let OutputValues::Several(values) = fourth else {
+            panic!("two arguments must use the scratch buffer");
+        };
+        assert_eq!(values.as_ptr(), buffer);
+    }
 
     #[test]
     fn pooled_storage_drops_nested_payloads_and_preserves_only_buffers() {

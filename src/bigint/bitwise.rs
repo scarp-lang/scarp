@@ -182,6 +182,11 @@ impl BigInt {
         if count == 0 || self.is_zero() {
             return Ok(self.clone());
         }
+        // A partial decimal limb division fits one u64 while the carry
+        // has at most BASE.leading_zeros() bits.
+        if count <= i64::from(BASE.leading_zeros()) {
+            return self.shift_right_limb(count as u32, budget, span);
+        }
         // Overshifting a signed value is defined by sign extension, without
         // constructing an enormous power of two.
         let width = self.bit_length(budget, span)?;
@@ -197,5 +202,69 @@ impl BigInt {
         } else {
             Ok(quotient)
         }
+    }
+
+    fn shift_right_limb(
+        &self,
+        count: u32,
+        budget: &mut Budget,
+        span: Span,
+    ) -> Result<Self, Diagnostic> {
+        let divisor = 1_u64 << count;
+        let mask = divisor - 1;
+        let len = self.limbs.len();
+        budget.charge((len as u64).saturating_mul(3), span)?;
+        if len <= 2 {
+            let magnitude = self.magnitude_u64().expect("two decimal limbs fit u64");
+            let rounded = self.negative && magnitude & mask != 0;
+            return Self::from_word_magnitude(
+                (magnitude >> count) + u64::from(rounded),
+                self.negative,
+                budget,
+                span,
+            );
+        }
+        // divisor < BASE^2. Inspect the leading limbs to reserve just
+        // the quotient's actual length, never a full operand copy.
+        let top = u64::from(self.limbs[len - 1]);
+        let top_pair = top * BASE + u64::from(self.limbs[len - 2]);
+        let skip = if top >= divisor {
+            0
+        } else if top_pair >= divisor {
+            1
+        } else {
+            2
+        };
+        let out_len = len - skip;
+        let mut result = buffer(out_len, budget, span)?;
+        result.resize(out_len, 0);
+        let mut remainder = 0;
+        for (i, &limb) in self.limbs.iter().enumerate().rev() {
+            let wide = remainder * BASE + u64::from(limb);
+            if i < out_len {
+                result[i] = (wide >> count) as u32;
+            }
+            remainder = wide & mask;
+        }
+        // Floor(-m/d) = -(floor(m/d) + 1) unless m is divisible
+        // by d. Carry within the output buffer instead of materializing
+        // a second BigInt. Only reserve a new limb if rounding grows it.
+        if self.negative && remainder != 0 {
+            let mut carry = 1;
+            for limb in &mut result {
+                let next = u64::from(*limb) + carry;
+                *limb = (next % BASE) as u32;
+                carry = next / BASE;
+                if carry == 0 {
+                    break;
+                }
+            }
+            if carry != 0 {
+                budget.charge_bigint_allocation(std::mem::size_of::<u32>(), span)?;
+                result.try_reserve_exact(1).map_err(|_| allocation(span))?;
+                result.push(1);
+            }
+        }
+        finish(result, self.negative, budget, span)
     }
 }

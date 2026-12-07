@@ -60,3 +60,25 @@ fn inline_and_spilled_output_respect_identical_run_and_check_budget_boundaries()
         }
     }
 }
+
+#[test]
+fn nested_multi_value_print_keeps_the_suspended_outer_buffer_separate() {
+    let program = scarp::compile(
+        r#"
+        funcra inner() -> string {
+            print("inside", 2, "values");
+            return "inner-result";
+        }
+        print("outer prefix", 1, inner(), "outer tail");
+        print("again", 3, true);
+        "#,
+    )
+    .unwrap();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    execute_with_io(&program, &mut out, &mut err).unwrap();
+    assert_eq!(
+        out,
+        b"inside 2 values\nouter prefix 1 inner-result outer tail\nagain 3 true\n"
+    );
+    assert!(err.is_empty());
+}

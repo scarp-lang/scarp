@@ -559,6 +559,140 @@ fn softmax_backward_annihilates_constant_upstream() {
 }
 
 #[test]
+fn axis_log_softmax_stays_in_shifted_coordinates_at_huge_offsets() {
+    let huge = t(
+        &[1e200, f64::MAX, 1e200, f64::MAX, 1e200, f64::MAX],
+        &[3, 2],
+    );
+    for v in values(&log_softmax_axis(&huge, 0, LIMITS).unwrap()) {
+        close(v, -3.0_f64.ln(), 2e-15);
+    }
+    // Both axes must preserve normalization where adding the log partition
+    // to the maximum rounds it away, including at the finite endpoint.
+    let rows = t(&[1e200; 6], &[2, 3]);
+    for v in values(&log_softmax_axis(&rows, 1, LIMITS).unwrap()) {
+        close(v, -3.0_f64.ln(), 2e-15);
+    }
+}
+
+#[test]
+fn axis_softmax_backward_preserves_dominant_residual_on_strided_groups() {
+    let x = t(&[0.0, 1.0e200, -40.0, 1.0e200, -75.0, 1.0e200], &[3, 2]);
+    let g = t(&[1.0, f64::MAX, -1.0, f64::MAX, 2.0, f64::MAX], &[3, 2]);
+    let limits = TensorLimits {
+        max_steps: 192,
+        max_vector_bytes: 96,
+    };
+    let grad = values(&softmax_axis_backward(&x, 0, &g, limits).unwrap());
+    assert_eq!(grad[0], -grad[2] - grad[4]);
+    assert!(grad[0] > 0.0);
+    assert!((grad[0] / 8.496708510583176e-18_f64 - 1.0).abs() < 6e-16);
+    assert_eq!([grad[1], grad[3], grad[5]], [0.0; 3]);
+    assert_eq!(
+        softmax_axis_backward(
+            &x,
+            0,
+            &g,
+            TensorLimits {
+                max_steps: 191,
+                ..limits
+            }
+        )
+        .unwrap_err()
+        .kind,
+        Kind::ExecutionLimit
+    );
+    assert_eq!(
+        softmax_axis_backward(
+            &x,
+            0,
+            &g,
+            TensorLimits {
+                max_vector_bytes: 95,
+                ..limits
+            }
+        )
+        .unwrap_err()
+        .kind,
+        Kind::VectorBudget
+    );
+}
+
+#[test]
+fn axis_softmax_backward_weights_before_unrepresentable_subtraction() {
+    let x = t(&[0.0; 3], &[1, 3]);
+    let g = t(&[f64::MAX, f64::MAX, -f64::MAX], &[1, 3]);
+    let grad = values(&softmax_axis_backward(&x, 1, &g, LIMITS).unwrap());
+    close(grad[0] / f64::MAX, 2.0 / 9.0, 5e-16);
+    close(grad[1] / f64::MAX, 2.0 / 9.0, 5e-16);
+    close(grad[2] / f64::MAX, -4.0 / 9.0, 5e-16);
+}
+
+#[test]
+fn axis_log_softmax_backward_scales_overflowing_gradient_sums() {
+    let x = t(&[0.0, -3.0_f64.ln()], &[1, 2]);
+    let upstream = t(&[f64::MAX, f64::MAX], &[1, 2]);
+    let limits = TensorLimits {
+        max_steps: 76,
+        max_vector_bytes: 32,
+    };
+    let output = values(&log_softmax_axis_backward(&x, 1, &upstream, limits).unwrap());
+    close(output[0] / f64::MAX, -0.5, 1e-15);
+    close(output[1] / f64::MAX, 0.5, 1e-15);
+    assert_eq!(
+        log_softmax_axis_backward(
+            &x,
+            1,
+            &upstream,
+            TensorLimits {
+                max_steps: 75,
+                ..limits
+            }
+        )
+        .unwrap_err()
+        .kind,
+        Kind::ExecutionLimit
+    );
+    assert_eq!(
+        log_softmax_axis_backward(
+            &x,
+            1,
+            &upstream,
+            TensorLimits {
+                max_vector_bytes: 31,
+                ..limits
+            }
+        )
+        .unwrap_err()
+        .kind,
+        Kind::VectorBudget
+    );
+}
+
+#[test]
+fn axis_log_softmax_backward_does_not_amplify_uniform_roundoff() {
+    let x = t(&[1e200; 3], &[3]);
+    let g = t(&[f64::MAX; 3], &[3]);
+    assert_eq!(
+        log_softmax_axis_backward(&x, 0, &g, LIMITS).unwrap(),
+        t(&[0.0; 3], &[3])
+    );
+    let cancelled = t(&[f64::MAX, f64::MAX, -f64::MAX, -f64::MAX], &[2, 2]);
+    let equal_logits = t(&[0.0; 4], &[2, 2]);
+    // On axis zero, the exact sum cancels without needing a retry.
+    assert_eq!(
+        log_softmax_axis_backward(&equal_logits, 0, &cancelled, LIMITS).unwrap(),
+        cancelled
+    );
+    let cancelled = t(&[f64::MAX, f64::MAX, -f64::MAX, -f64::MAX], &[4]);
+    // In contiguous order, the partial sum overflows before cancellation.
+    assert_eq!(
+        log_softmax_axis_backward(&t(&[0.0; 4], &[4]), 0, &cancelled, LIMITS).unwrap(),
+        cancelled
+    );
+}
+
+#[test]
 fn log_softmax_exponentiates_to_normalized_probabilities() {
     let input = t(&[-3.0, 2.0, 5.0, 1.0, -4.0, 7.0], &[2, 3]);
     for axis in 0..2 {

@@ -1,7 +1,7 @@
 //! Explicit vector reverse-mode primitives and immutable gradient updates.
 //! These functions do not record a graph or differentiate user functions.
 
-use super::{buffer, compensated, domain, length_error, vector, Builtin};
+use super::{buffer, compensated, domain, length_error, vector, Builtin, CompensatedSum};
 use crate::{
     diagnostics::{Diagnostic, Span},
     limits::Budget,
@@ -96,7 +96,19 @@ fn softmax_backward(
             normalized.clamp(-1.0, 1.0) * scale
         }
     };
-    for (x, g) in pairs() {
+    let conserve_tail = total == 1.0;
+    let mut dominant = None;
+    let mut tail_gradient = CompensatedSum::default();
+    for (index, (x, g)) in pairs().enumerate() {
+        if conserve_tail && x.get() == maximum {
+            // A total rounded to one implies a unique maximum. Subtracting
+            // the rounded center here would drop its representable gradient.
+            // The softmax Jacobian instead gives this component as the
+            // negative sum of all the other components.
+            dominant = Some(index);
+            output.push(finite_number(0.0, span)?);
+            continue;
+        }
         let p = probability(x.get());
         let difference = g.get() - center;
         // A finite weighted difference can exist even when the unweighted
@@ -106,7 +118,19 @@ fn softmax_backward(
         } else {
             p * g.get() - p * center
         };
-        output.push(finite_number(value, span)?);
+        let value = finite_number(value, span)?;
+        if conserve_tail {
+            // Tail weights have sum at most half an ULP of one. Even with
+            // opposing extreme gradients, this accumulator cannot overflow.
+            tail_gradient.add::<false>(value.get(), span)?;
+        }
+        output.push(value);
+    }
+    if let Some(index) = dominant {
+        let tail = tail_gradient.finish(span)?;
+        if tail != 0.0 {
+            output[index] = finite_number(-tail, span)?;
+        }
     }
     vector(output, span)
 }

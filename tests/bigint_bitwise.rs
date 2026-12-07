@@ -133,3 +133,71 @@ fn invalid_shifts_types_and_resource_limits_are_explicit() {
         assert!(scarp::compile(&format!("print({expr});")).is_err());
     }
 }
+
+#[test]
+fn limb_sized_right_shifts_match_signed_i128_around_all_edges() {
+    use std::fmt::Write;
+    let mut source = String::new();
+    let mut expected = String::new();
+    let radix = 1_000_000_000_i128;
+    for shift in [0, 1, 8, 9, 29, 30, 31, 32, 33, 34, 35, 36] {
+        for magnitude in [
+            0,
+            1,
+            2,
+            i128::from(i64::MAX),
+            radix - 1,
+            radix,
+            radix.pow(2) - 1,
+            radix.pow(2),
+            radix.pow(3) - 1,
+            radix.pow(3),
+            (radix.pow(3) - 1) * (1_i128 << 34) + 1,
+            (1_i128 << 110) - 1,
+        ] {
+            for signed in [magnitude, -magnitude] {
+                writeln!(source, "print(bigint_shr(bigint(\"{signed}\"),{shift}));").unwrap();
+                writeln!(expected, "{}", signed >> shift).unwrap();
+            }
+        }
+    }
+    assert_eq!(run(&source), expected);
+}
+
+#[test]
+fn limb_right_shift_uses_only_output_allocation_and_checks_work_before_publish() {
+    let magnitude = format!("8589934592{}1", "0".repeat(4499)); // 2^33 * 10^4500 + 1
+    let rounded = format!("-1{}1\n", "0".repeat(4499));
+    let source = format!("print(bigint_shr(bigint(\"-{magnitude}\"),33));");
+    let options = ExecutionOptions {
+        max_bigint_bytes: 4 * (502 + 501),
+        limits: scarp::ExecutionLimits {
+            max_steps: 12_500,
+            ..Default::default()
+        },
+        ..ExecutionOptions::default()
+    };
+    let mut stdout = Vec::new();
+    scarp::run_with_options(&source, &mut stdout, options).unwrap();
+    assert_eq!(String::from_utf8(stdout).unwrap(), rounded);
+    let pending = format!("print(\"pending\"); {source}");
+    fail(
+        &pending,
+        ExecutionOptions {
+            max_bigint_bytes: options.max_bigint_bytes - 4,
+            ..options
+        },
+        Kind::BigIntLimit,
+    );
+    fail(
+        &pending,
+        ExecutionOptions {
+            limits: scarp::ExecutionLimits {
+                max_steps: 5_000,
+                ..options.limits
+            },
+            ..options
+        },
+        Kind::ExecutionLimit,
+    );
+}
