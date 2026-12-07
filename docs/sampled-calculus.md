@@ -47,11 +47,12 @@ example is `examples/sampled_calculus.srp` with an exact `.stdout` fixture.
 ## Numerical and resource contract
 
 For consecutive pairs `(x[i], y[i])`, the integration contribution is
-`(x[i+1] - x[i]) * (y[i] + y[i+1]) / 2`. When the interval width is at least one, Scarp halves the width before
-multiplication; for smaller widths it halves the ordinate sum. This
-preserves finite integrals that would otherwise underflow from halving
-a subnormal reading or coordinate width too early. If the ordinate sum
-overflows, it halves both finite ordinates individually before adding.
+`(x[i+1] - x[i]) * (y[i] + y[i+1]) / 2`. Scarp halves the width
+before multiplication when it is at least one or when halving the ordinate
+sum would enter the subnormal range. Otherwise it halves the ordinate sum
+first, preserving narrow widths. This prevents prematurely rounding the
+half-sum when only the final product needs subnormal rounding. If the
+ordinate sum overflows, it halves both finite ordinates before adding.
 Contributions are combined with ordered Neumaier compensation. This
 is **not** exact integration and does not guarantee correct rounding.
 Cancellation can amplify the relative error of rounded individual

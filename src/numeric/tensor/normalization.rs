@@ -12,7 +12,7 @@ use crate::{
     value::{finite_number, FiniteFloat, NumericTensor},
 };
 
-use super::{finish, TensorLimits};
+use super::{finish, variance::exponent_product, TensorLimits};
 
 fn shape_error(message: &str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::VectorLength, Span::default(), message)
@@ -49,6 +49,39 @@ fn epsilon(value: f64) -> Result<f64, Diagnostic> {
             "normalization epsilon must be finite and positive",
         ))
     }
+}
+
+fn affine_value(normalized: f64, scale: f64, bias: f64) -> Result<FiniteFloat, Diagnostic> {
+    let product = normalized * scale;
+    let value = if product.is_finite() {
+        // Keep the existing two rounding steps on the ordinary path.
+        product + bias
+    } else {
+        // The product may exceed the float range even when an opposing
+        // bias brings the final result back into range.
+        normalized.mul_add(scale, bias)
+    };
+    finite_number(value, Span::default())
+}
+
+fn batch_input_gradient(
+    centered: f64,
+    scale: f64,
+    inverse_std: f64,
+    count: f64,
+) -> Result<FiniteFloat, Diagnostic> {
+    let factor = scale * inverse_std / count;
+    let value = if factor.is_normal() || scale == 0.0 {
+        factor * centered
+    } else if centered == 0.0 {
+        // A zero centered gradient is zero even if the factor overflowed.
+        scale * centered
+    } else {
+        // Keep the four bounded factors separate until the final scaling.
+        // The final product can be normal even if the factor was zero or infinite.
+        exponent_product([centered, scale, inverse_std, count.recip()])
+    };
+    finite_number(value, Span::default())
 }
 
 /// Affine normalization in a coordinate system that retains the group's
@@ -175,10 +208,7 @@ pub(crate) fn batch_norm_with_budget(
         for row in 0..rows {
             let index = row * features + feature;
             let xhat = group.normalized(input.cells()[index].get());
-            output[index] = finite_number(
-                xhat * gamma[feature].get() + beta[feature].get(),
-                Span::default(),
-            )?;
+            output[index] = affine_value(xhat, gamma[feature].get(), beta[feature].get())?;
         }
     }
     finish(output, input.shape())
@@ -249,12 +279,8 @@ pub(crate) fn batch_norm_backward_with_budget(
             let g = upstream.cells()[index].get();
             let xhat = group.normalized(input.cells()[index].get());
             let centered = finite_number(count * g - sum_g - xhat * sum_gx, Span::default())?.get();
-            let factor = finite_number(
-                gamma_value.get() * group.physical_inv / count,
-                Span::default(),
-            )?
-            .get();
-            dx[index] = finite_number(factor * centered, Span::default())?;
+            dx[index] =
+                batch_input_gradient(centered, gamma_value.get(), group.physical_inv, count)?;
         }
     }
     Ok((
@@ -298,9 +324,10 @@ pub(crate) fn layer_norm_with_budget(
         let group = statistics(input, start, 1, features, epsilon_value)?;
         for feature in 0..features {
             let xhat = group.normalized(input.cells()[start + feature].get());
-            output.push(finite_number(
-                xhat * gamma[feature].get() + beta[feature].get(),
-                Span::default(),
+            output.push(affine_value(
+                xhat,
+                gamma[feature].get(),
+                beta[feature].get(),
             )?);
         }
     }

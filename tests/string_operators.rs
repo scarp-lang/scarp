@@ -151,3 +151,44 @@ fn repetition_and_concatenation_match_explicit_builtins() {
         }
     }
 }
+
+#[test]
+fn large_repetition_copies_complete_unicode_fragments_without_budget_drift() {
+    use scarp::{
+        numeric::{self, Builtin},
+        value::Value,
+    };
+    let fragments = ["a", "é", "🌍", "i\u{307}:", "a\r\n", "\0終", "बड़ा 🇮🇳"];
+    for text in fragments {
+        for count in [31, 32, 33, 63, 64, 65, 255, 1_000, 4_097] {
+            let bytes = text.len() * count;
+            let args = [Value::from(text), Value::Integer(count as i64)];
+            let result =
+                numeric::evaluate_with_text_limit(Builtin::TextRepeat, &args, bytes as u64, bytes)
+                    .unwrap();
+            assert_eq!(result.as_str().unwrap(), text.repeat(count));
+            assert_eq!(
+                numeric::evaluate_with_text_limit(
+                    Builtin::TextRepeat,
+                    &args,
+                    bytes as u64 - 1,
+                    bytes
+                )
+                .unwrap_err()
+                .kind,
+                Kind::ExecutionLimit
+            );
+            assert_eq!(
+                numeric::evaluate_with_text_limit(
+                    Builtin::TextRepeat,
+                    &args,
+                    bytes as u64,
+                    bytes - 1
+                )
+                .unwrap_err()
+                .kind,
+                Kind::TextConstruction
+            );
+        }
+    }
+}

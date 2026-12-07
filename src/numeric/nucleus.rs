@@ -25,8 +25,9 @@ fn invalid_probabilities(span: Span) -> Diagnostic {
     .with_help("pass softmax(scores) or softmax_temp(scores, temperature) as the first argument")
 }
 
-/// Both built-ins share a stable ranking and quota model. The full bounded
-/// index buffer is required to rank an arbitrary visible probability vector.
+/// Both built-ins share a stable ranking and quota model. A singleton can
+/// skip sorting, but still reserves the full bounded index buffer so public
+/// work and payload limits are independent of the winning probability.
 /// The selected prefix reuses that buffer for top_p; top_p_values allocates
 /// one additional final score vector of exactly the selected length.
 pub(super) fn evaluate(
@@ -60,10 +61,17 @@ pub(super) fn evaluate(
     // Neumaier compensation is used without allocating temporary vectors.
     let mut sum: f64 = 0.0;
     let mut correction: f64 = 0.0;
-    for score in scores {
+    let mut best_index = 0;
+    let mut best_probability = 0.0;
+    for (index, score) in scores.iter().enumerate() {
         let value = score.get();
         if !(0.0..=1.0).contains(&value) {
             return Err(invalid_probabilities(argument_span(0)));
+        }
+        // A strict comparison keeps the first visible index on ties.
+        if value > best_probability {
+            best_index = index;
+            best_probability = value;
         }
         let next = sum + value;
         let delta = if sum >= value {
@@ -80,6 +88,13 @@ pub(super) fn evaluate(
     }
 
     let mut ranked = buffer::<i64>(input.len(), budget, span)?;
+    if mass < 1.0 && best_probability >= mass {
+        // The compensated sum of the first ranked probability is exactly
+        // that probability. Nothing else is needed once it meets the mass.
+        ranked.push(best_index as i64);
+        return materialize(function, scores, ranked, 1, budget, span);
+    }
+
     ranked.extend((0..scores.len()).map(|index| index as i64));
     ranked.sort_unstable_by(|&left, &right| {
         scores[right as usize]
@@ -110,6 +125,17 @@ pub(super) fn evaluate(
         }
     }
 
+    materialize(function, scores, ranked, selected, budget, span)
+}
+
+fn materialize(
+    function: Builtin,
+    scores: &[FiniteFloat],
+    mut ranked: Vec<i64>,
+    selected: usize,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Value, Diagnostic> {
     match function {
         Builtin::TopP => {
             ranked.truncate(selected);

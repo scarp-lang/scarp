@@ -56,24 +56,76 @@ fn geometry(
     Ok((rows, row_width))
 }
 
-fn segment_counts(segment_ids: &[usize], segments: usize) -> Result<Vec<usize>, Diagnostic> {
-    // Segment counts are bounded metadata rather than numerical tensor payload.
-    // Reserve fallibly so a host cannot turn a valid bounded request into an
-    // allocation panic. The segment-count ceiling limits this buffer to 512 KiB
-    // on 64-bit hosts.
-    let mut counts = Vec::new();
-    counts.try_reserve_exact(segments).map_err(|_| {
+fn segment_metadata(length: usize) -> Result<Vec<usize>, Diagnostic> {
+    let mut metadata = Vec::new();
+    metadata.try_reserve_exact(length).map_err(|_| {
         Diagnostic::new(
             DiagnosticKind::VectorAllocation,
             Span::default(),
             "cannot reserve bounded segment metadata",
         )
     })?;
-    counts.resize(segments, 0);
+    metadata.resize(length, 0);
+    Ok(metadata)
+}
+
+fn segment_counts(segment_ids: &[usize], segments: usize) -> Result<Vec<usize>, Diagnostic> {
+    let mut counts = segment_metadata(segments)?;
     for &id in segment_ids {
         counts[id] += 1;
     }
     Ok(counts)
+}
+
+/// Stable counting partition: each segment visits only its own rows.
+///
+/// Offsets and row indices are integer metadata, not tensor payload. Both
+/// dimensions are independently bounded by the existing tensor shape limits.
+struct SegmentRows {
+    offsets: Vec<usize>,
+    rows: Vec<usize>,
+    single_segment_rows: usize,
+}
+
+impl SegmentRows {
+    fn from_counts(segment_ids: &[usize], counts: &[usize]) -> Result<Self, Diagnostic> {
+        if counts.len() == 1 {
+            return Ok(Self {
+                offsets: Vec::new(),
+                rows: Vec::new(),
+                single_segment_rows: segment_ids.len(),
+            });
+        }
+        let mut offsets = segment_metadata(counts.len() + 1)?;
+        let mut rows = segment_metadata(segment_ids.len())?;
+        let mut end = 0;
+        for (offset, count) in offsets.iter_mut().zip(counts) {
+            end += count;
+            *offset = end;
+        }
+        // Writing from the end preserves source order while turning each
+        // segment's end cursor into its start offset without a cursor buffer.
+        for (row, &id) in segment_ids.iter().enumerate().rev() {
+            offsets[id] -= 1;
+            rows[offsets[id]] = row;
+        }
+        offsets[counts.len()] = segment_ids.len();
+        Ok(Self {
+            offsets,
+            rows,
+            single_segment_rows: 0,
+        })
+    }
+
+    fn members(&self, segment: usize) -> impl Iterator<Item = usize> + Clone + '_ {
+        let indexed = if self.offsets.is_empty() {
+            debug_assert_eq!(segment, 0);
+            &[]
+        } else {
+            &self.rows[self.offsets[segment]..self.offsets[segment + 1]]
+        };
+        (0..self.single_segment_rows).chain(indexed.iter().copied())
+    }
 }
 
 fn output_shape(
@@ -124,13 +176,17 @@ pub(crate) fn segment_reduce_with_budget(
     )?;
     let zero = finite_number(0.0, Span::default())?;
     let mut output = buffer(output_count, budget, Span::default())?;
+    if output_count == 0 {
+        return finish(output, &shape[..input.rank()]);
+    }
+    let groups = SegmentRows::from_counts(segment_ids, &counts)?;
     match operation {
         SegmentReduction::Sum | SegmentReduction::Mean => {
             output.resize(output_count, zero);
             for segment in 0..segments {
                 for cell in 0..row_width {
-                    let terms = (0..rows)
-                        .filter(|&row| segment_ids[row] == segment)
+                    let terms = groups
+                        .members(segment)
                         .map(|row| Ok(input.cells()[row * row_width + cell].get()));
                     let mut value = compensated(terms, Span::default())?;
                     if operation == SegmentReduction::Mean && counts[segment] != 0 {
@@ -142,15 +198,12 @@ pub(crate) fn segment_reduce_with_budget(
         }
         SegmentReduction::Maximum => {
             for segment in 0..segments {
-                let first_row = (0..rows)
-                    .find(|&row| segment_ids[row] == segment)
-                    .expect("validated nonempty segment");
+                let mut remaining = groups.members(segment);
+                let first_row = remaining.next().expect("validated nonempty segment");
                 for cell in 0..row_width {
                     let mut best = input.cells()[first_row * row_width + cell].get();
-                    for (row, &id) in segment_ids.iter().enumerate().skip(first_row + 1) {
-                        if id == segment {
-                            best = best.max(input.cells()[row * row_width + cell].get());
-                        }
+                    for row in remaining.clone() {
+                        best = best.max(input.cells()[row * row_width + cell].get());
                     }
                     output.push(finite_number(best, Span::default())?);
                 }
@@ -226,20 +279,21 @@ pub(crate) fn segment_reduce_backward_with_budget(
             }
         }
         SegmentReduction::Maximum => {
+            if input.is_empty() {
+                return finish(output, input.shape());
+            }
+            let groups = SegmentRows::from_counts(segment_ids, &counts)?;
             for segment in 0..segments {
-                let first_row = (0..rows)
-                    .find(|&row| segment_ids[row] == segment)
-                    .expect("validated nonempty segment");
+                let mut remaining = groups.members(segment);
+                let first_row = remaining.next().expect("validated nonempty segment");
                 for cell in 0..row_width {
                     let mut selected = first_row;
                     let mut best = input.cells()[first_row * row_width + cell].get();
-                    for (row, &id) in segment_ids.iter().enumerate().skip(first_row + 1) {
-                        if id == segment {
-                            let value = input.cells()[row * row_width + cell].get();
-                            if value > best {
-                                best = value;
-                                selected = row;
-                            }
+                    for row in remaining.clone() {
+                        let value = input.cells()[row * row_width + cell].get();
+                        if value > best {
+                            best = value;
+                            selected = row;
                         }
                     }
                     output[selected * row_width + cell] =

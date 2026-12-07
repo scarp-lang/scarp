@@ -2129,19 +2129,14 @@ fn resolve_expression(
                         format!("field access requires a record, found {kind}"),
                     )
                 })?;
-                let (index_in_layout, (_, field_type)) = record
-                    .fields()
-                    .iter()
-                    .enumerate()
-                    .find(|(_, (field, _))| field == name)
-                    .ok_or_else(|| {
-                        records::field_error(
-                            *name_span,
-                            format!("{} has no field {name:?}", record.name()),
-                        )
-                    })?;
+                let index_in_layout = record.field_offset(name).ok_or_else(|| {
+                    records::field_error(
+                        *name_span,
+                        format!("{} has no field {name:?}", record.name()),
+                    )
+                })?;
                 node_metadata.insert(index, NodeMetadata::Field(index_in_layout));
-                (field_type.clone(), None)
+                (record.fields()[index_in_layout].1.clone(), None)
             }
             ExpressionKind::Tuple { elements } => {
                 let mut members = Vec::new();

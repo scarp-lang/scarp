@@ -243,6 +243,107 @@ fn nucleus_preserves_mass_threshold_and_extra_allocation_boundaries() {
 }
 
 #[test]
+fn singleton_selects_the_global_maximum_and_first_visible_tie() {
+    assert_eq!(
+        output(
+            "bind p=window([9.0,0.125,0.375,0.375,0.125,9.0],1,4); print(top_p(p,0.125)); print(top_p_values(p,0.375)); print(top_p(p,0.37500000000000006));"
+        ),
+        "[integer: 1]\n[0.375]\n[integer: 1, 2]\n"
+    );
+    assert_eq!(indices(&[0.25, 0.625, 0.125], 0.125), vec![1]);
+    assert_eq!(indices(&[0.125, 0.25, 0.625], 0.625), vec![2]);
+    for rank in 0..4 {
+        let mut p = [0.125; 4];
+        p[rank] = 0.625;
+        let args = inputs(&p, 0.625);
+        assert_eq!(
+            numeric::evaluate_with_vector_limit(Builtin::TopP, &args, 28, 32)
+                .unwrap()
+                .as_integers()
+                .unwrap()
+                .as_slice(),
+            &[rank as i64]
+        );
+        let values =
+            numeric::evaluate_with_vector_limit(Builtin::TopPValues, &args, 28, 40).unwrap();
+        assert_eq!(
+            values.as_vector().unwrap().as_slice()[0].get().to_bits(),
+            0.625_f64.to_bits()
+        );
+        for (function, byte_limit) in [(Builtin::TopP, 32), (Builtin::TopPValues, 40)] {
+            assert_eq!(
+                numeric::evaluate_with_vector_limit(function, &args, 28, byte_limit - 1)
+                    .unwrap_err()
+                    .kind,
+                Kind::VectorBudget
+            );
+            assert_eq!(
+                numeric::evaluate_with_vector_limit(function, &args, 27, byte_limit)
+                    .unwrap_err()
+                    .kind,
+                Kind::ExecutionLimit
+            );
+        }
+    }
+}
+
+#[test]
+fn singleton_path_never_skips_remaining_validation() {
+    for name in ["top_p", "top_p_values"] {
+        for entries in ["0.75,0.25,-0.125,0.125", "0.75,0.125,0.0625"] {
+            let source = format!("print(\"staged\"); print({name}([{entries}],0.5));");
+            let error = fails_atomically(&source, Kind::NumericDomain);
+            assert_eq!(
+                &source[error.span.start..error.span.end],
+                format!("[{entries}]")
+            );
+        }
+    }
+}
+
+#[test]
+fn dyadic_distributions_cover_the_singleton_to_prefix_boundary() {
+    // With eighths, the compensated running sum is exact. Enumerate every
+    // four-slot distribution and every nonzero mass up to and including one.
+    for a in 0..=8 {
+        for b in 0..=8 - a {
+            for c in 0..=8 - a - b {
+                let weights = [a, b, c, 8 - a - b - c];
+                let probabilities = weights.map(|weight| f64::from(weight) / 8.0);
+                let mut order = [0, 1, 2, 3];
+                order.sort_by_key(|&i| (std::cmp::Reverse(weights[i]), i));
+                for threshold in 1..=8 {
+                    let mut mass = 0;
+                    let mut expected = Vec::new();
+                    for &i in &order {
+                        mass += weights[i];
+                        expected.push(i);
+                        if threshold < 8 && mass >= threshold {
+                            break;
+                        }
+                    }
+                    let cutoff = f64::from(threshold) / 8.0;
+                    let args = inputs(&probabilities, cutoff);
+                    let chosen = indices(&probabilities, cutoff);
+                    assert!(chosen
+                        .iter()
+                        .copied()
+                        .eq(expected.iter().map(|&i| i as i64)));
+                    let values = numeric::evaluate(Builtin::TopPValues, &args, 28).unwrap();
+                    assert!(values
+                        .as_vector()
+                        .unwrap()
+                        .as_slice()
+                        .iter()
+                        .map(|value| value.get().to_bits())
+                        .eq(expected.iter().map(|&i| probabilities[i].to_bits())));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn maximum_vector_remains_bounded_and_deterministic() {
     let mut probabilities = vec![0.0; MAX_VECTOR_LENGTH];
     probabilities[0] = 1.0;

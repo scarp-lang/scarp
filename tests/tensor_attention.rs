@@ -364,3 +364,58 @@ fn generated_small_attention_cases_are_finite() {
         }
     }
 }
+
+#[test]
+fn subnormal_keys_can_change_softmax_after_multiplication() {
+    let tiny = f64::from_bits(4);
+    let mut q = [0.0; 64];
+    q[0] = f64::MAX;
+    let mut key = [0.0; 128];
+    key[0] = tiny;
+    let q = t(&q, &[1, 64]);
+    let key = t(&key, &[2, 64]);
+    let value = t(&[1.0, 0.0], &[2, 1]);
+    let result = scaled_dot_product_attention(&q, &key, &value, false, LIMITS).unwrap();
+    let score = (f64::MAX / 8.0) * tiny;
+    let expected = 1.0 / (1.0 + (-score).exp());
+    assert!(expected > 0.5);
+    assert_eq!(result.cells()[0].get(), expected);
+}
+
+#[test]
+fn subnormal_query_and_key_entries_retain_finite_adjoints() {
+    let tiny = f64::from_bits(4);
+    let mut q = [0.0; 64];
+    q[0] = tiny;
+    let mut key = [0.0; 128];
+    key[0] = tiny;
+    let q = t(&q, &[1, 64]);
+    let key = t(&key, &[2, 64]);
+    let value = t(&[1.0, -1.0], &[2, 1]);
+    let dy = t(&[f64::MAX], &[1, 1]);
+    let (dq, dk, dv) =
+        scaled_dot_product_attention_backward(&q, &key, &value, false, &dy, LIMITS).unwrap();
+    // Both forward logits round to zero. The value dot products are +MAX
+    // and -MAX, so the score adjoints are +MAX/2 and -MAX/2.
+    let expected = (f64::MAX / 16.0) * tiny;
+    assert!(expected > 0.0);
+    assert_eq!(dq.cells()[0].get(), expected);
+    assert_eq!(dk.cells()[0].get(), expected);
+    assert_eq!(dk.cells()[64].get(), -expected);
+    assert_eq!(dv, t(&[f64::MAX / 2.0, f64::MAX / 2.0], &[2, 1]));
+}
+
+#[test]
+fn softmax_adjoint_scales_the_difference_when_only_the_difference_overflows() {
+    let q = t(&[0.0], &[1, 1]);
+    let key = t(&[-1.0, 0.0, 1.0], &[3, 1]);
+    let value = t(&[f64::MAX, f64::MAX, -f64::MAX], &[3, 1]);
+    let dy = t(&[1.0], &[1, 1]);
+    let (dq, dk, dv) =
+        scaled_dot_product_attention_backward(&q, &key, &value, false, &dy, LIMITS).unwrap();
+    // Each weight is 1/3, so the weighted value is MAX/3. MAX/3 - (-MAX)
+    // won't fit, but scaling by 1/3 first keeps all contributions finite.
+    close(dq.cells()[0].get() / f64::MAX, -2.0 / 3.0);
+    assert_eq!(dk, t(&[0.0, 0.0, 0.0], &[3, 1]));
+    assert_eq!(dv, t(&[1.0 / 3.0; 3], &[3, 1]));
+}

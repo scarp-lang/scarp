@@ -129,6 +129,46 @@ fn extreme_finite_data_preserves_subnormal_areas_and_finite_large_slopes() {
 }
 
 #[test]
+fn narrow_interval_areas_round_once_at_the_subnormal_boundary() {
+    // These sums are integer multiples of the least subnormal, including
+    // near-normal sums whose half would round before multiplication.
+    let coefficients = [
+        1,
+        3,
+        5,
+        (1 << 52) - 1,
+        1 << 52,
+        (1 << 52) + 1,
+        (1 << 53) - 1,
+    ];
+    for coefficient in coefficients {
+        for width in 1..256_u64 {
+            let x = [0.0, width as f64 / 256.0];
+            let numerator = coefficient * width;
+            let floor = numerator / 512;
+            let remainder = numerator % 512;
+            let rounded = floor + u64::from(remainder > 256 || remainder == 256 && floor & 1 == 1);
+            for sign in [0, 1_u64 << 63] {
+                let y = [f64::from_bits(sign | coefficient), 0.0];
+                let expected = if rounded == 0 { 0 } else { sign | rounded };
+                let total = call(Builtin::SampleArea, &x, &y)
+                    .unwrap()
+                    .as_float()
+                    .unwrap();
+                let prefix = call(Builtin::SampleCumulativeArea, &x, &y).unwrap();
+                let last = prefix.as_vector().unwrap().as_slice()[1].get();
+                assert_eq!(
+                    total.to_bits(),
+                    expected,
+                    "coefficient={coefficient} width={width}/256 sign={sign}"
+                );
+                assert_eq!(last.to_bits(), expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn no_empty_singleton_mismatch_duplicate_or_reversed_grid() {
     for (x, y, kind) in [
         (vec![], vec![], Kind::NumericDomain),

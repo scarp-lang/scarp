@@ -13,6 +13,8 @@ use crate::{
 
 use super::{finish, TensorLimits};
 
+mod exact_products;
+
 fn shape_error(message: &str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::VectorLength, Span::default(), message)
 }
@@ -135,7 +137,17 @@ fn solve_scratch(
         for column in 0..columns {
             let mut value = rhs[row * columns + column];
             for k in row + 1..n {
-                value = finite(value - finite(a[row * n + k] * rhs[k * columns + column])?)?;
+                let coefficient = a[row * n + k];
+                let solved = rhs[k * columns + column];
+                let product = coefficient * solved;
+                // Keep the established two-rounding path for finite products.
+                // If the product alone overflows, combine it with the current
+                // residual before rounding so representable cancellation works.
+                value = finite(if product.is_finite() {
+                    value - product
+                } else {
+                    (-coefficient).mul_add(solved, value)
+                })?;
             }
             rhs[row * columns + column] = finite(value / diagonal)?;
         }
@@ -171,6 +183,68 @@ pub(crate) fn matrix_solve_with_budget(
     finish(output, &shape)
 }
 
+/// Magnitude normalized to [1, 2) with the binary scale carried separately.
+/// A matrix's intermediate pivot product need not fit in a float even when
+/// its determinant is finite, zero, or subnormal.
+struct PivotProduct {
+    mantissa: f64,
+    exponent: i32,
+    negative: bool,
+}
+
+impl PivotProduct {
+    const FRACTION_MASK: u64 = (1_u64 << 52) - 1;
+    const ONE_EXPONENT: u64 = 1023_u64 << 52;
+
+    fn new() -> Self {
+        Self {
+            mantissa: 1.0,
+            exponent: 0,
+            negative: false,
+        }
+    }
+
+    fn multiply(&mut self, pivot: f64) {
+        debug_assert!(pivot != 0.0 && pivot.is_finite());
+        self.negative ^= pivot.is_sign_negative();
+        let magnitude = pivot.abs();
+        let (bits, adjustment) = if magnitude.is_subnormal() {
+            // Multiplication by 2^52 lifts every nonzero subnormal into
+            // the normal range without rounding off any of its bits.
+            ((magnitude * 4_503_599_627_370_496.0).to_bits(), -52)
+        } else {
+            (magnitude.to_bits(), 0)
+        };
+        let exponent = (bits >> 52) as i32 - 1023 + adjustment;
+        let mantissa = f64::from_bits((bits & Self::FRACTION_MASK) | Self::ONE_EXPONENT);
+        self.mantissa *= mantissa;
+        self.exponent += exponent;
+        if self.mantissa >= 2.0 {
+            self.mantissa *= 0.5;
+            self.exponent += 1;
+        }
+    }
+
+    fn normal_power_of_two(exponent: i32) -> f64 {
+        debug_assert!((-1022..=1023).contains(&exponent));
+        f64::from_bits(((exponent + 1023) as u64) << 52)
+    }
+
+    fn finish(self) -> Result<f64, Diagnostic> {
+        let magnitude = match self.exponent {
+            1024.. => f64::INFINITY,
+            -1022..=1023 => self.mantissa * Self::normal_power_of_two(self.exponent),
+            -1075..=-1023 => {
+                // Keep the first scaling normal and exact, then round
+                // only once at the end into the subnormal range.
+                self.mantissa * Self::normal_power_of_two(self.exponent + 1022) * f64::MIN_POSITIVE
+            }
+            _ => 0.0,
+        };
+        finite(if self.negative { -magnitude } else { magnitude })
+    }
+}
+
 pub fn matrix_determinant(matrix: &NumericTensor, limits: TensorLimits) -> Result<f64, Diagnostic> {
     let mut budget = limits.budget();
     matrix_determinant_with_budget(matrix, &mut budget)
@@ -192,8 +266,7 @@ pub(crate) fn matrix_determinant_with_budget(
         Span::default(),
     )?;
     let mut a = copy_f64(matrix.cells(), budget)?;
-    let mut sign = 1.0;
-    let mut determinant = 1.0;
+    let mut determinant = PivotProduct::new();
     for k in 0..n {
         let pivot = pivot_row(&a, n, k);
         if a[pivot * n + k] == 0.0 {
@@ -201,10 +274,10 @@ pub(crate) fn matrix_determinant_with_budget(
         }
         if pivot != k {
             swap_rows(&mut a, n, k, pivot);
-            sign = -sign;
+            determinant.negative = !determinant.negative;
         }
         let diagonal = a[k * n + k];
-        determinant = finite(determinant * diagonal)?;
+        determinant.multiply(diagonal);
         for row in k + 1..n {
             let factor = finite(a[row * n + k] / diagonal)?;
             a[row * n + k] = 0.0;
@@ -214,7 +287,7 @@ pub(crate) fn matrix_determinant_with_budget(
             }
         }
     }
-    finite(sign * determinant)
+    determinant.finish()
 }
 
 pub fn matrix_inverse(
@@ -299,37 +372,43 @@ pub(crate) fn matrix_solve_backward_with_budget(
     )?;
     let mut gradient_matrix = buffer(n * n, budget, Span::default())?;
     for row in 0..n {
+        let left = &gradient_rhs.cells()[row * columns..(row + 1) * columns];
         for column in 0..n {
-            let terms = (0..columns).map(|rhs_column| {
-                let left = if gradient_rhs.rank() == 1 {
-                    gradient_rhs.cells()[row].get()
-                } else {
-                    gradient_rhs.cells()[row * columns + rhs_column].get()
-                };
-                let right = if solution.rank() == 1 {
-                    solution.cells()[column].get()
-                } else {
-                    solution.cells()[column * columns + rhs_column].get()
-                };
-                finite(left * right)
-            });
-            let mut sum = 0.0;
-            let mut correction = 0.0;
-            for value in terms {
-                let value = value?;
-                let next = finite(sum + value)?;
-                let delta = if sum.abs() >= value.abs() {
-                    (sum - next) + value
-                } else {
-                    (value - next) + sum
-                };
-                correction = finite(correction + delta)?;
-                sum = next;
-            }
-            gradient_matrix.push(finite_number(-finite(sum + correction)?, Span::default())?);
+            let right = &solution.cells()[column * columns..(column + 1) * columns];
+            let value = match compensated_product_sum(left, right) {
+                Some(value) => value,
+                None => exact_products::dot(left, right, budget)?,
+            };
+            gradient_matrix.push(finite_number(-value, Span::default())?);
         }
     }
     Ok((finish(gradient_matrix, &[n, n])?, gradient_rhs))
+}
+
+// Preserve the common path's two separate roundings and Neumaier order.
+// Only a nonfinite intermediate requests the slower exact replay.
+fn compensated_product_sum(left: &[FiniteFloat], right: &[FiniteFloat]) -> Option<f64> {
+    let mut sum = 0.0_f64;
+    let mut correction = 0.0_f64;
+    for (left, right) in left.iter().zip(right) {
+        let value = left.get() * right.get();
+        let next = sum + value;
+        if !value.is_finite() || !next.is_finite() {
+            return None;
+        }
+        let delta = if sum.abs() >= value.abs() {
+            (sum - next) + value
+        } else {
+            (value - next) + sum
+        };
+        correction += delta;
+        if !correction.is_finite() {
+            return None;
+        }
+        sum = next;
+    }
+    let result = sum + correction;
+    result.is_finite().then_some(result)
 }
 
 #[cfg(test)]

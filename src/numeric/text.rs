@@ -10,6 +10,56 @@ pub(super) fn reserve(bytes: usize, budget: &mut Budget, span: Span) -> Result<S
         .map_err(|_| text_construction(span, "could not reserve string result storage"))?;
     Ok(result)
 }
+// For many copies of a short ASCII fragment, fill the already reserved payload
+// by doubling its initialized prefix, then append the remaining prefix once.
+// Every copied range starts on a whole fragment and ends on a boundary.
+fn repeat_small_fragment(text: &str, requested: usize, reserved: String) -> String {
+    debug_assert!(!text.is_empty() && requested % text.len() == 0);
+    let mut bytes = reserved.into_bytes();
+    debug_assert!(bytes.is_empty() && bytes.capacity() >= requested);
+    bytes.extend_from_slice(text.as_bytes());
+    while bytes.len() < requested {
+        let copy = bytes.len().min(requested - bytes.len());
+        bytes.extend_from_within(..copy);
+    }
+    String::from_utf8(bytes).expect("copies of complete UTF-8 fragments are valid UTF-8")
+}
+
+// Return the argument with the first invalid bound, retaining the original
+// start-before-count diagnostic rule. The caller has checked start <= end.
+fn scalar_slice_offsets(
+    text: &str,
+    start: usize,
+    end: usize,
+) -> Result<std::ops::Range<usize>, usize> {
+    if start > text.len() {
+        return Err(1);
+    }
+    // The optimized byte scan only needs to inspect the requested prefix.
+    // An ASCII prefix has identical scalar and byte indices even when the
+    // remaining text contains multi-byte scalars.
+    if end >= 64 && end <= text.len() && text.as_bytes()[..end].is_ascii() {
+        return Ok(start..end);
+    }
+
+    let mut begin = None;
+    // Include EOF so start == length and count == 0 are well-defined.
+    for (index, offset) in text
+        .char_indices()
+        .map(|(byte, _)| byte)
+        .chain(std::iter::once(text.len()))
+        .enumerate()
+    {
+        if index == start {
+            begin = Some(offset);
+        }
+        if index == end {
+            return Ok(begin.expect("start precedes end")..offset);
+        }
+    }
+    Err(if begin.is_some() { 2 } else { 1 })
+}
+
 fn size_error(span: Span) -> Diagnostic {
     text_construction(span, "string result size is too large")
 }
@@ -105,9 +155,7 @@ pub(super) fn evaluate(
             result
         }
         Builtin::TextLower | Builtin::TextUpper => {
-            // Unicode scalar case mappings may expand (e.g. U+0130 lowercases
-            // to two scalars). Count exact UTF-8 bytes before reserving storage.
-            // The two full traversals are charged independently of output bytes.
+            // Charge both abstract traversals independently of output bytes.
             budget.charge(
                 u64::try_from(text.len())
                     .unwrap_or(u64::MAX)
@@ -115,6 +163,20 @@ pub(super) fn evaluate(
                     .max(1),
                 span,
             )?;
+            if text.len() >= 64 && text.is_ascii() {
+                // ASCII mappings cannot expand. Copy once into the exact
+                // charged result, then map its bytes without UTF-8 decoding.
+                let mut result = reserve(text.len(), budget, span)?;
+                result.push_str(text);
+                if function == Builtin::TextLower {
+                    result.make_ascii_lowercase();
+                } else {
+                    result.make_ascii_uppercase();
+                }
+                return Ok(Value::from(result));
+            }
+            // Unicode scalar case mappings may expand (e.g. U+0130 lowercases
+            // to two scalars). Count exact UTF-8 bytes before reserving storage.
             let mut bytes = 0usize;
             for scalar in text.chars() {
                 let mapped_bytes: usize = if function == Builtin::TextLower {
@@ -174,10 +236,14 @@ pub(super) fn evaluate(
                     .checked_mul(count)
                     .ok_or_else(|| size_error(span))?;
                 let mut result = reserve(bytes, budget, span)?;
-                for _ in 0..count {
-                    result.push_str(text);
+                if count >= 32 && text.len() <= 32 && text.is_ascii() {
+                    repeat_small_fragment(text, bytes, result)
+                } else {
+                    for _ in 0..count {
+                        result.push_str(text);
+                    }
+                    result
                 }
-                result
             }
         }
         Builtin::TextSlice => {
@@ -189,26 +255,9 @@ pub(super) fn evaluate(
                 .checked_add(count)
                 .ok_or_else(|| slice_error(argument_span(2)))?;
             budget.charge(u64::try_from(text.len()).unwrap_or(u64::MAX).max(1), span)?;
-            let mut begin = None;
-            let mut finish = None;
-            // Include EOF so start == length and count == 0 are well-defined.
-            for (index, offset) in text
-                .char_indices()
-                .map(|(byte, _)| byte)
-                .chain(std::iter::once(text.len()))
-                .enumerate()
-            {
-                if index == start {
-                    begin = Some(offset);
-                }
-                if index == end {
-                    finish = Some(offset);
-                    break;
-                }
-            }
-            let begin = begin.ok_or_else(|| slice_error(argument_span(1)))?;
-            let finish = finish.ok_or_else(|| slice_error(argument_span(2)))?;
-            let slice = &text[begin..finish];
+            let offsets = scalar_slice_offsets(text, start, end)
+                .map_err(|argument| slice_error(argument_span(argument)))?;
+            let slice = &text[offsets];
             let mut result = reserve(slice.len(), budget, span)?;
             result.push_str(slice);
             result

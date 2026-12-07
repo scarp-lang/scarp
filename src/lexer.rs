@@ -269,10 +269,10 @@ impl Lexer<'_> {
                     TokenKind::Semicolon
                 }
                 '"' if self.source[self.cursor..].starts_with("\"\"\"") => {
-                    TokenKind::String(self.literal_text(3, "\"\"\"", true)?)
+                    TokenKind::String(self.literal_text(3, true)?)
                 }
                 'r' if self.source[self.cursor..].starts_with("r\"") => {
-                    TokenKind::String(self.literal_text(2, "\"", false)?)
+                    TokenKind::String(self.literal_text(2, false)?)
                 }
                 'r' if self.source[self.cursor..].starts_with("r#") => {
                     // A hash opener is only a string when followed by a
@@ -501,26 +501,28 @@ impl Lexer<'_> {
     }
 
     // Raw and triple-quoted literals retain their bytes, without escape decoding.
-    fn literal_text(
-        &mut self,
-        prefix: usize,
-        delimiter: &str,
-        multiline: bool,
-    ) -> Result<String, Diagnostic> {
+    fn literal_text(&mut self, prefix: usize, multiline: bool) -> Result<String, Diagnostic> {
         let start = self.cursor;
-        self.cursor += prefix;
-        let body = self.cursor;
-        while self.cursor < self.source.len() {
-            if self.source[self.cursor..].starts_with(delimiter) {
-                let value = self.source[body..self.cursor].to_string();
-                self.cursor += delimiter.len();
-                return Ok(value);
-            }
-            if !multiline && matches!(self.peek(), Some('\n' | '\r')) {
-                break;
-            }
-            self.bump();
+        let body = start + prefix;
+        let tail = &self.source[body..];
+        // Each delimiter begins with ASCII, which cannot occur within a
+        // multibyte scalar. Find the structural marker without decoding or
+        // allocating the raw body; all resulting offsets are byte boundaries.
+        let (close, stop, width) = if multiline {
+            let close = tail.find("\"\"\"");
+            (close, close.unwrap_or(tail.len()), 3)
+        } else {
+            let stop = tail.find(['"', '\n', '\r']).unwrap_or(tail.len());
+            let close = (tail.as_bytes().get(stop) == Some(&b'"')).then_some(stop);
+            (close, stop, 1)
+        };
+        if let Some(close) = close {
+            self.cursor = body + close + width;
+            return Ok(tail[..close].to_owned());
         }
+        // The original diagnostic ends at (but does not eat) the first
+        // line terminator, or EOF if no terminator or closer is present.
+        self.cursor = body + stop;
         Err(Diagnostic::new(
             DiagnosticKind::UnterminatedString,
             Span::new(start, self.cursor),

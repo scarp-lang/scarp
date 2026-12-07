@@ -1,6 +1,7 @@
 //! Deterministic, bounded Top-K decoding for finite model scores.
 //!
-//! A worst-first heap retains only K candidate indices. Ties use the
+//! Partial selection uses a worst-first heap of K indices. Singleton and
+//! full rankings bypass heap maintenance. Ties use the
 //! original zero-based index, not host sort implementation details; signed
 //! zero compares equal, and the retained float keeps its original bits.
 
@@ -18,20 +19,9 @@ fn worse(scores: &[FiniteFloat], candidate: i64, incumbent: i64) -> bool {
     better(scores, incumbent, candidate)
 }
 
-fn sift_up(heap: &mut [i64], scores: &[FiniteFloat]) {
-    let mut child = heap.len() - 1;
-    while child > 0 {
-        let parent = (child - 1) / 2;
-        if !worse(scores, heap[child], heap[parent]) {
-            break;
-        }
-        heap.swap(child, parent);
-        child = parent;
-    }
-}
-
-fn sift_down(heap: &mut [i64], scores: &[FiniteFloat]) {
-    let mut parent = 0;
+// Hold the displaced candidate in a local, moving each child only once.
+fn sift_down(heap: &mut [i64], scores: &[FiniteFloat], mut parent: usize) {
+    let candidate = heap[parent];
     loop {
         let left = parent * 2 + 1;
         if left >= heap.len() {
@@ -43,12 +33,58 @@ fn sift_down(heap: &mut [i64], scores: &[FiniteFloat]) {
         } else {
             left
         };
-        if !worse(scores, heap[worst], heap[parent]) {
+        if !worse(scores, heap[worst], candidate) {
             break;
         }
-        heap.swap(parent, worst);
+        heap[parent] = heap[worst];
         parent = worst;
     }
+    heap[parent] = candidate;
+}
+
+fn winner(scores: &[FiniteFloat]) -> i64 {
+    debug_assert!(!scores.is_empty());
+    let mut best = 0;
+    for index in 1..scores.len() as i64 {
+        if better(scores, index, best) {
+            best = index;
+        }
+    }
+    best
+}
+
+fn rank_indices(scores: &[FiniteFloat], indices: &mut Vec<i64>, count: usize) {
+    debug_assert!(indices.is_empty() && indices.capacity() >= count);
+    debug_assert!(count <= scores.len());
+    if count == 0 {
+        return;
+    }
+    if count == 1 {
+        indices.push(winner(scores));
+        return;
+    }
+    indices.extend(0..count as i64);
+    if count < scores.len() {
+        // Bottom-up construction of the initial heap visits only internal
+        // nodes, and takes O(count) regardless of the scores' input order.
+        for parent in (0..count / 2).rev() {
+            sift_down(indices, scores, parent);
+        }
+        for index in count as i64..scores.len() as i64 {
+            if better(scores, index, indices[0]) {
+                indices[0] = index;
+                sift_down(indices, scores, 0);
+            }
+        }
+    }
+    // A full ranking already has its complete index set. No heap needed.
+    indices.sort_unstable_by(|&left, &right| {
+        scores[right as usize]
+            .get()
+            .partial_cmp(&scores[left as usize].get())
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| left.cmp(&right))
+    });
 }
 
 fn count_error(span: Span, count: i64, length: usize) -> Diagnostic {
@@ -84,30 +120,19 @@ pub(super) fn evaluate(
     let work = (input.len() as u64 + count as u64) * levels;
     budget.charge(work, span)?;
 
-    // This is the only auxiliary heap. Each element is the final integer
-    // index, so topk does not allocate and copy a second index buffer.
-    let mut heap = buffer::<i64>(count, budget, span)?;
-    if count > 0 {
-        for index in 0..scores.len() {
-            if heap.len() < count {
-                heap.push(index as i64);
-                sift_up(&mut heap, scores);
-            } else if better(scores, index as i64, heap[0]) {
-                heap[0] = index as i64;
-                sift_down(&mut heap, scores);
-            }
-        }
+    // Preserve the precharged work for every count so existing step
+    // ceilings do not depend on which ranking route gets selected.
+    if count == 1 && matches!(function, Builtin::TopKValues) {
+        // No heap or temporary index vector for a single score.
+        let mut values = buffer::<FiniteFloat>(1, budget, span)?;
+        values.push(scores[winner(scores) as usize]);
+        return vector(values, span);
     }
 
-    // Always rank greatest score first, and earliest original index first
-    // for equal values. Numerical equality intentionally merges +/-0.0.
-    heap.sort_unstable_by(|&left, &right| {
-        scores[right as usize]
-            .get()
-            .partial_cmp(&scores[left as usize].get())
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| left.cmp(&right))
-    });
+    // This is the only index buffer. TopK reuses it as the final result.
+    let mut heap = buffer::<i64>(count, budget, span)?;
+    rank_indices(scores, &mut heap, count);
+
     match function {
         Builtin::TopK => crate::value::IntegerVector::from_values(heap)
             .map(Value::Integers)

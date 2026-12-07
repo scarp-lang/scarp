@@ -18,18 +18,13 @@ pub(super) fn constructor(
     syntax: &Expression,
 ) -> Result<(SourceType, NodeMetadata), Diagnostic> {
     let variant = kind.as_variant().expect("variant lookup");
-    let (tag, (_, expected)) = variant
-        .cases()
-        .iter()
-        .enumerate()
-        .find(|(_, (case, _))| case == &constructor.tag)
-        .ok_or_else(|| {
-            case_error(
-                constructor.tag_span,
-                format!("{} has no case {:?}", variant.name(), constructor.tag),
-            )
-        })?;
-    match (expected, constructor.payload) {
+    let tag = variant.case_offset(&constructor.tag).ok_or_else(|| {
+        case_error(
+            constructor.tag_span,
+            format!("{} has no case {:?}", variant.name(), constructor.tag),
+        )
+    })?;
+    match (&variant.cases()[tag].1, constructor.payload) {
         (Some(expected), Some(payload)) => {
             require_type(&types[payload], expected, syntax.nodes()[payload].span)?
         }
@@ -124,26 +119,23 @@ impl Resolver<'_> {
                 tags.push(None);
                 continue;
             }
-            let (tag, (_, payload)) = cases
-                .iter()
-                .enumerate()
-                .find(|(_, (name, _))| name == &arm.tag)
-                .ok_or_else(|| {
-                    case_error(
-                        arm.tag_span,
-                        format!("{} has no case {:?}", layout.name(), arm.tag),
-                    )
-                })?;
+            let tag = layout.case_offset(&arm.tag).ok_or_else(|| {
+                case_error(
+                    arm.tag_span,
+                    format!("{} has no case {:?}", layout.name(), arm.tag),
+                )
+            })?;
             if let Some(first) = covered[tag].replace(arm.tag_span) {
                 return Err(
                     coverage_error(arm.tag_span, format!("duplicate case {:?}", arm.tag))
                         .with_related(first, "the first arm is here"),
                 );
             }
-            if payload.is_some() != arm.payload.is_some() {
+            let has_payload = cases[tag].1.is_some();
+            if has_payload != arm.payload.is_some() {
                 return Err(case_error(
                     arm.tag_span,
-                    if payload.is_some() {
+                    if has_payload {
                         "use a payload binding or explicit discard, for example Case(_)"
                     } else {
                         "this case has no payload"

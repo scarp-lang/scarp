@@ -227,3 +227,70 @@ fn generated_metric_outputs_are_finite() {
         }
     }
 }
+
+#[test]
+fn squared_vjp_preserves_small_differences_with_enormous_upstream() {
+    let tiny = f64::from_bits(1);
+    let a = t(&[tiny, 0.0, -0.25, f64::MAX], &[1, 4]);
+    let b = t(&[0.0, 0.0, 0.0, f64::MAX], &[1, 4]);
+    let g = t(&[f64::MAX], &[1, 1]);
+    let (left, right) =
+        pairwise_backward(PairwiseMetric::SquaredEuclidean, &a, &b, &g, LIMITS).unwrap();
+    let positive = 2.0 * (f64::MAX * tiny);
+    assert_eq!(left, t(&[positive, 0.0, -f64::MAX / 2.0, 0.0], &[1, 4]));
+    assert_eq!(right, t(&[-positive, 0.0, f64::MAX / 2.0, 0.0], &[1, 4]));
+    assert!(positive > 0.0);
+}
+
+#[test]
+fn squared_vjp_weights_differences_beyond_the_finite_range_before_doubling() {
+    let a = t(&[f64::MAX, -f64::MAX, 3.0], &[1, 3]);
+    let b = t(&[-f64::MAX, f64::MAX, 1.0], &[1, 3]);
+    let metric = PairwiseMetric::SquaredEuclidean;
+    // The unweighted squared distance is still a genuine out-of-range result.
+    assert_eq!(
+        pairwise(metric, &a, &b, LIMITS).unwrap_err().kind,
+        Kind::NonFiniteNumber
+    );
+    for weight in [0.25, -0.25, f64::from_bits(1)] {
+        let g = t(&[weight], &[1, 1]);
+        let (left, right) = pairwise_backward(metric, &a, &b, &g, LIMITS).unwrap();
+        let big = (4.0 * weight) * f64::MAX;
+        let small = 4.0 * weight;
+        assert_eq!(left, t(&[big, -big, small], &[1, 3]));
+        assert_eq!(right, t(&[-big, big, -small], &[1, 3]));
+    }
+}
+
+#[test]
+fn squared_vjp_retains_real_overflow_zero_weight_and_vector_budget() {
+    let a = t(&[f64::MAX], &[1, 1]);
+    let b = t(&[-f64::MAX], &[1, 1]);
+    let metric = PairwiseMetric::SquaredEuclidean;
+    for weight in [0.5, -0.5, f64::MAX] {
+        assert_eq!(
+            pairwise_backward(metric, &a, &b, &t(&[weight], &[1, 1]), LIMITS)
+                .unwrap_err()
+                .kind,
+            Kind::NonFiniteNumber
+        );
+    }
+    let zero = t(&[0.0], &[1, 1]);
+    let (left, right) = pairwise_backward(metric, &a, &b, &zero, LIMITS).unwrap();
+    assert_eq!((left, right), (zero.clone(), zero));
+    assert_eq!(
+        pairwise_backward(
+            metric,
+            &a,
+            &b,
+            &t(&[0.25], &[1, 1]),
+            TensorLimits {
+                max_steps: 28,
+                max_vector_bytes: 15
+            },
+        )
+        .unwrap_err()
+        .kind,
+        Kind::VectorBudget
+    );
+}

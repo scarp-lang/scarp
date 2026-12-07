@@ -317,3 +317,71 @@ fn text_example_has_verified_expected_output() {
         include_bytes!("../examples/text_construction.stdout")
     );
 }
+
+#[test]
+fn scalar_slice_preserves_ascii_prefix_unicode_tail_and_error_precedence() {
+    let inputs = [
+        "a".repeat(256),
+        format!("{}é🌍र", "a".repeat(256)),
+        format!("{}é{}🌍", "a".repeat(63), "b".repeat(196)),
+        "é🌍र".repeat(96),
+    ];
+    for input in inputs {
+        let scalars = input.chars().collect::<Vec<_>>();
+        for start in [
+            0,
+            1,
+            62,
+            63,
+            64,
+            65,
+            255,
+            256,
+            scalars.len(),
+            scalars.len() + 1,
+        ] {
+            for count in [0, 1, 2, 63, 64, 65, 128, 256] {
+                let args = [
+                    Value::from(input.as_str()),
+                    Value::Integer(start as i64),
+                    Value::Integer(count),
+                ];
+                match scalars.get(start..start + count as usize) {
+                    Some(expected) => {
+                        let expected = expected.iter().collect::<String>();
+                        let bytes = expected.len();
+                        let steps = (input.len() + bytes.max(1)) as u64;
+                        let actual = host(B::TextSlice, &args, steps, bytes).unwrap();
+                        assert_eq!(actual.as_str(), Some(expected.as_str()));
+                        assert_eq!(
+                            host(B::TextSlice, &args, steps - 1, bytes)
+                                .unwrap_err()
+                                .kind,
+                            Kind::ExecutionLimit
+                        );
+                    }
+                    None => {
+                        assert_eq!(
+                            host(B::TextSlice, &args, u64::MAX, 10_000)
+                                .unwrap_err()
+                                .kind,
+                            Kind::TextIndex
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let ascii = "q".repeat(80);
+    let mixed = format!("{ascii}é");
+    for (text, start, count, failed) in [
+        (ascii.as_str(), 81, 99, "81"),
+        (mixed.as_str(), 82, 99, "82"),
+        (mixed.as_str(), 80, 99, "99"),
+    ] {
+        let source = format!("print(text_slice(\"{text}\",{start},{count}));");
+        let error = failure(&source, 500, Kind::TextIndex);
+        assert_eq!(&source[error.span.start..error.span.end], failed);
+    }
+}

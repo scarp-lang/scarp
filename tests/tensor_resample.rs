@@ -323,3 +323,93 @@ fn generated_small_bilinear_resizes_are_finite_and_shape_correct() {
         }
     }
 }
+
+#[test]
+fn wide_linear_endpoints_midpoint_and_quota_are_preserved() {
+    let h = f64::MAX;
+    let x = t(&[h, -h, -h, h], &[2, 2]);
+    for (align_corners, shape) in [(true, 3), (false, 3)] {
+        let answer = t(&[h, 0.0, -h, -h, 0.0, h], &[2, shape]);
+        let limits = TensorLimits {
+            max_steps: 42,
+            max_vector_bytes: 48,
+        };
+        assert_eq!(
+            resize_linear(&x, shape, align_corners, limits).unwrap(),
+            answer
+        );
+        assert_eq!(
+            resize_linear(
+                &x,
+                shape,
+                align_corners,
+                TensorLimits {
+                    max_steps: 41,
+                    ..limits
+                }
+            )
+            .unwrap_err()
+            .kind,
+            Kind::ExecutionLimit
+        );
+        assert_eq!(
+            resize_linear(
+                &x,
+                shape,
+                align_corners,
+                TensorLimits {
+                    max_vector_bytes: 47,
+                    ..limits
+                }
+            )
+            .unwrap_err()
+            .kind,
+            Kind::VectorBudget
+        );
+        let first = resize_linear(&x, 1, align_corners, LIMITS).unwrap();
+        assert_eq!(first, t(&[h, -h], &[2, 1]));
+    }
+}
+
+#[test]
+fn bilinear_checkerboards_match_exact_dyadic_stencils_across_planes() {
+    let unit = f64::from_bits(2045_u64 << 52);
+    let candidates = [-2_i32, -1, 0, 1, 2];
+    let coordinates: [(bool, &[i32]); 2] =
+        [(true, &[0, 2, 4, 6, 8]), (false, &[0, 0, 1, 3, 5, 7, 8, 8])];
+    for a in candidates {
+        for b in candidates {
+            for c in candidates {
+                for d in candidates {
+                    let cell = [a, b, c, d];
+                    let positive = cell.map(|v| f64::from(v) * unit);
+                    let negative = positive.map(|v| -v);
+                    let values = [positive, negative].concat();
+                    let source = t(&values, &[2, 2, 2]);
+                    for (align, weights) in coordinates {
+                        let n = weights.len();
+                        let result = resize_bilinear(&source, n, n, align, LIMITS).unwrap();
+                        assert_eq!(result.shape(), &[2, n, n]);
+                        for (row, &y) in weights.iter().enumerate() {
+                            for (col, &x) in weights.iter().enumerate() {
+                                // Independent exact integer stencil over 64.
+                                let coefficient = a * (8 - x) * (8 - y)
+                                    + b * x * (8 - y)
+                                    + c * (8 - x) * y
+                                    + d * x * y;
+                                let expected = (f64::from(coefficient) / 64.0) * unit;
+                                let i = row * n + col;
+                                assert_eq!(
+                                    result.cells()[i].get(),
+                                    expected,
+                                    "stencil={cell:?}, x={x}, y={y}"
+                                );
+                                assert_eq!(result.cells()[n * n + i].get(), -expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
