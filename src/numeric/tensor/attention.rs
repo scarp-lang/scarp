@@ -58,6 +58,19 @@ fn geometry(
     Ok((queries, keys, depth, value_depth))
 }
 
+// Applying the scale to a tiny operand can erase bits before a large
+// multiplier has a chance to lift their product back into range. Keep the
+// existing order for normal intermediates, but scale the other operand if
+// this multiplication would introduce premature subnormal rounding.
+fn scaled_product(multiplier: f64, scaled_operand: f64, scale: f64) -> f64 {
+    let scaled = scaled_operand * scale;
+    if scaled_operand != 0.0 && scaled.abs() < f64::MIN_POSITIVE {
+        (multiplier * scale) * scaled_operand
+    } else {
+        multiplier * scaled
+    }
+}
+
 fn score(
     query: &NumericTensor,
     key: &NumericTensor,
@@ -69,7 +82,7 @@ fn score(
     let terms = (0..depth).map(|column| {
         let q = query.cells()[query_row * depth + column].get();
         let k = key.cells()[key_row * depth + column].get();
-        finite_number(q * (k * scale), Span::default()).map(FiniteFloat::get)
+        finite_number(scaled_product(q, k, scale), Span::default()).map(FiniteFloat::get)
     });
     compensated(terms, Span::default())
 }
@@ -264,21 +277,26 @@ pub(crate) fn scaled_dot_product_attention_backward_with_budget(
             Span::default(),
         )?;
         for key_row in 0..active {
-            let dscore = finite_number(
-                weights[key_row] * (dweights[key_row] - weighted),
-                Span::default(),
-            )?
-            .get();
+            let weight = weights[key_row];
+            let direct = dweights[key_row] - weighted;
+            let contribution = if direct.is_finite() {
+                weight * direct
+            } else {
+                // Overflow requires large opposite signs. Halving both
+                // terms keeps the difference finite without losing low bits.
+                (weight * 2.0) * (dweights[key_row] * 0.5 - weighted * 0.5)
+            };
+            let dscore = finite_number(contribution, Span::default())?.get();
             for column in 0..depth {
                 let q_index = query_row * depth + column;
                 let k_index = key_row * depth + column;
                 let q_contribution = finite_number(
-                    dscore * (key.cells()[k_index].get() * scale),
+                    scaled_product(dscore, key.cells()[k_index].get(), scale),
                     Span::default(),
                 )?
                 .get();
                 let k_contribution = finite_number(
-                    dscore * (query.cells()[q_index].get() * scale),
+                    scaled_product(dscore, query.cells()[q_index].get(), scale),
                     Span::default(),
                 )?
                 .get();

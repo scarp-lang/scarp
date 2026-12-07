@@ -343,6 +343,7 @@ fn multiply(
 // Balanced large products use Karatsuba (three half-size products instead of
 // four). Small or very unbalanced products retain the schoolbook kernel.
 const KARATSUBA_THRESHOLD: usize = 64;
+const SYMMETRIC_SQUARE_THRESHOLD: usize = 8;
 
 fn multiply_limbs(
     left: &[u32],
@@ -392,8 +393,12 @@ fn multiply_limbs(
         let z0 = multiply_limbs(a0, b0, budget, span)?;
         let z2 = multiply_limbs(a1, b1, budget, span)?;
         let a_sum = sum_limbs(a0, a1, budget, span)?;
-        let b_sum = sum_limbs(b0, b1, budget, span)?;
-        let mut middle = multiply_limbs(&a_sum, &b_sum, budget, span)?;
+        let mut middle = if std::ptr::eq(left, right) {
+            multiply_limbs(&a_sum, &a_sum, budget, span)?
+        } else {
+            let b_sum = sum_limbs(b0, b1, budget, span)?;
+            multiply_limbs(&a_sum, &b_sum, budget, span)?
+        };
         // (a0+a1)(b0+b1) - a0*b0 - a1*b1 is nonnegative.
         subtract_magnitude(&mut middle, &z0);
         subtract_magnitude(&mut middle, &z2);
@@ -404,6 +409,10 @@ fn multiply_limbs(
         add_shifted(&mut result, &z2, split * 2);
         normalize(&mut result);
         return Ok(result);
+    }
+
+    if n >= SYMMETRIC_SQUARE_THRESHOLD && std::ptr::eq(left, right) {
+        return square_columns(left, capacity, budget, span);
     }
 
     budget.charge(
@@ -426,6 +435,48 @@ fn multiply_limbs(
         result[i + m] = carry as u32;
     }
     normalize(&mut result);
+    Ok(result)
+}
+
+// A schoolbook-base square contains one product on each diagonal and two
+// identical products for each off-diagonal pair. Accumulate one column at
+// a time: at most 63 products of (BASE - 1)^2 plus carry fit easily in u128.
+fn square_columns(
+    limbs: &[u32],
+    capacity: usize,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Vec<u32>, Diagnostic> {
+    let n = limbs.len();
+    debug_assert!((SYMMETRIC_SQUARE_THRESHOLD..KARATSUBA_THRESHOLD).contains(&n));
+    budget.charge(
+        n as u64 * (n as u64 + 1) / 2 + 2 * capacity as u64 + 1,
+        span,
+    )?;
+    let mut result = buffer(capacity, budget, span)?;
+    let base = u128::from(BASE);
+    let mut carry = 0_u128;
+    for col in 0..capacity - 1 {
+        let start = col.saturating_sub(n - 1);
+        let end = col.div_ceil(2);
+        let mut paired = 0_u128;
+        for index in start..end {
+            paired += u128::from(limbs[index]) * u128::from(limbs[col - index]);
+        }
+        let diagonal = if col % 2 == 0 {
+            let value = u128::from(limbs[col / 2]);
+            value * value
+        } else {
+            0
+        };
+        let total = 2 * paired + diagonal + carry;
+        result.push((total % base) as u32);
+        carry = total / base;
+    }
+    debug_assert!(carry < base);
+    if carry != 0 {
+        result.push(carry as u32);
+    }
     Ok(result)
 }
 
@@ -694,5 +745,79 @@ pub(crate) fn binary(
             ValueType::Integer,
             ValueType::BigInt,
         )),
+    }
+}
+
+#[cfg(test)]
+mod symmetric_square_tests {
+    use super::*;
+
+    #[test]
+    fn aliased_squares_match_general_products_at_all_small_and_split_sizes() {
+        let span = Span::default();
+        for n in (1..=160).chain([255, 256, 257, 431]) {
+            for shape in 0..4 {
+                let mut seed = n as u64 ^ 0xea63ef9ec823ad32;
+                let mut value = (0..n)
+                    .map(|i| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        match shape {
+                            0 => (BASE - 1) as u32,
+                            1 if i < n / 3 => 0,
+                            2 if i % 7 != 0 => 0,
+                            _ => (seed % BASE) as u32,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                value[n - 1] = value[n - 1].max(1);
+                let equal_but_distinct = value.clone();
+                let mut square_budget = Budget::new(100_000_000);
+                let mut general_budget = Budget::new(100_000_000);
+                let square = multiply_limbs(&value, &value, &mut square_budget, span).unwrap();
+                let general =
+                    multiply_limbs(&value, &equal_but_distinct, &mut general_budget, span).unwrap();
+                assert_eq!(square, general, "n={n}, shape={shape}");
+                assert!(square_budget.usage().bigint_bytes <= general_budget.usage().bigint_bytes);
+                if shape == 0 && n >= SYMMETRIC_SQUARE_THRESHOLD {
+                    assert!(square_budget.usage().steps < general_budget.usage().steps);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn square_preflights_metered_work_and_payload() {
+        let span = Span::default();
+        let limbs = [999_999_999; 63];
+        let mut measured = Budget::new(100_000_000);
+        let expected = multiply_limbs(&limbs, &limbs, &mut measured, span).unwrap();
+        let usage = measured.usage();
+        for (steps, bytes, kind) in [
+            (
+                usage.steps - 1,
+                usage.bigint_bytes,
+                DiagnosticKind::ExecutionLimit,
+            ),
+            (
+                usage.steps,
+                usage.bigint_bytes - 1,
+                DiagnosticKind::BigIntLimit,
+            ),
+        ] {
+            let mut budget = Budget::new(steps).with_bigint_limits(10_000, bytes);
+            assert_eq!(
+                multiply_limbs(&limbs, &limbs, &mut budget, span)
+                    .unwrap_err()
+                    .kind,
+                kind
+            );
+        }
+        let mut exact = Budget::new(usage.steps).with_bigint_limits(10_000, usage.bigint_bytes);
+        assert_eq!(
+            multiply_limbs(&limbs, &limbs, &mut exact, span).unwrap(),
+            expected
+        );
     }
 }

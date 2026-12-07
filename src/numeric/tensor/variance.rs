@@ -103,7 +103,7 @@ impl VarianceGroup {
 // Multiply finite factors without intermediate exponent overflow/underflow.
 // The significand product stays in [1,2) after each exact power-of-two
 // adjustment. Only the final scaling can become a subnormal or infinity.
-fn exponent_product<const N: usize>(factors: [f64; N]) -> f64 {
+pub(super) fn exponent_product<const N: usize>(factors: [f64; N]) -> f64 {
     let mut negative = false;
     let mut mantissa = 1.0;
     let mut exponent = 0_i32;

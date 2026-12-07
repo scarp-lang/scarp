@@ -129,16 +129,12 @@ fn field_offsets(
     let mut seen = [None; crate::types::MAX_RECORD_FIELDS];
     let mut offsets = Vec::with_capacity(fields.len());
     for field in fields {
-        let offset = record
-            .fields()
-            .iter()
-            .position(|(name, _)| name == &field.name)
-            .ok_or_else(|| {
-                records::field_error(
-                    field.span,
-                    format!("{} has no field {:?}", record.name(), field.name),
-                )
-            })?;
+        let offset = record.field_offset(&field.name).ok_or_else(|| {
+            records::field_error(
+                field.span,
+                format!("{} has no field {:?}", record.name(), field.name),
+            )
+        })?;
         if let Some(first) = seen[offset].replace(field.span) {
             return Err(records::field_error(
                 field.span,

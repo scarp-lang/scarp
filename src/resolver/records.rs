@@ -17,17 +17,12 @@ pub(super) fn constructor(
     let mut order = vec![None; layout.fields().len()];
     for (input, field) in fields.iter().enumerate() {
         let (name, field_span) = field.label.as_ref().expect("constructor fields have names");
-        let (index, (_, expected)) = layout
-            .fields()
-            .iter()
-            .enumerate()
-            .find(|(_, (s, _))| s == name)
-            .ok_or_else(|| {
-                field_error(
-                    *field_span,
-                    format!("{} has no field {name:?}", layout.name()),
-                )
-            })?;
+        let index = layout.field_offset(name).ok_or_else(|| {
+            field_error(
+                *field_span,
+                format!("{} has no field {name:?}", layout.name()),
+            )
+        })?;
         if let Some(first) = order[index].replace(input) {
             let (_, first_span) = fields[first].label.as_ref().expect("field name");
             return Err(
@@ -37,7 +32,7 @@ pub(super) fn constructor(
         }
         require_type(
             &types[field.expression],
-            expected,
+            &layout.fields()[index].1,
             syntax.nodes()[field.expression].span,
         )?;
     }

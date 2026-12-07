@@ -132,6 +132,81 @@ fn case_expansion_charges_exact_output_bytes() {
 }
 
 #[test]
+fn ascii_bulk_mapping_matches_scalar_rules_and_exact_limits() {
+    for n in [63, 64, 65, 127, 128, 129, 4_099] {
+        let source: String = (0..n)
+            .map(|i| char::from(((i * 97 + 10) % 128) as u8))
+            .collect();
+        for (operation, expected) in [
+            (
+                B::TextLower,
+                source
+                    .chars()
+                    .flat_map(char::to_lowercase)
+                    .collect::<String>(),
+            ),
+            (
+                B::TextUpper,
+                source
+                    .chars()
+                    .flat_map(char::to_uppercase)
+                    .collect::<String>(),
+            ),
+        ] {
+            let work = 3 * n as u64;
+            let shared_input = Value::from(source.as_str());
+            let result = numeric::evaluate_with_text_limit(
+                operation,
+                std::slice::from_ref(&shared_input),
+                work,
+                n,
+            )
+            .unwrap();
+            assert_eq!(result.as_str(), Some(expected.as_str()));
+            assert_eq!(shared_input.as_str(), Some(source.as_str()));
+            assert_eq!(
+                host(operation, &source, work - 1, n).unwrap_err().kind,
+                Kind::ExecutionLimit
+            );
+            assert_eq!(
+                host(operation, &source, work, n - 1).unwrap_err().kind,
+                Kind::TextConstruction
+            );
+        }
+    }
+}
+
+#[test]
+fn unicode_expansion_is_preserved_after_long_ascii_runs() {
+    for (operation, scalar, replacement) in
+        [(B::TextLower, 'İ', "i\u{307}"), (B::TextUpper, 'ß', "SS")]
+    {
+        for (prefix, suffix) in [(0, 192), (64, 128), (192, 0)] {
+            let source = format!("{}{scalar}{}", "a".repeat(prefix), "Z".repeat(suffix));
+            let expected = if operation == B::TextLower {
+                format!("{}{replacement}{}", "a".repeat(prefix), "z".repeat(suffix))
+            } else {
+                format!("{}{replacement}{}", "A".repeat(prefix), "Z".repeat(suffix))
+            };
+            let bytes = expected.len();
+            let work = (2 * source.len() + bytes) as u64;
+            assert_eq!(
+                host(operation, &source, work, bytes).unwrap().as_str(),
+                Some(expected.as_str())
+            );
+            assert_eq!(
+                host(operation, &source, work - 1, bytes).unwrap_err().kind,
+                Kind::ExecutionLimit
+            );
+            assert_eq!(
+                host(operation, &source, work, bytes - 1).unwrap_err().kind,
+                Kind::TextConstruction
+            );
+        }
+    }
+}
+
+#[test]
 fn reverse_charges_work_and_exact_output_bytes() {
     assert_eq!(host(B::TextReverse, "é", 4, 2).unwrap().as_str(), Some("é"));
     assert_eq!(

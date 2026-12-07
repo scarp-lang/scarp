@@ -151,6 +151,26 @@ pub(crate) fn pairwise_with_budget(
     finish(output, &[rows_left, rows_right])
 }
 
+/// Evaluate 2 * upstream * (left - right) without requiring either the
+/// doubled upstream or the unweighted subtraction to be representable.
+fn squared_distance_contribution(left: f64, right: f64, upstream: f64) -> f64 {
+    let difference = left - right;
+    let twice_upstream = 2.0 * upstream;
+    if !difference.is_finite() {
+        // Subtraction can overflow only for oppositely signed large
+        // operands. Halving cannot lose a subnormal bit in that case.
+        let half_difference = left * 0.5 - right * 0.5;
+        (2.0 * twice_upstream) * half_difference
+    } else if !twice_upstream.is_finite() {
+        // With |upstream| > MAX/2, even a smallest nonzero difference
+        // times upstream cannot be subnormal. Doubling the product here
+        // therefore cannot amplify an intermediate underflow.
+        (upstream * difference) * 2.0
+    } else {
+        twice_upstream * difference
+    }
+}
+
 pub fn pairwise_backward(
     metric: PairwiseMetric,
     left: &NumericTensor,
@@ -195,13 +215,15 @@ pub(crate) fn pairwise_backward_with_budget(
                     for column in 0..width {
                         let li = left_row * width + column;
                         let ri = right_row * width + column;
-                        let difference = finite_number(
-                            left.cells()[li].get() - right.cells()[ri].get(),
+                        let contribution = finite_number(
+                            squared_distance_contribution(
+                                left.cells()[li].get(),
+                                right.cells()[ri].get(),
+                                g,
+                            ),
                             Span::default(),
                         )?
                         .get();
-                        let contribution =
-                            finite_number(2.0 * g * difference, Span::default())?.get();
                         grad_left[li] =
                             finite_number(grad_left[li].get() + contribution, Span::default())?;
                         grad_right[ri] =
