@@ -309,3 +309,33 @@ fn generated_lookup_adjoint_cases_cover_repeated_indices() {
         }
     }
 }
+
+#[test]
+fn exact_bag_reduction_counts_repeated_rows_without_rounding_tiny_members_first() {
+    let tiny = f64::from_bits(1);
+    let m = f64::MAX;
+    let table = t(&[m, -m, -m, m, tiny, -tiny, 0.5, -1.5], &[4, 2]);
+    let selections = [0, 0, 1, 1, 2, 2, 2, 2, 2, 3, 3];
+    let offsets = [0, 9, 9, 11];
+    assert_eq!(
+        embedding_bag(&table, &selections, &offsets, EmbeddingBagMode::Sum, LIMITS).unwrap(),
+        t(&[5.0 * tiny, -5.0 * tiny, 0.0, 0.0, 1.0, -3.0], &[3, 2]),
+    );
+    assert_eq!(
+        embedding_bag(
+            &table,
+            &selections,
+            &offsets,
+            EmbeddingBagMode::Mean,
+            LIMITS
+        )
+        .unwrap(),
+        t(&[tiny, -tiny, 0.0, 0.0, 0.5, -1.5], &[3, 2]),
+    );
+    assert_eq!(
+        embedding_bag(&table, &[0, 0], &[0, 2], EmbeddingBagMode::Sum, LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber,
+    );
+}

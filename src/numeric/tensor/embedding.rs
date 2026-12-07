@@ -11,7 +11,7 @@ use crate::{
     value::{finite_number, NumericTensor, MAX_TENSOR_RANK, MAX_VECTOR_LENGTH},
 };
 
-use super::{finish, TensorLimits};
+use super::{finish, linear::exact_products, TensorLimits};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmbeddingBagMode {
@@ -163,34 +163,40 @@ fn bag_shape(table: &NumericTensor, bags: usize) -> Result<[usize; MAX_TENSOR_RA
     lookup_shape(table, bags)
 }
 
-fn bag_cell_mean<I: Iterator<Item = f64>>(
+fn bag_mean<I: ExactSizeIterator<Item = f64>>(
     values: impl Fn() -> I,
     members: usize,
-    budget: &mut Budget,
     span: Span,
+    budget: &mut Budget,
 ) -> Result<f64, Diagnostic> {
     if members == 0 {
         return Ok(0.0);
     }
     let divisor = members as f64;
     if let Ok(sum) = compensated(values().map(Ok), span) {
-        // Preserve the previous rounding and small subnormal contributions
-        // whenever the unscaled accumulator succeeds.
         return Ok(sum / divisor);
     }
-    budget.charge(members as u64 * 4, span)?;
-    if let Ok(mean) = compensated(values().map(|value| Ok(value / divisor)), span) {
-        return Ok(mean);
-    }
 
-    // Near the upper binary64 limit, rounding each divided term can
-    // still push a partial sum beyond the range. Normalized terms are
-    // bounded; clamp only possible roundoff outside the exact mean range.
-    budget.charge(members as u64 * 5, span)?;
-    let scale = values().map(f64::abs).fold(0.0, f64::max);
-    debug_assert!(scale > 0.0);
-    let normalized_sum = compensated(values().map(|value| Ok(value / scale)), span)?;
-    Ok((normalized_sum / divisor).clamp(-1.0, 1.0) * scale)
+    // Preserve the established low-work retry for same-sign bags. Only
+    // mixed signs can hide a small residual when each member is divided
+    // before it has had a chance to cancel with the others.
+    budget.charge(members as u64 * 4, span)?;
+    let mut positive = false;
+    let mut negative = false;
+    let reduced = compensated(
+        values().map(|value| {
+            positive |= value > 0.0;
+            negative |= value < 0.0;
+            Ok(value / divisor)
+        }),
+        span,
+    );
+    if let Ok(mean) = reduced {
+        if !(positive && negative) {
+            return Ok(mean);
+        }
+    }
+    exact_products::mean_terms(values(), budget)
 }
 
 pub fn embedding_bag(
@@ -235,8 +241,10 @@ pub(crate) fn embedding_bag_with_budget(
                     .map(|selection| table.cells()[indices[selection] * row + cell].get())
             };
             let value = match mode {
-                EmbeddingBagMode::Mean => bag_cell_mean(terms, members, budget, span)?,
-                EmbeddingBagMode::Sum => compensated(terms().map(Ok), span)?,
+                EmbeddingBagMode::Mean => bag_mean(terms, members, span, budget)?,
+                EmbeddingBagMode::Sum => {
+                    exact_products::grouped_sum_or_mean(terms, members, false, span, budget)?
+                }
             };
             output.push(finite_number(value, span)?);
         }

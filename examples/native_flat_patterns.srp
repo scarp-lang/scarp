@@ -1,0 +1,9 @@
+pure funcra entry(n: integer, divisor: integer) -> integer {
+    bind (positive, pair, _, last) = (n > 0, (n + 1, n + 2), 12 / divisor, n - 1);
+    var [left, _, right] = [array: pair[0], pair[1], last];
+    left += 2;
+    return if positive { left * 2 + right } else { right - left };
+}
+
+print(entry(3, 2));
+print(entry(-2, 2));

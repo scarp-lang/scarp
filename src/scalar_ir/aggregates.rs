@@ -57,6 +57,21 @@ impl<'a> AggregateLayouts<'a> {
         Ok(&self.get(id, span)?.lanes)
     }
 
+    pub(super) fn tuple_member(
+        &mut self,
+        id: TypeId,
+        member: usize,
+        span: Span,
+    ) -> Result<(Range<usize>, u8), Diagnostic> {
+        let Some(TypeKind::Tuple(_)) = self.registry.get(id) else {
+            return Err(invalid(span));
+        };
+        self.lanes(id, span)?;
+        let layout = self.get(id, span)?;
+        let lanes = layout.components.get(member).ok_or_else(|| invalid(span))?;
+        Ok((lanes.clone(), layout.components.len() as u8))
+    }
+
     fn get(&self, id: TypeId, span: Span) -> Result<&AggregateLayout, Diagnostic> {
         self.layouts.get(&id).ok_or_else(|| invalid(span))
     }

@@ -327,3 +327,36 @@ fn zero_width_segments_still_check_empty_maximum_groups() {
         input
     );
 }
+
+#[test]
+fn exceptional_grouped_sums_and_means_preserve_strided_cancellation() {
+    let tiny = f64::from_bits(1);
+    let max = f64::MAX;
+    let values = [max, max, -max, -max, tiny, tiny, tiny, tiny, tiny];
+    let mut cells = Vec::new();
+    let mut groups = Vec::new();
+    for (row, &value) in values.iter().enumerate() {
+        cells.extend([value, -value, row as f64, 1.0]);
+        groups.extend([2, 0]);
+    }
+    let input = t(&cells, &[18, 2]);
+    assert_eq!(
+        segment_reduce(SegmentReduction::Sum, &input, &groups, 3, LIMITS).unwrap(),
+        t(&[36.0, 9.0, 0.0, 0.0, 5.0 * tiny, -5.0 * tiny], &[3, 2]),
+    );
+    assert_eq!(
+        segment_reduce(SegmentReduction::Mean, &input, &groups, 3, LIMITS).unwrap(),
+        t(&[4.0, 1.0, 0.0, 0.0, tiny, -tiny], &[3, 2]),
+    );
+    let impossible = t(&[max, max], &[2, 1]);
+    assert_eq!(
+        segment_reduce(SegmentReduction::Sum, &impossible, &[0, 0], 1, LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber,
+    );
+    assert_eq!(
+        segment_reduce(SegmentReduction::Mean, &impossible, &[0, 0], 1, LIMITS).unwrap(),
+        t(&[max], &[1, 1]),
+    );
+}

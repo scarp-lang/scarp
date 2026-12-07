@@ -8,11 +8,11 @@
 use crate::{
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     limits::Budget,
-    numeric::{buffer, compensated, domain, length_error},
+    numeric::{buffer, domain, length_error},
     value::{finite_number, NumericTensor, MAX_TENSOR_RANK, MAX_VECTOR_LENGTH},
 };
 
-use super::{finish, TensorLimits};
+use super::{finish, linear::exact_products, TensorLimits};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SegmentReduction {
@@ -185,13 +185,18 @@ pub(crate) fn segment_reduce_with_budget(
             output.resize(output_count, zero);
             for segment in 0..segments {
                 for cell in 0..row_width {
-                    let terms = groups
-                        .members(segment)
-                        .map(|row| Ok(input.cells()[row * row_width + cell].get()));
-                    let mut value = compensated(terms, Span::default())?;
-                    if operation == SegmentReduction::Mean && counts[segment] != 0 {
-                        value /= counts[segment] as f64;
-                    }
+                    let terms = || {
+                        groups
+                            .members(segment)
+                            .map(|row| input.cells()[row * row_width + cell].get())
+                    };
+                    let value = exact_products::grouped_sum_or_mean(
+                        terms,
+                        counts[segment],
+                        operation == SegmentReduction::Mean,
+                        Span::default(),
+                        budget,
+                    )?;
                     output[segment * row_width + cell] = finite_number(value, Span::default())?;
                 }
             }

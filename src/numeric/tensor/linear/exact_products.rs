@@ -9,6 +9,7 @@ use std::cmp::Ordering;
 use crate::{
     diagnostics::{Diagnostic, Span},
     limits::Budget,
+    numeric::compensated,
     value::MAX_VECTOR_LENGTH,
 };
 
@@ -163,6 +164,34 @@ pub(in crate::numeric::tensor) fn mean_terms(
         terms.map(|term| (term, 1.0)),
         count,
         PostScale::IntegerDivisor(count),
+        budget,
+    )
+}
+
+/// Preserve the ordinary compensated path for bounded grouped reductions.
+/// On exceptional input, replay only the selected members with exact
+/// rounding. The denominator is the actual member count, including repeats.
+pub(in crate::numeric::tensor) fn grouped_sum_or_mean<I: Iterator<Item = f64>>(
+    values: impl Fn() -> I,
+    members: usize,
+    mean: bool,
+    span: Span,
+    budget: &mut Budget,
+) -> Result<f64, Diagnostic> {
+    if members == 0 {
+        return Ok(0.0);
+    }
+    if let Ok(sum) = compensated(values().map(Ok), span) {
+        return Ok(if mean { sum / members as f64 } else { sum });
+    }
+    exact_dot(
+        values().map(|value| (value, 1.0)),
+        members,
+        if mean {
+            PostScale::IntegerDivisor(members)
+        } else {
+            PostScale::Unscaled
+        },
         budget,
     )
 }
