@@ -688,3 +688,88 @@ fn portable_specifiers_still_apply_root_and_spelling_rules_at_native_parents() {
         );
     }
 }
+
+#[test]
+fn inspect_modules_why_explains_static_import_routes_in_text_and_json() {
+    let fixture = Fixture::new();
+    fixture.file(
+        "main.srp",
+        "import \"left.srp\" as left; import \"target.srp\" as short; print(1/0);",
+    );
+    fixture.file("left.srp", "import \"mid.srp\" as mid;");
+    fixture.file("mid.srp", "import \"target.srp\" as indirect;");
+    fixture.file("target.srp", "pub bind answer=1;");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_scarp"))
+            .current_dir(&fixture.directory)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let json = run(&["inspect", "modules", "--why=3", "--json", "main.srp"]);
+    assert!(json.status.success() && json.stderr.is_empty());
+    let json = String::from_utf8(json.stdout).unwrap();
+    assert!(json.starts_with("{\"schema_version\":1,\"kind\":\"scarp.import-route\",\"source\":0,\"target\":3,\"imports\":["));
+    assert!(json.contains("\"path\":\"target.srp\",\"alias\":\"short\""));
+    assert!(!json.contains("indirect"));
+    let text = run(&["inspect", "modules", "--why=3", "main.srp"]);
+    assert!(text.status.success() && text.stderr.is_empty());
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains(": 1 hop\n"));
+    assert!(text.contains("as short"));
+    let inventory = run(&["inspect", "modules", "--json", "main.srp"]);
+    assert!(inventory.status.success() && inventory.stderr.is_empty());
+    let inventory = String::from_utf8(inventory.stdout).unwrap();
+    assert!(inventory.contains("\"modules\":[") && !inventory.contains("scarp.import-route"));
+}
+
+#[test]
+fn modules_why_errors_are_typed_without_partial_routes_and_separator_is_opaque() {
+    let fixture = Fixture::new();
+    fixture.file("main.srp", "print(1);");
+    fixture.file("--why=3", "print(1);");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_scarp"))
+            .current_dir(&fixture.directory)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let unknown = run(&[
+        "modules",
+        "--why=2",
+        "--json",
+        "--diagnostic-format=json",
+        "main.srp",
+    ]);
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(unknown.stdout.is_empty());
+    let err = String::from_utf8(unknown.stderr).unwrap();
+    assert!(err.starts_with('{') && err.contains("source ID 2 is not in the loaded module graph"));
+    for args in [
+        vec!["modules", "--why=x", "main.srp"],
+        vec!["modules", "--why=0", "--why=1", "main.srp"],
+        vec!["inspect", "references", "--why=0", "main.srp"],
+    ] {
+        let invalid = run(&args);
+        assert_eq!(invalid.status.code(), Some(2), "{args:?}");
+        assert!(invalid.stdout.is_empty() && !invalid.stderr.is_empty());
+    }
+    let literal = run(&["modules", "--json", "--", "--why=3"]);
+    assert!(literal.status.success() && literal.stderr.is_empty());
+    assert!(String::from_utf8(literal.stdout)
+        .unwrap()
+        .contains("\"modules\":["));
+    fixture.file("main.srp", "import \"missing.srp\" as bad;");
+    let missing = run(&[
+        "modules",
+        "--why=0",
+        "--json",
+        "--diagnostic-format=json",
+        "main.srp",
+    ]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stdout.is_empty());
+    assert!(String::from_utf8(missing.stderr).unwrap().contains("E0038"));
+}

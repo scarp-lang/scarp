@@ -14,10 +14,12 @@ scarp test
 ```
 
 The command validates the project's `scarp.project` manifest (or legacy
-`Scarp.project`) and its configured entrypoint first. It then enumerates
-direct `.srp` files under `tests/`, sorts their UTF-8 filenames
-lexicographically and compiles/executes each test with the real module
-resolver and interpreter. Test files in nested directories are not run.
+`Scarp.project`) and its configured entrypoint first. It enumerates direct
+`.srp` files under `tests/`, then validates and runs them in UTF-8 filename
+order. Invalid file-type errors identify the project-relative test label,
+independent of checkout path or directory iteration order. Scarp compiles
+and runs each test with the real module resolver and interpreter. Test
+files in nested directories are not run.
 A legacy v1 project may create its own `tests/` directory. A missing
 `tests/` directory is an empty suite, including after cloning a project whose
 empty directories were omitted from Git.
@@ -85,7 +87,8 @@ scarp test --json --list calculator # Read-only discovery as JSON
 `--list` inspects the same validated manifest, entrypoint and immediate
 `tests/*.srp` files as a normal test run, including symlink and 64-test
 limits. Both listing and execution inspect at most 4,096 immediate entries
-in `tests/`, including non-source files and directories. A filter does not
+in `tests/`, including non-source files and directories. If both limits are
+exceeded, the directory scan limit is reported first. A filter does not
 bypass either limit. Move unrelated files into a subdirectory if necessary;
 the scanner does not descend into it. It **does not compile or execute any
 Scarp test source during listing**. Plain-text

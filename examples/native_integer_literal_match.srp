@@ -1,0 +1,17 @@
+pure funcra entry(n: integer) -> integer {
+    var result = 0;
+    repeat 2 as offset {
+        match on n + offset {
+            case -9223372036854775808 { result += 5; }
+            case 0 { result += 7; }
+            case 1 { result += 9; }
+            case 9223372036854775807 { result += 11; }
+            case _ { result += 2; }
+        }
+    }
+    return result;
+}
+
+print(entry(-1));
+print(entry(0));
+print(entry(3));

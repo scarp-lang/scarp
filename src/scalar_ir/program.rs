@@ -10,7 +10,7 @@ mod execute;
 
 use super::{aggregates, invalid, IntegerWidth, ScalarExpressionIr};
 use crate::{
-    ast::{BinaryOperator, OutputTarget},
+    ast::{BinaryOperator, MatchLiteral, OutputTarget},
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     native_platform::{NativeIntrinsic, NativeProfile, NativeStatement},
     resolver::{
@@ -27,6 +27,7 @@ pub(super) use self::local_storage::LocalStorage;
 const MAX_PROGRAM_SLOTS: usize = 256;
 const MAX_PROGRAM_STEPS: usize = 4096;
 const MAX_LITERAL_BYTES: usize = 65536;
+const MAX_INTEGER_MATCH_CASES: usize = 32;
 const MAX_EXPRESSION_NODES: usize = 16384;
 const MAX_UEFI_LITERAL_CHARACTERS: usize = 1024;
 
@@ -65,60 +66,86 @@ fn discardable_user_call(
 
 type FunctionFrame<'a> = (&'a [Range<usize>], &'a TypeRegistry, &'a [TypeId]);
 
-type FlatPattern = (u8, Vec<(usize, Range<usize>)>);
+const MAX_PATTERN_WORK: u8 = 127;
 
-fn lower_flat_pattern(
+type PatternStores = Vec<(usize, Range<usize>)>;
+
+fn lower_pattern(
     pattern: &[DestructureStep],
     value: &crate::resolver::ResolvedExpression,
     registry: &TypeRegistry,
     span: Span,
     local: impl Fn(usize) -> Result<Range<usize>, Diagnostic>,
-) -> Result<FlatPattern, Diagnostic> {
+) -> Result<(u8, PatternStores), Diagnostic> {
     let unsupported = || {
-        invalid(span).with_help("native destructuring supports flat tuple or fixed-array bindings")
+        invalid(span).with_help(
+            "native patterns require supported inline tuple, fixed-array or record values and at most 127 nested visits",
+        )
     };
     let (root, members) = pattern.split_first().ok_or_else(unsupported)?;
-    if !(1..=aggregates::MAX_AGGREGATE_LANES).contains(&members.len()) {
+    if !matches!(
+        root,
+        DestructureStep::Tuple(_) | DestructureStep::Array(_) | DestructureStep::Record(_)
+    ) {
         return Err(unsupported());
     }
+    let work = u8::try_from(members.len())
+        .ok()
+        .filter(|work| (1..=MAX_PATTERN_WORK).contains(work))
+        .ok_or_else(unsupported)?;
     let kind = value.types[value.syntax.root()];
-    let components: Vec<_> = match (root, registry.get(kind)) {
-        (DestructureStep::Tuple(arity), Some(TypeKind::Tuple(fields)))
-            if *arity == fields.len() && *arity == members.len() =>
-        {
-            fields.to_vec()
-        }
-        (
-            DestructureStep::Array(arity),
-            Some(TypeKind::Sequence {
-                element,
-                length: Some(len),
-            }),
-        ) if *len == *arity as u64 && *arity == members.len() => {
-            vec![*element; *arity]
-        }
-        _ => return Err(unsupported()),
-    };
     let mut layouts = aggregates::AggregateLayouts::new(registry);
+    let mut pending = vec![(kind, 0..layouts.lanes(kind, span)?.len())];
     let mut stores = Vec::new();
-    let mut cursor = 0;
-    for (kind, step) in components.into_iter().zip(members) {
-        let width = layouts.lanes(kind, span)?.len();
-        let range = cursor..cursor + width;
-        cursor = range.end;
-        match step {
-            DestructureStep::Bind(slot) => {
+    for step in pattern {
+        let (kind, source) = pending.pop().ok_or_else(unsupported)?;
+        let mut push = |child, index| {
+            let range = layouts.component(kind, index, span)?;
+            pending.push((child, source.start + range.start..source.start + range.end));
+            Ok::<_, Diagnostic>(())
+        };
+        match (step, registry.get(kind)) {
+            (DestructureStep::Tuple(arity), Some(TypeKind::Tuple(fields)))
+                if *arity == fields.len() =>
+            {
+                for (index, &child) in fields.iter().enumerate().rev() {
+                    push(child, index)?;
+                }
+            }
+            (
+                DestructureStep::Array(arity),
+                Some(TypeKind::Sequence {
+                    element,
+                    length: Some(len),
+                }),
+            ) if *len == *arity as u64 => {
+                for index in (0..*arity).rev() {
+                    push(*element, index)?;
+                }
+            }
+            (DestructureStep::Record(offsets), Some(TypeKind::Record { fields, .. })) => {
+                for &index in offsets.iter().rev() {
+                    push(*fields.get(index).ok_or_else(unsupported)?, index)?;
+                }
+            }
+            (DestructureStep::Bind(slot), _) => {
                 let target = local(*slot)?;
-                if target.len() != width {
+                if target.len() != source.len() {
                     return Err(unsupported());
                 }
-                stores.push((target.start, range));
+                stores.push((target.start, source));
             }
-            DestructureStep::Discard => {}
+            (DestructureStep::Discard, _) => {}
             _ => return Err(unsupported()),
         }
     }
-    Ok((members.len() as u8, stores))
+    if !pending.is_empty() {
+        return Err(unsupported());
+    }
+    // Named fields can appear out of declaration order. Values only become
+    // observable after the whole pattern succeeds, so publish in lane order.
+    stores.sort_unstable_by_key(|(_, source)| source.start);
+    Ok((work, stores))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +207,11 @@ pub(in crate::scalar_ir) enum ProgramOp {
     Jump {
         target: usize,
     },
+    MatchInteger {
+        value: ScalarExpressionIr,
+        cases: Box<[(i64, usize)]>,
+        otherwise: usize,
+    },
     LoopControl {
         target: usize,
         retire: Vec<usize>,
@@ -200,15 +232,28 @@ pub(in crate::scalar_ir) enum ProgramOp {
 }
 
 impl ProgramOp {
-    fn successors(&self, pc: usize) -> [Option<usize>; 2] {
-        match self {
+    fn successors(&self, pc: usize) -> impl Iterator<Item = usize> + '_ {
+        let mut cases: &[(i64, usize)] = &[];
+        let ordinary = match self {
             Self::Return { .. } => [None, None],
             Self::Jump { target } | Self::LoopControl { target, .. } => [Some(*target), None],
             Self::JumpIfFalse { target, .. } | Self::RepeatGuard { target, .. } => {
                 [Some(pc + 1), Some(*target)]
             }
+            Self::MatchInteger {
+                cases: arms,
+                otherwise,
+                ..
+            } => {
+                cases = arms;
+                [Some(*otherwise), None]
+            }
             _ => [Some(pc + 1), None],
-        }
+        };
+        ordinary
+            .into_iter()
+            .flatten()
+            .chain(cases.iter().map(|&(_, target)| target))
     }
 
     pub(super) fn expression(&self) -> Option<&ScalarExpressionIr> {
@@ -223,6 +268,7 @@ impl ProgramOp {
                 condition: value, ..
             }
             | Self::Assert { condition: value }
+            | Self::MatchInteger { value, .. }
             | Self::PrintValue { value }
             | Self::Evaluate { value } => Some(value),
             _ => None,
@@ -335,6 +381,10 @@ impl ScalarProgramIr {
                 ResolvedStatement::RepeatInit { .. } | ResolvedStatement::RepeatNext { .. }
                     if bounded => {}
                 ResolvedStatement::RepeatGuard { target, .. } if bounded && *target <= len => {}
+                ResolvedStatement::MatchLiteral { value, .. }
+                    if bounded
+                        && profile == NativeProfile::Scalar
+                        && value.kind == ValueType::Integer => {}
                 ResolvedStatement::Destructure { .. }
                 | ResolvedStatement::TupleSet { .. }
                 | ResolvedStatement::Assert { message: None, .. }
@@ -442,7 +492,7 @@ impl ScalarProgramIr {
                 {
                     let (_, registry, _) = frame.ok_or_else(|| invalid(statement.span))?;
                     let (work, stores) =
-                        lower_flat_pattern(steps, value, registry, statement.span, local)?;
+                        lower_pattern(steps, value, registry, statement.span, local)?;
                     ProgramOp::Destructure {
                         value: lower_expression(value)?,
                         work,
@@ -507,6 +557,28 @@ impl ScalarProgramIr {
                     target: *target,
                 },
                 ResolvedStatement::Jump { target } => ProgramOp::Jump { target: *target },
+                ResolvedStatement::MatchLiteral {
+                    value,
+                    cases,
+                    otherwise,
+                } if function_parameters.is_some()
+                    && bounded
+                    && profile == NativeProfile::Scalar
+                    && value.kind == ValueType::Integer =>
+                {
+                    let cases = cases
+                        .iter()
+                        .map(|(literal, target)| match literal {
+                            MatchLiteral::Integer(number) => Ok((*number, *target)),
+                            MatchLiteral::Text(_) => Err(invalid(statement.span)),
+                        })
+                        .collect::<Result<Box<[_]>, Diagnostic>>()?;
+                    ProgramOp::MatchInteger {
+                        value: lower_expression(value)?,
+                        cases,
+                        otherwise: *otherwise,
+                    }
+                }
                 ResolvedStatement::LoopControl { target, retire } => ProgramOp::LoopControl {
                     target: *target,
                     retire: retired(retire)?,
@@ -748,6 +820,8 @@ impl ScalarProgramIr {
                     ProgramOp::Destructure { .. } | ProgramOp::TupleSet { .. }
                         if self.bounded && self.profile == NativeProfile::Scalar => {}
                     ProgramOp::Return { .. } => {}
+                    ProgramOp::MatchInteger { .. }
+                        if self.bounded && self.profile == NativeProfile::Scalar => {}
                     ProgramOp::Assert { .. }
                         if self.bounded && self.profile == NativeProfile::Scalar => {}
                     ProgramOp::PrintLiteral { .. } if self.profile == NativeProfile::Firmware => {}
@@ -787,9 +861,7 @@ impl ScalarProgramIr {
                     stores,
                 } if function && self.bounded && self.profile == NativeProfile::Scalar => {
                     self.check_expression(value, None, span, call_arities)?;
-                    if !(1..=aggregates::MAX_AGGREGATE_LANES).contains(&usize::from(*work))
-                        || stores.len() > usize::from(*work)
-                    {
+                    if !(1..=MAX_PATTERN_WORK).contains(work) || stores.len() > usize::from(*work) {
                         return Err(invalid(span));
                     }
                     let lanes = &value.registers[value.results()];
@@ -899,6 +971,25 @@ impl ScalarProgramIr {
                     }
                     Some(condition)
                 }
+                ProgramOp::MatchInteger {
+                    value,
+                    cases,
+                    otherwise,
+                } if function && self.bounded && self.profile == NativeProfile::Scalar => {
+                    self.check_expression(value, Some(ValueType::Integer), span, call_arities)?;
+                    let valid_target = |target| (pc + 1..=len).contains(&target);
+                    if cases.len() > MAX_INTEGER_MATCH_CASES
+                        || !valid_target(*otherwise)
+                        || cases.iter().enumerate().any(|(i, &(number, target))| {
+                            !valid_target(target)
+                                || cases[..i].iter().any(|&(previous, _)| previous == number)
+                        })
+                    {
+                        return Err(invalid(span));
+                    }
+                    Some(value)
+                }
+                ProgramOp::MatchInteger { .. } => return Err(invalid(span)),
                 ProgramOp::Assert { condition }
                     if function && self.bounded && self.profile == NativeProfile::Scalar =>
                 {

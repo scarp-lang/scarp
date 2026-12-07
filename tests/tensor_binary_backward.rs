@@ -291,3 +291,78 @@ fn generated_rank_three_products_match_scatter_reference() {
         }
     }
 }
+
+#[test]
+fn exact_linear_broadcast_adjoint_recovers_signed_subnormal_residuals() {
+    let tiny = f64::from_bits(1);
+    let m = f64::MAX;
+    let scalar = t(&[0.0], &[]);
+    let vector = t(&[0.0; 5], &[5]);
+    let incoming = t(&[m, m, -m, -m, tiny], &[5]);
+    let (left, right) =
+        binary_backward(TensorBinary::Add, &scalar, &vector, &incoming, LIMITS).unwrap();
+    assert_eq!((left, right), (t(&[tiny], &[]), incoming.clone()));
+    let (left, right) =
+        binary_backward(TensorBinary::Subtract, &vector, &scalar, &incoming, LIMITS).unwrap();
+    assert_eq!((left, right), (incoming, t(&[-tiny], &[])));
+}
+
+#[test]
+fn exact_multiply_broadcast_adjoint_is_bounded_and_preserves_final_overflow() {
+    let tiny = f64::from_bits(1);
+    let maximum = f64::MAX;
+    let scalar = t(&[0.0], &[]);
+    let vector = t(&[maximum, -maximum, tiny], &[3]);
+    let incoming = t(&[2.0, 2.0, 1.0], &[3]);
+    let limits = |max_steps, max_vector_bytes| TensorLimits {
+        max_steps,
+        max_vector_bytes,
+    };
+    let run = |limits| binary_backward(TensorBinary::Multiply, &scalar, &vector, &incoming, limits);
+    assert_eq!(
+        run(limits(1157, 32)).unwrap(),
+        (t(&[tiny], &[]), t(&[0.0; 3], &[3]))
+    );
+    assert_eq!(
+        run(limits(1156, 32)).unwrap_err().kind,
+        Kind::ExecutionLimit
+    );
+    assert_eq!(run(limits(1157, 31)).unwrap_err().kind, Kind::VectorBudget);
+    let out_of_range = t(&[maximum, maximum, tiny], &[3]);
+    assert_eq!(
+        binary_backward(
+            TensorBinary::Multiply,
+            &scalar,
+            &out_of_range,
+            &incoming,
+            LIMITS
+        )
+        .unwrap_err()
+        .kind,
+        Kind::NonFiniteNumber,
+    );
+}
+
+#[test]
+fn division_right_adjoint_defers_subnormal_intermediates_until_weighted() {
+    let tiny = f64::from_bits(1);
+    let m = f64::MAX;
+    let expected = t(&[-((m * tiny) * 0.25)], &[]);
+    for divisor in [-2.0, 2.0] {
+        let denominator = t(&[divisor], &[]);
+        for (a, g) in [(m, tiny), (tiny, m)] {
+            let numerator = t(&[a], &[]);
+            let upstream = t(&[g], &[]);
+            let (left, right) = binary_backward(
+                TensorBinary::Divide,
+                &numerator,
+                &denominator,
+                &upstream,
+                LIMITS,
+            )
+            .unwrap();
+            assert_eq!(left, t(&[g / divisor], &[]));
+            assert_eq!(right, expected);
+        }
+    }
+}

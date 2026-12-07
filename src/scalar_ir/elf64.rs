@@ -1034,6 +1034,19 @@ fn append_function(
                 code.push(&[0x48, 0x85, 0xc0])?; // test rax, rax
                 branches.push((code.near_branch(Condition::Equal)?, *target));
             }
+            ProgramOp::MatchInteger {
+                cases, otherwise, ..
+            } if code.metered && code.profile == NativeProfile::Scalar => {
+                // Keep the subject in RAX. The meter only clobbers RDX;
+                // each attempted literal charges the original match span.
+                for &(number, target) in cases {
+                    code.charge_work(step.span)?;
+                    code.integer_register(1, number)?;
+                    code.push(&[0x48, 0x39, 0xc8])?; // cmp rax, rcx
+                    branches.push((code.near_branch(Condition::Equal)?, target));
+                }
+                branches.push((code.jump()?, *otherwise));
+            }
             ProgramOp::Assert { .. } if code.metered && code.profile == NativeProfile::Scalar => {
                 code.push(&[0x48, 0x85, 0xc0])?; // test rax, rax
                 let span_id = code.record_failure_span(step.span)?;

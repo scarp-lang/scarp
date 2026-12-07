@@ -22,6 +22,37 @@ fn span(out: &mut impl io::Write, file: &SourceFile, value: Span) -> io::Result<
     )
 }
 
+impl ImportPath<'_> {
+    /// Write schema-v1 scarp.import-route metadata with file-local byte spans.
+    /// The ordinary module inventory schema is unchanged.
+    pub fn write_json(&self, out: &mut impl io::Write) -> io::Result<()> {
+        write!(out, "{{\"schema_version\":1,\"kind\":\"scarp.import-route\",\"source\":{},\"target\":{},\"imports\":[",
+            self.source(), self.target())?;
+        for (i, import) in self.imports().iter().enumerate() {
+            if i != 0 {
+                out.write_all(b",")?;
+            }
+            let file = &self.program.sources.files()[import.source];
+            write!(
+                out,
+                "{{\"source\":{},\"target\":{},\"path\":",
+                import.source, import.target
+            )?;
+            string(out, &import.path)?;
+            out.write_all(b",\"alias\":")?;
+            string(out, &import.alias)?;
+            out.write_all(b",\"span\":")?;
+            span(out, file, import.span)?;
+            out.write_all(b",\"path_span\":")?;
+            span(out, file, import.path_span)?;
+            out.write_all(b",\"alias_span\":")?;
+            span(out, file, import.alias_span)?;
+            out.write_all(b"}")?;
+        }
+        out.write_all(b"]}\n")
+    }
+}
+
 impl ModuleProgram {
     /// Variants use schema 5 and records use schema 4.
     pub fn inspection_schema_version(&self) -> u32 {

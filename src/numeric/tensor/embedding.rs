@@ -8,10 +8,15 @@ use crate::{
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     limits::Budget,
     numeric::{buffer, compensated, length_error},
-    value::{finite_number, NumericTensor, MAX_TENSOR_RANK, MAX_VECTOR_LENGTH},
+    value::{finite_number, FiniteFloat, NumericTensor, MAX_TENSOR_RANK, MAX_VECTOR_LENGTH},
 };
 
-use super::{finish, linear::exact_products, TensorLimits};
+use super::{
+    finish,
+    linear::exact_products,
+    segment::{segment_counts, SegmentRows},
+    TensorLimits,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmbeddingBagMode {
@@ -89,6 +94,54 @@ pub(crate) fn embedding_lookup_with_budget(
     finish(output, &shape[..table.rank()])
 }
 
+// An exceptional scatter restarts in destination order using stable groups
+// of source occurrences. This keeps ordinary per-cell accumulation order,
+// needs no second tensor, and avoids rescanning all selections for each row.
+fn replay_embedding_scatter(
+    indices: &[usize],
+    vocabulary: usize,
+    row_width: usize,
+    output: &mut [FiniteFloat],
+    budget: &mut Budget,
+    lookup_steps: u64,
+    contribution: impl Fn(usize, usize) -> (f64, f64),
+) -> Result<(), Diagnostic> {
+    let span = Span::default();
+    budget.charge(
+        3 * vocabulary as u64
+            + 4 * indices.len() as u64
+            + output.len() as u64
+            + (4 + lookup_steps) * indices.len() as u64 * row_width as u64,
+        span,
+    )?;
+    let counts = segment_counts(indices, vocabulary)?;
+    let groups = SegmentRows::from_counts(indices, &counts)?;
+    for (index, &members) in counts.iter().enumerate() {
+        for cell in 0..row_width {
+            let pairs = || {
+                groups
+                    .members(index)
+                    .map(|selection| contribution(selection, cell))
+            };
+            let ordinary = pairs().try_fold(0.0, |sum, (g, weight)| {
+                finite_number(sum + g * weight, span).map(FiniteFloat::get)
+            });
+            let result = match ordinary {
+                Ok(sum) => sum,
+                Err(_) => {
+                    // Exact replay also uses the original rounded bag weight
+                    // when this is a mean, rather than summing already
+                    // rounded products in an exceptional contraction.
+                    budget.charge(lookup_steps * members as u64, span)?;
+                    exact_products::bounded_dot_terms(pairs(), members, budget)?
+                }
+            };
+            output[index * row_width + cell] = finite_number(result, span)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn embedding_lookup_backward(
     table_shape: &[usize],
     indices: &[usize],
@@ -134,15 +187,31 @@ pub(crate) fn embedding_lookup_backward_with_budget(
     let zero = finite_number(0.0, Span::default())?;
     let mut output = buffer(table_count, budget, Span::default())?;
     output.resize(table_count, zero);
-    for (selection, &index) in indices.iter().enumerate() {
+    let mut retry = false;
+    'scatter: for (selection, &index) in indices.iter().enumerate() {
         for offset in 0..row {
             let destination = index * row + offset;
             let source = selection * row + offset;
-            output[destination] = finite_number(
-                output[destination].get() + upstream.cells()[source].get(),
-                Span::default(),
-            )?;
+            let sum = output[destination].get() + upstream.cells()[source].get();
+            match finite_number(sum, Span::default()) {
+                Ok(cell) => output[destination] = cell,
+                Err(_) => {
+                    retry = true;
+                    break 'scatter;
+                }
+            }
         }
+    }
+    if retry {
+        replay_embedding_scatter(
+            indices,
+            vocabulary,
+            row,
+            &mut output,
+            budget,
+            0,
+            |selection, cell| (upstream.cells()[selection * row + cell].get(), 1.0),
+        )?;
     }
     finish(output, table_shape)
 }
@@ -300,7 +369,8 @@ pub(crate) fn embedding_bag_backward_with_budget(
     let zero = finite_number(0.0, Span::default())?;
     let mut output = buffer(table_count, budget, Span::default())?;
     output.resize(table_count, zero);
-    for bag in 0..bags {
+    let mut retry = false;
+    'scatter: for bag in 0..bags {
         let start = offsets[bag];
         let end = offsets[bag + 1];
         let members = end - start;
@@ -313,10 +383,39 @@ pub(crate) fn embedding_bag_backward_with_budget(
             for cell in 0..row {
                 let destination = index * row + cell;
                 let contribution = upstream.cells()[bag * row + cell].get() * factor;
-                output[destination] =
-                    finite_number(output[destination].get() + contribution, Span::default())?;
+                let sum = output[destination].get() + contribution;
+                match finite_number(sum, Span::default()) {
+                    Ok(cell) => output[destination] = cell,
+                    Err(_) => {
+                        retry = true;
+                        break 'scatter;
+                    }
+                }
             }
         }
+    }
+    if retry {
+        // The position belongs to the last preceding offset; partition
+        // point skips all zero-length bags at the same offset.
+        let lookup_steps = u64::from(offsets.len().ilog2()) + 2;
+        replay_embedding_scatter(
+            indices,
+            vocabulary,
+            row,
+            &mut output,
+            budget,
+            lookup_steps,
+            |selection, cell| {
+                let bag = offsets.partition_point(|&offset| offset <= selection) - 1;
+                let members = offsets[bag + 1] - offsets[bag];
+                let factor = if mode == EmbeddingBagMode::Mean {
+                    1.0 / members as f64
+                } else {
+                    1.0
+                };
+                (upstream.cells()[bag * row + cell].get(), factor)
+            },
+        )?;
     }
     finish(output, table_shape)
 }

@@ -146,6 +146,7 @@ impl ScalarProgramIr {
                 ProgramOp::Return { .. }
                 | ProgramOp::NativeStatement(_)
                 | ProgramOp::Assert { .. }
+                | ProgramOp::MatchInteger { .. }
                 | ProgramOp::Destructure { .. }
                 | ProgramOp::TupleSet { .. }
                 | ProgramOp::Evaluate { .. } => return Err(invalid(span)),

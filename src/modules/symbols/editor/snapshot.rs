@@ -1,8 +1,9 @@
 //! An opt-in immutable, revision-checked editor view of a symbol snapshot.
 //!
 //! The caller owns document revisions and must pass the *current revisions for
-//! every file in the loaded graph* on each query. Any mismatch invalidates the
-//! complete graph, not just the source containing the cursor.
+//! every file in the loaded graph* on each independent query or checked
+//! navigation view. Any mismatch invalidates the complete graph, not just
+//! the source containing the cursor.
 
 use super::{Utf16Position, Utf16Range};
 use crate::modules::{
@@ -107,6 +108,87 @@ pub struct EditorSnapshot {
     index: SymbolIndex,
     versions: Arc<Vec<u64>>,
     data: Arc<EditorData>,
+}
+
+/// A borrowed navigation view for one stable host revision set.
+///
+/// Create a new view whenever any document, workspace generation, or
+/// import resolution changes. The host must keep that workspace view current
+/// throughout a navigation operation and still gate asynchronous publication
+/// on its workspace generation. A successful view does not track edits.
+#[derive(Debug, Clone, Copy)]
+pub struct EditorNavigation<'snapshot, 'revisions> {
+    snapshot: &'snapshot EditorSnapshot,
+    _revisions: &'revisions [u64],
+}
+
+/// One original reference paired with its half-open UTF-16 editor range.
+/// The reference still carries the owning SourceId, kind, and target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditorReferenceRange<'snapshot> {
+    pub reference: &'snapshot SymbolReference,
+    pub range: Utf16Range,
+}
+
+impl<'snapshot, 'revisions> EditorNavigation<'snapshot, 'revisions> {
+    /// Return the original file-local byte boundary, or a typed error.
+    pub fn utf16_to_byte(
+        &self,
+        source: SourceId,
+        position: Utf16Position,
+    ) -> Result<usize, EditorQueryError> {
+        let (text, coordinates) = self.snapshot.file_coordinates(source)?;
+        coordinates
+            .byte_at(text, position)
+            .ok_or(EditorQueryError::InvalidCoordinate)
+    }
+
+    /// Convert a file-local UTF-8 byte boundary using the retained line index.
+    pub fn byte_to_utf16(
+        &self,
+        source: SourceId,
+        byte: usize,
+    ) -> Result<Utf16Position, EditorQueryError> {
+        let (text, coordinates) = self.snapshot.file_coordinates(source)?;
+        coordinates
+            .position_at(text, byte)
+            .ok_or(EditorQueryError::InvalidCoordinate)
+    }
+
+    /// A valid offset without a link returns None, not an error.
+    pub fn goto_definition(
+        &self,
+        source: SourceId,
+        position: Utf16Position,
+    ) -> Result<Option<&'snapshot SymbolDefinition>, EditorQueryError> {
+        let byte = self.utf16_to_byte(source, position)?;
+        Ok(self.snapshot.index.goto_definition(source, byte))
+    }
+
+    pub fn utf16_range(&self, location: SourceLocation) -> Result<Utf16Range, EditorQueryError> {
+        self.snapshot.range_current(location)
+    }
+
+    /// Borrow all occurrences of one snapshot-local symbol, in source order.
+    pub fn find_references(
+        &self,
+        id: SymbolId,
+    ) -> Result<impl Iterator<Item = &'snapshot SymbolReference> + 'snapshot, EditorQueryError>
+    {
+        self.snapshot.references_current(id)
+    }
+
+    /// Convert references lazily, without allocating a result list or
+    /// rechecking every document revision for each occurrence.
+    pub fn find_reference_ranges(
+        &self,
+        id: SymbolId,
+    ) -> Result<
+        impl Iterator<Item = Result<EditorReferenceRange<'snapshot>, EditorQueryError>> + 'snapshot,
+        EditorQueryError,
+    > {
+        self.snapshot.reference_ranges_current(id)
+    }
 }
 
 fn append_line(
@@ -392,6 +474,20 @@ impl EditorSnapshot {
         Ok(())
     }
 
+    /// Validate every loaded source revision once for multiple navigation calls.
+    /// The host supplies a stable workspace snapshot for the lifetime of the
+    /// view; it must not reuse the view against changed document state.
+    pub fn checked_navigation<'snapshot, 'revisions>(
+        &'snapshot self,
+        versions: &'revisions [u64],
+    ) -> Result<EditorNavigation<'snapshot, 'revisions>, EditorQueryError> {
+        self.ensure_current(versions)?;
+        Ok(EditorNavigation {
+            snapshot: self,
+            _revisions: versions,
+        })
+    }
+
     /// Return the original file-local byte boundary, or a typed error.
     pub fn utf16_to_byte(
         &self,
@@ -399,11 +495,8 @@ impl EditorSnapshot {
         source: SourceId,
         position: Utf16Position,
     ) -> Result<usize, EditorQueryError> {
-        self.ensure_current(versions)?;
-        let (text, coordinates) = self.file_coordinates(source)?;
-        coordinates
-            .byte_at(text, position)
-            .ok_or(EditorQueryError::InvalidCoordinate)
+        self.checked_navigation(versions)?
+            .utf16_to_byte(source, position)
     }
 
     /// Binary-search the line and start from its nearest scalar checkpoint.
@@ -413,11 +506,8 @@ impl EditorSnapshot {
         source: SourceId,
         byte: usize,
     ) -> Result<Utf16Position, EditorQueryError> {
-        self.ensure_current(versions)?;
-        let (text, coordinates) = self.file_coordinates(source)?;
-        coordinates
-            .position_at(text, byte)
-            .ok_or(EditorQueryError::InvalidCoordinate)
+        self.checked_navigation(versions)?
+            .byte_to_utf16(source, byte)
     }
 
     fn file_coordinates(
@@ -445,8 +535,8 @@ impl EditorSnapshot {
         source: SourceId,
         position: Utf16Position,
     ) -> Result<Option<&SymbolDefinition>, EditorQueryError> {
-        let byte = self.utf16_to_byte(versions, source, position)?;
-        Ok(self.index.goto_definition(source, byte))
+        self.checked_navigation(versions)?
+            .goto_definition(source, position)
     }
 
     pub fn utf16_range(
@@ -454,7 +544,10 @@ impl EditorSnapshot {
         versions: &[u64],
         location: SourceLocation,
     ) -> Result<Utf16Range, EditorQueryError> {
-        self.ensure_current(versions)?;
+        self.checked_navigation(versions)?.utf16_range(location)
+    }
+
+    fn range_current(&self, location: SourceLocation) -> Result<Utf16Range, EditorQueryError> {
         if location.span.start > location.span.end {
             return Err(EditorQueryError::InvalidCoordinate);
         }
@@ -475,10 +568,47 @@ impl EditorSnapshot {
         versions: &[u64],
         id: SymbolId,
     ) -> Result<impl Iterator<Item = &'a SymbolReference> + 'a, EditorQueryError> {
-        self.ensure_current(versions)?;
+        self.checked_navigation(versions)?.find_references(id)
+    }
+
+    /// Check the whole graph once, then return original references and UTF-16
+    /// ranges lazily in stable source order. Definition sites are excluded.
+    ///
+    /// A stale graph or unknown symbol fails before any item is exposed.
+    /// Individual invalid spans report an error instead of being clamped.
+    pub fn find_reference_ranges<'a>(
+        &'a self,
+        versions: &[u64],
+        id: SymbolId,
+    ) -> Result<
+        impl Iterator<Item = Result<EditorReferenceRange<'a>, EditorQueryError>> + 'a,
+        EditorQueryError,
+    > {
+        self.checked_navigation(versions)?.find_reference_ranges(id)
+    }
+
+    fn references_current(
+        &self,
+        id: SymbolId,
+    ) -> Result<impl Iterator<Item = &SymbolReference>, EditorQueryError> {
         if self.index.symbol(id).is_none() {
             return Err(EditorQueryError::UnknownSymbol);
         }
         Ok(self.index.find_references(id))
+    }
+
+    fn reference_ranges_current(
+        &self,
+        id: SymbolId,
+    ) -> Result<
+        impl Iterator<Item = Result<EditorReferenceRange<'_>, EditorQueryError>>,
+        EditorQueryError,
+    > {
+        Ok(self.references_current(id)?.map(move |reference| {
+            Ok(EditorReferenceRange {
+                reference,
+                range: self.range_current(reference.location)?,
+            })
+        }))
     }
 }

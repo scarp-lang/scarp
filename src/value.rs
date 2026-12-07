@@ -79,7 +79,12 @@ pub struct NumericVector {
 
 impl PartialEq for NumericVector {
     fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
+        // The complete visible window must match: the same allocation can
+        // otherwise produce different lengths or overlapping contents.
+        (self.length == other.length
+            && self.offset == other.offset
+            && Arc::ptr_eq(&self.storage, &other.storage))
+            || self.as_slice() == other.as_slice()
     }
 }
 impl Eq for NumericVector {}
@@ -168,7 +173,10 @@ pub struct IntegerVector {
 }
 impl PartialEq for IntegerVector {
     fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
+        (self.length == other.length
+            && self.offset == other.offset
+            && Arc::ptr_eq(&self.storage, &other.storage))
+            || self.as_slice() == other.as_slice()
     }
 }
 impl Eq for IntegerVector {}

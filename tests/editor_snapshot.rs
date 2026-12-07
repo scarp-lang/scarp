@@ -344,3 +344,135 @@ fn editor_line_quota_is_unchanged_for_long_and_short_lines() {
         byte_to_utf16(&source, source.len()).ok_or(EditorQueryError::InvalidCoordinate)
     );
 }
+
+#[test]
+fn checked_navigation_and_lazy_ranges_match_single_queries_across_source_ids() {
+    let main = "import \"a.srp\" as a; import \"shared.srp\" as s;\r\nprint(\"😀\", a.read(input: s.value));\n";
+    let intermediate = "import \"shared.srp\" as b;\r\n// தமிழ்\r\npub pure funcra read(input: integer)->integer { return input+b.value; }";
+    let compiled = compile(&[
+        ("main.srp", main),
+        ("a.srp", intermediate),
+        ("shared.srp", "pub bind value=7;"),
+    ]);
+    let index = compiled.index();
+    let current = [19, 31, 44];
+    let snapshot = EditorSnapshot::new(index, &current, EditorLimits::default()).unwrap();
+    let view = snapshot.checked_navigation(&current).unwrap();
+    let target = index
+        .symbols()
+        .iter()
+        .find(|symbol| symbol.name.as_ref() == "value")
+        .unwrap();
+    let expected = snapshot
+        .find_references(&current, target.id)
+        .unwrap()
+        .map(|reference| {
+            (
+                reference,
+                snapshot.utf16_range(&current, reference.location).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(expected.len(), 2);
+    assert_eq!(
+        expected
+            .iter()
+            .map(|(reference, _)| reference.location.source)
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+    for (reference, before) in expected {
+        let byte = view
+            .utf16_to_byte(reference.location.source, before.start)
+            .unwrap();
+        assert_eq!(byte, reference.location.span.start);
+        assert_eq!(
+            view.byte_to_utf16(reference.location.source, byte).unwrap(),
+            before.start
+        );
+        assert_eq!(view.utf16_range(reference.location).unwrap(), before);
+        assert_eq!(
+            view.goto_definition(reference.location.source, before.start)
+                .unwrap()
+                .unwrap()
+                .id,
+            target.id
+        );
+    }
+    let direct = snapshot
+        .find_reference_ranges(&current, target.id)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let from_view = view
+        .find_reference_ranges(target.id)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(direct, from_view);
+    for (plain, converted) in view.find_references(target.id).unwrap().zip(direct) {
+        assert!(std::ptr::eq(plain, converted.reference));
+        assert_eq!(
+            snapshot.utf16_range(&current, plain.location).unwrap(),
+            converted.range
+        );
+    }
+    let before_emoji = snapshot
+        .byte_to_utf16(&current, 0, main.find("😀").unwrap())
+        .unwrap();
+    let bisected = P::new(before_emoji.line, before_emoji.character + 1);
+    assert_eq!(
+        view.utf16_to_byte(0, bisected),
+        Err(EditorQueryError::InvalidCoordinate)
+    );
+    assert_eq!(
+        view.goto_definition(99, P::new(0, 0)),
+        Err(EditorQueryError::UnknownSource)
+    );
+}
+
+#[test]
+fn revision_proof_rejects_stale_or_wrong_sized_hosts_before_navigation() {
+    let compiled = compile(&[
+        ("main.srp", "import \"child.srp\" as c; print(c.answer);"),
+        ("child.srp", "pub bind answer=1;"),
+    ]);
+    let index = compiled.index();
+    let reference = index.references().last().unwrap();
+    let snapshot = EditorSnapshot::new(index, &[8, 13], EditorLimits::default()).unwrap();
+    let stale = EditorQueryError::StaleVersion {
+        source: 1,
+        indexed: 13,
+        current: 14,
+    };
+    assert_eq!(snapshot.checked_navigation(&[8, 14]).unwrap_err(), stale);
+    assert_eq!(
+        snapshot
+            .find_reference_ranges(&[8, 14], reference.target)
+            .err(),
+        Some(stale)
+    );
+    assert_eq!(
+        snapshot.checked_navigation(&[8]).unwrap_err(),
+        EditorQueryError::VersionCount {
+            expected: 2,
+            actual: 1
+        }
+    );
+    let current = [8, 13];
+    let view = snapshot.checked_navigation(&current).unwrap();
+    let lone = compile(&[("main.srp", "print(1);")]);
+    let other_snapshot = EditorSnapshot::new(lone.index(), &[1], EditorLimits::default()).unwrap();
+    let foreign_id = index.symbols().last().unwrap().id;
+    assert_eq!(
+        other_snapshot.find_reference_ranges(&[1], foreign_id).err(),
+        Some(EditorQueryError::UnknownSymbol)
+    );
+    let own_id = index
+        .symbols()
+        .iter()
+        .find(|sym| sym.name.as_ref() == "answer")
+        .unwrap()
+        .id;
+    assert_eq!(view.find_reference_ranges(own_id).unwrap().count(), 1);
+}

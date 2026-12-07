@@ -403,3 +403,67 @@ fn info_json_usage_rejects_bad_options_without_crossing_separator() {
     assert_eq!(invalid.status.code(), Some(2));
     assert!(invalid.stderr.starts_with(b"error: "));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn buffered_output_failures_use_each_projects_parsed_diagnostic_format() {
+    use std::process::Stdio;
+
+    let ws = Workspace::new();
+    let root = init(&ws, "buffered");
+    init(&ws, "--diagnostic-format=json");
+    fs::write(root.join("tests/only.srp"), "assert(true);").unwrap();
+    for (cwd, args, expect_json) in [
+        (
+            &root,
+            &["project", "info", "--json", "--diagnostic-format=json"][..],
+            true,
+        ),
+        (
+            &ws.0,
+            &["project", "info", "--", "--diagnostic-format=json"][..],
+            false,
+        ),
+        (
+            &root,
+            &[
+                "test",
+                "--list",
+                "--case",
+                "tests/only.srp",
+                "--diagnostic-format=json",
+            ][..],
+            true,
+        ),
+        (
+            &root,
+            &["test", "--list", "--diagnostic-format=text"][..],
+            false,
+        ),
+    ] {
+        // A small successful payload stays buffered. /dev/full causes its
+        // first actual write to fail in main's final output flush.
+        let result = Command::new(env!("CARGO_BIN_EXE_scarp"))
+            .args(args)
+            .current_dir(cwd)
+            .stdout(Stdio::from(
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open("/dev/full")
+                    .unwrap(),
+            ))
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1), "{args:?}: {result:?}");
+        let diagnostic = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            diagnostic.contains("could not write output"),
+            "{diagnostic}"
+        );
+        assert_eq!(
+            diagnostic.starts_with("{\"schema_version\":1,"),
+            expect_json
+        );
+        assert_eq!(diagnostic.lines().count(), 1, "{diagnostic}");
+    }
+}

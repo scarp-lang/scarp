@@ -228,6 +228,13 @@ an error while evaluating the condition retains its own status and span.
 Custom assertion messages and assertions in the unbounded checked mode
 remain outside the native subset. See [the assertion fixture](../examples/native_assertions.srp).
 
+Bounded scalar functions support `match on integer_expression` with up to
+32 distinct integer literal cases and a final `case _`. The subject is
+evaluated once, and each attempted literal costs one native work unit at
+the match span before the first matching arm runs. Text and variant
+matching remain outside this native subset.
+See [the native integer match fixture](../examples/native_integer_literal_match.srp).
+
 Backward statement edges are accepted only in the bounded mode. The
 existing verifier checks definite slot initialization and retirement at
 control-flow joins and rejects reachable fallthrough. Expression branches,
@@ -512,12 +519,14 @@ toward the normal frame and entry stack limits. Aggregates have no external
 calling convention in this release. Integer parameters and results retain
 the checked SysV AMD64 ABI.
 
-Bounded scalar functions also support flat tuple and fixed-array binding
-patterns with named members and `_` discards. The initializer is evaluated
-once, including discarded components, before the pattern work is charged and
-the selected lanes are published. A bound member can be a supported inline
-aggregate; nested pattern syntax and record patterns remain unsupported.
-See [the native flat-pattern fixture](../examples/native_flat_patterns.srp).
+Bounded scalar functions support nested tuple, fixed-array, and named record
+binding patterns over supported inline values. Use `_` to discard a value;
+named record fields can appear in any order. The initializer
+is evaluated once, including discarded components, before the pattern work is
+charged and the selected lanes are published. The usual 32-leaf native layout
+limit applies, and one pattern can visit at most 127 nodes below its root.
+See the [flat](../examples/native_flat_patterns.srp) and
+[nested](../examples/native_nested_patterns.srp) native fixtures.
 
 Bounded scalar `var` tuples also support literal-index member replacement.
 A replacement may itself be a supported inline aggregate. The right-hand

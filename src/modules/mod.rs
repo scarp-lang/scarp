@@ -37,7 +37,7 @@ mod spelling;
 use spelling::spelling_hint;
 mod linker;
 mod loader;
-pub use inspection::{ImportInfo, SourceLocation};
+pub use inspection::{ImportInfo, ImportPath, SourceLocation};
 pub use loader::{
     FileSourceLoader, LoadedSource, MemorySourceLoader, SourceLoadError, SourceLoadKind,
     SourceLoader,

@@ -708,3 +708,92 @@ fn map_owns_loader_buffers_but_keeps_original_file_boundaries_and_virtual_separa
         .unwrap();
     assert_eq!(out, b"4 7\n");
 }
+
+#[test]
+fn import_routes_choose_shortest_hops_then_first_declarations() {
+    let main = "import \"left.srp\" as left; import \"right.srp\" as right; import \"target.srp\" as direct; import \"target.srp\" as duplicate; print(1/0);";
+    let p = compile(&[
+        ("main.srp", main),
+        ("left.srp", "import \"deep.srp\" as deep; import \"shared.srp\" as first; import \"shared.srp\" as duplicate;"),
+        ("deep.srp","import \"target.srp\" as target;"),
+        ("right.srp","import \"shared.srp\" as second;"),
+        ("shared.srp",""),
+        ("target.srp",""),
+    ]);
+    let id = |path| {
+        p.modules()
+            .iter()
+            .find(|m| m.identity == path)
+            .unwrap()
+            .source
+    };
+    let target = id("target.srp");
+    let left = id("left.srp");
+    let shared = id("shared.srp");
+    let direct = p.import_path(0, target).unwrap();
+    assert_eq!((direct.source(), direct.target()), (0, target));
+    assert_eq!(direct.imports().len(), 1);
+    assert_eq!(direct.imports()[0].alias, "direct");
+    assert!(std::ptr::eq(
+        direct.imports()[0],
+        &p.imports_in(0).unwrap()[2]
+    ));
+    assert_eq!(
+        p.import_path(left, target)
+            .unwrap()
+            .imports()
+            .iter()
+            .map(|edge| edge.alias.as_str())
+            .collect::<Vec<_>>(),
+        ["deep", "target"]
+    );
+    assert_eq!(
+        p.import_path(0, shared)
+            .unwrap()
+            .imports()
+            .iter()
+            .map(|edge| edge.alias.as_str())
+            .collect::<Vec<_>>(),
+        ["left", "first"]
+    );
+    assert!(p.import_path(left, left).unwrap().imports().is_empty());
+    assert!(p.import_path(target, 0).is_none());
+    assert!(p.import_path(0, usize::MAX).is_none());
+    assert!(p.import_path(usize::MAX, 0).is_none());
+}
+
+#[test]
+fn route_json_preserves_file_local_crlf_unicode_spans_for_every_hop() {
+    let main = "// 😀\r\nimport \"a.srp\" as a;";
+    let child = "// नमस्ते\r\nimport \"値.srp\" as nested;";
+    let p = compile(&[("main.srp", main), ("a.srp", child), ("値.srp", "")]);
+    let route = p.import_path(0, 2).unwrap();
+    let mut text = Vec::new();
+    route.write_text(&mut text).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.starts_with("import route [0] \"main.srp\" -> [2] \"値.srp\": 2 hops\n"));
+    assert_eq!(text.matches("@ 2:8").count(), 2);
+    let mut json = Vec::new();
+    route.write_json(&mut json).unwrap();
+    let json = String::from_utf8(json).unwrap();
+    let mut expected = String::from("{\"schema_version\":1,\"kind\":\"scarp.import-route\",\"source\":0,\"target\":2,\"imports\":[");
+    for (i, (source, path, alias)) in [(main, "a.srp", "a"), (child, "値.srp", "nested")]
+        .into_iter()
+        .enumerate()
+    {
+        if i > 0 {
+            expected.push(',');
+        }
+        let start = source.find("import").unwrap();
+        let end = source.len();
+        let quote = source.find('"').unwrap();
+        let alias_start = source.rfind(alias).unwrap();
+        expected.push_str(&format!("{{\"source\":{i},\"target\":{},\"path\":{path:?},\"alias\":{alias:?},\"span\":[{start},{end}],\"path_span\":[{quote},{}],\"alias_span\":[{alias_start},{}]}}",
+                                  i+1,quote+path.len()+2,alias_start+alias.len()));
+    }
+    expected.push_str("]}\n");
+    assert_eq!(json, expected);
+    let mut root = Vec::new();
+    p.import_path(0, 0).unwrap().write_json(&mut root).unwrap();
+    assert_eq!(root,b"{\"schema_version\":1,\"kind\":\"scarp.import-route\",\"source\":0,\"target\":0,\"imports\":[]}\n");
+}

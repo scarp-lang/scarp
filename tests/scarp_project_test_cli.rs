@@ -245,3 +245,66 @@ fn symlinked_test_directory_or_file_is_rejected() {
     assert_eq!(result.status.code(), Some(1), "{result:?}");
     assert!(result.stdout.is_empty());
 }
+
+#[test]
+fn invalid_candidates_report_the_same_relative_first_error_in_different_checkouts() {
+    let ws = Workspace::new();
+    let first = project(&ws, "long-checkout-directory");
+    let second = project(&ws, "other-checkout");
+    for (checkout, names) in [
+        (&first, ["z-bad.srp", "a-bad.srp"]),
+        (&second, ["a-bad.srp", "z-bad.srp"]),
+    ] {
+        for name in names {
+            fs::create_dir(checkout.join("tests").join(name)).unwrap();
+        }
+        fs::write(checkout.join("tests/only.srp"), "assert(false);").unwrap();
+    }
+    for flags in [
+        &["test", "--list"][..],
+        &["test", "--case", "tests/only.srp"][..],
+        &["test", "--json=v2", "--diagnostic-format=json"][..],
+    ] {
+        let a = command(flags, &first);
+        let b = command(flags, &second);
+        assert_eq!(a.status.code(), Some(1));
+        assert_eq!(b.status.code(), Some(1));
+        assert!(a.stdout.is_empty() && b.stdout.is_empty());
+        assert_eq!(a.stderr, b.stderr, "{flags:?}: {a:?} vs {b:?}");
+        let stderr = String::from_utf8(a.stderr).unwrap();
+        assert!(stderr.contains("test 'tests/a-bad.srp' must be a regular .srp file"));
+        assert!(!stderr.contains("z-bad.srp"));
+        assert!(!stderr.contains("checkout"));
+    }
+}
+
+#[test]
+fn bounded_selection_distinguishes_overfull_suite_from_overfull_scan() {
+    let ws = Workspace::new();
+    let root = project(&ws, "caps");
+    let tests = root.join("tests");
+    for i in 0..65 {
+        fs::write(tests.join(format!("test-{i:02}.srp")), "assert(true);").unwrap();
+    }
+    let flags = ["test", "--json=v2", "--list", "--case", "tests/test-00.srp"];
+    let overfull = command(&flags, &root);
+    assert_eq!(overfull.status.code(), Some(1));
+    assert!(overfull.stdout.is_empty());
+    assert_eq!(
+        overfull.stderr,
+        b"error: too many project tests (limit 64)\n"
+    );
+
+    // The full scan limit wins regardless of when .srp candidates appeared
+    // in enumeration. Non-test files count but are never read or retained.
+    for i in 0..4032 {
+        fs::write(tests.join(format!("ignored-{i}.txt")), []).unwrap();
+    }
+    let too_many_entries = command(&flags, &root);
+    assert_eq!(too_many_entries.status.code(), Some(1));
+    assert!(too_many_entries.stdout.is_empty());
+    assert_eq!(
+        too_many_entries.stderr,
+        b"error: too many entries in project tests/ (scan limit 4096)\n"
+    );
+}

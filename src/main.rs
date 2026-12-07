@@ -42,7 +42,7 @@ Commands:
   native-exe <target> ... -o <file>  Emit bounded x86-64 Linux, UEFI or kernel images
   native-object [--json] <target> <mode> ... -o <file>  Emit an experimental relocatable object
   inspect ast <file.srp>           Show the parsed syntax tree (development)
-  inspect modules [--json] <file.srp|directory>  Inspect statically checked modules
+  inspect modules [--why=ID] [--json] <file.srp|directory>  Inspect statically checked modules
   explain E####                   Explain a real diagnostic code
   guide [command]                 Show contextual CLI guidance
   diagnose [--json]               Report actual compiler/host capabilities
@@ -96,12 +96,12 @@ const INSPECT_HELP: &str = "Usage:
   scarp inspect references [--json] <file.srp|project-directory>
   scarp inspect tokens [--] <file.srp>
   scarp inspect ast [--] <file.srp>
-  scarp inspect modules [--json] [--] <file.srp|project-directory>
+  scarp inspect modules [--why=ID] [--json] [--] <file.srp|project-directory>
 
 Read-only frontend or module inspection. Tokens only lexes the entry file; AST
 parses it without loading imports, resolving names or executing code. Modules
 performs static loading and linking, including scalar constants.
---json is available only for modules.
+Use inspect modules --why=ID with a source ID from the module inventory.
 ";
 
 const INSPECT_TOKENS_HELP: &str = "Usage: scarp inspect tokens [--] <file.srp>
@@ -138,13 +138,15 @@ only source/parser errors with the existing diagnostic schema.
 ";
 
 const INSPECT_MODULES_HELP: &str =
-    "Usage: scarp inspect modules [--json] [--] <file.srp|project-directory>
+    "Usage: scarp inspect modules [--why=ID] [--json] [--] <file.srp|project-directory>
 
 Statically check the source module graph and list real imports, dependencies,
 declarations and typed signatures without executing runtime statements.
 An explicit project directory resolves scarp.project or legacy Scarp.project.
---json emits existing schema-version-1 module metadata; --diagnostic-format=json
-selects JSON stderr only for actual errors.
+--why=ID explains how a source ID is reached from the entry, using a shortest
+route. IDs are local to the loaded graph. With --why, --json emits schema-v1
+scarp.import-route; otherwise the module inventory is unchanged.
+--diagnostic-format=json selects JSON stderr only for actual errors.
 ";
 
 const EXEC_HELP: &str = "Usage: scarp exec [budget options] [--] [file.srp|project-directory]
@@ -357,7 +359,7 @@ Import declarations are tokenized without loading their target files.
 ";
 
 const MODULES_HELP: &str =
-    "Usage: scarp modules [--json] [--diagnostic-format=json|text] [--] <file.srp>
+    "Usage: scarp modules [--why=ID] [--json] [--diagnostic-format=json|text] [--] <file.srp>
 
 Load and statically check the module graph, then list files, imports, dependencies
 and public/private declarations with typed function signatures and source locations.
@@ -366,7 +368,8 @@ evaluated during compilation with separate work limits. No runtime-budget option
 Uses the same trusted source root and default module-loading limits as run/check.
 Filenames are escaped; dependency labels use the loader's canonical paths.
 --diagnostic-format=json writes schema-1 errors to stderr; --json controls successful metadata.
---json emits schema-version-1 JSON with file-local UTF-8 byte spans.
+--why=ID shows a shortest entry-to-source import route by inventory ID.
+With --why, --json emits schema-v1 scarp.import-route with file-local UTF-8 spans.
 Example: scarp modules examples/module_inspection.srp
 ";
 
@@ -378,19 +381,24 @@ Example: scarp explain E0044
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let json_diagnostics = diagnostic_format_hint(&args);
     let stdout = io::stdout();
     let stderr = io::stderr();
-    let mut output = BufWriter::new(stdout.lock());
-    let mut errors = stderr.lock();
-    let status = dispatch(args, &mut output, &mut errors);
+    ExitCode::from(run_cli(args, stdout.lock(), stderr.lock()))
+}
+
+fn run_cli(args: Vec<OsString>, output: impl Write, mut errors: impl Write) -> u8 {
+    let mut output = BufWriter::new(output);
+    let mut json_diagnostics = false;
+    // Output errors can occur after dispatch succeeds, when the buffer is
+    // flushed. Use dispatch's actual parsed format instead of rescanning argv.
+    let status = dispatch(args, &mut output, &mut errors, &mut json_diagnostics);
     if let Err(error) = output.flush() {
-        return output_error(error, &mut errors, json_diagnostics);
+        return write_formatted_output(Err(error), &mut errors, json_diagnostics);
     }
     if let Err(error) = errors.flush() {
-        return output_error(error, &mut errors, json_diagnostics);
+        return write_formatted_output(Err(error), &mut errors, json_diagnostics);
     }
-    ExitCode::from(status)
+    status
 }
 
 // A zero-argument exec runs the active project's declared source, with a
@@ -424,7 +432,12 @@ fn default_exec_target() -> Result<Option<&'static str>, String> {
     Ok(None)
 }
 
-fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl Write) -> u8 {
+fn dispatch(
+    mut args: Vec<OsString>,
+    output: &mut impl Write,
+    errors: &mut impl Write,
+    output_json_diagnostics: &mut bool,
+) -> u8 {
     if args.is_empty() {
         return write_output(output.write_all(HELP.as_bytes()), errors);
     }
@@ -617,6 +630,7 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                 directory = Some(Path::new(arg));
             }
         }
+        *output_json_diagnostics = diagnostic_format.json;
         if invalid || format_error.is_some() {
             return file_usage_error(
                 format_error
@@ -718,6 +732,7 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         if case.is_some() && filter.is_some() {
             selection_error.get_or_insert("--case and --filter cannot be combined");
         }
+        *output_json_diagnostics = diagnostic_format.json;
         let usage_error = format_error.or(selection_error);
         if invalid || usage_error.is_some() {
             return file_usage_error(
@@ -872,11 +887,13 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         input_file,
         interactive,
         json,
+        why,
         json_diagnostics,
     } = match invocation(&args) {
         Ok(invocation) => invocation,
         Err(message) => return file_usage_error(message, file_help(&args[0]), errors, format_hint),
     };
+    *output_json_diagnostics = json_diagnostics;
     let filename = match filename {
         Some(filename) => filename,
         None if command == "exec" => match default_exec_target() {
@@ -907,6 +924,18 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             json_diagnostics,
         ),
     };
+    if why.is_some() && navigation.is_some() {
+        return file_usage_error(
+            "--why is available only for module inspection",
+            if navigation == Some(true) {
+                REFERENCES_HELP
+            } else {
+                SYMBOLS_HELP
+            },
+            errors,
+            json_diagnostics,
+        );
+    }
     if !file_command(command) {
         let _ = writeln!(
             errors,
@@ -970,6 +999,26 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             }
         };
         return if command == "modules" {
+            if let Some(target) = why {
+                let Some(route) = program.import_path(0, target) else {
+                    let message = format!("source ID {target} is not in the loaded module graph");
+                    if json_diagnostics {
+                        let _ = scarp::diagnostics::write_json_message(&message, None, errors);
+                    } else {
+                        let _ = writeln!(errors, "error: {message}");
+                    }
+                    return 1;
+                };
+                return write_formatted_output(
+                    if json {
+                        route.write_json(output)
+                    } else {
+                        route.write_text(output)
+                    },
+                    errors,
+                    json_diagnostics,
+                );
+            }
             write_formatted_output(
                 if json {
                     program.write_inspection_json(output)
@@ -1255,7 +1304,7 @@ fn diagnostic_format_hint(args: &[OsString]) -> bool {
             continue;
         } else if argument == "--input-file" || execution_limit_flag(argument) {
             args.next();
-        } else if argument != "--json" {
+        } else if argument != "--json" && !argument.starts_with("--why=") {
             break;
         }
     }
@@ -1270,6 +1319,7 @@ struct Invocation<'a> {
     input_file: Option<&'a OsStr>,
     interactive: bool,
     json: bool,
+    why: Option<usize>,
     json_diagnostics: bool,
 }
 
@@ -1283,6 +1333,7 @@ fn invocation(args: &[OsString]) -> Result<Invocation<'_>, &'static str> {
     let mut seen = Vec::new();
     let mut separator = false;
     let mut json = false;
+    let mut why = None;
     let mut json_diagnostics = false;
     let mut seen_format = false;
     while let Some(argument) = args.get(index) {
@@ -1307,6 +1358,24 @@ fn invocation(args: &[OsString]) -> Result<Invocation<'_>, &'static str> {
                 _ => return Err("diagnostic format must be json or text"),
             };
             seen_format = true;
+            index += 1;
+            continue;
+        }
+        if let Some(value) = argument.to_str().and_then(|arg| arg.strip_prefix("--why=")) {
+            if command != "modules" {
+                return Err("--why is available only for module inspection");
+            }
+            if why.is_some() {
+                return Err("--why cannot be repeated");
+            }
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err("--why requires a decimal source ID");
+            }
+            why = Some(
+                value
+                    .parse()
+                    .map_err(|_| "--why source ID exceeds the supported range")?,
+            );
             index += 1;
             continue;
         }
@@ -1409,6 +1478,7 @@ fn invocation(args: &[OsString]) -> Result<Invocation<'_>, &'static str> {
         input_file,
         interactive: interactive || command == "exec",
         json,
+        why,
         json_diagnostics,
     })
 }
@@ -1464,10 +1534,6 @@ fn write_output(result: io::Result<()>, errors: &mut impl Write) -> u8 {
     write_formatted_output(result, errors, false)
 }
 
-fn output_error(error: io::Error, errors: &mut impl Write, json: bool) -> ExitCode {
-    ExitCode::from(write_formatted_output(Err(error), errors, json))
-}
-
 #[cfg(test)]
 mod frontend_handle_tests {
     use super::*;
@@ -1499,5 +1565,51 @@ mod frontend_handle_tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn final_flush_uses_parsed_format_and_preserves_broken_pipe() {
+        struct FailsOnWrite(io::ErrorKind);
+        impl Write for FailsOnWrite {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(self.0, "simulated output failure"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let path = env::temp_dir().join(format!("scarp-flush-project-{}", std::process::id()));
+        project::init(&path).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let cleanup = Cleanup(path);
+        for (kind, format, status, json) in [
+            (io::ErrorKind::Other, "json", 1, true),
+            (io::ErrorKind::Other, "text", 1, false),
+            (io::ErrorKind::BrokenPipe, "json", 0, false),
+        ] {
+            let args = vec![
+                "project".into(),
+                "info".into(),
+                "--json".into(),
+                format!("--diagnostic-format={format}").into(),
+                cleanup.0.as_os_str().to_owned(),
+            ];
+            let mut errors = Vec::new();
+            assert_eq!(run_cli(args, FailsOnWrite(kind), &mut errors), status);
+            if kind == io::ErrorKind::BrokenPipe {
+                assert!(errors.is_empty());
+            } else {
+                let errors = String::from_utf8(errors).unwrap();
+                assert!(errors.contains("could not write output"));
+                assert_eq!(errors.starts_with("{\"schema_version\":1,"), json);
+                assert_eq!(errors.lines().count(), 1);
+            }
+        }
     }
 }

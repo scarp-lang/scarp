@@ -23,16 +23,7 @@ impl BigInt {
         decimal.extend_from_slice(&self.limbs);
         let mut words = Vec::new();
         while !decimal.is_empty() {
-            budget.charge(decimal.len() as u64 + 2, span)?;
-            let mut remainder = 0_u128;
-            for digit in decimal.iter_mut().rev() {
-                // One scan yields two output words. The remainder is
-                // below 2^64, so a full decimal column fits in u128.
-                let current = remainder * u128::from(BASE) + u128::from(*digit);
-                *digit = (current >> 64) as u32;
-                remainder = current & u128::from(u64::MAX);
-            }
-            normalize(&mut decimal);
+            let remainder = divide_binary_group(&mut decimal, budget, span)?;
             let upper = (remainder >> 32) as u32;
             // A zero high word is interior if a higher group remains.
             let count = if decimal.is_empty() && upper == 0 {
@@ -50,6 +41,67 @@ impl BigInt {
             }
         }
         Ok(words)
+    }
+
+    /// Number of set bits in the absolute magnitude; zero has no set bits.
+    pub(crate) fn popcount(&self, budget: &mut Budget, span: Span) -> Result<i64, Diagnostic> {
+        budget.check_bigint_digits(self.decimal_digits(), span)?;
+        budget.charge(self.limbs.len().max(1) as u64, span)?;
+        if self.limbs.len() <= 3 {
+            if let Some(word) = self.magnitude_u64() {
+                return Ok(i64::from(word.count_ones()));
+            }
+        }
+        // Consume word groups directly instead of storing another copy
+        // of the magnitude in binary. The only scratch is decimal limbs.
+        let mut decimal = buffer(self.limbs.len(), budget, span)?;
+        decimal.extend_from_slice(&self.limbs);
+        let mut count = 0_i64;
+        while !decimal.is_empty() {
+            count += i64::from(divide_binary_group(&mut decimal, budget, span)?.count_ones());
+        }
+        Ok(count)
+    }
+
+    /// The exponent of 2 in a nonzero magnitude.
+    pub(crate) fn trailing_zero_bits(
+        &self,
+        budget: &mut Budget,
+        span: Span,
+    ) -> Result<i64, Diagnostic> {
+        budget.check_bigint_digits(self.decimal_digits(), span)?;
+        if self.is_zero() {
+            return Err(Diagnostic::new(
+                DiagnosticKind::NumericDomain,
+                span,
+                "bigint_trailing_zero_bits requires a nonzero bigint",
+            ));
+        }
+        let mut first = 0;
+        loop {
+            budget.charge(1, span)?;
+            if self.limbs[first] != 0 {
+                break;
+            }
+            first += 1;
+        }
+        let tail = &self.limbs[first..];
+        let mut zeros = first as i64 * i64::from(BASE.trailing_zeros());
+        let mut low = low_binary_word(tail, budget, span)?;
+        if low != 0 {
+            return Ok(zeros + i64::from(low.trailing_zeros()));
+        }
+        let mut decimal = buffer(tail.len(), budget, span)?;
+        decimal.extend_from_slice(tail);
+        // A zero low word proves divisibility by 2^64. Strip complete
+        // blocks until the trailing exponent can be read from one word.
+        while low == 0 {
+            let remainder = divide_binary_group(&mut decimal, budget, span)?;
+            debug_assert_eq!(remainder, 0);
+            zeros += i64::from(u64::BITS);
+            low = low_binary_word(&decimal, budget, span)?;
+        }
+        Ok(zeros + i64::from(low.trailing_zeros()))
     }
 
     /// Expand a little-endian positive magnitude to signed two's complement.
@@ -319,4 +371,34 @@ impl BigInt {
         }
         finish(result, self.negative, budget, span)
     }
+}
+
+/// Drop one low 64-bit group from a decimal magnitude, returning that
+/// group exactly. A complete BASE*2^64 column fits in a u128 on any host.
+fn divide_binary_group(
+    decimal: &mut Vec<u32>,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<u64, Diagnostic> {
+    budget.charge(decimal.len() as u64 + 2, span)?;
+    let mut remainder = 0_u128;
+    for digit in decimal.iter_mut().rev() {
+        let current = remainder * u128::from(BASE) + u128::from(*digit);
+        *digit = (current >> 64) as u32;
+        remainder = current & u128::from(u64::MAX);
+    }
+    normalize(decimal);
+    Ok(remainder as u64)
+}
+
+/// Only ceil(64/9) low decimal limbs can influence the low binary word:
+/// every higher place is a multiple of 2^64.
+fn low_binary_word(limbs: &[u32], budget: &mut Budget, span: Span) -> Result<u64, Diagnostic> {
+    let count = limbs
+        .len()
+        .min(u64::BITS.div_ceil(BASE.trailing_zeros()) as usize);
+    budget.charge(count as u64, span)?;
+    Ok(limbs[..count].iter().rev().fold(0_u64, |value, &limb| {
+        value.wrapping_mul(BASE).wrapping_add(u64::from(limb))
+    }))
 }

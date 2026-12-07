@@ -1178,13 +1178,15 @@ fn run_plan<'a>(
                         frame.enter_body();
                     }
                 }
-                Stage::Body => {
-                    // This is reached only after a suspended expression or
-                    // pending output finished. A branch has set its actual PC.
+                Stage::Body => loop {
+                    // Synchronous operations leave this frame runnable. Keep
+                    // dispatching until a new expression/output or stage change.
+                    // Always retire the edge to the actual PC before charging
+                    // the next operation, including when taking an inner backedge.
                     frame.retire_previous_operation();
                     let Some(operation) = frame.operations.get(frame.pc) else {
                         frame.finish(program, Value::Unit);
-                        continue;
+                        break;
                     };
                     // Retire is storage bookkeeping, not a source statement.
                     // It leaves existing instruction/step budgets unchanged.
@@ -1216,6 +1218,7 @@ fn run_plan<'a>(
                             {
                                 frame.pc = *target;
                             }
+                            continue;
                         }
                         ResolvedStatement::RepeatNext { index_slot } => {
                             let next = frame.environment[*index_slot]
@@ -1229,14 +1232,20 @@ fn run_plan<'a>(
                                     )
                                 })?;
                             frame.environment[*index_slot] = Value::Integer(next);
+                            continue;
                         }
-                        ResolvedStatement::Jump { target } => frame.pc = *target,
+                        ResolvedStatement::Jump { target } => {
+                            frame.pc = *target;
+                            continue;
+                        }
                         ResolvedStatement::LoopControl { target, retire } => {
                             frame.retire(retire);
                             frame.pc = *target;
+                            continue;
                         }
                         ResolvedStatement::Retire { slots } => {
                             frame.retire(slots);
+                            continue;
                         }
                         ResolvedStatement::JumpIfFalse { condition, target } => {
                             frame.start(
@@ -1322,7 +1331,8 @@ fn run_plan<'a>(
                             });
                         }
                     }
-                }
+                    break;
+                },
                 Stage::Done => {
                     let mut finished = frames.pop().unwrap();
                     live_slots -= finished.environment.len();

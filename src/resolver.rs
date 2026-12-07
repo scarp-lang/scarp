@@ -851,6 +851,30 @@ impl<'a> Resolver<'a> {
         self.expression_with_expected(syntax, Some(&SourceType::from(ValueType::Boolean)))
     }
 
+    // A typed propagation binding names the success payload, not the
+    // wrapper. The enclosing result supplies the family and error payload.
+    fn propagation_expectation(
+        &mut self,
+        syntax: &Expression,
+        success: &SourceType,
+        marker: Span,
+    ) -> Option<SourceType> {
+        let (family, _, failure) = self.result.as_ref()?.0.as_variant()?.builtin_arguments()?;
+        if !self.has_generics || !generics::needs_result_inference(syntax, self) {
+            return None;
+        }
+        // A hint must not replace the ordinary diagnostic for an otherwise
+        // invalid wrapper. The actual propagation is checked after inference.
+        generics::resolve_builtin_variant(
+            family,
+            success.clone(),
+            failure.cloned(),
+            self.registry,
+            marker,
+        )
+        .ok()
+    }
+
     fn binding_name(&self, name: &str, span: Span) -> Result<(), Diagnostic> {
         check_name(name, span)?;
         if let Some(&function) = self.names.get(name) {
@@ -1054,10 +1078,16 @@ impl<'a> Resolver<'a> {
                     })
                     .transpose()?;
                 // Resolve before insertion: a shadowing initializer sees the outer name.
-                let expected = annotation
-                    .as_ref()
-                    .filter(|_| propagate.is_none())
-                    .map(|a| &a.kind);
+                let propagation_expected;
+                let expected = match (annotation.as_ref(), propagate) {
+                    (Some(a), Some(marker)) => {
+                        propagation_expected =
+                            self.propagation_expectation(&initializer, &a.kind, marker);
+                        propagation_expected.as_ref()
+                    }
+                    (Some(a), None) => Some(&a.kind),
+                    (None, _) => None,
+                };
                 let value = self.expression_with_expected(initializer, expected)?;
                 let (kind, propagation) = if let Some(marker) = propagate {
                     if mutable {

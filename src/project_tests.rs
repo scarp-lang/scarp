@@ -104,7 +104,8 @@ fn discover(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     if !test_dir.starts_with(root) {
         return Err("project tests directory resolves outside the project root".into());
     }
-    let mut files = Vec::new();
+    let mut candidates = Vec::new();
+    let mut over_test_limit = false;
     let entries = fs::read_dir(&test_dir)
         .map_err(|error| format!("could not read project tests: {error}"))?;
     for (index, entry) in entries.enumerate() {
@@ -115,35 +116,47 @@ fn discover(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
             ));
         }
         let entry = entry.map_err(|error| format!("could not enumerate tests: {error}"))?;
-        let path = entry.path();
-        if path
-            .extension()
-            .map_or(true, |extension| extension != "srp")
-        {
+        let name = entry.file_name();
+        if Path::new(&name).extension() != Some(std::ffi::OsStr::new("srp")) {
             continue;
         }
-        let kind = entry
-            .file_type()
-            .map_err(|error| format!("could not inspect test: {error}"))?;
-        if !kind.is_file() {
-            return Err(format!(
-                "test '{}' must be a regular .srp file, not a symlink or directory",
-                path.display()
-            ));
+        // Do not let directory order change whether the scan limit or the
+        // test count takes precedence. Never retain more than MAX_TESTS entries.
+        if candidates.len() == MAX_TESTS {
+            over_test_limit = true;
+        } else {
+            candidates.push((name, entry));
         }
-        let filename = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| "test filenames must be UTF-8")?;
+    }
+    if over_test_limit {
+        return Err(format!("too many project tests (limit {MAX_TESTS})"));
+    }
+    let mut candidates = candidates
+        .into_iter()
+        .map(|(name, entry)| {
+            name.into_string()
+                .map(|name| (name, entry))
+                .map_err(|_| "test filenames must be UTF-8")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    let mut files = Vec::with_capacity(candidates.len());
+    for (filename, entry) in candidates {
         if !safe_filename(&filename) {
             return Err("test filename contains unsafe characters".into());
         }
-        files.push((format!("tests/{filename}"), path));
-        if files.len() > MAX_TESTS {
-            return Err(format!("too many project tests (limit {MAX_TESTS})"));
+        let label = format!("tests/{filename}");
+        let kind = entry
+            .file_type()
+            .map_err(|error| format!("could not inspect test '{label}': {error}"))?;
+        if !kind.is_file() {
+            return Err(format!(
+                "test '{label}' must be a regular .srp file, not a symlink or directory"
+            ));
         }
+        files.push((label, entry.path()));
     }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(files)
 }
 

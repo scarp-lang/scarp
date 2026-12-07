@@ -296,7 +296,7 @@ fn multi_lane_index_checks_once_only_when_every_lane_has_the_same_entry() {
 }
 
 #[test]
-fn native_flat_patterns_bind_stack_lanes_and_reject_nested_pattern_syntax() {
+fn native_flat_patterns_bind_stack_lanes() {
     let example = include_str!("../examples/native_flat_patterns.srp");
     let source = example.split_once("\nprint(").unwrap().0;
     let artifact = emit_elf64_bounded_integer_entry_with_layout(
@@ -314,22 +314,60 @@ fn native_flat_patterns_bind_stack_lanes_and_reject_nested_pattern_syntax() {
         stdout,
         include_bytes!("../examples/native_flat_patterns.stdout")
     );
+}
 
-    let nested = "pure funcra entry(x: integer) -> integer {
-        bind ((a, b), _) = ((x, 2), false);
-        return a + b;
-    }";
+#[test]
+fn native_nested_patterns_bind_named_and_positional_lanes() {
+    let example = include_str!("../examples/native_nested_patterns.srp");
+    let source = example.split_once("\nprint(").unwrap().0;
+    let artifact = emit_elf64_bounded_integer_entry_with_layout(
+        source,
+        "entry",
+        500,
+        BOUNDED_INTEGER_ENTRY_MAX_STACK_BYTES,
+    )
+    .unwrap();
+    assert_eq!(artifact.max_active_frames, 1);
     assert_eq!(
-        emit_elf64_bounded_integer_entry_with_layout(
-            nested,
-            "entry",
-            200,
-            BOUNDED_INTEGER_ENTRY_MAX_STACK_BYTES
-        )
-        .unwrap_err()
-        .kind,
+        emit_elf64_checked_integer_function(source)
+            .unwrap_err()
+            .kind,
         DiagnosticKind::NativeUnsupported,
     );
+    let mut stdout = Vec::new();
+    scarp::run(example, &mut stdout).unwrap();
+    assert_eq!(
+        stdout,
+        include_bytes!("../examples/native_nested_patterns.stdout"),
+    );
+}
+
+#[test]
+fn native_pattern_work_counts_visits_not_only_scalar_leaves() {
+    let pattern = std::iter::once("(first, _)")
+        .chain(["(_, _)"; 15])
+        .collect::<Vec<_>>()
+        .join(", ");
+    let values = ["(n, 0)"; 16].join(", ");
+    let source = format!(
+        "pure funcra entry(n: integer) -> integer {{
+            var [{pattern}] = [array: {values}];
+            first += 3;
+            return first;
+        }}"
+    );
+    // 48 pattern visits over exactly 32 scalar leaves.
+    let artifact = emit_elf64_bounded_integer_entry_with_layout(
+        &source,
+        "entry",
+        500,
+        BOUNDED_INTEGER_ENTRY_MAX_STACK_BYTES,
+    )
+    .unwrap();
+    assert_eq!(artifact.max_active_frames, 1);
+    let mut output = Vec::new();
+    scarp::run(&format!("{source} print(entry(39));"), &mut output).unwrap();
+    assert_eq!(output, b"42\n");
 }
 
 #[test]

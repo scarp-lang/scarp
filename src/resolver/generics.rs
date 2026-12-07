@@ -533,6 +533,41 @@ pub(super) fn operation(
     ))
 }
 
+fn call_needs_inference(node: &crate::ast::ExpressionNode, resolver: &Resolver<'_>) -> bool {
+    let ExpressionKind::UserCall {
+        name,
+        type_arguments: None,
+        ..
+    } = &node.kind
+    else {
+        return false;
+    };
+    resolver
+        .names
+        .get(name)
+        .is_some_and(|&id| !resolver.functions[id].type_parameters.is_empty())
+}
+
+pub(super) fn needs_result_inference(syntax: &Expression, resolver: &Resolver<'_>) -> bool {
+    let mut pending = vec![syntax.root()];
+    while let Some(index) = pending.pop() {
+        let node = &syntax.nodes()[index];
+        match &node.kind {
+            ExpressionKind::Group { expression } => pending.push(*expression),
+            ExpressionKind::Conditional {
+                branches,
+                otherwise,
+            } => {
+                pending.extend(branches.iter().map(|branch| branch.result));
+                pending.push(*otherwise);
+            }
+            _ if call_needs_inference(node, resolver) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// A constructor or callee can supply the result type of a nested generic
 /// call before the ordinary bottom-up pass checks its arguments.
 pub(super) fn call_expectations(
@@ -541,21 +576,11 @@ pub(super) fn call_expectations(
     resolver: &mut Resolver<'_>,
 ) -> Result<BTreeMap<usize, SourceType>, Diagnostic> {
     let mut calls = BTreeMap::new();
-    let needs_inference = syntax.nodes().iter().any(|node| {
-        let ExpressionKind::UserCall {
-            name,
-            type_arguments: None,
-            ..
-        } = &node.kind
-        else {
-            return false;
-        };
-        resolver
-            .names
-            .get(name)
-            .is_some_and(|&id| !resolver.functions[id].type_parameters.is_empty())
-    });
-    if !needs_inference {
+    if !syntax
+        .nodes()
+        .iter()
+        .any(|node| call_needs_inference(node, resolver))
+    {
         return Ok(calls);
     }
     let mut pending = Vec::new();
@@ -702,6 +727,12 @@ fn parameter_expectations(
     let Some(&id) = resolver.names.get(name) else {
         // Match normal call resolution: the intrinsic only exists here
         // when no source declaration shadows its name.
+        if type_arguments.is_some() || arguments.iter().any(|arg| arg.label.is_some()) {
+            return Vec::new();
+        }
+        if let Some(builtin) = Builtin::from_name(name) {
+            return primitive_builtin_expectations(name, builtin, arguments);
+        }
         return expected.map_or_else(Vec::new, |kind| {
             collection_expectations(name, arguments, kind)
         });
@@ -757,6 +788,31 @@ fn parameter_expectations(
         .collect()
 }
 
+// The primitive registry is authoritative only for non-overloaded calls.
+fn primitive_builtin_expectations(
+    name: &str,
+    builtin: Builtin,
+    arguments: &[crate::ast::CallArgument],
+) -> Vec<(usize, SourceType)> {
+    use crate::{numeric::source_tensor::TensorCall, value::fixed_integer::intrinsics};
+
+    if !builtin.accepts_arity(arguments.len())
+        || matches!(builtin, Builtin::ToInteger)
+        || intrinsics::Intrinsic::named(name).is_some()
+        || TensorCall::overloaded(builtin).is_some()
+    {
+        return Vec::new();
+    }
+    arguments
+        .iter()
+        .enumerate()
+        .map(|(index, argument)| {
+            let expected = builtin.parameter_type_at(index).expect("validated arity");
+            (argument.expression, expected.into())
+        })
+        .collect()
+}
+
 // These intrinsic results uniquely determine the associated input collection
 // and/or element types. Shape and legality of the call are still checked in
 // collection resolution; this pre-pass does not admit or execute arguments.
@@ -765,9 +821,6 @@ fn collection_expectations(
     arguments: &[crate::ast::CallArgument],
     expected: &SourceType,
 ) -> Vec<(usize, SourceType)> {
-    if arguments.iter().any(|arg| arg.label.is_some()) {
-        return Vec::new();
-    }
     let mut projections = Vec::new();
     let mut project = |index: usize, kind: &SourceType| {
         projections.push((arguments[index].expression, kind.clone()));
