@@ -220,16 +220,10 @@ impl<'a> OutputValues<'a> {
         };
         let length = usize::from(first.is_some()) + rest.len();
         for (index, value) in first.into_iter().chain(rest.drain(..)).enumerate() {
-            if index > 0 {
-                events.push(OutputEvent {
-                    target,
-                    value: PrintValue::String(" "),
-                    newline: false,
-                });
-            }
             events.push(OutputEvent {
                 target,
                 value,
+                leading_space: index > 0,
                 newline: newline && index + 1 == length,
             });
         }
@@ -247,7 +241,7 @@ impl<'a> OutputValues<'a> {
 #[derive(Default)]
 struct QueuedOutput<'a> {
     entries: Vec<OutputEvent<'a>>,
-    present: [bool; 2],
+    logical_counts: [usize; 2],
 }
 
 impl<'a> QueuedOutput<'a> {
@@ -259,12 +253,12 @@ impl<'a> QueuedOutput<'a> {
     }
 
     fn push(&mut self, event: OutputEvent<'a>) {
-        self.present[Self::stream_index(event.target)] = true;
+        self.logical_counts[Self::stream_index(event.target)] += event.logical_count();
         self.entries.push(event);
     }
 
     fn len(&self) -> usize {
-        self.entries.len()
+        self.logical_counts[0] + self.logical_counts[1]
     }
 
     fn flush_selected(
@@ -273,7 +267,7 @@ impl<'a> QueuedOutput<'a> {
         writer: &mut dyn std::io::Write,
     ) -> std::io::Result<()> {
         let stream = Self::stream_index(target);
-        if !self.present[stream] {
+        if self.logical_counts[stream] == 0 {
             return writer.flush();
         }
         let mut kept = 0;
@@ -287,7 +281,7 @@ impl<'a> QueuedOutput<'a> {
         }
         writer.flush()?;
         self.entries.truncate(kept);
-        self.present[stream] = false;
+        self.logical_counts[stream] = 0;
         Ok(())
     }
 }
@@ -1090,6 +1084,7 @@ fn run_plan<'a>(
                             events.push(OutputEvent {
                                 target: output.target,
                                 value: PrintValue::String(""),
+                                leading_space: false,
                                 newline: true,
                             });
                         }
@@ -1456,6 +1451,7 @@ mod retirement_runtime_tests {
         second.finish(OutputTarget::Stdout, false, &mut events, &mut spare);
         assert_eq!(spare.capacity(), 0, "oversized scratch was not retained");
         assert_eq!(events.len(), 2 * (MAX_SPARE_OUTPUT_VALUES + 1) - 1);
+        assert_eq!(events.entries.len(), MAX_SPARE_OUTPUT_VALUES + 1);
 
         events = QueuedOutput::default();
         let mut third = OutputValues::default();

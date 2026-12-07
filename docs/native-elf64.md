@@ -221,6 +221,13 @@ index of that event's UTF-8 source span. Unselected short-circuit branches
 consume no expression events. This native metric is distinct from interpreter
 execution accounting and does not claim wall-clock or process-memory limits.
 
+Bounded scalar bodies also accept message-free `assert(condition);`.
+The condition must be Boolean and is evaluated only when reached. False
+returns status 15 and the UTF-8 byte span of the assertion statement;
+an error while evaluating the condition retains its own status and span.
+Custom assertion messages and assertions in the unbounded checked mode
+remain outside the native subset. See [the assertion fixture](../examples/native_assertions.srp).
+
 Backward statement edges are accepted only in the bounded mode. The
 existing verifier checks definite slot initialization and retirement at
 control-flow joins and rejects reachable fallthrough. Expression branches,
@@ -350,6 +357,12 @@ and returns an integer. The accepted scalar bodies include counted loops
 and conditional expressions. The resolver maps positional and named
 arguments to parameters. Native execution evaluates all supplied argument
 expressions in written order and then loads the parameter registers.
+
+In a bounded scalar entry, a direct integer-returning call can also appear
+as a statement. The return value is discarded, but argument evaluation,
+checked failures, native work, and active stack frames are the same as
+when the call result is used. This does not admit unit-returning, indirect,
+or impure calls. See [the discarded-call fixture](../examples/native_discarded_calls.srp).
 
 The object exports `scarp_bounded_integer_entry`. The entry uses the selected
 function's arity and returns the same value/status/span structure as the

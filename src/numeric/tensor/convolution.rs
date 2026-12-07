@@ -12,7 +12,23 @@ use crate::{
     value::{finite_number, FiniteFloat, NumericTensor, MAX_TENSOR_RANK},
 };
 
-use super::{checked_shape, finish, shape_error, TensorLimits};
+use super::{checked_shape, finish, linear::exact_products, shape_error, TensorLimits};
+
+fn contraction(
+    pairs: impl Iterator<Item = (f64, f64)> + Clone,
+    replay_bound: usize,
+    span: Span,
+    budget: &mut Budget,
+) -> Result<FiniteFloat, Diagnostic> {
+    let ordinary = pairs
+        .clone()
+        .map(|(left, right)| finite_number(left * right, span).map(FiniteFloat::get));
+    let value = match compensated(ordinary, span) {
+        Ok(sum) => sum,
+        Err(_) => exact_products::bounded_dot_terms(pairs, replay_bound, budget)?,
+    };
+    finite_number(value, span)
+}
 
 // Find the indices of an increasing affine sequence inside an inclusive
 // window. Sequence extents have already been checked when creating the plan.
@@ -295,15 +311,16 @@ pub(crate) fn conv1d_with_budget(
         let input_base = batch * plan.input_len;
         for out in 0..plan.output_len {
             let output_base = out * plan.stride;
-            let terms = plan.valid_taps(output_base).map(|k| {
+            let taps = plan.valid_taps(output_base);
+            let length = taps.len();
+            let pairs = taps.map(|k| {
                 let source = (output_base + k * plan.dilation) - plan.pad_left;
-                finite_number(
-                    input.cells()[input_base + source].get() * kernel.cells()[k].get(),
-                    span,
+                (
+                    input.cells()[input_base + source].get(),
+                    kernel.cells()[k].get(),
                 )
-                .map(FiniteFloat::get)
             });
-            output.push(finite_number(compensated(terms, span)?, span)?);
+            output.push(contraction(pairs, length, span, budget)?);
         }
     }
     finish(output, &shape[..rank])
@@ -386,17 +403,14 @@ pub(crate) fn conv1d_backward_with_budget(
         let input_base = batch * plan.input_len;
         let output_base = batch * plan.output_len;
         for input_index in 0..plan.input_len {
-            let terms = (0..plan.kernel_len).filter_map(|k| {
+            let pairs = (0..plan.kernel_len).filter_map(|k| {
                 let output = plan.output_for_input_kernel(input_index, k)?;
-                Some(
-                    finite_number(
-                        upstream.cells()[output_base + output].get() * kernel.cells()[k].get(),
-                        span,
-                    )
-                    .map(FiniteFloat::get),
-                )
+                Some((
+                    upstream.cells()[output_base + output].get(),
+                    kernel.cells()[k].get(),
+                ))
             });
-            input_gradient.push(finite_number(compensated(terms, span)?, span)?);
+            input_gradient.push(contraction(pairs, plan.kernel_len, span, budget)?);
         }
         debug_assert_eq!(input_gradient.len(), input_base + plan.input_len);
     }
@@ -404,20 +418,23 @@ pub(crate) fn conv1d_backward_with_budget(
     for k in 0..plan.kernel_len {
         let kernel_offset = k * plan.dilation;
         let windows = plan.valid_windows(kernel_offset);
-        let terms = (0..plan.batches).flat_map(|batch| {
+        let pairs = (0..plan.batches).flat_map(|batch| {
             let input_base = batch * plan.input_len;
             let output_base = batch * plan.output_len;
             windows.clone().map(move |out| {
                 let source = (kernel_offset + out * plan.stride) - plan.pad_left;
-                finite_number(
-                    upstream.cells()[output_base + out].get()
-                        * input.cells()[input_base + source].get(),
-                    span,
+                (
+                    upstream.cells()[output_base + out].get(),
+                    input.cells()[input_base + source].get(),
                 )
-                .map(FiniteFloat::get)
             })
         });
-        kernel_gradient.push(finite_number(compensated(terms, span)?, span)?);
+        kernel_gradient.push(contraction(
+            pairs,
+            plan.batches * windows.len(),
+            span,
+            budget,
+        )?);
     }
 
     Ok((
@@ -498,17 +515,14 @@ pub(crate) fn conv_transpose1d_with_budget(
     for batch in 0..plan.batches {
         let upstream_base = batch * plan.output_len;
         for destination in 0..output_len {
-            let terms = (0..plan.kernel_len).filter_map(|k| {
+            let pairs = (0..plan.kernel_len).filter_map(|k| {
                 let upstream = plan.output_for_input_kernel(destination, k)?;
-                Some(
-                    finite_number(
-                        input.cells()[upstream_base + upstream].get() * kernel.cells()[k].get(),
-                        span,
-                    )
-                    .map(FiniteFloat::get),
-                )
+                Some((
+                    input.cells()[upstream_base + upstream].get(),
+                    kernel.cells()[k].get(),
+                ))
             });
-            output.push(finite_number(compensated(terms, span)?, span)?);
+            output.push(contraction(pairs, plan.kernel_len, span, budget)?);
         }
     }
     finish(output, &original_shape[..input.rank()])
@@ -806,21 +820,20 @@ pub(crate) fn conv2d_with_budget(
                     plan.pad_left,
                     plan.input_width,
                 );
-                let terms = rows.clone().flat_map(|kernel_y| {
+                let pairs = rows.clone().flat_map(|kernel_y| {
                     let source_y = ybase + kernel_y * plan.dilation_y - plan.pad_top;
                     let input_row = input_base + source_y * plan.input_width;
                     cols.clone().map(move |kernel_x| {
                         let source_x = xbase + kernel_x * plan.dilation_x - plan.pad_left;
                         let input_index = input_row + source_x;
                         let kernel_index = kernel_y * plan.kernel_width + kernel_x;
-                        finite_number(
-                            input.cells()[input_index].get() * kernel.cells()[kernel_index].get(),
-                            span,
+                        (
+                            input.cells()[input_index].get(),
+                            kernel.cells()[kernel_index].get(),
                         )
-                        .map(FiniteFloat::get)
                     })
                 });
-                output.push(finite_number(compensated(terms, span)?, span)?);
+                output.push(contraction(pairs, rows.len() * cols.len(), span, budget)?);
             }
         }
     }
@@ -911,24 +924,20 @@ pub(crate) fn conv2d_backward_with_budget(
         let upstream_base = batch * plan.output_plane();
         for input_y in 0..plan.input_height {
             for input_x in 0..plan.input_width {
-                let terms = (0..plan.kernel_height).flat_map(|kernel_y| {
+                let pairs = (0..plan.kernel_height).flat_map(|kernel_y| {
                     (0..plan.kernel_width).filter_map(move |kernel_x| {
                         let output_y = plan.output_y_for_input_kernel(input_y, kernel_y)?;
                         let output_x = plan.output_x_for_input_kernel(input_x, kernel_x)?;
                         let upstream_index =
                             upstream_base + output_y * plan.output_width + output_x;
                         let kernel_index = kernel_y * plan.kernel_width + kernel_x;
-                        Some(
-                            finite_number(
-                                upstream.cells()[upstream_index].get()
-                                    * kernel.cells()[kernel_index].get(),
-                                span,
-                            )
-                            .map(FiniteFloat::get),
-                        )
+                        Some((
+                            upstream.cells()[upstream_index].get(),
+                            kernel.cells()[kernel_index].get(),
+                        ))
                     })
                 });
-                input_gradient.push(finite_number(compensated(terms, span)?, span)?);
+                input_gradient.push(contraction(pairs, kernel.len(), span, budget)?);
             }
         }
     }
@@ -951,7 +960,7 @@ pub(crate) fn conv2d_backward_with_budget(
                 plan.pad_left,
                 plan.input_width,
             );
-            let terms = (0..plan.batches).flat_map(|batch| {
+            let pairs = (0..plan.batches).flat_map(|batch| {
                 let input_base = batch * plan.input_plane();
                 let upstream_base = batch * plan.output_plane();
                 let cols = cols.clone();
@@ -961,16 +970,15 @@ pub(crate) fn conv2d_backward_with_budget(
                     let upstream_row = upstream_base + output_y * plan.output_width;
                     cols.clone().map(move |output_x| {
                         let source_x = xoffset + output_x * plan.stride_x - plan.pad_left;
-                        finite_number(
-                            upstream.cells()[upstream_row + output_x].get()
-                                * input.cells()[input_row + source_x].get(),
-                            span,
+                        (
+                            upstream.cells()[upstream_row + output_x].get(),
+                            input.cells()[input_row + source_x].get(),
                         )
-                        .map(FiniteFloat::get)
                     })
                 })
             });
-            kernel_gradient.push(finite_number(compensated(terms, span)?, span)?);
+            let contributing_windows = plan.batches * rows.len() * cols.len();
+            kernel_gradient.push(contraction(pairs, contributing_windows, span, budget)?);
         }
     }
 

@@ -118,6 +118,8 @@ pub const CHECKED_KERNEL_UNHANDLED_TRAP: u32 = 12;
 pub const CHECKED_KERNEL_CPU_QUERY: u32 = 13;
 /// A native fixed-width integer conversion cannot represent its operand.
 pub const CHECKED_KERNEL_FIXED_INTEGER_CONVERSION: u32 = 14;
+/// A bounded scalar native assertion evaluated to false.
+pub const CHECKED_KERNEL_ASSERTION_FAILURE: u32 = 15;
 
 /// Emit a deterministic ELF64 relocatable object from integer bindings.
 ///

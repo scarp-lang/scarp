@@ -25,6 +25,7 @@ const V2_CASE_SYNTAX_RESERVE: usize = 128;
 const V2_MIN_DIAGNOSTIC_BYTES: usize = 1024;
 const FAILURE_DETAIL_CHARS: usize = 1600;
 const MAX_FILTER_BYTES: usize = 128;
+const MAX_CASE_LABEL_BYTES: usize = 1024;
 const MAX_FIXTURE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy)]
@@ -44,12 +45,29 @@ pub fn valid_filter(value: &str) -> bool {
             .any(|ch| ch.is_control() || matches!(ch, '/' | '\\' | ':'))
 }
 
+/// Accept only a canonical report label for a direct child of tests/.
+/// The selector is used for comparison, never to construct a filesystem path.
+pub fn valid_case_label(label: &str) -> bool {
+    label.len() <= MAX_CASE_LABEL_BYTES
+        && label
+            .strip_prefix("tests/")
+            .and_then(|name| name.strip_suffix(".srp").map(|stem| (name, stem)))
+            .is_some_and(|(name, stem)| !stem.is_empty() && safe_filename(name))
+}
+
+fn safe_filename(name: &str) -> bool {
+    !name
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '/' | '\\' | ':'))
+}
+
 pub(super) struct TestOptions<'a> {
     pub json: Option<JsonVersion>,
     pub json_diagnostics: bool,
     pub list_only: bool,
     pub require_tests: bool,
     pub filter: Option<&'a str>,
+    pub case: Option<&'a str>,
 }
 
 struct ErrorReporter {
@@ -117,10 +135,7 @@ fn discover(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
             .file_name()
             .into_string()
             .map_err(|_| "test filenames must be UTF-8")?;
-        if filename
-            .chars()
-            .any(|ch| ch.is_control() || matches!(ch, ':' | '\\'))
-        {
+        if !safe_filename(&filename) {
             return Err("test filename contains unsafe characters".into());
         }
         files.push((format!("tests/{filename}"), path));
@@ -422,6 +437,7 @@ pub fn run(
         list_only,
         require_tests,
         filter,
+        case,
     } = options;
     let reporter = ErrorReporter {
         json: json_diagnostics,
@@ -436,17 +452,22 @@ pub fn run(
     };
     // Inspect and validate *every* .srp entry before selecting by filename.
     // Filtering cannot bypass the 64-file limit or symlink safety checks.
-    let files: Vec<_> = match filter {
-        Some(fragment) => files
-            .into_iter()
-            .filter(|(label, _)| {
-                label
-                    .strip_prefix("tests/")
-                    .is_some_and(|filename| filename.contains(fragment))
-            })
-            .collect(),
-        None => files,
-    };
+    let mut files = files;
+    if let Some(case) = case {
+        files.retain(|(label, _)| label == case);
+        if files.is_empty() {
+            return reporter.write(
+                format_args!("no discovered test has the label '{case}'"),
+                stderr,
+            );
+        }
+    } else if let Some(fragment) = filter {
+        files.retain(|(label, _)| {
+            label
+                .strip_prefix("tests/")
+                .is_some_and(|filename| filename.contains(fragment))
+        });
+    }
     let discovered = files.len();
     if matches!(json, Some(JsonVersion::V2))
         && files

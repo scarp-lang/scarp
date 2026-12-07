@@ -25,9 +25,9 @@ use crate::{
     native_object::{
         CheckedElf64Kernel, FlatEntry, FreestandingCallLayout, FreestandingEntry, LinuxExecutable,
         UefiApplication, UefiKernel, UefiKernelError, CHECKED_KERNEL_ARRAY_INDEX,
-        CHECKED_KERNEL_CALL_DEPTH, CHECKED_KERNEL_DIVISION_BY_ZERO,
-        CHECKED_KERNEL_INTEGER_OVERFLOW, CHECKED_KERNEL_INVALID_SHIFT, CHECKED_KERNEL_REPEAT_COUNT,
-        CHECKED_KERNEL_WORK_LIMIT,
+        CHECKED_KERNEL_ASSERTION_FAILURE, CHECKED_KERNEL_CALL_DEPTH,
+        CHECKED_KERNEL_DIVISION_BY_ZERO, CHECKED_KERNEL_INTEGER_OVERFLOW,
+        CHECKED_KERNEL_INVALID_SHIFT, CHECKED_KERNEL_REPEAT_COUNT, CHECKED_KERNEL_WORK_LIMIT,
     },
     native_platform::{NativeIntrinsic, NativeProfile, NativeStatement},
 };
@@ -967,6 +967,15 @@ fn append_function(
                 code.push(&[0x48, 0x85, 0xc0])?; // test rax, rax
                 branches.push((code.near_branch(Condition::Equal)?, *target));
             }
+            ProgramOp::Assert { .. } if code.metered && code.profile == NativeProfile::Scalar => {
+                code.push(&[0x48, 0x85, 0xc0])?; // test rax, rax
+                let span_id = code.record_failure_span(step.span)?;
+                code.branch_to_failure(
+                    Condition::Equal,
+                    CHECKED_KERNEL_ASSERTION_FAILURE,
+                    span_id,
+                )?;
+            }
             ProgramOp::Jump { target } => branches.push((code.jump()?, *target)),
             ProgramOp::RepeatInit {
                 count_slot,
@@ -1014,7 +1023,13 @@ fn append_function(
                     NativeStatement::Breakpoint => code.push(&[0xcc])?,        // int3
                 }
             }
-            ProgramOp::Evaluate { .. } if code.profile == NativeProfile::Kernel => {}
+            ProgramOp::Evaluate { .. }
+                if code.profile == NativeProfile::Kernel
+                    || (code.profile == NativeProfile::Scalar && code.metered) =>
+            {
+                // Expression emission has executed the checked call. Its
+                // value is intentionally not stored into a caller slot.
+            }
             _ => return Err(invalid(step.span)),
         }
     }

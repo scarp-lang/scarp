@@ -12,7 +12,9 @@ use crate::{
 };
 
 use super::{
-    checked_shape, finish, shape_error,
+    checked_shape, finish,
+    linear::exact_products,
+    shape_error,
     variance::{weighted_exponential_tail, VarianceGroup, MIN_WEIGHTED_SHIFT},
     TensorLimits,
 };
@@ -136,29 +138,11 @@ fn stable_mean(
     span: Span,
 ) -> Result<f64, Diagnostic> {
     let denominator = plan.extent as f64;
-    let values = || (0..plan.extent).map(|axis| Ok(cells[plan.input_index(group, axis)].get()));
-    if let Ok(sum) = compensated(values(), span) {
+    let values = || (0..plan.extent).map(|axis| cells[plan.input_index(group, axis)].get());
+    if let Ok(sum) = compensated(values().map(Ok), span) {
         return Ok(sum / denominator);
     }
-    charge_work(budget, plan.extent, 2)?;
-    if let Ok(average) = compensated(
-        (0..plan.extent).map(|axis| Ok(cells[plan.input_index(group, axis)].get() / denominator)),
-        span,
-    ) {
-        return Ok(average);
-    }
-    charge_work(budget, plan.extent, 3)?;
-    let scale = (0..plan.extent)
-        .map(|axis| cells[plan.input_index(group, axis)].get().abs())
-        .fold(0.0_f64, f64::max);
-    if scale == 0.0 {
-        return Ok(0.0);
-    }
-    let normalized = compensated(
-        (0..plan.extent).map(|axis| Ok(cells[plan.input_index(group, axis)].get() / scale)),
-        span,
-    )?;
-    finite_number((normalized / denominator).clamp(-1.0, 1.0) * scale, span).map(FiniteFloat::get)
+    exact_products::mean_terms(values(), budget)
 }
 
 fn stable_l2_group(

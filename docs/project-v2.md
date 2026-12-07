@@ -111,7 +111,7 @@ schema-v1 JSON error envelope when requested with
 | `scarp run` | Execute the project in the current directory |
 | `scarp verify DIRECTORY` | Compile and type-check project without runtime execution |
 | `scarp test [DIRECTORY]` | Execute nonrecursive `tests/*.srp` test programs  |
-| `scarp project info [--json] [DIRECTORY]` | Display read-only, validated project metadata  |
+| `scarp project info [OPTIONS] [DIRECTORY]` | Display read-only, validated project metadata  |
 | `scarp launch DIRECTORY` | Existing explicit project command, now resolves both manifests |
 | `scarp create DIRECTORY` | Development branch: same lowercase v2 scaffold as `init` |
 | `scarp run FILE.srp` | Retained single-file interpreter workflow |

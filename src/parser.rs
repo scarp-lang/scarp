@@ -255,14 +255,43 @@ impl Parser<'_> {
             Some(TokenKind::LeftBrace) => true,
             Some(TokenKind::Identifier(name)) => match name.as_str() {
                 "funcra" | "pure" | "if" | "while" => true,
-                "repeat" => !self.tokens.get(self.cursor + 1).is_some_and(|token| {
-                    assignment_operator(&token.kind).is_some()
-                        || token.kind == TokenKind::LeftBracket
-                }),
+                "repeat" => !self.repeat_is_assignment(),
                 _ => false,
             },
             _ => false,
         }
+    }
+
+    // The contextual name `repeat` is also a valid assignment target. A
+    // bracket may instead be the first primary of a loop's count expression;
+    // only a complete indexed target followed by an assignment owns it.
+    fn repeat_is_assignment(&self) -> bool {
+        let Some(first) = self.tokens.get(self.cursor + 1) else {
+            return false;
+        };
+        if first.kind != TokenKind::LeftBracket {
+            return assignment_operator(&first.kind).is_some();
+        }
+
+        let mut nesting = 1;
+        let mut following = self.tokens[self.cursor + 2..].iter();
+        while let Some(token) = following.next() {
+            match token.kind {
+                TokenKind::LeftBracket => nesting += 1,
+                TokenKind::RightBracket => {
+                    nesting -= 1;
+                    if nesting == 0 {
+                        return following
+                            .next()
+                            .is_some_and(|next| assignment_operator(&next.kind).is_some());
+                    }
+                }
+                // An index is one expression, never a statement list.
+                TokenKind::Semicolon | TokenKind::Eof => break,
+                _ => {}
+            }
+        }
+        false
     }
 
     fn module_start(&self) -> bool {

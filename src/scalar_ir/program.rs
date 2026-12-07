@@ -50,6 +50,17 @@ fn native_call(expression: &crate::resolver::ResolvedExpression) -> Option<Nativ
     }
 }
 
+fn discardable_user_call(
+    expression: &crate::resolver::ResolvedExpression,
+    targets: Option<&super::CallTargets>,
+) -> bool {
+    targets.is_some_and(|targets| targets.profile == NativeProfile::Scalar)
+        && matches!(
+            expression.calls.get(expression.syntax.root()),
+            Some(Some(ResolvedCall::User { .. }))
+        )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::scalar_ir) struct ProgramStep {
     pub(in crate::scalar_ir) span: Span,
@@ -90,6 +101,9 @@ pub(in crate::scalar_ir) enum ProgramOp {
     JumpIfFalse {
         condition: ScalarExpressionIr,
         target: usize,
+    },
+    Assert {
+        condition: ScalarExpressionIr,
     },
     Jump {
         target: usize,
@@ -134,6 +148,7 @@ impl ProgramOp {
             | Self::JumpIfFalse {
                 condition: value, ..
             }
+            | Self::Assert { condition: value }
             | Self::PrintValue { value }
             | Self::Evaluate { value } => Some(value),
             _ => None,
@@ -246,6 +261,8 @@ impl ScalarProgramIr {
                 ResolvedStatement::RepeatInit { .. } | ResolvedStatement::RepeatNext { .. }
                     if bounded => {}
                 ResolvedStatement::RepeatGuard { target, .. } if bounded && *target <= len => {}
+                ResolvedStatement::Assert { message: None, .. }
+                    if bounded && profile == NativeProfile::Scalar => {}
                 ResolvedStatement::Output {
                     arguments,
                     target: OutputTarget::Stdout,
@@ -253,7 +270,8 @@ impl ScalarProgramIr {
                 } if profile == NativeProfile::Firmware
                     && matches!(arguments.as_slice(), [ResolvedArgument::String(_)]) => {}
                 ResolvedStatement::Call { expression }
-                    if native_call(expression).is_some_and(|call| call.available(profile)) => {}
+                    if native_call(expression).is_some_and(|call| call.available(profile))
+                        || discardable_user_call(expression, call_targets) => {}
                 _ => return Err(unsupported(step.span)),
             }
         }
@@ -384,6 +402,18 @@ impl ScalarProgramIr {
                 ResolvedStatement::Retire { slots } => ProgramOp::Retire {
                     slots: retired(slots)?,
                 },
+                ResolvedStatement::Assert {
+                    condition,
+                    message: None,
+                } if function_parameters.is_some()
+                    && bounded
+                    && profile == NativeProfile::Scalar =>
+                {
+                    ProgramOp::Assert {
+                        condition: lower_expression(condition)?,
+                    }
+                }
+
                 ResolvedStatement::Output {
                     arguments,
                     target: OutputTarget::Stdout,
@@ -412,6 +442,11 @@ impl ScalarProgramIr {
                     Some(NativeIntrinsic::Value(_)) => ProgramOp::Evaluate {
                         value: lower_expression(expression)?,
                     },
+                    None if discardable_user_call(expression, call_targets) => {
+                        ProgramOp::Evaluate {
+                            value: lower_expression(expression)?,
+                        }
+                    }
                     None => return Err(invalid(statement.span)),
                 },
                 _ => return Err(invalid(statement.span)),
@@ -599,10 +634,20 @@ impl ScalarProgramIr {
                         if self.bounded && *index_slot >= parameters => {}
                     ProgramOp::Retire { slots } if slots.iter().all(|s| *s >= parameters) => {}
                     ProgramOp::Return { .. } => {}
+                    ProgramOp::Assert { .. }
+                        if self.bounded && self.profile == NativeProfile::Scalar => {}
                     ProgramOp::PrintLiteral { .. } if self.profile == NativeProfile::Firmware => {}
                     ProgramOp::NativeStatement(op)
                         if NativeIntrinsic::Statement(*op).available(self.profile) => {}
                     ProgramOp::Evaluate { .. } if self.profile == NativeProfile::Kernel => {}
+                    ProgramOp::Evaluate { value }
+                        if self.profile == NativeProfile::Scalar
+                            && self.bounded
+                            && call_arities.is_some()
+                            && matches!(
+                                value.steps.last().map(|step| &step.kind),
+                                Some(super::Operation::Call { dst, .. }) if *dst == value.root
+                            ) => {}
                     _ => return Err(invalid(span)),
                 }
             }
@@ -684,6 +729,13 @@ impl ScalarProgramIr {
                     }
                     Some(condition)
                 }
+                ProgramOp::Assert { condition }
+                    if function && self.bounded && self.profile == NativeProfile::Scalar =>
+                {
+                    self.check_expression(condition, Some(ValueType::Boolean), span, call_arities)?;
+                    Some(condition)
+                }
+                ProgramOp::Assert { .. } => return Err(invalid(span)),
                 ProgramOp::Jump { target } => {
                     if *target > len {
                         return Err(invalid(span));
@@ -721,7 +773,9 @@ impl ScalarProgramIr {
                 }
                 ProgramOp::NativeStatement(_) if function => None,
                 ProgramOp::Evaluate { value } if function && value.result_width == 1 => {
-                    self.check_expression(value, None, span, call_arities)?;
+                    let expected =
+                        (self.profile == NativeProfile::Scalar).then_some(ValueType::Integer);
+                    self.check_expression(value, expected, span, call_arities)?;
                     Some(value)
                 }
                 ProgramOp::NativeStatement(_) | ProgramOp::Evaluate { .. } => {

@@ -25,6 +25,7 @@ set its executable permissions. A Linux x86-64 environment runs the image.
 | 0–125 | The exact integer returned by `main` |
 | 126 | `main` returned an integer outside the process result range |
 | 129–135 | Native runtime status 1–7, offset by 128 |
+| 143 | A reached native `assert(condition);` evaluated to false (status 15) |
 
 The compiler accepts the established nonrecursive integer/boolean subset
 with checked operations, bounded loops and supported inline aggregate

@@ -580,3 +580,131 @@ fn indexed_module_excerpts_match_single_source_rendering_at_unicode_and_eof_offs
     );
     assert_eq!(map.render(&mapped), plain.render("empty.srp", ""));
 }
+
+#[test]
+fn map_owns_loader_buffers_but_keeps_original_file_boundaries_and_virtual_separators() {
+    use scarp::diagnostics::Span;
+    use scarp::modules::{self, MemorySourceLoader, ModuleLimits, SourceLoadError, SourceLoader};
+    use std::cell::RefCell;
+
+    struct Recording {
+        inner: MemorySourceLoader,
+        reads: RefCell<Vec<(String, usize, usize)>>,
+    }
+    impl SourceLoader for Recording {
+        fn resolve(
+            &self,
+            importer: Option<&str>,
+            specifier: &str,
+        ) -> Result<String, SourceLoadError> {
+            self.inner.resolve(importer, specifier)
+        }
+        fn load(&self, identity: &str, max_bytes: usize) -> Result<String, SourceLoadError> {
+            let text = self.inner.load(identity, max_bytes)?;
+            let text = if identity == "overspare.srp" {
+                let mut excess = String::with_capacity(text.len() + 64 * 1024);
+                excess.push_str(&text);
+                excess
+            } else {
+                text
+            };
+            self.reads
+                .borrow_mut()
+                .push((identity.to_owned(), text.as_ptr() as usize, text.len()));
+            Ok(text)
+        }
+    }
+    let root="import \"empty.srp\" as e; import \"normal.srp\" as n; import \"overspare.srp\" as o; print(n.value,o.value);";
+    let source = [
+        ("main.srp", root),
+        ("empty.srp", ""),
+        ("normal.srp", "\u{feff}// λ😀\r\npub bind value=4;"),
+        ("overspare.srp", "pub bind value=7;"),
+    ];
+    let mut loader = Recording {
+        inner: MemorySourceLoader::new(),
+        reads: RefCell::new(Vec::new()),
+    };
+    for (name, text) in source {
+        loader.inner.insert(name, text).unwrap();
+    }
+    let program =
+        modules::compile_with_loader("main.srp", &loader, ModuleLimits::default()).unwrap();
+    let map = program.sources();
+    let mut coordinate = 0;
+    assert_eq!(loader.reads.borrow().len(), source.len());
+    for (id, (name, text)) in source.into_iter().enumerate() {
+        let range = map.files()[id].range();
+        assert_eq!(range, coordinate..coordinate + text.len());
+        let retained = map.source(id).unwrap();
+        assert_eq!(retained, text);
+        let reads = loader.reads.borrow();
+        let (identity, loaded, length) = &reads[id];
+        assert_eq!(identity, name);
+        assert_eq!(*length, text.len());
+        if name == "overspare.srp" {
+            assert_ne!(
+                retained.as_ptr() as usize,
+                *loaded,
+                "excess loader capacity must not be retained"
+            );
+        } else {
+            assert_eq!(
+                retained.as_ptr() as usize,
+                *loaded,
+                "valid buffer should be moved, not copied"
+            );
+        }
+        let eof = map.locate_span(Span::new(range.end, range.end)).unwrap();
+        assert_eq!(eof.source, id);
+        assert_eq!(eof.span, Span::new(text.len(), text.len()));
+        assert!(map
+            .locate_span(Span::new(range.end, range.end + 1))
+            .is_none());
+        coordinate = range.end + 1;
+    }
+    assert!(map.source(source.len()).is_none());
+    use scarp::modules::cache::{CacheLimits, CacheStatus, CompilationCache};
+    let mut cache = CompilationCache::new(CacheLimits {
+        max_entries: 1,
+        max_retained_source_bytes: coordinate - 1,
+    });
+    assert_eq!(
+        cache
+            .compile_with_loader(
+                "main.srp",
+                &loader,
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                &[0; 4]
+            )
+            .unwrap()
+            .status,
+        CacheStatus::Uncached
+    );
+    cache.set_limits(CacheLimits {
+        max_entries: 1,
+        max_retained_source_bytes: coordinate,
+    });
+    assert_eq!(
+        cache
+            .compile_with_loader(
+                "main.srp",
+                &loader,
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                &[0; 4]
+            )
+            .unwrap()
+            .status,
+        CacheStatus::Stored
+    );
+    assert_eq!(cache.stats().retained_source_bytes, coordinate);
+    let mut out = Vec::new();
+    program
+        .execute(&mut out, &mut Vec::new(), Default::default())
+        .unwrap();
+    assert_eq!(out, b"4 7\n");
+}

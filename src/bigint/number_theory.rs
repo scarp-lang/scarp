@@ -77,6 +77,24 @@ impl BigInt {
         // Nonzero b is at most a, and each remainder is strictly below b.
         while !b.is_zero() {
             budget.charge(1, span)?;
+            if b.limbs.len() <= 3 {
+                budget.charge(b.limbs.len() as u64, span)?;
+                if let Some(divisor) = b.magnitude_u64() {
+                    if divisor == 1 {
+                        return Ok(b);
+                    }
+                    let residue = remainder_by_word(&a.limbs, divisor, budget, span)?;
+                    if residue == 0 {
+                        return Ok(b);
+                    }
+                    let (mut x, mut y) = (divisor, residue);
+                    while y != 0 {
+                        budget.charge(1, span)?;
+                        (x, y) = (y, x % y);
+                    }
+                    return Self::from_word_magnitude(x, false, budget, span);
+                }
+            }
             if quotient_is_one(&a.limbs, &b.limbs) {
                 // Subtract once in place. Two passes cover subtraction and
                 // normalization; an aliased operand needs a separate copy.
@@ -170,6 +188,23 @@ impl BigInt {
             current = next;
         }
     }
+}
+
+/// An exact remainder scan without materializing a quotient or remainder
+/// magnitude. Each base-10^9 column is below BASE * divisor.
+fn remainder_by_word(
+    limbs: &[u32],
+    divisor: u64,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<u64, Diagnostic> {
+    budget.charge(limbs.len() as u64, span)?;
+    let divisor = u128::from(divisor);
+    let mut remainder = 0_u128;
+    for &limb in limbs.iter().rev() {
+        remainder = (remainder * u128::from(BASE) + u128::from(limb)) % divisor;
+    }
+    Ok(remainder as u64)
 }
 
 // Let T = BASE^(b.len()-2), a = A*T + x and b = B*T + y,

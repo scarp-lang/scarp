@@ -60,7 +60,7 @@ fn subtract(dest: &mut Magnitude, smaller: &Magnitude) {
     debug_assert!(!borrow);
 }
 
-fn round(magnitude: &[u64], negative: bool, min_discard: usize) -> f64 {
+fn round(magnitude: &[u64], negative: bool, min_discard: usize, remainder: bool) -> f64 {
     let Some(index) = magnitude.iter().rposition(|&word| word != 0) else {
         return 0.0;
     };
@@ -77,7 +77,8 @@ fn round(magnitude: &[u64], negative: bool, min_discard: usize) -> f64 {
     let half_limb = half / 64;
     let half_mask = 1_u64 << (half % 64);
     let halfway_bit = magnitude[half_limb] & half_mask != 0;
-    let sticky = magnitude[half_limb] & (half_mask - 1) != 0
+    let sticky = remainder
+        || magnitude[half_limb] & (half_mask - 1) != 0
         || magnitude[..half_limb].iter().any(|&word| word != 0);
     if halfway_bit && (sticky || significant & 1 != 0) {
         significant += 1;
@@ -117,7 +118,18 @@ pub(in crate::numeric::tensor) fn dot_terms(
     terms: impl ExactSizeIterator<Item = (f64, f64)>,
     budget: &mut Budget,
 ) -> Result<f64, Diagnostic> {
-    exact_dot(terms, None, budget)
+    let count = terms.len();
+    bounded_dot_terms(terms, count, budget)
+}
+
+/// Replay a filtered or strided contraction. Geometry proves the upper
+/// bound independent of the sample values; charge it before reading pairs.
+pub(in crate::numeric::tensor) fn bounded_dot_terms(
+    terms: impl Iterator<Item = (f64, f64)>,
+    upper_bound: usize,
+    budget: &mut Budget,
+) -> Result<f64, Diagnostic> {
+    exact_dot(terms, upper_bound, PostScale::Unscaled, budget)
 }
 
 /// Replay first, then multiply the exact dot magnitude by the given
@@ -129,24 +141,50 @@ pub(in crate::numeric::tensor) fn scaled_dot_terms(
     budget: &mut Budget,
 ) -> Result<f64, Diagnostic> {
     debug_assert!(scale > 0.0 && scale <= 1.0);
-    exact_dot(terms, Some(scale), budget)
+    let count = terms.len();
+    exact_dot(terms, count, PostScale::Binary(scale), budget)
+}
+
+enum PostScale {
+    Unscaled,
+    Binary(f64),
+    IntegerDivisor(usize),
+}
+
+/// Return the correctly rounded exact average without dividing each term
+/// first or requiring the unscaled sum to fit in a binary64 value.
+pub(in crate::numeric::tensor) fn mean_terms(
+    terms: impl ExactSizeIterator<Item = f64>,
+    budget: &mut Budget,
+) -> Result<f64, Diagnostic> {
+    let count = terms.len();
+    debug_assert!(count > 0);
+    exact_dot(
+        terms.map(|term| (term, 1.0)),
+        count,
+        PostScale::IntegerDivisor(count),
+        budget,
+    )
 }
 
 fn exact_dot(
-    terms: impl ExactSizeIterator<Item = (f64, f64)>,
-    scale: Option<f64>,
+    terms: impl Iterator<Item = (f64, f64)>,
+    upper_bound: usize,
+    scale: PostScale,
     budget: &mut Budget,
 ) -> Result<f64, Diagnostic> {
-    debug_assert!(terms.len() <= MAX_VECTOR_LENGTH);
+    debug_assert!(upper_bound <= MAX_VECTOR_LENGTH);
     // Charge the bounded carry walks, accumulator initialization and final
     // comparison/subtraction/rounding before starting the exceptional replay.
     budget.charge(
-        (terms.len() as u64 + 2 + u64::from(scale.is_some())) * (3 * LIMBS as u64 + 20),
+        (upper_bound as u64 + 2 + u64::from(!matches!(scale, PostScale::Unscaled)))
+            * (3 * LIMBS as u64 + 20),
         Span::default(),
     )?;
     let mut positive = [0; LIMBS];
     let mut negative = [0; LIMBS];
-    for (left, right) in terms {
+    for (index, (left, right)) in terms.enumerate() {
+        debug_assert!(index < upper_bound);
         debug_assert!(left.is_finite() && right.is_finite());
         let (a, ea) = parts(left);
         let (b, eb) = parts(right);
@@ -157,7 +195,7 @@ fn exact_dot(
         };
         add_product(dest, u128::from(a) * u128::from(b), ea + eb);
     }
-    let (magnitude, negative) = match positive.iter().rev().cmp(negative.iter().rev()) {
+    let (mut magnitude, negative) = match positive.iter().rev().cmp(negative.iter().rev()) {
         Ordering::Greater => {
             subtract(&mut positive, &negative);
             (positive, false)
@@ -168,8 +206,21 @@ fn exact_dot(
         }
         Ordering::Equal => return Ok(0.0),
     };
-    let Some(scale) = scale else {
-        return Ok(round(&magnitude, negative, 1074));
+    let scale = match scale {
+        PostScale::Unscaled => return Ok(round(&magnitude, negative, 1074, false)),
+        PostScale::Binary(scale) => scale,
+        PostScale::IntegerDivisor(divisor) => {
+            let divisor = divisor as u128;
+            let mut carry = 0_u128;
+            for word in magnitude.iter_mut().rev() {
+                let combined = (carry << 64) | u128::from(*word);
+                *word = (combined / divisor) as u64;
+                carry = combined % divisor;
+            }
+            // Fractional magnitude units affect only the sticky bit:
+            // binary64 always discards at least 1,074 of these units.
+            return Ok(round(&magnitude, negative, 1074, carry != 0));
+        }
     };
     let (sig, shift) = parts(scale);
     let mut scaled = [0; LIMBS + 1];
@@ -183,7 +234,7 @@ fn exact_dot(
         carry = product >> 64;
     }
     scaled[LIMBS] = carry as u64;
-    Ok(round(&scaled, negative, 2148 - shift))
+    Ok(round(&scaled, negative, 2148 - shift, false))
 }
 
 #[cfg(test)]

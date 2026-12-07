@@ -133,7 +133,7 @@ default and `--diagnostic-format=text` retain ordinary text stderr.
 ### Structured failure reports
 
 Use `scarp test --json=v2` in v0.0.6-alpha.9 for diagnostic codes and source
-ranges in CI or editors. It accepts the same project path, `--filter`, `--list`,
+ranges in CI or editors. It accepts the same project path, `--filter`, `--case`, `--list`,
 and `--require-tests` arguments as `--json`. Use one JSON flag per command.
 
 The outer report has `schema_version: 2` and the same modes, counts, path
@@ -216,6 +216,25 @@ compiled, executed or included in the report. Both human-readable
 only, in the same lexicographical order. A valid filter matching nothing
 returns the existing zero-test report; with `--require-tests`, its status
 is 1. Without `--filter`, behavior and JSON schema remain unchanged.
+
+### Rerun one exact result
+
+Copy the `path` from either JSON report or from `--list`:
+
+```sh
+scarp test --case 'tests/math add.srp' calculator
+scarp test --json=v2 --list --case 'tests/math add.srp' calculator
+```
+
+The label is case-sensitive and must name one immediate `tests/` child with
+a `.srp` suffix, using the report’s forward slash on every platform. It is
+matched literally, not opened as a path. Discovery still checks every entry
+before selecting it. A missing label returns status 1 and a setup diagnostic
+without writing a test report, so a stale result cannot silently pass.
+A malformed or repeated selector, or using it together with `--filter`,
+is a usage error (status 2). The report schema and selected-case failure
+status are unchanged.
+
 
 ## Optional per-test stdin fixtures
 

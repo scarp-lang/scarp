@@ -33,7 +33,7 @@ Commands:
   inspect tokens <file.srp>        Inspect lexer tokens and source locations
   create <directory>               Create a new scarp.project app (same as init)
   init <directory>                 Initialize a new scarp.project app
-  project info [--json] [directory]  Display validated project metadata
+  project info [options] [directory] Display validated project metadata
   launch <directory>               Execute a Scarp project entrypoint
   run [directory|file.srp]          Run a project or legacy source file
   test [--json|--json=v2] [--list] [--require-tests] [--filter SUBSTRING] [directory]  Project tests
@@ -193,7 +193,7 @@ Use scarp verify DIRECTORY and scarp run DIRECTORY afterwards.
 ";
 
 const TEST_HELP: &str =
-    "Usage: scarp test [--json|--json=v2] [--diagnostic-format=json|text] [--list] [--require-tests] [--filter SUBSTRING] [--] [project-directory]
+    "Usage: scarp test [--json|--json=v2] [--diagnostic-format=json|text] [--list] [--require-tests] [--filter SUBSTRING | --case tests/NAME.srp] [--] [project-directory]
 
 Run the immediate tests/*.srp files, or list them without source execution.
 Without a directory argument, use the current project directory.
@@ -207,7 +207,9 @@ and failure phases. Choose at most one JSON flag.
 even for --list/--json; the zero-test report remains visible for CI tooling.
 --filter SUBSTRING selects filenames containing a case-sensitive UTF-8 substring.
 It does not support regex/globs; use 1..128 bytes, no leading dash, separators,
-colon or control characters. An empty selection reports zero tests.
+colon or control characters. An empty filter reports zero tests.
+--case tests/NAME.srp reruns or lists one exact report path (case-sensitive).
+A missing case is an error; --case cannot be combined with --filter.
 Files are sorted lexicographically, limited to 64, and checked for symlinks.
 An absent tests/ directory counts as an empty suite.
 Optional sibling NAME.stdin, NAME.stdout and NAME.stderr fixtures supply
@@ -222,7 +224,7 @@ No dependency installation, per-test timeout, or custom budgets are supported.
 ";
 
 const PROJECT_HELP: &str = "Usage:
-  scarp project info [--json] [--] [project-directory]
+  scarp project info [--json] [--diagnostic-format=text|json] [--] [project-directory]
 
 Display validated local project metadata without executing Scarp source.
 The default directory is the current working directory. The parser checks
@@ -232,6 +234,8 @@ file type, but does not compile the source graph.
 manifest and format. Legacy Scarp.project reports a null version.
 No dependencies, lockfiles or network operations are involved.
 Errors go to stderr and do not emit partial successful JSON output.
+--diagnostic-format=json emits schema-version-1 diagnostics on stderr;
+it does not affect stdout or the metadata schema.
 ";
 
 const LAUNCH_HELP: &str = "Usage: scarp launch [--diagnostic-format=json|text] [budget options] [--] <project-directory>
@@ -577,9 +581,13 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         let mut directory = None;
         let mut separator = false;
         let mut invalid = false;
+        let mut diagnostic_format = ProjectDiagnosticFormat::default();
+        let mut format_error = None;
         for arg in args.iter().skip(2) {
             if !separator && arg == "--" {
                 separator = true;
+            } else if !separator && diagnostic_format.read(arg, &mut format_error) {
+                continue;
             } else if !separator && arg == "--json" {
                 if json {
                     invalid = true;
@@ -592,15 +600,28 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                 directory = Some(Path::new(arg));
             }
         }
-        if invalid {
-            let _ = writeln!(errors, "error: expected at most one project directory and a single --json flag\n\n{PROJECT_HELP}");
-            return 2;
+        if invalid || format_error.is_some() {
+            return file_usage_error(
+                format_error
+                    .unwrap_or("expected at most one project directory and a single --json flag"),
+                PROJECT_HELP,
+                errors,
+                diagnostic_format.json,
+            );
         }
         let directory = directory.unwrap_or(Path::new("."));
         return match project::info(directory) {
-            Ok(info) => write_output(project_info::write(&info, output, json), errors),
+            Ok(info) => write_formatted_output(
+                project_info::write(&info, output, json),
+                errors,
+                diagnostic_format.json,
+            ),
             Err(message) => {
-                let _ = writeln!(errors, "error: {message}");
+                if diagnostic_format.json {
+                    let _ = scarp::diagnostics::write_json_message(&message, None, errors);
+                } else {
+                    let _ = writeln!(errors, "error: {message}");
+                }
                 1
             }
         };
@@ -611,13 +632,15 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         let mut json = None;
         let mut list_only = false;
         let mut require_tests = false;
-        let mut filter: Option<String> = None;
+        let mut filter = None;
+        let mut case = None;
+        let mut selection_error = None;
         let mut separator = false;
         let mut directory = None;
         let mut invalid = false;
         let mut diagnostic_format = ProjectDiagnosticFormat::default();
         let mut format_error = None;
-        let mut arguments = args.iter().skip(1);
+        let mut arguments = args.iter().skip(1).peekable();
         while let Some(arg) = arguments.next() {
             if !separator && arg == "--" {
                 separator = true;
@@ -648,9 +671,25 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                 }
                 match arguments.next().and_then(|value| value.to_str()) {
                     Some(value) if project_tests::valid_filter(value) => {
-                        filter = Some(value.to_owned());
+                        filter = Some(value);
                     }
                     _ => invalid = true,
+                }
+            } else if !separator && arg == "--case" {
+                if case.is_some() {
+                    selection_error.get_or_insert("--case cannot be repeated");
+                }
+                // A report label starts with tests/, so the next option
+                // (notably --diagnostic-format) cannot be its value.
+                let value = arguments
+                    .next_if(|arg| !arg.to_string_lossy().starts_with('-'))
+                    .and_then(|value| value.to_str());
+                match value {
+                    Some(value) if project_tests::valid_case_label(value) => case = Some(value),
+                    _ => {
+                        selection_error
+                            .get_or_insert("--case requires an exact tests/NAME.srp report path");
+                    }
                 }
             } else if (!separator && arg.to_string_lossy().starts_with('-')) || directory.is_some()
             {
@@ -659,9 +698,13 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                 directory = Some(Path::new(arg));
             }
         }
-        if invalid || format_error.is_some() {
+        if case.is_some() && filter.is_some() {
+            selection_error.get_or_insert("--case and --filter cannot be combined");
+        }
+        let usage_error = format_error.or(selection_error);
+        if invalid || usage_error.is_some() {
             return file_usage_error(
-                format_error
+                usage_error
                     .unwrap_or("expected at most one project directory and optional test flags"),
                 TEST_HELP,
                 errors,
@@ -677,7 +720,8 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                 json_diagnostics: diagnostic_format.json,
                 list_only,
                 require_tests,
-                filter: filter.as_deref(),
+                filter,
+                case,
             },
         );
     }

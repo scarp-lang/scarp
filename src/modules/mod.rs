@@ -83,17 +83,43 @@ impl SourceFile {
 /// One immutable coordinate space keeps the established public Span layout.
 #[derive(Debug, Clone)]
 pub struct SourceMap {
-    text: String,
+    file_texts: Vec<String>,
+    // Absolute coordinates keep a virtual separator after every file.
+    // No synthetic newline or concatenated graph string is materialized.
+    coordinate_bytes: usize,
     files: Vec<SourceFile>,
     entry: String,
 }
 impl SourceMap {
+    fn new(entry: String) -> Self {
+        Self {
+            file_texts: Vec::new(),
+            coordinate_bytes: 0,
+            files: Vec::new(),
+            entry,
+        }
+    }
+
+    /// Logical source-map payload, including the original virtual separator
+    /// for every file. Cache quotas do not depend on String capacity.
+    fn retained_bytes(&self) -> usize {
+        self.coordinate_bytes
+    }
+
     pub fn files(&self) -> &[SourceFile] {
         &self.files
     }
     pub fn source(&self, id: SourceId) -> Option<&str> {
-        self.files.get(id).map(|file| &self.text[file.range()])
+        self.file_texts.get(id).map(String::as_str)
     }
+
+    fn source_span(&self, id: SourceId, span: Span) -> Option<&str> {
+        let file = self.files.get(id)?;
+        let start = span.start.checked_sub(file.start)?;
+        let end = span.end.checked_sub(file.start)?;
+        self.source(id)?.get(start..end)
+    }
+
     /// Locate a valid span within one source, including zero-width EOF spans.
     /// Cross-source, reversed, out-of-range and non-UTF-8-boundary spans are None.
     pub fn locate_span(&self, span: Span) -> Option<SourceLocation> {
@@ -136,7 +162,7 @@ impl SourceMap {
             span.start.saturating_sub(file.start).min(file.length),
             span.end.saturating_sub(file.start).min(file.length),
         );
-        Some((file, local, &self.text[file.range()]))
+        Some((file, local, self.source(id)?))
     }
     pub fn render(&self, error: &Diagnostic) -> String {
         let mut text = error.to_string();
@@ -171,26 +197,39 @@ impl SourceMap {
         }
         text
     }
-    fn add(&mut self, name: String, source: &str) -> Result<usize, Diagnostic> {
-        let additional = source
-            .len()
-            .checked_add(1)
+    fn add(&mut self, name: String, mut source: String) -> Result<(SourceId, usize), Diagnostic> {
+        let start = self.coordinate_bytes;
+        let next = start
+            .checked_add(source.len())
+            .and_then(|end| end.checked_add(1))
             .ok_or_else(|| limit(Span::default(), "source coordinate size"))?;
-        self.text
-            .try_reserve(additional)
+        self.files
+            .try_reserve(1)
+            .and_then(|_| self.file_texts.try_reserve(1))
             .map_err(|_| limit(Span::default(), "source coordinate storage"))?;
-        let location_index = diagnostics::LocationIndex::new(source)
+        // Host loaders may return a small text backed by a much larger
+        // reusable capacity. Do not retain that unrelated slack indefinitely.
+        const MAX_SOURCE_SLACK: usize = 4096;
+        if source.capacity() - source.len() > MAX_SOURCE_SLACK {
+            let mut compact = String::new();
+            compact
+                .try_reserve_exact(source.len())
+                .map_err(|_| limit(Span::default(), "source coordinate storage"))?;
+            compact.push_str(&source);
+            source = compact;
+        }
+        let location_index = diagnostics::LocationIndex::new(&source)
             .map_err(|_| limit(Span::default(), "source position index storage"))?;
-        let start = self.text.len();
+        let id = self.files.len();
         self.files.push(SourceFile {
             name,
             start,
             length: source.len(),
             location_index,
         });
-        self.text.push_str(source);
-        self.text.push('\n');
-        Ok(start)
+        self.file_texts.push(source);
+        self.coordinate_bytes = next;
+        Ok((id, start))
     }
 }
 
@@ -434,9 +473,10 @@ impl ModuleGraph {
             return Err(limit(span, "module source bytes"));
         }
         self.source_bytes += source.len();
-        let base = self.sources.add(label, &source)?;
+        let (source_id, base) = self.sources.add(label, source)?;
+        let source = self.sources.source(source_id).expect("newly stored source");
         let reused = match &mut syntax_cache {
-            Some(cache) => cache.try_reuse(&identity, &source, base),
+            Some(cache) => cache.try_reuse(&identity, source, base),
             None => None,
         };
         let program = if let Some(program) = reused {
@@ -447,7 +487,7 @@ impl ModuleGraph {
                 // borrowed directly. Parse without copying their strings
                 // or changing cached spans. Relocate only the parsed output.
                 let tokens = cache
-                    .lex(&identity, &source)
+                    .lex(&identity, source)
                     .map_err(|error| shift_diagnostic(error, base))?;
                 let mut program =
                     parser::parse(&tokens).map_err(|error| shift_diagnostic(error, base))?;
@@ -457,14 +497,14 @@ impl ModuleGraph {
                 program
             } else {
                 let mut tokens =
-                    lexer::lex(&source).map_err(|error| shift_diagnostic(error, base))?;
+                    lexer::lex(source).map_err(|error| shift_diagnostic(error, base))?;
                 for token in &mut tokens {
                     shift(&mut token.span, base);
                 }
                 parser::parse(&tokens)?
             };
             if let Some(cache) = syntax_cache {
-                cache.store(&identity, &source, base, &program);
+                cache.store(&identity, source, base, &program);
             }
             program
         };
@@ -473,7 +513,7 @@ impl ModuleGraph {
             self.limits.max_imports.saturating_sub(self.imports),
         )?;
         self.imports += imports.len();
-        let id = self.modules.len();
+        debug_assert_eq!(source_id, self.modules.len());
         self.modules.push(ParsedModule {
             diagnostic_qualifier: loader.diagnostic_qualifier(&identity),
             identity,
@@ -481,7 +521,7 @@ impl ModuleGraph {
             program,
             dependencies: Vec::new(),
         });
-        Ok((id, imports))
+        Ok((source_id, imports))
     }
     fn discover(
         &mut self,
@@ -724,11 +764,7 @@ fn load_identity(
     syntax_cache: Option<&mut cache::SyntaxCache>,
 ) -> Result<ModuleGraph, ModuleDiagnostic> {
     let mut graph = ModuleGraph {
-        sources: SourceMap {
-            text: String::new(),
-            files: Vec::new(),
-            entry: entry.to_string(),
-        },
+        sources: SourceMap::new(entry.to_string()),
         modules: Vec::new(),
         limits,
         source_bytes: 0,
@@ -853,11 +889,7 @@ fn load_file(path: &Path, limits: ModuleLimits) -> Result<ModuleGraph, ModuleDia
     let label = path.to_string_lossy().into_owned();
     let make_error = |message: String| ModuleDiagnostic {
         diagnostic: Diagnostic::new(Kind::ModuleLoad, Span::default(), message),
-        sources: Arc::new(SourceMap {
-            text: String::new(),
-            files: Vec::new(),
-            entry: label.clone(),
-        }),
+        sources: Arc::new(SourceMap::new(label.clone())),
     };
     let parent = path
         .parent()
@@ -867,11 +899,7 @@ fn load_file(path: &Path, limits: ModuleLimits) -> Result<ModuleGraph, ModuleDia
         .map_err(|e| make_error(format!("could not read '{}': {e}", path.display())))?;
     let identity = loader.identify(path).map_err(|error| ModuleDiagnostic {
         diagnostic: load_error(error, Span::default()),
-        sources: Arc::new(SourceMap {
-            text: String::new(),
-            files: Vec::new(),
-            entry: label.clone(),
-        }),
+        sources: Arc::new(SourceMap::new(label.clone())),
     })?;
     load_identity(&label, &loader, limits, Some(identity), None, None)
 }

@@ -278,3 +278,65 @@ fn wide_identity_operations_charge_no_new_magnitude_storage() {
         Kind::ExecutionLimit,
     );
 }
+
+#[test]
+fn grouped_word_conversion_preserves_internal_zero_words_and_sign_extension() {
+    use std::fmt::Write;
+    let mut source = String::new();
+    let mut expected = String::new();
+    for (index, shift) in [30_u32, 31, 32, 33, 62, 63, 64, 65, 94, 95, 96, 97, 120]
+        .into_iter()
+        .enumerate()
+    {
+        for (variant, (a, b)) in [
+            ((1_i128 << shift) + 3, (1_i128 << (shift - 1)) + 9),
+            (-((1_i128 << shift) + 3), (1_i128 << (shift - 1)) + 9),
+            ((1_i128 << shift) + 3, -((1_i128 << (shift - 1)) + 9)),
+            (-((1_i128 << shift) + 3), -((1_i128 << (shift - 1)) + 9)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let lhs = format!("a{index}{variant}");
+            let rhs = format!("b{index}{variant}");
+            writeln!(source, "bind {lhs}=bigint(\"{a}\"); bind {rhs}=bigint(\"{b}\"); print(bigint_and({lhs},{rhs}),bigint_or({lhs},{rhs}),bigint_xor({lhs},{rhs}));").unwrap();
+            writeln!(expected, "{} {} {}", a & b, a | b, a ^ b).unwrap();
+        }
+    }
+    assert_eq!(run(&source), expected);
+}
+
+#[test]
+fn generic_grouped_boolean_work_remains_prepaid_under_wide_operands() {
+    let digits = "981237645".repeat(1000);
+    let mask = u64::MAX - 1;
+    let source =
+        format!("print(\"pending\"); print(bigint_and(bigint(\"{digits}\"),bigint(\"{mask}\")));");
+    let reference = digits.bytes().fold(0_u64, |r, d| {
+        r.wrapping_mul(10).wrapping_add(u64::from(d - b'0'))
+    }) & mask;
+    let options = ExecutionOptions {
+        limits: scarp::ExecutionLimits {
+            max_steps: 320_000,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut result = Vec::new();
+    scarp::run_with_options(&source, &mut result, options).unwrap();
+    assert_eq!(
+        String::from_utf8(result).unwrap(),
+        format!("pending\n{reference}\n")
+    );
+    fail(
+        &source,
+        ExecutionOptions {
+            limits: scarp::ExecutionLimits {
+                max_steps: 100_000,
+                ..options.limits
+            },
+            ..options
+        },
+        Kind::ExecutionLimit,
+    );
+}

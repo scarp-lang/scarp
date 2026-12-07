@@ -794,3 +794,38 @@ fn check_recursive_execution(
     arguments.extend(2..=16);
     assert_eq!(invoke(&artifact, 16, &arguments), [(37, 0, 0)]);
 }
+
+#[test]
+fn discarded_direct_calls_still_execute_and_count_toward_the_stack_graph() {
+    let source = include_str!("../examples/native_discarded_calls.srp");
+    let emit = |stack| emit_elf64_bounded_integer_entry_with_layout(source, "entry", 100, stack);
+    let compiled = emit(BOUNDED_INTEGER_ENTRY_MAX_STACK_BYTES).unwrap();
+    assert_eq!(compiled.max_active_frames, 3);
+    assert_eq!(emit(compiled.peak_stack_bytes).unwrap(), compiled);
+    assert_eq!(
+        emit(compiled.peak_stack_bytes - 1).unwrap_err().kind,
+        DiagnosticKind::NativeUnsupported,
+    );
+
+    let mut output = Vec::new();
+    scarp::run(&format!("{source}\nprint(entry(12, 2));"), &mut output).unwrap();
+    assert_eq!(output, b"19\n");
+    assert!(matches!(
+        scarp::run(&format!("{source}\nprint(entry(12, 0));"), &mut output),
+        Err(scarp::RunError::Diagnostic(d)) if d.kind == DiagnosticKind::DivisionByZero
+    ));
+    // The expanded subset remains direct and integer-only.
+    let unsupported = "pure funcra entry() -> integer { leaf(); return 0; }
+                       pure funcra leaf() -> boolean { return true; }";
+    assert_eq!(
+        emit_elf64_bounded_integer_entry(unsupported, "entry", 100)
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::NativeUnsupported,
+    );
+    let recursion = "pure funcra entry() -> integer { entry(); return 0; }";
+    assert!(emit_elf64_bounded_integer_entry(recursion, "entry", 100)
+        .unwrap_err()
+        .message
+        .contains("nonrecursive"));
+}

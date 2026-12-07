@@ -145,6 +145,7 @@ impl ScalarProgramIr {
             match &instruction.kind {
                 ProgramOp::Return { .. }
                 | ProgramOp::NativeStatement(_)
+                | ProgramOp::Assert { .. }
                 | ProgramOp::Evaluate { .. } => return Err(invalid(span)),
                 ProgramOp::Store { slot, value } => {
                     storage[*slot] = value.execute(&storage, &mut budget)?;

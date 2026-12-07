@@ -1282,3 +1282,48 @@ fn strided_partitions_keep_confident_tails_independently() {
     let log_probs = values(&log_softmax_axis(&input, 0, LIMITS).unwrap());
     assert_eq!(log_probs, [-46.0, -b, -a, -50.0, -1000.0, -51.0]);
 }
+
+#[test]
+fn exact_mean_replays_overflow_and_does_not_round_each_subnormal_term_first() {
+    let max = f64::MAX;
+    let tiny = f64::from_bits(1);
+    let input = t(
+        &[
+            max, max, -max, -max, tiny, tiny, tiny, tiny, tiny, -max, -max, max, max, -tiny, -tiny,
+            -tiny, -tiny, -tiny,
+        ],
+        &[2, 9],
+    );
+    let output = mean_axis(&input, 1, false, LIMITS).unwrap();
+    assert_eq!(output, t(&[tiny, -tiny], &[2]));
+    assert_eq!(
+        mean_axis(&t(&[max, max, max], &[3]), 0, false, LIMITS).unwrap(),
+        t(&[max], &[]),
+    );
+}
+
+#[test]
+fn exact_mean_replay_charges_work_without_allocating_additional_vectors() {
+    let max = f64::MAX;
+    let input = t(&[max, max, -max, -max, 2.0], &[5]);
+    let limits = |max_steps, max_vector_bytes| TensorLimits {
+        max_steps,
+        max_vector_bytes,
+    };
+    assert_eq!(
+        mean_axis(&input, 0, false, limits(1774, 8)).unwrap(),
+        t(&[0.4], &[]),
+    );
+    assert_eq!(
+        mean_axis(&input, 0, false, limits(1773, 8))
+            .unwrap_err()
+            .kind,
+        Kind::ExecutionLimit,
+    );
+    assert_eq!(
+        mean_axis(&input, 0, false, limits(1774, 7))
+            .unwrap_err()
+            .kind,
+        Kind::VectorBudget,
+    );
+}

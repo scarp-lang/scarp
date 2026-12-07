@@ -396,26 +396,36 @@ pub(crate) fn sum_to_shape_with_budget(
     // Both counts are nonzero and the target is broadcast-compatible, so
     // every output receives exactly this many input terms.
     let terms_per_output = input.len() / output_count;
-    let mut source_coordinates = [0; MAX_TENSOR_RANK];
-    let mut reduced_coordinates = [0; MAX_TENSOR_RANK];
     let reduced_shape = &reduced_shape[..reduced_rank];
-    let reduced_coordinates = &mut reduced_coordinates[..reduced_rank];
     for flat in 0..output_count {
-        source_coordinates.fill(0);
-        decode(flat, target, &mut source_coordinates[leading..rank]);
-        let terms = (0..terms_per_output).map(|term| {
-            decode(term, reduced_shape, reduced_coordinates);
-            for (i, &axis) in reduced_axes[..reduced_rank].iter().enumerate() {
-                source_coordinates[axis] = reduced_coordinates[i];
-            }
-            // Every coordinate is checked by shape validation and decoding.
-            let offset = source
-                .iter()
-                .zip(&source_coordinates)
-                .fold(0usize, |offset, (&extent, &index)| offset * extent + index);
-            Ok(input.cells()[offset].get())
-        });
-        output.push(finite_number(compensated(terms, span)?, span)?);
+        let mut fixed = [0; MAX_TENSOR_RANK];
+        decode(flat, target, &mut fixed[leading..rank]);
+        let values = || {
+            let mut source_coordinates = fixed;
+            let mut reduced_coordinates = [0; MAX_TENSOR_RANK];
+            (0..terms_per_output).map(move |term| {
+                // Own the scratch arrays so a fresh replay never depends on
+                // how far the ordinary compensated scan progressed.
+                decode(
+                    term,
+                    reduced_shape,
+                    &mut reduced_coordinates[..reduced_rank],
+                );
+                for (i, &axis) in reduced_axes[..reduced_rank].iter().enumerate() {
+                    source_coordinates[axis] = reduced_coordinates[i];
+                }
+                let offset = source
+                    .iter()
+                    .zip(&source_coordinates)
+                    .fold(0usize, |offset, (&extent, &index)| offset * extent + index);
+                input.cells()[offset].get()
+            })
+        };
+        let total = match compensated(values().map(Ok), span) {
+            Ok(total) => total,
+            Err(_) => linear::exact_products::dot_terms(values().map(|term| (term, 1.0)), budget)?,
+        };
+        output.push(finite_number(total, span)?);
     }
     finish(output, target)
 }

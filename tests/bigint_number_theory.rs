@@ -279,3 +279,78 @@ fn quotient_one_fast_path_matches_independent_gcd_around_boundary() {
     .unwrap();
     assert_eq!(String::from_utf8(output).unwrap(), expected);
 }
+
+#[test]
+fn native_gcd_tail_matches_u128_oracle_across_word_and_sign_boundaries() {
+    use std::fmt::Write;
+    let mut source = String::new();
+    let mut expected = String::new();
+    let mut state = 819027_u128;
+    for n in 0..144 {
+        state = state.wrapping_mul(2075938164234815077).wrapping_add(7);
+        let a = state;
+        let b = match n % 7 {
+            0 => 1,
+            1 => 1_000_000_001,
+            2 => u128::from(u64::MAX) - 1,
+            3 => u128::from(u64::MAX),
+            4 => u128::from(u64::MAX) + 1,
+            5 => u128::from(u64::MAX) + 2,
+            _ => state % (1 << 47) + 1,
+        };
+        let (mut x, mut y) = (a, b);
+        while y != 0 {
+            (x, y) = (y, x % y);
+        }
+        let left = if n & 1 == 1 { "-" } else { "" };
+        let right = if n & 2 == 2 { "-" } else { "" };
+        writeln!(source, "print(bigint_gcd(bigint(\"{left}{a}\"),bigint(\"{right}{b}\")),bigint_gcd(bigint(\"{right}{b}\"),bigint(\"{left}{a}\")));").unwrap();
+        writeln!(expected, "{x} {x}").unwrap();
+    }
+    assert_eq!(run(&source), expected);
+}
+
+#[test]
+fn wide_native_gcd_allocates_only_materialized_result_limbs() {
+    let divisor = "12200160415121876738"; // F(93)
+    let coprime = format!("{divisor}{}7540113804746346429", "0".repeat(8951)); // F(92) residue
+    let divisible = format!("{divisor}{}", "0".repeat(8970));
+    let options = ExecutionOptions {
+        max_bigint_bytes: 4 * (coprime.len().div_ceil(9) + 3),
+        limits: scarp::ExecutionLimits {
+            max_steps: 14_000,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let source = |number: &str| {
+        format!(
+            "print(\"pending\"); print(bigint_gcd(bigint(\"-{number}\"),bigint(\"-{divisor}\")));"
+        )
+    };
+    let mut output = Vec::new();
+    scarp::run_with_options(&source(&divisible), &mut output, options).unwrap();
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        format!("pending\n{divisor}\n")
+    );
+    let mut output = Vec::new();
+    let inclusive = ExecutionOptions {
+        max_bigint_bytes: options.max_bigint_bytes + 4,
+        ..options
+    };
+    scarp::run_with_options(&source(&coprime), &mut output, inclusive).unwrap();
+    assert_eq!(output, b"pending\n1\n");
+    failure(&source(&coprime), options, Kind::BigIntLimit);
+    failure(
+        &source(&coprime),
+        ExecutionOptions {
+            limits: scarp::ExecutionLimits {
+                max_steps: 9_500,
+                ..inclusive.limits
+            },
+            ..inclusive
+        },
+        Kind::ExecutionLimit,
+    );
+}

@@ -575,6 +575,22 @@ pub(super) fn call_expectations(
                 pending.push((*left, ValueType::Boolean.into()));
                 pending.push((*right, ValueType::Boolean.into()));
             }
+            // Unlike lists, fixed arrays, and maps, these literal kinds
+            // supply their element type without a surrounding annotation.
+            ExpressionKind::Vector { elements } | ExpressionKind::Tensor { elements, .. } => {
+                pending.extend(
+                    elements
+                        .iter()
+                        .map(|&element| (element, ValueType::Float.into())),
+                );
+            }
+            ExpressionKind::Integers { elements } => {
+                pending.extend(
+                    elements
+                        .iter()
+                        .map(|&element| (element, ValueType::Integer.into())),
+                );
+            }
             ExpressionKind::Record { name, fields, .. } => {
                 let Some(record) = resolver.layouts.get(name).and_then(SourceType::as_record)
                 else {
@@ -678,14 +694,12 @@ fn parameter_expectations(
     else {
         return Vec::new();
     };
-    if let Some(expected) = expected {
-        let projected = collection_expectations(name, arguments, expected);
-        if !projected.is_empty() {
-            return projected;
-        }
-    }
     let Some(&id) = resolver.names.get(name) else {
-        return Vec::new();
+        // Match normal call resolution: the intrinsic only exists here
+        // when no source declaration shadows its name.
+        return expected.map_or_else(Vec::new, |kind| {
+            collection_expectations(name, arguments, kind)
+        });
     };
     let function = &resolver.functions[id];
     let bindings = if !function.type_parameters.is_empty()

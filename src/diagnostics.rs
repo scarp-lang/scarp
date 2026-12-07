@@ -50,6 +50,7 @@ pub struct LocationTracker<'a> {
     source: &'a str,
     offset: usize,
     position: Location,
+    index: Option<&'a LocationIndex>,
 }
 
 impl<'a> LocationTracker<'a> {
@@ -58,12 +59,24 @@ impl<'a> LocationTracker<'a> {
             source,
             offset: 0,
             position: Location { line: 1, column: 1 },
+            index: None,
+        }
+    }
+
+    pub(crate) fn with_index(source: &'a str, index: &'a LocationIndex) -> Self {
+        Self {
+            index: Some(index),
+            ..Self::new(source)
         }
     }
 
     pub fn at(&mut self, offset: usize) -> Location {
         let offset = boundary(self.source, offset);
-        if offset < self.offset {
+        if let Some(index) = self.index {
+            if index.should_seek(self.offset, offset) {
+                (self.offset, self.position) = index.anchor(offset);
+            }
+        } else if offset < self.offset {
             self.offset = 0;
             self.position = Location { line: 1, column: 1 };
         }
@@ -71,14 +84,45 @@ impl<'a> LocationTracker<'a> {
         self.offset = offset;
         self.position
     }
+
+    /// Advance the cursor only to this span's start. Ordered spans can
+    /// overlap, so advancing the main cursor to each end could force a
+    /// backwards scan before the next start.
+    pub(crate) fn span_positions(&mut self, span: Span) -> (Location, Location) {
+        let start = self.at(span.start);
+        let end_offset = boundary(self.source, span.end);
+        let end = if let Some(index) = self
+            .index
+            .filter(|index| index.should_seek(self.offset, end_offset))
+        {
+            index.at(self.source, end_offset)
+        } else if end_offset >= self.offset {
+            advance(start, &self.source[self.offset..end_offset])
+        } else {
+            location(self.source, end_offset)
+        };
+        (start, end)
+    }
 }
 
 fn advance(mut position: Location, fragment: &str) -> Location {
-    for character in fragment.chars() {
-        if character == '\n' {
+    let bytes = fragment.as_bytes();
+    // Large line fragments are common in generated sources and log-sized
+    // comments. Count leading UTF-8 bytes, not decoded scalars; CR is
+    // deliberately an ordinary scalar here, unlike editor line splitting.
+    if bytes.len() >= 64 && !bytes.contains(&b'\n') {
+        position.column += if fragment.is_ascii() {
+            bytes.len()
+        } else {
+            bytes.iter().filter(|&&byte| byte & 0xc0 != 0x80).count()
+        };
+        return position;
+    }
+    for &byte in bytes {
+        if byte == b'\n' {
             position.line += 1;
             position.column = 1;
-        } else {
+        } else if byte & 0xc0 != 0x80 {
             position.column += 1;
         }
     }
