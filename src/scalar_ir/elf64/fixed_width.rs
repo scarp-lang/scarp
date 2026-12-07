@@ -45,17 +45,37 @@ impl Code {
         span: Span,
     ) -> Result<(), Diagnostic> {
         if from.signed != to.signed {
-            // The high sign bit denotes a negative signed operand or an
-            // unsigned 64-bit value above the largest signed 64-bit value.
+            // Unsigned lanes narrower than 64 bits are zero-extended
+            // and cannot set the sign bit. Keep the signed-source guard
+            // even for narrowing so negatives retain the original span ID.
+            // A full-width unsigned source does need it: U64_MAX must not
+            // pass a narrow signed round-trip as -1.
             let span_id = self.record_failure_span(span)?;
-            self.push(&[0x48, 0x85, 0xc0])?;
-            self.branch_to_failure(
-                Condition::Sign,
-                CHECKED_KERNEL_FIXED_INTEGER_CONVERSION,
-                span_id,
-            )?;
+            if from.signed || from.bits == 64 {
+                self.push(&[0x48, 0x85, 0xc0])?;
+                self.branch_to_failure(
+                    Condition::Sign,
+                    CHECKED_KERNEL_FIXED_INTEGER_CONVERSION,
+                    span_id,
+                )?;
+            }
         }
-        self.check_width(to, CHECKED_KERNEL_FIXED_INTEGER_CONVERSION, span)
+
+        // Equal/wider destinations retain already-canonical bits, except
+        // that an unsigned value needs one extra bit in a signed type.
+        let width_is_implied = if !from.signed && to.signed {
+            from.bits < to.bits
+        } else {
+            from.bits <= to.bits
+        };
+        if width_is_implied && to.bits != 64 {
+            // Retain the original failure-span numbering even when a proven
+            // check needs no machine code. Later failures keep their IDs.
+            self.record_failure_span(span)?;
+            Ok(())
+        } else {
+            self.check_width(to, CHECKED_KERNEL_FIXED_INTEGER_CONVERSION, span)
+        }
     }
 
     pub(super) fn fixed_unary(
@@ -156,6 +176,30 @@ impl Code {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cast_guards_are_omitted_only_when_the_input_width_proves_them_redundant() {
+        let width = |bits, signed| IntegerWidth { bits, signed };
+        let span = Span::new(7, 19);
+        for (from, to, guards, span_slots) in [
+            (width(8, true), width(16, true), 0, 1),
+            (width(16, false), width(16, false), 0, 1),
+            (width(16, false), width(32, true), 0, 2),
+            (width(8, true), width(16, false), 1, 2),
+            (width(64, true), width(16, false), 2, 2),
+            (width(32, false), width(32, true), 1, 2),
+            (width(64, false), width(32, true), 2, 2),
+            (width(64, false), width(64, true), 1, 1),
+            (width(64, true), width(64, false), 1, 1),
+            (width(32, true), width(8, true), 1, 1),
+        ] {
+            let mut code = Code::new(1, true).unwrap();
+            code.fixed_cast(from, to, span).unwrap();
+            assert_eq!(code.branches_to_failure.len(), guards);
+            assert_eq!(code.failure_spans, vec![span; span_slots]);
+            assert_eq!(code.data.is_empty(), guards == 0);
+        }
+    }
 
     #[test]
     fn lane_normalization_uses_one_extension_and_no_instruction_at_full_width() {

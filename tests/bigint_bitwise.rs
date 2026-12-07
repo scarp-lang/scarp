@@ -201,3 +201,80 @@ fn limb_right_shift_uses_only_output_allocation_and_checks_work_before_publish()
         Kind::ExecutionLimit,
     );
 }
+
+#[test]
+fn boolean_identities_match_native_signed_oracle_without_confusing_shared_opposite_signs() {
+    use std::fmt::Write;
+    let mut source = String::new();
+    let mut expected = String::new();
+    for a in [
+        0_i128,
+        1,
+        -1,
+        2,
+        -2,
+        i64::MAX as i128,
+        i64::MIN as i128,
+        (1_i128 << 109) + 17,
+        -((1_i128 << 109) + 17),
+    ] {
+        writeln!(
+            source,
+            "bind a{}=bigint(\"{a}\");",
+            expected.lines().count()
+        )
+        .unwrap();
+        let name = format!("a{}", expected.lines().count());
+        for (operand, b) in [
+            ("bigint(\"0\")".into(), 0),
+            ("bigint(\"-1\")".into(), -1),
+            (name.clone(), a),
+            (format!("-{name}"), -a),
+        ] {
+            writeln!(
+                source,
+                "print(bigint_and({name},{operand}),bigint_or({operand},{name}),bigint_xor({name},{operand}));"
+            ).unwrap();
+            writeln!(expected, "{} {} {}", a & b, a | b, a ^ b).unwrap();
+        }
+    }
+    assert_eq!(run(&source), expected);
+}
+
+#[test]
+fn wide_identity_operations_charge_no_new_magnitude_storage() {
+    let magnitude = "967124853".repeat(1000);
+    let source = format!(
+        "print(\"pending\"); bind a=bigint(\"-{magnitude}\"); bind z=bigint(\"0\"); bind ones=bigint(\"-1\"); print(bigint_and(a,z),bigint_xor(a,a),bigint_or(a,ones)); print(bigint_or(z,a)==a,bigint_and(a,ones)==a,bigint_xor(a,z)==a,bigint_or(a,a)==a);"
+    );
+    let options = ExecutionOptions {
+        max_bigint_bytes: 4 * (1000 + 1),
+        limits: scarp::ExecutionLimits {
+            max_steps: 15_000,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut output = Vec::new();
+    scarp::run_with_options(&source, &mut output, options).unwrap();
+    assert_eq!(output, b"pending\n0 0 -1\ntrue true true true\n");
+    fail(
+        &source,
+        ExecutionOptions {
+            max_bigint_bytes: options.max_bigint_bytes - 4,
+            ..options
+        },
+        Kind::BigIntLimit,
+    );
+    fail(
+        &source,
+        ExecutionOptions {
+            limits: scarp::ExecutionLimits {
+                max_steps: 9_000,
+                ..options.limits
+            },
+            ..options
+        },
+        Kind::ExecutionLimit,
+    );
+}

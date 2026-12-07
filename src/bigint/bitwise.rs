@@ -112,6 +112,40 @@ impl BigInt {
         budget: &mut Budget,
         span: Span,
     ) -> Result<Self, Diagnostic> {
+        budget.check_bigint_digits(self.decimal_digits().max(other.decimal_digits()), span)?;
+        budget.charge(1, span)?;
+        if self.is_zero() || other.is_zero() {
+            let (zero, rhs) = if self.is_zero() {
+                (self, other)
+            } else {
+                (other, self)
+            };
+            return Ok(match operation {
+                BitwiseOperation::And => zero.clone(),
+                BitwiseOperation::Or | BitwiseOperation::Xor => rhs.clone(),
+            });
+        }
+        let is_minus_one = |value: &Self| value.negative && value.limbs.as_slice() == [1];
+        if is_minus_one(self) || is_minus_one(other) {
+            let (ones, rhs) = if is_minus_one(self) {
+                (self, other)
+            } else {
+                (other, self)
+            };
+            return match operation {
+                BitwiseOperation::And => Ok(rhs.clone()),
+                BitwiseOperation::Or => Ok(ones.clone()),
+                BitwiseOperation::Xor => rhs.bitwise_not(budget, span),
+            };
+        }
+        // The sign is stored separately, so shared limbs alone are not
+        // evidence that two signed operands are equal.
+        if self.negative == other.negative && Arc::ptr_eq(&self.limbs, &other.limbs) {
+            return match operation {
+                BitwiseOperation::Or | BitwiseOperation::And => Ok(self.clone()),
+                BitwiseOperation::Xor => finish(Vec::new(), false, budget, span),
+            };
+        }
         let left = self.magnitude_words(budget, span)?;
         let right = other.magnitude_words(budget, span)?;
         let width = left

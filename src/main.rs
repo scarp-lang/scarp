@@ -37,10 +37,10 @@ Commands:
   inspect tokens <file.srp>        Inspect lexer tokens and source locations
   create <directory>               Create a new scarp.project app (same as init)
   init <directory>                 Initialize a new scarp.project app
-  project info [--json] [directory]  Display validated project metadata
+  project info [options] [directory] Display validated project metadata
   launch <directory>               Execute a Scarp project entrypoint
   run [directory|file.srp]          Run a project or legacy source file
-  test [--json|--json=v2] [--list] [--require-tests] [--filter SUBSTRING] [--shard INDEX/TOTAL] [directory]  Project tests
+  test [--json|--json=v2] [--list] [--require-tests] [--filter SUBSTRING] [--shard INDEX/TOTAL] [--case tests/NAME.srp] [directory]  Project tests
   bigint add|sub|mul|div|div-wide [options] <left> <right> <new-output>  Calculate with decimal files
   bigint encode|decode [options] <input> <new-output>  Convert a BigInt file
   native-exe <target> ... -o <file>  Emit bounded x86-64 Linux, Windows, UEFI or kernel images
@@ -72,6 +72,7 @@ Examples:
   scarp test --require-tests modern-demo
   scarp test --filter math modern-demo
   scarp test --shard 1/2 modern-demo
+  scarp test --case tests/smoke.srp modern-demo
   scarp launch demo
   scarp verify examples/hello.srp
   scarp inspect tokens examples/hello.srp
@@ -113,6 +114,7 @@ parses it without loading imports, resolving names or executing code. Modules
 performs static loading and linking, including scalar constants.
 Use --json for successful symbols, references or modules metadata, not for
 tokens or ast. Use --diagnostic-format json for errors on stderr.
+Use inspect modules --why=ID with a source ID from the module inventory.
 ";
 
 const INSPECT_TOKENS_HELP: &str = "Usage: scarp inspect tokens [--] <file.srp>
@@ -169,7 +171,8 @@ const EXEC_HELP: &str = "Usage: scarp exec [budget options] [--] [file.srp|proje
 
 Run the current project or a selected source file with the interpreter.
 Without a path, use the current scarp.project/Scarp.project entrypoint, then
-src/main.srp, then main.srp. No parent-directory or arbitrary-file search.
+src/main.srp, then main.srp. An invalid preferred candidate is reported
+instead of running another source. No parent-directory or arbitrary-file search.
 Explicit source paths and project directories remain supported. An explicit
 directory must contain a valid project manifest; it is not searched for main.srp.
 Terminal prompts and typed input work by default; no --interactive needed.
@@ -180,7 +183,7 @@ Execution-limit options: --max-steps, --max-prints, --max-call-depth, --max-call
 --max-live-slots, --max-capture-bytes, --max-vector-bytes, --max-text-bytes,
 --max-tuple-bytes, --max-array-bytes, --max-bigint-digits, --max-bigint-bytes,
 --max-input-line-bytes, --max-input-bytes, --max-input-reads.
---input-file PATH uses an explicit file instead of stdin for program input.
+--input-file PATH uses an explicit regular file instead of stdin for program input.
 For trusted standalone code only: scarp exec --inspect-addresses <file.srp>
 This opt-in mode uses default budgets and disables imports and program input.
 --interactive is accepted for compatibility but not required for exec.
@@ -214,7 +217,7 @@ Use scarp verify DIRECTORY and scarp run DIRECTORY afterwards.
 ";
 
 const TEST_HELP: &str =
-    "Usage: scarp test [--json|--json=v2] [--diagnostic-format=json|text] [--list] [--require-tests] [--filter SUBSTRING] [--shard INDEX/TOTAL] [--] [project-directory]
+    "Usage: scarp test [--json|--json=v2] [--diagnostic-format=json|human|text] [--list] [--require-tests] [--filter SUBSTRING] [--shard INDEX/TOTAL] [--case tests/NAME.srp] [--] [project-directory]
 
 Run the immediate tests/*.srp files, or list them without source execution.
 Without a directory argument, use the current project directory.
@@ -230,8 +233,10 @@ even for --list/--json; the zero-test report remains visible for CI tooling.
 --shard INDEX/TOTAL selects one 1-based shard (1 <= INDEX <= TOTAL <= 64).
 After filtering, sharded tests are selected by sorted filename ordinal with
 stride TOTAL; listing and both JSON report versions use the same selection.
-It does not support regex/globs; use 1..128 bytes, no leading dash, separators,
-colon or control characters. An empty selection reports zero tests.
+The literal filter does not support regex/globs; use 1..128 bytes, no leading dash, separators,
+colon or control characters. A nonmatching filter reports zero tests.
+--case tests/NAME.srp reruns or lists one exact report path (case-sensitive).
+A missing case is an error; --case cannot be combined with --filter or --shard.
 Files are sorted lexicographically, limited to 64, and checked for symlinks.
 An absent tests/ directory counts as an empty suite.
 Optional sibling NAME.stdin, NAME.stdout and NAME.stderr fixtures supply
@@ -246,7 +251,7 @@ No dependency installation, per-test timeout, or custom budgets are supported.
 ";
 
 const PROJECT_HELP: &str = "Usage:
-  scarp project info [--json] [--diagnostic-format=json|text] [--] [project-directory]
+  scarp project info [--json] [--diagnostic-format=json|human|text] [--] [project-directory]
 
 Display validated local project metadata without executing Scarp source.
 The default directory is the current working directory. The parser checks
@@ -256,6 +261,8 @@ file type, but does not compile the source graph.
 manifest and format. Legacy Scarp.project reports a null version.
 No dependencies, lockfiles or network operations are involved.
 Errors go to stderr and do not emit partial successful JSON output.
+--diagnostic-format=json emits schema-version-1 diagnostics on stderr;
+it does not affect stdout or the metadata schema.
 ";
 
 const LAUNCH_HELP: &str = "Usage: scarp launch [--diagnostic-format=json|text] [budget options] [--] <project-directory>
@@ -391,7 +398,8 @@ evaluated during compilation with separate work limits. No runtime-budget option
 Uses the same trusted source root and default module-loading limits as run/check.
 Filenames are escaped; dependency labels use the loader's canonical paths.
 --diagnostic-format=json writes schema-1 errors to stderr; --json controls successful metadata.
---json emits schema-version-1 JSON with file-local UTF-8 byte spans.
+Use scarp inspect modules --why=ID for shortest import routes and --affected=ID for impact.
+With inspect modules --why, --json emits schema-v1 scarp.import-route with file-local UTF-8 spans.
 Example: scarp modules examples/module_inspection.srp
 ";
 
@@ -403,47 +411,67 @@ Example: scarp explain E0044
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let json_diagnostics = match args.as_slice() {
-        [command, tail @ ..] if command == "test" => cli_project_diagnostics::requested_json(tail),
-        [command, topic, tail @ ..] if command == "project" && topic == "info" => {
-            cli_project_diagnostics::requested_json(tail)
-        }
-        _ => diagnostic_format_hint(&args),
-    };
     let stdout = io::stdout();
     let stderr = io::stderr();
-    let mut output = BufWriter::new(stdout.lock());
-    let mut errors = stderr.lock();
-    let status = dispatch(args, &mut output, &mut errors);
-    // A downstream reader may close either pipe early. Do not let that
-    // turn an already failed command into a successful one; still flush
-    // the other stream and retain the dispatch status.
+    ExitCode::from(run_cli(args, stdout.lock(), stderr.lock()))
+}
+
+fn run_cli(args: Vec<OsString>, output: impl Write, mut errors: impl Write) -> u8 {
+    let mut output = BufWriter::new(output);
+    let mut json_diagnostics = false;
+    // Output errors can occur after dispatch succeeds, when the buffer is
+    // flushed. Use dispatch's actual parsed format instead of rescanning argv.
+    let mut status = dispatch(args, &mut output, &mut errors, &mut json_diagnostics);
+    // Preserve an already failed command's status if a downstream pipe closes.
+    // Try flushing both streams even when one reports an error.
     if let Err(error) = output.flush() {
         if error.kind() != io::ErrorKind::BrokenPipe {
-            return output_error(error, &mut errors, json_diagnostics);
+            let flush_status = write_formatted_output(Err(error), &mut errors, json_diagnostics);
+            if status == 0 {
+                status = flush_status;
+            }
         }
     }
     if let Err(error) = errors.flush() {
         if error.kind() != io::ErrorKind::BrokenPipe {
-            return output_error(error, &mut errors, json_diagnostics);
+            let flush_status = write_formatted_output(Err(error), &mut errors, json_diagnostics);
+            if status == 0 {
+                status = flush_status;
+            }
         }
     }
-    ExitCode::from(status)
+    status
 }
 
 // A zero-argument exec runs the active project's declared source, with a
 // predictable fallback for tiny standalone examples. Do not scan arbitrary
 // files or parent directories: that could execute an unrelated program.
-fn default_exec_target() -> Option<&'static str> {
+fn default_exec_target() -> Result<Option<&'static str>, String> {
     if project::has_manifest_candidate(Path::new(".")) {
-        Some(".")
-    } else if Path::new("src/main.srp").is_file() {
-        Some("src/main.srp")
-    } else if Path::new("main.srp").is_file() {
-        Some("main.srp")
-    } else {
-        None
+        return Ok(Some("."));
     }
+    for candidate in ["src/main.srp", "main.srp"] {
+        let metadata = match fs::symlink_metadata(candidate) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("could not inspect {candidate}: {error}")),
+        };
+        // A symlink was accepted before when it led to a regular source.
+        // Check its destination separately so a dangling link is not absence.
+        let metadata = if metadata.file_type().is_symlink() {
+            fs::metadata(candidate)
+                .map_err(|error| format!("could not resolve {candidate}: {error}"))?
+        } else {
+            metadata
+        };
+        if !metadata.is_file() {
+            return Err(format!(
+                "implicit entrypoint {candidate} must be a regular file"
+            ));
+        }
+        return Ok(Some(candidate));
+    }
+    Ok(None)
 }
 
 // Every accepted top-level and inspection topic has one discoverable help page.
@@ -524,7 +552,12 @@ fn show_help_topic(args: &[OsString], output: &mut impl Write, errors: &mut impl
     write_output(output.write_all(page.as_bytes()), errors)
 }
 
-fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl Write) -> u8 {
+fn dispatch(
+    mut args: Vec<OsString>,
+    output: &mut impl Write,
+    errors: &mut impl Write,
+    output_json_diagnostics: &mut bool,
+) -> u8 {
     if args.is_empty() {
         return write_output(output.write_all(HELP.as_bytes()), errors);
     }
@@ -624,12 +657,21 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         let mut json = false;
         let mut directory = None;
         let mut separator = false;
+        let mut parsed_json = false;
         let mut arguments = args.iter().skip(2).peekable();
         while let Some(arg) = arguments.next() {
             if !separator {
                 if let Some(result) = format.consume(arg, &mut arguments) {
-                    if let Err(message) = result {
-                        return file_usage_error(message, PROJECT_HELP, errors, json_diagnostics);
+                    match result {
+                        Ok(value) => parsed_json = value,
+                        Err(message) => {
+                            return file_usage_error(
+                                message,
+                                PROJECT_HELP,
+                                errors,
+                                json_diagnostics,
+                            )
+                        }
                     }
                     continue;
                 }
@@ -660,6 +702,8 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                 directory = Some(Path::new(arg));
             }
         }
+        let json_diagnostics = parsed_json;
+        *output_json_diagnostics = json_diagnostics;
         let directory = directory.unwrap_or(Path::new("."));
         return match project::info(directory) {
             Ok(info) => write_formatted_output(
@@ -680,14 +724,19 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         let mut require_tests = false;
         let mut filter: Option<String> = None;
         let mut shard = None;
+        let mut case = None;
         let mut separator = false;
         let mut directory = None;
+        let mut parsed_json = false;
         let mut arguments = args.iter().skip(1).peekable();
         while let Some(arg) = arguments.next() {
             if !separator {
                 if let Some(result) = format.consume(arg, &mut arguments) {
-                    if let Err(message) = result {
-                        return file_usage_error(message, TEST_HELP, errors, json_diagnostics);
+                    match result {
+                        Ok(value) => parsed_json = value,
+                        Err(message) => {
+                            return file_usage_error(message, TEST_HELP, errors, json_diagnostics)
+                        }
                     }
                     continue;
                 }
@@ -755,6 +804,29 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                     return file_usage_error("--filter must be a valid UTF-8 filename substring (1–128 bytes, without separators or control characters)", TEST_HELP, errors, json_diagnostics);
                 };
                 filter = Some(value.to_owned());
+            } else if !separator && arg == "--case" {
+                if case.is_some() {
+                    return file_usage_error(
+                        "--case cannot be repeated",
+                        TEST_HELP,
+                        errors,
+                        json_diagnostics,
+                    );
+                }
+                // A path from the report can never consume a subsequent flag.
+                let value = arguments
+                    .next_if(|arg| !arg.to_string_lossy().starts_with('-'))
+                    .and_then(|value| value.to_str())
+                    .filter(|value| project_tests::valid_case_label(value));
+                let Some(value) = value else {
+                    return file_usage_error(
+                        "--case requires an exact tests/NAME.srp report path",
+                        TEST_HELP,
+                        errors,
+                        json_diagnostics,
+                    );
+                };
+                case = Some(value);
             } else if !separator
                 && (arg == "--shard" || arg.to_str().is_some_and(|arg| arg.starts_with("--shard=")))
             {
@@ -797,6 +869,7 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                         "--require-tests",
                         "--filter",
                         "--shard",
+                        "--case",
                         "--diagnostic-format",
                     ],
                 );
@@ -812,6 +885,24 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                 directory = Some(Path::new(arg));
             }
         }
+        if case.is_some() && filter.is_some() {
+            return file_usage_error(
+                "--case and --filter cannot be combined",
+                TEST_HELP,
+                errors,
+                json_diagnostics,
+            );
+        }
+        if case.is_some() && shard.is_some() {
+            return file_usage_error(
+                "--case and --shard cannot be combined",
+                TEST_HELP,
+                errors,
+                json_diagnostics,
+            );
+        }
+        let json_diagnostics = parsed_json;
+        *output_json_diagnostics = json_diagnostics;
         return project_tests::run(
             directory.unwrap_or(Path::new(".")),
             output,
@@ -825,6 +916,7 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                 require_tests,
                 filter: filter.as_deref(),
                 shard,
+                case,
             },
         );
     }
@@ -982,12 +1074,21 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             );
         }
     };
+    *output_json_diagnostics = json_diagnostics;
     let color = !json_diagnostics && color.stderr_enabled();
     let filename = match filename {
         Some(filename) => filename,
         None if command == "exec" => match default_exec_target() {
-            Some(target) => OsStr::new(target),
-            None => return file_usage_error(
+            Ok(Some(target)) => OsStr::new(target),
+            Err(message) => {
+                if json_diagnostics {
+                    let _ = scarp::diagnostics::write_json_message(&message, None, errors);
+                } else {
+                    let _ = writeln!(errors, "error: {message}");
+                }
+                return 1;
+            }
+            Ok(None) => return file_usage_error(
                 "no Scarp entrypoint found in the current directory; add scarp.project, src/main.srp or main.srp, or pass an explicit .srp path",
                 EXEC_HELP,
                 errors,
@@ -1145,7 +1246,7 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             let result = if let Some(input_path) = input_file {
                 // Explicit file selection never touches ambient stdin. Open
                 // only after source graph compilation and static checks pass.
-                let file = match fs::File::open(input_path) {
+                let file = match open_program_input_file(Path::new(input_path)) {
                     Ok(file) => file,
                     Err(error) => {
                         let message = format!(
@@ -1250,6 +1351,27 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
     } else {
         unreachable!("run/check handled by the module compiler")
     }
+}
+
+// Validate an explicit input path even if the program will not read it.
+fn open_program_input_file(path: &Path) -> io::Result<fs::File> {
+    fn require_regular(metadata: fs::Metadata) -> io::Result<()> {
+        if metadata.is_file() {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a regular file (use redirected stdin for a stream)",
+            ))
+        }
+    }
+
+    // Check before opening so a directory or special file is not passed to
+    // the runtime. Check the opened handle as well; preserve ordinary symlinks.
+    require_regular(fs::metadata(path)?)?;
+    let file = fs::File::open(path)?;
+    require_regular(file.metadata()?)?;
+    Ok(file)
 }
 
 fn inspect_local_addresses(
@@ -1435,10 +1557,6 @@ fn write_output(result: io::Result<()>, errors: &mut impl Write) -> u8 {
     write_formatted_output(result, errors, false)
 }
 
-fn output_error(error: io::Error, errors: &mut impl Write, json: bool) -> ExitCode {
-    ExitCode::from(write_formatted_output(Err(error), errors, json))
-}
-
 #[cfg(test)]
 mod frontend_handle_tests {
     use super::*;
@@ -1480,5 +1598,51 @@ mod frontend_handle_tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn final_flush_uses_parsed_format_and_preserves_broken_pipe() {
+        struct FailsOnWrite(io::ErrorKind);
+        impl Write for FailsOnWrite {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(self.0, "simulated output failure"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let path = env::temp_dir().join(format!("scarp-flush-project-{}", std::process::id()));
+        project::init(&path).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let cleanup = Cleanup(path);
+        for (kind, format, status, json) in [
+            (io::ErrorKind::Other, "json", 1, true),
+            (io::ErrorKind::Other, "text", 1, false),
+            (io::ErrorKind::BrokenPipe, "json", 0, false),
+        ] {
+            let args = vec![
+                "project".into(),
+                "info".into(),
+                "--json".into(),
+                format!("--diagnostic-format={format}").into(),
+                cleanup.0.as_os_str().to_owned(),
+            ];
+            let mut errors = Vec::new();
+            assert_eq!(run_cli(args, FailsOnWrite(kind), &mut errors), status);
+            if kind == io::ErrorKind::BrokenPipe {
+                assert!(errors.is_empty());
+            } else {
+                let errors = String::from_utf8(errors).unwrap();
+                assert!(errors.contains("could not write output"));
+                assert_eq!(errors.starts_with("{\"schema_version\":1,"), json);
+                assert_eq!(errors.lines().count(), 1);
+            }
+        }
     }
 }

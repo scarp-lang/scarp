@@ -368,6 +368,21 @@ fn multiply_limbs(
         return Ok(Vec::new());
     }
 
+    if n.max(m) >= KARATSUBA_THRESHOLD
+        && (2..=3).contains(&n.min(m))
+        && left[0] != 0
+        && right[0] != 0
+    {
+        let (wide, small) = if n >= m { (left, right) } else { (right, left) };
+        budget.charge(small.len() as u64, span)?;
+        let word = small.iter().rev().try_fold(0_u64, |value, &limb| {
+            value.checked_mul(BASE)?.checked_add(u64::from(limb))
+        });
+        if let Some(factor) = word {
+            return multiply_word_columns(wide, factor, capacity, budget, span);
+        }
+    }
+
     if n.max(m) >= KARATSUBA_THRESHOLD {
         // Charge before scanning, even when no zero limbs are found. Factoring
         // whole base-10^9 limbs makes decimal powers and shifted values cheap.
@@ -445,6 +460,38 @@ fn multiply_limbs(
         result[i + m] = carry as u32;
     }
     normalize(&mut result);
+    Ok(result)
+}
+
+/// A dense machine-word factor spans several decimal limbs but need not
+/// produce multiple schoolbook columns. With carry < factor, a complete
+/// (BASE-1)*factor + carry column fits comfortably in u128 on every host.
+fn multiply_word_columns(
+    wide: &[u32],
+    factor: u64,
+    capacity: usize,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Vec<u32>, Diagnostic> {
+    budget.charge(
+        (wide.len() as u64)
+            .saturating_add(capacity as u64)
+            .saturating_add(1),
+        span,
+    )?;
+    let mut result = buffer(capacity, budget, span)?;
+    let factor = u128::from(factor);
+    let radix = u128::from(BASE);
+    let mut carry = 0;
+    for &limb in wide {
+        let column = u128::from(limb) * factor + carry;
+        result.push((column % radix) as u32);
+        carry = column / radix;
+    }
+    while carry != 0 {
+        result.push((carry % radix) as u32);
+        carry /= radix;
+    }
     Ok(result)
 }
 

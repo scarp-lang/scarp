@@ -82,8 +82,9 @@ pub(super) fn resolve_function(
                 );
             }
         }
-        let expression = resolver.expression(contract.expression)?;
-        require_type(&expression.kind, ValueType::Boolean, contract.span)?;
+        let expression = resolver.condition_expression(contract.expression)?;
+        let predicate_span = expression.syntax.nodes()[expression.syntax.root()].span;
+        require_type(&expression.kind, ValueType::Boolean, predicate_span)?;
         resolver.scopes[0].remove("result");
         contracts.push(ResolvedContract {
             expression,
