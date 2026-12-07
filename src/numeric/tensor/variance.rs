@@ -104,6 +104,13 @@ impl VarianceGroup {
 // The significand product stays in [1,2) after each exact power-of-two
 // adjustment. Only the final scaling can become a subnormal or infinity.
 pub(super) fn exponent_product<const N: usize>(factors: [f64; N]) -> f64 {
+    exponent_product_ratio(factors, 1.0)
+}
+
+// Evaluate a bounded-size product divided by a positive finite scale,
+// without forming a reciprocal or a prematurely rounded subnormal product.
+pub(super) fn exponent_product_ratio<const N: usize>(factors: [f64; N], divisor: f64) -> f64 {
+    debug_assert!(divisor.is_finite() && divisor > 0.0);
     let mut negative = false;
     let mut mantissa = 1.0;
     let mut exponent = 0_i32;
@@ -113,20 +120,20 @@ pub(super) fn exponent_product<const N: usize>(factors: [f64; N]) -> f64 {
         }
         debug_assert!(factor.is_finite());
         negative ^= factor.is_sign_negative();
-        let factor = factor.abs();
-        let (bits, adjustment) = if factor < f64::MIN_POSITIVE {
-            ((factor * 4_503_599_627_370_496.0).to_bits(), 52)
-        } else {
-            (factor.to_bits(), 0)
-        };
-        const MASK: u64 = (1_u64 << 52) - 1;
-        let fraction = f64::from_bits((bits & MASK) | 1.0_f64.to_bits());
+        let (fraction, exp) = split_binary(factor.abs());
         mantissa *= fraction;
-        exponent += (bits >> 52) as i32 - 1023 - adjustment;
+        exponent += exp;
         if mantissa >= 2.0 {
             mantissa *= 0.5;
             exponent += 1;
         }
+    }
+    let (fraction, exp) = split_binary(divisor);
+    mantissa /= fraction;
+    exponent -= exp;
+    if mantissa < 1.0 {
+        mantissa *= 2.0;
+        exponent -= 1;
     }
     let power = |exp: i32| f64::from_bits(((exp + 1023) as u64) << 52);
     let magnitude = match exponent {
@@ -140,6 +147,17 @@ pub(super) fn exponent_product<const N: usize>(factors: [f64; N]) -> f64 {
     } else {
         magnitude
     }
+}
+
+fn split_binary(value: f64) -> (f64, i32) {
+    let (bits, adjustment) = if value < f64::MIN_POSITIVE {
+        ((value * 4_503_599_627_370_496.0).to_bits(), 52)
+    } else {
+        (value.to_bits(), 0)
+    };
+    const MASK: u64 = (1_u64 << 52) - 1;
+    let significand = f64::from_bits((bits & MASK) | 1.0_f64.to_bits());
+    (significand, (bits >> 52) as i32 - 1023 - adjustment)
 }
 
 // Even MAX * exp(-1456) is below half the least binary64 subnormal.

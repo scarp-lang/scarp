@@ -1,4 +1,4 @@
-//! Exact finite binary64 products for the exceptional solve-adjoint replay.
+//! Exact finite binary64 products for exceptional tensor dot-product replay.
 //!
 //! Every finite binary64 is an integer significand times at least 2^-1074.
 //! Products therefore share a 2^-2148 unit and have at most 4,196 bits.
@@ -105,18 +105,29 @@ pub(super) fn dot(
     budget: &mut Budget,
 ) -> Result<f64, Diagnostic> {
     debug_assert_eq!(left.len(), right.len());
-    debug_assert!(left.len() <= MAX_VECTOR_LENGTH);
+    dot_terms(
+        left.iter().zip(right).map(|(a, b)| (a.get(), b.get())),
+        budget,
+    )
+}
+
+/// Replay a bounded iterator of pairs of finite binary64 inputs. The order
+/// and strides are supplied by the caller, so no packed input is necessary.
+pub(in crate::numeric::tensor) fn dot_terms(
+    terms: impl ExactSizeIterator<Item = (f64, f64)>,
+    budget: &mut Budget,
+) -> Result<f64, Diagnostic> {
+    debug_assert!(terms.len() <= MAX_VECTOR_LENGTH);
     // Charge the bounded carry walks, accumulator initialization and final
     // comparison/subtraction/rounding before starting the exceptional replay.
     budget.charge(
-        (left.len() as u64 + 2) * (3 * LIMBS as u64 + 20),
+        (terms.len() as u64 + 2) * (3 * LIMBS as u64 + 20),
         Span::default(),
     )?;
     let mut positive = [0; LIMBS];
     let mut negative = [0; LIMBS];
-    for (left, right) in left.iter().zip(right) {
-        let left = left.get();
-        let right = right.get();
+    for (left, right) in terms {
+        debug_assert!(left.is_finite() && right.is_finite());
         let (a, ea) = parts(left);
         let (b, eb) = parts(right);
         let dest = if left.is_sign_negative() ^ right.is_sign_negative() {

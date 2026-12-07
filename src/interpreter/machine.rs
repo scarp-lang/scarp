@@ -1,5 +1,8 @@
 //! Resumable expressions and isolated call frames; no host recursion.
 
+use std::collections::VecDeque;
+
+mod literal_dispatch;
 mod storage_pool;
 
 use super::{OutputEvent, PrintValue};
@@ -16,6 +19,7 @@ use crate::{
     },
     value::{TupleValue, Value},
 };
+use literal_dispatch::{LiteralDispatch, MIN_DENSE_CASES};
 use storage_pool::{FrameStoragePool, MAX_SPARE_BUFFER_ITEMS};
 
 enum Stage {
@@ -210,7 +214,7 @@ impl<'a> OutputValues<'a> {
         self,
         target: OutputTarget,
         newline: bool,
-        events: &mut Vec<OutputEvent<'a>>,
+        events: &mut QueuedOutput<'a>,
         spare: &mut Vec<PrintValue<'a>>,
     ) {
         let (first, mut rest) = match self {
@@ -220,16 +224,10 @@ impl<'a> OutputValues<'a> {
         };
         let length = usize::from(first.is_some()) + rest.len();
         for (index, value) in first.into_iter().chain(rest.drain(..)).enumerate() {
-            if index > 0 {
-                events.push(OutputEvent {
-                    target,
-                    value: PrintValue::String(" "),
-                    newline: false,
-                });
-            }
             events.push(OutputEvent {
                 target,
                 value,
+                leading_space: index > 0,
                 newline: newline && index + 1 == length,
             });
         }
@@ -239,6 +237,55 @@ impl<'a> OutputValues<'a> {
         if rest.capacity() > spare.capacity() && rest.capacity() <= MAX_SPARE_OUTPUT_VALUES {
             *spare = rest;
         }
+    }
+}
+
+/// Preserve total event order without scanning the other stream when an
+/// explicit flush selects a stream with no pending events.
+#[derive(Default)]
+struct QueuedOutput<'a> {
+    entries: Vec<OutputEvent<'a>>,
+    logical_counts: [usize; 2],
+}
+
+impl<'a> QueuedOutput<'a> {
+    fn stream_index(target: OutputTarget) -> usize {
+        match target {
+            OutputTarget::Stdout => 0,
+            OutputTarget::Stderr => 1,
+        }
+    }
+
+    fn push(&mut self, event: OutputEvent<'a>) {
+        self.logical_counts[Self::stream_index(event.target)] += event.logical_count();
+        self.entries.push(event);
+    }
+
+    fn len(&self) -> usize {
+        self.logical_counts[0] + self.logical_counts[1]
+    }
+
+    fn write_selected(
+        &mut self,
+        target: OutputTarget,
+        writer: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        let stream = Self::stream_index(target);
+        if self.logical_counts[stream] == 0 {
+            return Ok(());
+        }
+        let mut kept = 0;
+        for index in 0..self.entries.len() {
+            if self.entries[index].target == target {
+                self.entries[index].write_to(writer)?;
+            } else {
+                self.entries.swap(kept, index);
+                kept += 1;
+            }
+        }
+        self.entries.truncate(kept);
+        self.logical_counts[stream] = 0;
+        Ok(())
     }
 }
 
@@ -274,6 +321,27 @@ fn preserved_postcondition_slots(
     Some(live)
 }
 
+const MAX_CALL_TRACE_SITES: usize = 16;
+
+/// A tail transfer retains diagnostic locations without retaining frames.
+/// A ring overwrites the oldest location without moving the surviving ones.
+#[derive(Default)]
+struct TailSites(VecDeque<InvocationSite>);
+
+impl TailSites {
+    fn remember(&mut self, span: InvocationSite) {
+        // The active call site is not stored here.
+        if self.0.len() == MAX_CALL_TRACE_SITES - 1 {
+            let _ = self.0.pop_front();
+        }
+        self.0.push_back(span);
+    }
+
+    fn newest_first(&self) -> impl Iterator<Item = InvocationSite> + '_ {
+        self.0.iter().rev().copied()
+    }
+}
+
 #[derive(Clone, Copy)]
 enum InvocationSite {
     /// The executed call expression in Scarp source.
@@ -287,7 +355,7 @@ struct Frame<'a> {
     invocation_site: Option<InvocationSite>,
     /// Up to 15 earlier invocation origins from terminal self-transfers.
     /// The active origin is separate to keep total diagnostics bounded.
-    tail_sites: Vec<InvocationSite>,
+    tail_sites: TailSites,
     operations: &'a [ResolvedOperation],
     retirement: Option<&'a RetirementPlan>,
     previous_operation: Option<usize>,
@@ -551,7 +619,7 @@ fn run_plan<'a>(
         Frame {
             function: Some(id),
             invocation_site: Some(InvocationSite::HostDeclaration(span)),
-            tail_sites: Vec::new(),
+            tail_sites: TailSites::default(),
             operations: &function.statements,
             retirement: function.retirement.as_deref(),
             previous_operation: None,
@@ -577,7 +645,7 @@ fn run_plan<'a>(
         Frame {
             function: None,
             invocation_site: None,
-            tail_sites: Vec::new(),
+            tail_sites: TailSites::default(),
             operations: &program.statements,
             retirement: program.retirement.as_deref(),
             previous_operation: None,
@@ -595,7 +663,8 @@ fn run_plan<'a>(
     let mut live_slots = initial.environment.len();
     let mut frames = vec![initial];
     let mut spares = FrameStoragePool::default();
-    let mut events: Vec<OutputEvent> = Vec::new();
+    let mut literal_dispatch = LiteralDispatch::default();
+    let mut events = QueuedOutput::default();
     let mut output_spare = Vec::new();
     let mut literals = LiteralCache::default();
     let mut calls = u64::from(is_host_call);
@@ -636,16 +705,10 @@ fn run_plan<'a>(
                                     )
                                     .with_help("check the selected host writer and its destination")
                                 };
+                                // Charge the same ordered queue work even
+                                // when presence metadata makes the scan unnecessary.
                                 budget.charge(events.len() as u64, span)?;
-                                let mut kept = 0;
-                                for index in 0..events.len() {
-                                    if events[index].target == target {
-                                        events[index].write_to(writer).map_err(failure)?;
-                                    } else {
-                                        events.swap(kept, index);
-                                        kept += 1;
-                                    }
-                                }
+                                events.write_selected(target, writer).map_err(failure)?;
                                 // Interrupted is retryable, just as for prompt
                                 // flushing. Meter retries without replaying bytes.
                                 loop {
@@ -659,7 +722,6 @@ fn run_plan<'a>(
                                         Err(error) => return Err(failure(error)),
                                     }
                                 }
-                                events.truncate(kept);
                             } else if capture {
                                 events.push(OutputEvent::flush(target));
                             }
@@ -670,28 +732,18 @@ fn run_plan<'a>(
                             input.ask(prompt.as_str().expect("typed prompt"), &mut budget, span)
                         } else {
                             input.read_line(&mut budget, span)
-                        };
+                        }?;
                         if builtin == IoBuiltin::TryReadLine {
-                            let (present, line) = match read {
-                                Ok(line) => (true, line),
-                                Err(error) if error.kind == DiagnosticKind::InputEof => {
-                                    (false, Value::from(""))
-                                }
-                                Err(error) => return Err(error),
-                            };
+                            let present = read.is_some();
+                            let line = read.unwrap_or_else(|| Value::from(""));
                             frame
                                 .workspace
                                 .accept_input_tuple(present, line, &mut budget, span)?;
                             continue;
                         }
-                        let value = match (read, fallback) {
-                            (Err(error), Some(fallback))
-                                if error.kind == DiagnosticKind::InputEof =>
-                            {
-                                fallback
-                            }
-                            (result, _) => result?,
-                        };
+                        let value = read
+                            .or(fallback)
+                            .ok_or_else(|| crate::input::end_of_input(span))?;
                         frame
                             .workspace
                             .accept(builtin.convert(value, &mut budget, span)?);
@@ -784,16 +836,13 @@ fn run_plan<'a>(
                             // The workspace is now the new invocation's scratch.
                             workspace.clear();
                         }
-                        let mut tail_sites = Vec::new();
+                        let mut tail_sites = TailSites::default();
                         if terminal {
                             // Keep a bounded source trace of the logical
                             // invocations, without retaining their storage.
                             tail_sites = std::mem::take(&mut frame.tail_sites);
                             if let Some(site) = frame.invocation_site {
-                                if tail_sites.len() == 15 {
-                                    tail_sites.remove(0);
-                                }
-                                tail_sites.push(site);
+                                tail_sites.remember(site);
                             }
                         }
                         let new_frame = Frame {
@@ -901,6 +950,21 @@ fn run_plan<'a>(
                                 frame.pc = target.instruction;
                             }
                             Completion::LiteralMatch(cases, otherwise, span) => {
+                                if cases.len() >= MIN_DENSE_CASES {
+                                    if let Value::Integer(actual) = &value {
+                                        if let Some((ordinal, work)) = literal_dispatch.lookup(
+                                            cases,
+                                            *actual,
+                                            budget.remaining_steps(),
+                                        ) {
+                                            budget.charge(work, span)?;
+                                            frame.pc = cases
+                                                .get(ordinal)
+                                                .map_or(otherwise, |(_, target)| *target);
+                                            continue;
+                                        }
+                                    }
+                                }
                                 let mut target = otherwise;
                                 for (case, instruction) in cases {
                                     // The number of cases is statically bounded and
@@ -1080,6 +1144,7 @@ fn run_plan<'a>(
                             events.push(OutputEvent {
                                 target: output.target,
                                 value: PrintValue::String(""),
+                                leading_space: false,
                                 newline: true,
                             });
                         }
@@ -1135,13 +1200,15 @@ fn run_plan<'a>(
                         frame.enter_body();
                     }
                 }
-                Stage::Body => {
-                    // This is reached only after a suspended expression or
-                    // pending output finished. A branch has set its actual PC.
+                Stage::Body => loop {
+                    // Synchronous operations leave this frame runnable. Keep
+                    // dispatching until a new expression/output or stage change.
+                    // Always retire the edge to the actual PC before charging
+                    // the next operation, including when taking an inner backedge.
                     frame.retire_previous_operation();
                     let Some(operation) = frame.operations.get(frame.pc) else {
                         frame.finish(program, Value::Unit);
-                        continue;
+                        break;
                     };
                     // Retire is storage bookkeeping, not a source statement.
                     // It leaves existing instruction/step budgets unchanged.
@@ -1173,6 +1240,7 @@ fn run_plan<'a>(
                             {
                                 frame.pc = *target;
                             }
+                            continue;
                         }
                         ResolvedStatement::RepeatNext { index_slot } => {
                             let next = frame.environment[*index_slot]
@@ -1186,14 +1254,20 @@ fn run_plan<'a>(
                                     )
                                 })?;
                             frame.environment[*index_slot] = Value::Integer(next);
+                            continue;
                         }
-                        ResolvedStatement::Jump { target } => frame.pc = *target,
+                        ResolvedStatement::Jump { target } => {
+                            frame.pc = *target;
+                            continue;
+                        }
                         ResolvedStatement::LoopControl { target, retire } => {
                             frame.retire(retire);
                             frame.pc = *target;
+                            continue;
                         }
                         ResolvedStatement::Retire { slots } => {
                             frame.retire(slots);
+                            continue;
                         }
                         ResolvedStatement::JumpIfFalse { condition, target } => {
                             frame.start(
@@ -1279,7 +1353,8 @@ fn run_plan<'a>(
                             });
                         }
                     }
-                }
+                    break;
+                },
                 Stage::Done => {
                     let mut finished = frames.pop().unwrap();
                     live_slots -= finished.environment.len();
@@ -1305,13 +1380,13 @@ fn run_plan<'a>(
     usage.capture_bytes = captured;
     (usage.input_reads, usage.input_bytes) = input.usage();
     outcome.map_err(|mut error| {
-        let mut remaining = 16;
+        let mut remaining = MAX_CALL_TRACE_SITES;
         for frame in frames.iter().rev().filter(|f| f.function.is_some()) {
             let name = bounded_trace_name(&program.function_metadata(frame.function.unwrap()).name);
             for site in frame
                 .invocation_site
                 .into_iter()
-                .chain(frame.tail_sites.iter().rev().copied())
+                .chain(frame.tail_sites.newest_first())
             {
                 if remaining == 0 {
                     break;
@@ -1334,7 +1409,7 @@ fn run_plan<'a>(
         }
         error
     })?;
-    Ok((final_result, events))
+    Ok((final_result, events.entries))
 }
 
 fn limit(
@@ -1442,11 +1517,39 @@ mod retirement_runtime_tests {
     use std::sync::Arc;
 
     #[test]
+    fn tail_history_retains_only_the_latest_alias_free_spans_after_wraparound() {
+        use super::{Span, TailSites, MAX_CALL_TRACE_SITES};
+        let mut history = TailSites::default();
+        for start in 0..100 {
+            history.remember(super::InvocationSite::HostDeclaration(Span {
+                start,
+                end: start + 1,
+            }));
+        }
+        let retained: Vec<_> = history.newest_first().collect();
+        assert_eq!(retained.len(), MAX_CALL_TRACE_SITES - 1);
+        for (i, site) in retained.iter().enumerate() {
+            let super::InvocationSite::HostDeclaration(span) = site else {
+                panic!("host site expected")
+            };
+            assert_eq!(
+                *span,
+                Span {
+                    start: 99 - i,
+                    end: 100 - i
+                }
+            );
+        }
+    }
+
+    #[test]
     fn output_spare_is_empty_reused_and_bounded() {
-        use super::{OutputTarget, OutputValues, PrintValue, MAX_SPARE_OUTPUT_VALUES};
+        use super::{
+            OutputTarget, OutputValues, PrintValue, QueuedOutput, MAX_SPARE_OUTPUT_VALUES,
+        };
 
         let mut spare = Vec::new();
-        let mut events = Vec::new();
+        let mut events = QueuedOutput::default();
         let text: Arc<str> = Arc::from("capture belongs to the output, not the spare");
         let weak = Arc::downgrade(&text);
         let mut first = OutputValues::default();
@@ -1455,7 +1558,7 @@ mod retirement_runtime_tests {
         first.finish(OutputTarget::Stdout, true, &mut events, &mut spare);
         assert!(spare.is_empty() && spare.capacity() >= 4);
         assert!(weak.upgrade().is_some());
-        events.clear();
+        events = QueuedOutput::default();
         assert!(weak.upgrade().is_none());
 
         let mut second = OutputValues::default();
@@ -1466,8 +1569,9 @@ mod retirement_runtime_tests {
         second.finish(OutputTarget::Stdout, false, &mut events, &mut spare);
         assert_eq!(spare.capacity(), 0, "oversized scratch was not retained");
         assert_eq!(events.len(), 2 * (MAX_SPARE_OUTPUT_VALUES + 1) - 1);
+        assert_eq!(events.entries.len(), MAX_SPARE_OUTPUT_VALUES + 1);
 
-        events.clear();
+        events = QueuedOutput::default();
         let mut third = OutputValues::default();
         third.push(PrintValue::String("a"), &mut spare);
         third.push(PrintValue::String("b"), &mut spare);
@@ -1491,7 +1595,7 @@ mod retirement_runtime_tests {
         let mut frame = Frame {
             function: Some(0),
             invocation_site: None,
-            tail_sites: Vec::new(),
+            tail_sites: Default::default(),
             operations: &[],
             retirement: None,
             previous_operation: None,
@@ -1532,7 +1636,7 @@ mod retirement_runtime_tests {
         let mut frame = Frame {
             function: Some(0),
             invocation_site: None,
-            tail_sites: Vec::new(),
+            tail_sites: Default::default(),
             operations: &function.statements,
             retirement: function.retirement.as_deref(),
             previous_operation: None,
@@ -1591,8 +1695,8 @@ mod retirement_runtime_tests {
         environment[1] = Value::String(needed);
         let mut frame = Frame {
             function: Some(0),
-            call_span: Span::default(),
-            tail_sites: Vec::new(),
+            invocation_site: None,
+            tail_sites: Default::default(),
             operations: &function.statements,
             retirement: function.retirement.as_deref(),
             previous_operation: Some(0),
@@ -1643,7 +1747,7 @@ mod retirement_runtime_tests {
         let mut frame = Frame {
             function: Some(0),
             invocation_site: None,
-            tail_sites: Vec::new(),
+            tail_sites: Default::default(),
             operations: &function.statements,
             retirement: function.retirement.as_deref(),
             previous_operation: None,
@@ -1689,7 +1793,7 @@ mod retirement_runtime_tests {
         let mut frame = Frame {
             function: Some(0),
             invocation_site: None,
-            tail_sites: Vec::new(),
+            tail_sites: Default::default(),
             operations: &function.statements,
             retirement: function.retirement.as_deref(),
             previous_operation: None,

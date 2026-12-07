@@ -7,7 +7,7 @@ use crate::{
     value::{finite_number, FiniteFloat, NumericTensor},
 };
 
-use super::{finish, TensorLimits};
+use super::{finish, variance::exponent_product_ratio, TensorLimits};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairwiseMetric {
@@ -171,6 +171,22 @@ pub(super) fn squared_distance_contribution(left: f64, right: f64, upstream: f64
     }
 }
 
+// Preserve the established calculation for normal intermediates, but defer
+// the row-scale division when the unweighted derivative exceeds binary64
+// or falls into the subnormal range before applying the upstream weight.
+fn weighted_cosine_direction(direction: f64, scale: f64, upstream: f64) -> f64 {
+    if direction == 0.0 {
+        return 0.0;
+    }
+    let reciprocal = scale.recip();
+    let derivative = reciprocal * direction;
+    if reciprocal.is_normal() && derivative.is_normal() {
+        upstream * derivative
+    } else {
+        exponent_product_ratio([upstream, direction], scale)
+    }
+}
+
 pub fn pairwise_backward(
     metric: PairwiseMetric,
     left: &NumericTensor,
@@ -259,14 +275,16 @@ pub(crate) fn pairwise_backward_with_budget(
                         let ri = right_row * width + column;
                         let a = left.cells()[li].get() / ls;
                         let b = right.cells()[ri].get() / rs;
-                        let da = (1.0 / ls) * (b / (ln * rn) - cosine * a / (ln * ln));
-                        let db = (1.0 / rs) * (a / (ln * rn) - cosine * b / (rn * rn));
+                        let da = b / (ln * rn) - cosine * a / (ln * ln);
+                        let db = a / (ln * rn) - cosine * b / (rn * rn);
+                        let left = weighted_cosine_direction(da, ls, g);
+                        let right = weighted_cosine_direction(db, rs, g);
                         grad_left[li] = finite_number(
-                            grad_left[li].get() + finite_number(g * da, Span::default())?.get(),
+                            grad_left[li].get() + finite_number(left, Span::default())?.get(),
                             Span::default(),
                         )?;
                         grad_right[ri] = finite_number(
-                            grad_right[ri].get() + finite_number(g * db, Span::default())?.get(),
+                            grad_right[ri].get() + finite_number(right, Span::default())?.get(),
                             Span::default(),
                         )?;
                     }

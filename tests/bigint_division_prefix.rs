@@ -211,3 +211,87 @@ fn shifted_limb_division_obeys_small_work_and_output_allocation_caps() {
         "314159\n",
     );
 }
+
+#[test]
+fn dense_word_division_matches_u128_across_unsigned_cutoff_and_signs() {
+    let mut state = 957_229_u128;
+    for i in 0..192 {
+        state = state.wrapping_mul(1278489267150997231).wrapping_add(101);
+        let n = state;
+        let d = match i % 6 {
+            0 => u128::from(u64::MAX) - 1,
+            1 => u128::from(u64::MAX),
+            2 => u128::from(u64::MAX) + 1,
+            3 => u128::from(u64::MAX) + 2,
+            4 => 1_000_000_123 + state % 1_000_000_000,
+            _ => 1_000_000_000_000_000_035 + state % 1_000_000_000,
+        };
+        let left_negative = i & 1 != 0;
+        let right_negative = i & 2 != 0;
+        assert_eq!(
+            execute(
+                &script(
+                    n,
+                    d,
+                    if left_negative { "-" } else { "" },
+                    if right_negative { "-" } else { "" }
+                ),
+                ExecutionOptions::default(),
+            )
+            .unwrap(),
+            expected(n, d, left_negative, right_negative),
+        );
+    }
+}
+
+#[test]
+fn dense_word_remainder_uses_only_input_and_output_limb_storage() {
+    let divisor = u64::MAX;
+    let dividend = "928163725".repeat(1000);
+    // Independent decimal-digit remainder recurrence, not base-10^9 limb division.
+    let residue = dividend.bytes().fold(0_u128, |r, digit| {
+        (10 * r + u128::from(digit - b'0')) % u128::from(divisor)
+    });
+    let source =
+        format!("print(\"pending\"); print(bigint(\"-{dividend}\") % bigint(\"{divisor}\"));");
+    let options = ExecutionOptions {
+        max_bigint_bytes: 4 * (1000 + 3 + residue.to_string().len().div_ceil(9)),
+        limits: ExecutionLimits {
+            max_steps: 12_500,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(
+        execute(&source, options).unwrap(),
+        format!("pending\n-{residue}\n")
+    );
+    for (test, kind) in [
+        (
+            ExecutionOptions {
+                max_bigint_bytes: options.max_bigint_bytes - 4,
+                ..options
+            },
+            DiagnosticKind::BigIntLimit,
+        ),
+        (
+            ExecutionOptions {
+                limits: ExecutionLimits {
+                    max_steps: 11_000,
+                    ..options.limits
+                },
+                ..options
+            },
+            DiagnosticKind::ExecutionLimit,
+        ),
+    ] {
+        let mut stdout = Vec::new();
+        let Err(RunError::Diagnostic(error)) = scarp::run_with_options(&source, &mut stdout, test)
+        else {
+            panic!("expected a prepaid resource error");
+        };
+        assert_eq!(error.kind, kind);
+        assert!(stdout.is_empty());
+        assert_eq!(scarp::check_with_options(&source, test).unwrap_err(), error);
+    }
+}
