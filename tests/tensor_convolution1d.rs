@@ -118,6 +118,115 @@ fn explicit_padding_is_zero_padding() {
 }
 
 #[test]
+fn clipped_forward_taps_and_kernel_gradients_match_scattered_integer_oracle() {
+    for input_len in 0..=5 {
+        for kernel_len in 1..=6 {
+            for stride in 1..=3 {
+                for dilation in 1..=4 {
+                    for (left, right) in [(0, 0), (1, 9), (11, 0), (7, 12)] {
+                        let input: Vec<_> = (0..2 * input_len)
+                            .map(|i| (i as i32 % 7 - 3) as f64)
+                            .collect();
+                        let kernel: Vec<_> = (0..kernel_len)
+                            .map(|i| (2 - (i as i32 % 6)) as f64)
+                            .collect();
+                        let shape = [2, input_len];
+                        let x = t(&input, &shape);
+                        let k = t(&kernel, &[kernel_len]);
+                        let (expected, output_shape) =
+                            reference_conv(&input, &shape, &kernel, stride, dilation, left, right);
+                        let actual = conv1d(&x, &k, stride, dilation, left, right, LIMITS).unwrap();
+                        assert_eq!(actual, t(&expected, &output_shape));
+
+                        let output_len = output_shape[1];
+                        let upstream: Vec<_> = (0..actual.len())
+                            .map(|i| ((i as i32 * 13) % 11 - 4) as f64)
+                            .collect();
+                        let mut dx = vec![0.0; input.len()];
+                        let mut dk = vec![0.0; kernel_len];
+                        // Scatter the forward stencil, without clipping either sequence.
+                        for batch in 0..2 {
+                            for out in 0..output_len {
+                                let g = upstream[batch * output_len + out];
+                                for (tap, &weight) in kernel.iter().enumerate() {
+                                    let pos = out * stride + tap * dilation;
+                                    if let Some(i) =
+                                        pos.checked_sub(left).filter(|&i| i < input_len)
+                                    {
+                                        let index = batch * input_len + i;
+                                        dx[index] += g * weight;
+                                        dk[tap] += g * input[index];
+                                    }
+                                }
+                            }
+                        }
+                        let g = t(&upstream, &output_shape);
+                        let actual =
+                            conv1d_backward(&x, &k, stride, dilation, left, right, &g, LIMITS)
+                                .unwrap();
+                        assert_eq!(actual, (t(&dx, &shape), t(&dk, &[kernel_len])));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn clipping_handles_usize_boundary_and_unchanged_public_quotas() {
+    let x = t(&[3.0], &[1]);
+    let k = t(&[2.0, 5.0], &[2]);
+    let left = usize::MAX - 1;
+    let limit = TensorLimits {
+        max_steps: 14,
+        max_vector_bytes: 8,
+    };
+    assert_eq!(
+        conv1d(&x, &k, usize::MAX, left, left, 0, limit).unwrap(),
+        t(&[15.0], &[1])
+    );
+    assert_eq!(
+        conv1d(
+            &x,
+            &k,
+            usize::MAX,
+            left,
+            left,
+            0,
+            TensorLimits {
+                max_steps: 13,
+                ..limit
+            }
+        )
+        .unwrap_err()
+        .kind,
+        Kind::ExecutionLimit
+    );
+    assert_eq!(
+        conv1d(
+            &x,
+            &k,
+            usize::MAX,
+            left,
+            left,
+            0,
+            TensorLimits {
+                max_vector_bytes: 7,
+                ..limit
+            }
+        )
+        .unwrap_err()
+        .kind,
+        Kind::VectorBudget
+    );
+    let g = t(&[7.0], &[1]);
+    assert_eq!(
+        conv1d_backward(&x, &k, usize::MAX, left, left, 0, &g, LIMITS).unwrap(),
+        (t(&[35.0], &[1]), t(&[0.0, 21.0], &[2]))
+    );
+}
+
+#[test]
 fn stride_and_dilation_follow_standard_geometry() {
     let input = t(&(1..=9).map(|x| x as f64).collect::<Vec<_>>(), &[9]);
     let kernel = t(&[1.0, 10.0, 100.0], &[3]);

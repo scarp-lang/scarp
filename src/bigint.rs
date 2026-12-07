@@ -151,6 +151,16 @@ impl BigInt {
                 "bigint requires an optional sign followed by ASCII decimal digits")
                 .with_help("use bigint(\"-12345678901234567890\"); spaces, separators, radix prefixes and decimal points are not accepted"));
         }
+        Self::from_decimal_digits(number, negative, budget, span)
+    }
+
+    // The caller has validated and prepaid the raw ASCII digit scan.
+    fn from_decimal_digits(
+        number: &str,
+        negative: bool,
+        budget: &mut Budget,
+        span: Span,
+    ) -> Result<Self, Diagnostic> {
         let number = number.trim_start_matches('0');
         let mut limbs = buffer(number.len().div_ceil(9), budget, span)?;
         for chunk in number.as_bytes().rchunks(9) {
@@ -568,8 +578,8 @@ fn remainder(
 }
 
 /// Long division brackets each base-10^9 quotient digit using a two-limb
-/// divisor prefix. Every mode pays the same work and materializes only its
-/// requested results.
+/// divisor prefix, or streams over the high part when the divisor is a
+/// single shifted limb. Every mode materializes only its requested results.
 fn divide(
     left: &BigInt,
     right: &BigInt,
@@ -594,8 +604,22 @@ fn divide(
         return Ok((quotient, keep_remainder.then(|| left.clone())));
     }
     let count = n - m + 1;
-    let work = if m == 1 {
+    let shift = m - 1;
+    // For D = digit * BASE^shift, the low shift limbs cannot affect the
+    // quotient. Only pay to check the zero suffix when both endpoints
+    // permit the shortcut, keeping dense divisors on the normal path.
+    let shifted_limb = if shift == 0 {
+        true
+    } else if right.limbs[0] == 0 && right.limbs[shift - 1] == 0 {
+        budget.charge(shift as u64, span)?;
+        right.limbs[..shift].iter().all(|&limb| limb == 0)
+    } else {
+        false
+    };
+    let work = if shift == 0 {
         n as u64
+    } else if shifted_limb {
+        (n as u64).saturating_mul(2)
     } else {
         // A fixed allowance covers shifting/normalizing the remainder,
         // one trial product, one full comparison, up to two subtractions,
@@ -613,11 +637,11 @@ fn divide(
         None
     };
 
-    let remainder = if m == 1 {
+    let remainder = if shifted_limb {
         let mut remainder = 0_u64;
-        let divisor = u64::from(right.limbs[0]);
-        for i in (0..n).rev() {
-            let current = remainder * BASE + u64::from(left.limbs[i]);
+        let divisor = u64::from(right.limbs[shift]);
+        for i in (0..count).rev() {
+            let current = remainder * BASE + u64::from(left.limbs[shift + i]);
             if let Some(quotient) = &mut quotient {
                 quotient[i] = (current / divisor) as u32;
             }
@@ -628,7 +652,17 @@ fn divide(
             .transpose()?;
         let remainder = keep_remainder
             .then(|| {
-                let mut limbs = buffer(usize::from(remainder != 0), budget, span)?;
+                // Restore R = high_remainder * BASE^shift + low. Omit
+                // unneeded high zero limbs before allocating the result,
+                // so a sparse exact division spends zero bytes on R.
+                let low = &left.limbs[..shift];
+                let used = if remainder == 0 {
+                    low.iter().rposition(|&limb| limb != 0).map_or(0, |i| i + 1)
+                } else {
+                    shift
+                };
+                let mut limbs = buffer(used + usize::from(remainder != 0), budget, span)?;
+                limbs.extend_from_slice(&low[..used]);
                 if remainder != 0 {
                     limbs.push(remainder as u32);
                 }

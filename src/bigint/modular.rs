@@ -110,10 +110,7 @@ impl BigInt {
             let n_low = n.limbs[0];
             let flip_on_two = matches!(n_low & 7, 3 | 5);
             while a.limbs[0] & 1 == 0 {
-                // BASE is divisible by 2^9. A low limb divisible by 2^9
-                // guarantees only that many bits, so inspect again after
-                // dividing instead of using higher low-limb zero bits.
-                let shift = a.limbs[0].trailing_zeros().min(BASE.trailing_zeros());
+                let shift = even_magnitude_chunk(&a.limbs, budget, span)?;
                 shift_even_magnitude(&mut a, shift, budget, span)?;
                 if flip_on_two && shift & 1 == 1 {
                     sign = -sign;
@@ -300,6 +297,30 @@ fn modular_exponent_error(span: Span) -> Diagnostic {
     .with_help("provide a nonnegative exponent")
 }
 
+// At most this many remainder bits fit alongside a full decimal limb
+// in the u64 dividend used by shift_even_magnitude.
+const EVEN_SHIFT_BITS: u32 = BASE.leading_zeros();
+
+/// Determine min(v2(magnitude), EVEN_SHIFT_BITS) without scanning all
+/// limbs. BASE is divisible by 2^9, so four least-significant limbs
+/// determine the required 34 bits, regardless of the total digit count.
+fn even_magnitude_chunk(limbs: &[u32], budget: &mut Budget, span: Span) -> Result<u32, Diagnostic> {
+    let low = limbs[0].trailing_zeros();
+    if low < BASE.trailing_zeros() || limbs.len() == 1 {
+        return Ok(low);
+    }
+    let width = limbs
+        .len()
+        .min(EVEN_SHIFT_BITS.div_ceil(BASE.trailing_zeros()) as usize);
+    budget.charge(width as u64, span)?;
+    let residue = limbs[..width].iter().rev().fold(0_u64, |value, &limb| {
+        value.wrapping_mul(BASE).wrapping_add(u64::from(limb))
+    });
+    // Deliberate wrapping preserves all low 64 bits, including the bits
+    // of interest. A zero residue simply means we may strip a full chunk.
+    Ok(residue.trailing_zeros().min(EVEN_SHIFT_BITS))
+}
+
 /// Divide a nonzero nonnegative magnitude by an exact power of two. Reuse
 /// uniquely owned reduction scratch. When a remainder aliases an input, make
 /// a charged copy on the first write without changing the input's value.
@@ -309,7 +330,7 @@ fn shift_even_magnitude(
     budget: &mut Budget,
     span: Span,
 ) -> Result<(), Diagnostic> {
-    debug_assert!((1..=BASE.trailing_zeros()).contains(&shift));
+    debug_assert!((1..=EVEN_SHIFT_BITS).contains(&shift));
     budget.charge(value.limbs.len() as u64, span)?;
     if Arc::get_mut(&mut value.limbs).is_none() {
         let mut copy = buffer(value.limbs.len(), budget, span)?;

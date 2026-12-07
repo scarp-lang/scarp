@@ -147,3 +147,27 @@ fn grouped_path_is_stable_for_unicode_trivia_and_whitespace() {
     let source = "// 🌍\nprint(((((1 + 2))))) ;";
     assert_eq!(output(source), b"3\n");
 }
+
+#[test]
+fn group_depth_retires_at_each_sibling_close_before_precedence_reduction() {
+    // Both siblings are at the exact depth limit, not at their sum. The
+    // outer operator must retain its slot while the second side opens.
+    let depth = MAX_EXPRESSION_DEPTH - 2;
+    let open = "(".repeat(depth);
+    let close = ")".repeat(depth);
+    let source = format!("print(({open}1+2{close}) * ({open}3+4{close}));");
+    assert_eq!(output(&source), b"21\n");
+}
+
+#[test]
+fn overdepth_right_sibling_reports_byte_span_after_left_group_retires() {
+    let open = "(".repeat(MAX_EXPRESSION_DEPTH);
+    let close = ")".repeat(MAX_EXPRESSION_DEPTH);
+    let prefix = "print(((1+2) * ";
+    let source = format!("{prefix}{open}3+4{close}));");
+    let error = scarp::parse(&source).unwrap_err();
+    let offending = prefix.len() + MAX_EXPRESSION_DEPTH - 1;
+    assert_eq!(error.kind, DiagnosticKind::ExpressionNesting);
+    assert_eq!(error.span.start, offending);
+    assert_eq!(error.span.end, offending + 1);
+}

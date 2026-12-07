@@ -37,7 +37,7 @@ mod spelling;
 use spelling::spelling_hint;
 mod linker;
 mod loader;
-pub use inspection::{ImportInfo, ImportRoute, ModuleImpactPlan, SourceLocation};
+pub use inspection::{ImportInfo, ImportPath, ImportRoute, ModuleImpactPlan, SourceLocation};
 pub use loader::{
     FileSourceLoader, LoadedSource, MemorySourceLoader, SourceLoadError, SourceLoadKind,
     SourceLoader,
@@ -86,17 +86,43 @@ impl SourceFile {
 /// One immutable coordinate space keeps the established public Span layout.
 #[derive(Debug, Clone)]
 pub struct SourceMap {
-    text: String,
+    file_texts: Vec<String>,
+    // Absolute coordinates keep a virtual separator after every file.
+    // No synthetic newline or concatenated graph string is materialized.
+    coordinate_bytes: usize,
     files: Vec<SourceFile>,
     entry: String,
 }
 impl SourceMap {
+    fn new(entry: String) -> Self {
+        Self {
+            file_texts: Vec::new(),
+            coordinate_bytes: 0,
+            files: Vec::new(),
+            entry,
+        }
+    }
+
+    /// Logical source-map payload, including the original virtual separator
+    /// for every file. Cache quotas do not depend on String capacity.
+    fn retained_bytes(&self) -> usize {
+        self.coordinate_bytes
+    }
+
     pub fn files(&self) -> &[SourceFile] {
         &self.files
     }
     pub fn source(&self, id: SourceId) -> Option<&str> {
-        self.files.get(id).map(|file| &self.text[file.range()])
+        self.file_texts.get(id).map(String::as_str)
     }
+
+    fn source_span(&self, id: SourceId, span: Span) -> Option<&str> {
+        let file = self.files.get(id)?;
+        let start = span.start.checked_sub(file.start)?;
+        let end = span.end.checked_sub(file.start)?;
+        self.source(id)?.get(start..end)
+    }
+
     /// Convert a file-local UTF-8 byte range into a span in this source map.
     ///
     /// Both endpoints must be character boundaries in the named source. An
@@ -176,7 +202,12 @@ impl SourceMap {
         };
         if let Some((id, span, source)) = self.locate(error.span) {
             text.push('\n');
-            text.push_str(&diagnostics::excerpt(span, &self.files[id].name, source));
+            text.push_str(&diagnostics::indexed_excerpt(
+                span,
+                &self.files[id].name,
+                source,
+                &self.files[id].location_index,
+            ));
         } else {
             text.push_str(&format!("\n --> {}", field(&self.entry, terminal_safe)));
         }
@@ -188,7 +219,12 @@ impl SourceMap {
             if index < excerpt_count && note.message != IMPORT_ANCESTRY_NOTE {
                 if let Some((id, span, source)) = self.locate(note.span) {
                     text.push('\n');
-                    text.push_str(&diagnostics::excerpt(span, &self.files[id].name, source));
+                    text.push_str(&diagnostics::indexed_excerpt(
+                        span,
+                        &self.files[id].name,
+                        source,
+                        &self.files[id].location_index,
+                    ));
                 }
             } else if let Some(location) = self.locate_span(note.span) {
                 // Inferred ancestry is navigation context, not failing code.
@@ -235,19 +271,32 @@ impl SourceMap {
     fn add(
         &mut self,
         name: String,
-        source: &str,
+        mut source: String,
         imported_from: Option<Span>,
-    ) -> Result<usize, Diagnostic> {
-        let additional = source
-            .len()
-            .checked_add(1)
+    ) -> Result<(SourceId, usize), Diagnostic> {
+        let start = self.coordinate_bytes;
+        let next = start
+            .checked_add(source.len())
+            .and_then(|end| end.checked_add(1))
             .ok_or_else(|| limit(Span::default(), "source coordinate size"))?;
-        self.text
-            .try_reserve(additional)
+        self.files
+            .try_reserve(1)
+            .and_then(|_| self.file_texts.try_reserve(1))
             .map_err(|_| limit(Span::default(), "source coordinate storage"))?;
-        let location_index = diagnostics::LocationIndex::new(source)
+        // Host loaders may return a small text backed by a much larger
+        // reusable capacity. Do not retain that unrelated slack indefinitely.
+        const MAX_SOURCE_SLACK: usize = 4096;
+        if source.capacity() - source.len() > MAX_SOURCE_SLACK {
+            let mut compact = String::new();
+            compact
+                .try_reserve_exact(source.len())
+                .map_err(|_| limit(Span::default(), "source coordinate storage"))?;
+            compact.push_str(&source);
+            source = compact;
+        }
+        let location_index = diagnostics::LocationIndex::new(&source)
             .map_err(|_| limit(Span::default(), "source position index storage"))?;
-        let start = self.text.len();
+        let id = self.files.len();
         self.files.push(SourceFile {
             name,
             start,
@@ -255,9 +304,9 @@ impl SourceMap {
             location_index,
             imported_from,
         });
-        self.text.push_str(source);
-        self.text.push('\n');
-        Ok(start)
+        self.file_texts.push(source);
+        self.coordinate_bytes = next;
+        Ok((id, start))
     }
 }
 
@@ -476,7 +525,6 @@ struct ParsedModule {
     diagnostic_qualifier: Option<String>,
     revision: Option<u64>,
     program: Program,
-    imports: Vec<Import>,
     dependencies: Vec<(Import, SourceId)>,
 }
 
@@ -495,14 +543,10 @@ impl ModuleGraph {
     // ancestor import sites so nested loads can be followed back to the entry.
     fn annotate_import_error(
         &self,
-        stack: &[(SourceId, usize)],
+        ancestors: impl IntoIterator<Item = Span>,
         mut error: Diagnostic,
     ) -> Diagnostic {
-        for &(module, next) in stack.iter().rev() {
-            if next == 0 {
-                continue;
-            }
-            let span = self.modules[module].imports[next - 1].span;
+        for span in ancestors {
             if span != error.span && !error.related.iter().any(|note| note.span == span) {
                 error = error.with_related(span, IMPORT_ANCESTRY_NOTE);
             }
@@ -528,7 +572,7 @@ impl ModuleGraph {
         span: Span,
         token_cache: Option<&mut cache::TokenCache>,
         mut syntax_cache: Option<&mut cache::SyntaxCache>,
-    ) -> Result<SourceId, Diagnostic> {
+    ) -> Result<(SourceId, Vec<Import>), Diagnostic> {
         if self.modules.len() >= self.limits.max_files {
             return Err(limit(span, "unique module file count"));
         }
@@ -548,28 +592,38 @@ impl ModuleGraph {
         }
         self.source_bytes += source.len();
         let imported_from = (!self.modules.is_empty()).then_some(span);
-        let base = self.sources.add(label, &source, imported_from)?;
+        let (source_id, base) = self.sources.add(label, source, imported_from)?;
+        let source = self.sources.source(source_id).expect("newly stored source");
         let reused = match &mut syntax_cache {
-            Some(cache) => cache.try_reuse(&identity, &source, base),
+            Some(cache) => cache.try_reuse(&identity, source, base),
             None => None,
         };
         let program = if let Some(program) = reused {
             program
         } else {
-            let mut tokens = match token_cache {
-                Some(cache) => cache.lex(&identity, &source),
-                None => lexer::lex(&source),
-            }
-            .map_err(|mut error| {
-                shift(&mut error.span, base);
-                error
-            })?;
-            for token in &mut tokens {
-                shift(&mut token.span, base);
-            }
-            let program = parser::parse(&tokens)?;
+            let program = if let Some(cache) = token_cache {
+                // Cached tokens are intentionally file-local and may be
+                // borrowed directly. Parse without copying their strings
+                // or changing cached spans. Relocate only the parsed output.
+                let tokens = cache
+                    .lex(&identity, source)
+                    .map_err(|error| shift_diagnostic(error, base))?;
+                let mut program =
+                    parser::parse(&tokens).map_err(|error| shift_diagnostic(error, base))?;
+                if base != 0 {
+                    crate::ast::relocate(&mut program, base, false);
+                }
+                program
+            } else {
+                let mut tokens =
+                    lexer::lex(source).map_err(|error| shift_diagnostic(error, base))?;
+                for token in &mut tokens {
+                    shift(&mut token.span, base);
+                }
+                parser::parse(&tokens)?
+            };
             if let Some(cache) = syntax_cache {
-                cache.store(&identity, &source, base, &program);
+                cache.store(&identity, source, base, &program);
             }
             program
         };
@@ -578,16 +632,15 @@ impl ModuleGraph {
             self.limits.max_imports.saturating_sub(self.imports),
         )?;
         self.imports += imports.len();
-        let id = self.modules.len();
+        debug_assert_eq!(source_id, self.modules.len());
         self.modules.push(ParsedModule {
             diagnostic_qualifier: loader.diagnostic_qualifier(&identity),
             identity,
             revision,
             program,
-            imports,
             dependencies: Vec::new(),
         });
-        Ok(id)
+        Ok((source_id, imports))
     }
     fn discover(
         &mut self,
@@ -603,7 +656,13 @@ impl ModuleGraph {
                 .resolve(None, entry)
                 .map_err(|e| load_error(e, Span::default()))?,
         };
-        self.load_one(
+        struct Frame {
+            id: SourceId,
+            imports: std::vec::IntoIter<Import>,
+            incoming: Option<Span>,
+        }
+
+        let (entry_id, imports) = self.load_one(
             loader,
             identity.clone(),
             entry.to_string(),
@@ -611,25 +670,33 @@ impl ModuleGraph {
             token_cache.as_deref_mut(),
             syntax_cache.as_deref_mut(),
         )?;
-        let mut known = HashMap::from([(identity, 0)]);
+        let mut known = HashMap::from([(identity, entry_id)]);
         let mut active = vec![true];
-        let mut stack = vec![(0usize, 0usize)];
+        let mut stack = vec![Frame {
+            id: entry_id,
+            imports: imports.into_iter(),
+            incoming: None,
+        }];
         let mut ordered = Vec::new();
-        while let Some(&(id, index)) = stack.last() {
-            if index == self.modules[id].imports.len() {
+        while let Some(frame) = stack.last_mut() {
+            let id = frame.id;
+            let Some(import) = frame.imports.next() else {
                 ordered.push(id);
                 active[id] = false;
                 stack.pop();
                 continue;
-            }
-            stack.last_mut().unwrap().1 += 1;
-            let import = self.modules[id].imports[index].clone();
+            };
             let identity = loader
                 .resolve(Some(&self.modules[id].identity), &import.path)
-                .map_err(|e| self.annotate_import_error(&stack, load_error(e, import.span)))?;
+                .map_err(|e| {
+                    self.annotate_import_error(
+                        stack.iter().rev().filter_map(|frame| frame.incoming),
+                        load_error(e, import.span),
+                    )
+                })?;
             let child = if let Some(&child) = known.get(&identity) {
                 if active[child] {
-                    let cycle_start = stack.iter().position(|&(node, _)| node == child).unwrap();
+                    let cycle_start = stack.iter().position(|frame| frame.id == child).unwrap();
                     let cycle_length = stack.len() - cycle_start;
                     let mut error = Diagnostic::new(
                         Kind::ModuleCycle,
@@ -647,10 +714,20 @@ impl ModuleGraph {
                     } else {
                         "remove an import edge; mutually recursive functions belong in one module"
                     });
-                    // The closing edge is primary. Related spans are only the
-                    // remaining actual edges in this cycle, not its prefix.
-                    for &(node, next) in &stack[cycle_start..stack.len() - 1] {
-                        let edge = &self.modules[node].imports[next - 1];
+                    // The closing edge is primary; each child frame records
+                    // exactly the edge that entered it. Exclude the prefix.
+                    for pair in stack[cycle_start..].windows(2) {
+                        let child_frame = &pair[1];
+                        let incoming = child_frame
+                            .incoming
+                            .expect("non-entry frame has incoming edge");
+                        let (edge, _) = self.modules[pair[0].id]
+                            .dependencies
+                            .iter()
+                            .find(|(edge, target)| {
+                                edge.span == incoming && *target == child_frame.id
+                            })
+                            .expect("validated discovery edge belongs to parent");
                         error = error.with_related(
                             edge.span,
                             format!(
@@ -664,11 +741,12 @@ impl ModuleGraph {
                 child
             } else {
                 if stack.len() > self.limits.max_depth {
-                    return Err(
-                        self.annotate_import_error(&stack, limit(import.span, "import depth"))
-                    );
+                    return Err(self.annotate_import_error(
+                        stack.iter().rev().filter_map(|frame| frame.incoming),
+                        limit(import.span, "import depth"),
+                    ));
                 }
-                let child = self
+                let (child, imports) = self
                     .load_one(
                         loader,
                         identity.clone(),
@@ -677,10 +755,20 @@ impl ModuleGraph {
                         token_cache.as_deref_mut(),
                         syntax_cache.as_deref_mut(),
                     )
-                    .map_err(|error| self.annotate_import_error(&stack, error))?;
+                    .map_err(|error| {
+                        self.annotate_import_error(
+                            std::iter::once(import.span)
+                                .chain(stack.iter().rev().filter_map(|frame| frame.incoming)),
+                            error,
+                        )
+                    })?;
                 known.insert(identity, child);
                 active.push(true);
-                stack.push((child, 0));
+                stack.push(Frame {
+                    id: child,
+                    imports: imports.into_iter(),
+                    incoming: Some(import.span),
+                });
                 child
             };
             self.modules[id].dependencies.push((import, child));
@@ -807,8 +895,8 @@ pub fn load(
 /// Discover and parse a complete source graph with optional lexical token reuse.
 ///
 /// The trusted loader, import resolver, parser, cycle checks and all module
-/// budgets still execute on EVERY call. Cached token spans are source-relative
-/// and shifted to the newly assigned source-map base before parsing.
+/// budgets still execute on EVERY call. Parsing borrows source-relative
+/// cached tokens; its AST and diagnostics are relocated to the new source map.
 pub fn load_with_token_cache(
     entry: &str,
     loader: &dyn SourceLoader,
@@ -849,11 +937,7 @@ fn load_identity(
     syntax_cache: Option<&mut cache::SyntaxCache>,
 ) -> Result<ModuleGraph, ModuleDiagnostic> {
     let mut graph = ModuleGraph {
-        sources: SourceMap {
-            text: String::new(),
-            files: Vec::new(),
-            entry: entry.to_string(),
-        },
+        sources: SourceMap::new(entry.to_string()),
         modules: Vec::new(),
         limits,
         source_bytes: 0,
@@ -1015,27 +1099,26 @@ fn load_file_in_root(
     let label = path.to_string_lossy().into_owned();
     let make_error = |message: String| ModuleDiagnostic {
         diagnostic: Diagnostic::new(Kind::ModuleLoad, Span::default(), message),
-        sources: Arc::new(SourceMap {
-            text: String::new(),
-            files: Vec::new(),
-            entry: label.clone(),
-        }),
+        sources: Arc::new(SourceMap::new(label.clone())),
     };
     let loader = FileSourceLoader::new(root)
         .map_err(|e| make_error(format!("could not read '{}': {e}", path.display())))?;
     let identity = loader.identify(path).map_err(|error| ModuleDiagnostic {
         diagnostic: load_error(error, Span::default()),
-        sources: Arc::new(SourceMap {
-            text: String::new(),
-            files: Vec::new(),
-            entry: label.clone(),
-        }),
+        sources: Arc::new(SourceMap::new(label.clone())),
     })?;
     load_identity(&label, &loader, limits, Some(identity), None, None)
 }
 fn shift(span: &mut Span, base: usize) {
     span.start += base;
     span.end += base;
+}
+fn shift_diagnostic(mut error: Diagnostic, base: usize) -> Diagnostic {
+    shift(&mut error.span, base);
+    for detail in &mut error.related {
+        shift(&mut detail.span, base);
+    }
+    error
 }
 fn limit(span: Span, what: &str) -> Diagnostic {
     Diagnostic::new(
@@ -1062,16 +1145,16 @@ mod terminal_render_tests {
 
     #[test]
     fn escapes_location_only_names_and_fallback_entry_in_human_render() {
-        let mut sources = SourceMap {
-            text: String::new(),
-            files: Vec::new(),
-            entry: "entry\nname.srp".into(),
-        };
-        let parent = sources
-            .add("parent\u{202e}.srp".into(), "import", None)
+        let mut sources = SourceMap::new("entry\nname.srp".into());
+        let (_, parent) = sources
+            .add("parent\u{202e}.srp".into(), "import".into(), None)
             .unwrap();
-        let child = sources
-            .add("child.srp".into(), "x", Some(Span::new(parent, parent + 1)))
+        let (_, child) = sources
+            .add(
+                "child.srp".into(),
+                "x".into(),
+                Some(Span::new(parent, parent + 1)),
+            )
             .unwrap();
         let sources = Arc::new(sources);
         let diagnostic = ModuleDiagnostic {
