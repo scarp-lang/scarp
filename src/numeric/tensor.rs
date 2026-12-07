@@ -535,6 +535,7 @@ impl MatmulGradient<'_> {
         &self,
         for_left: bool,
         output: &mut Vec<crate::value::FiniteFloat>,
+        budget: &mut Budget,
     ) -> Result<(), Diagnostic> {
         let span = Span::default();
         let own = if for_left { self.left } else { self.right };
@@ -577,7 +578,8 @@ impl MatmulGradient<'_> {
             // Enumerate only matching broadcast batches, and visit their
             // reduction dimension in increasing order. No transpose or
             // broadcast-sized temporary is materialized.
-            let terms = (0..plan.repeats * reduction).map(|term| {
+            let count = plan.repeats * reduction;
+            let pair = |term: usize, coordinates: &mut [usize]| {
                 let batch = plan.select_batch(term / reduction, coordinates);
                 let axis = term % reduction;
                 let other_base = projected_offset(other_batch, coordinates) * other_matrix;
@@ -593,9 +595,29 @@ impl MatmulGradient<'_> {
                         other.cells()[other_base + axis * self.inner + k],
                     )
                 };
-                finite_number(g.get() * value.get(), span).map(crate::value::FiniteFloat::get)
-            });
-            output.push(finite_number(compensated(terms, span)?, span)?);
+                (g.get(), value.get())
+            };
+            let ordinary = compensated(
+                (0..count).map(|term| {
+                    let (g, value) = pair(term, coordinates);
+                    finite_number(g * value, span).map(crate::value::FiniteFloat::get)
+                }),
+                span,
+            );
+            let gradient = match ordinary {
+                Ok(value) => value,
+                Err(_) => {
+                    // Reset the fixed coordinates and replay the identical
+                    // broadcast slice; the existing exact accumulator adds
+                    // no tensor storage and prepays its bounded work.
+                    plan.fixed_coordinates(flat / own_matrix, coordinates);
+                    linear::exact_products::dot_terms(
+                        (0..count).map(|term| pair(term, coordinates)),
+                        budget,
+                    )?
+                }
+            };
+            output.push(finite_number(gradient, span)?);
         }
         Ok(())
     }
@@ -611,7 +633,8 @@ impl MatmulGradient<'_> {
 ///
 /// Work is input cell count times (1 + input rank), for each input separately,
 /// plus two times the forward multiply-accumulate term count times
-/// (4 + 4 * broadcast batch rank). All charges precede computation.
+/// (4 + 4 * broadcast batch rank). This base work is prepaid; an exceptional
+/// contraction that overflows intermediates additionally prepays exact replay.
 pub fn matmul_backward(
     left: &NumericTensor,
     right: &NumericTensor,
@@ -654,8 +677,8 @@ pub(crate) fn matmul_backward_with_budget(
         inner,
         columns: shape[batch_rank + 1],
     };
-    gradient.accumulate(true, &mut left_output)?;
-    gradient.accumulate(false, &mut right_output)?;
+    gradient.accumulate(true, &mut left_output, budget)?;
+    gradient.accumulate(false, &mut right_output, budget)?;
     Ok((
         finish(left_output, left.shape())?,
         finish(right_output, right.shape())?,

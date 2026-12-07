@@ -29,7 +29,12 @@ impl Access {
         }
         match op {
             ProgramOp::Store { slot, .. } => writes.insert(group[*slot]),
-            ProgramOp::Update { slot, .. } => {
+            ProgramOp::Destructure { stores, .. } => {
+                for (slot, _) in stores {
+                    writes.insert(group[*slot]);
+                }
+            }
+            ProgramOp::TupleSet { slot, .. } | ProgramOp::Update { slot, .. } => {
                 reads.insert(group[*slot]);
                 writes.insert(group[*slot]);
             }

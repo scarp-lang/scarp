@@ -294,3 +294,67 @@ fn multi_lane_index_checks_once_only_when_every_lane_has_the_same_entry() {
         4
     );
 }
+
+#[test]
+fn native_flat_patterns_bind_stack_lanes_and_reject_nested_pattern_syntax() {
+    let example = include_str!("../examples/native_flat_patterns.srp");
+    let source = example.split_once("\nprint(").unwrap().0;
+    let artifact = emit_elf64_bounded_integer_entry_with_layout(
+        source,
+        "entry",
+        200,
+        BOUNDED_INTEGER_ENTRY_MAX_STACK_BYTES,
+    )
+    .unwrap();
+    assert_eq!(artifact.max_active_frames, 1);
+    assert!(emit_elf64_bounded_integer_function(source, 200).is_ok());
+    let mut stdout = Vec::new();
+    scarp::run(example, &mut stdout).unwrap();
+    assert_eq!(
+        stdout,
+        include_bytes!("../examples/native_flat_patterns.stdout")
+    );
+
+    let nested = "pure funcra entry(x: integer) -> integer {
+        bind ((a, b), _) = ((x, 2), false);
+        return a + b;
+    }";
+    assert_eq!(
+        emit_elf64_bounded_integer_entry_with_layout(
+            nested,
+            "entry",
+            200,
+            BOUNDED_INTEGER_ENTRY_MAX_STACK_BYTES
+        )
+        .unwrap_err()
+        .kind,
+        DiagnosticKind::NativeUnsupported,
+    );
+}
+
+#[test]
+fn native_tuple_updates_preserve_old_nested_stack_snapshots() {
+    let example = include_str!("../examples/native_tuple_member_updates.srp");
+    let source = example.split_once("\nprint(").unwrap().0;
+    let artifact = emit_elf64_bounded_integer_entry_with_layout(
+        source,
+        "entry",
+        200,
+        BOUNDED_INTEGER_ENTRY_MAX_STACK_BYTES,
+    )
+    .unwrap();
+    assert_eq!(artifact.max_active_frames, 1);
+    assert!(emit_elf64_bounded_integer_function(source, 200).is_ok());
+    let mut output = Vec::new();
+    scarp::run(example, &mut output).unwrap();
+    assert_eq!(
+        output,
+        include_bytes!("../examples/native_tuple_member_updates.stdout")
+    );
+    assert_eq!(
+        emit_elf64_checked_integer_function(source)
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::NativeUnsupported,
+    );
+}

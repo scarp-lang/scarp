@@ -328,24 +328,55 @@ impl FileSourceLoader {
         Ok(metadata)
     }
 }
+/// Apply a portable source specifier to a native, already canonical parent.
+/// In particular, Unix path bytes and literal backslashes in the parent are
+/// not part of the import string and must never be normalized as separators.
+fn native_import_path(
+    root: &Path,
+    parent: &Path,
+    specifier: &str,
+    import: bool,
+) -> Result<PathBuf, SourceLoadError> {
+    validate_path(specifier, import)?;
+    let relative = parent
+        .strip_prefix(root)
+        .map_err(|_| path_error("importer is outside the trusted source root"))?;
+    let mut depth = relative.components().count();
+    let mut path = parent.to_path_buf();
+    for part in specifier.split('/') {
+        match part {
+            "." => {}
+            ".." => {
+                if depth == 0 {
+                    return Err(path_error("module path escapes the trusted source root"));
+                }
+                path.pop();
+                depth -= 1;
+            }
+            part => {
+                path.push(part);
+                depth += 1;
+            }
+        }
+    }
+    if depth == 0 {
+        return Err(path_error("module path must identify a source file"));
+    }
+    Ok(path)
+}
+
 impl SourceLoader for FileSourceLoader {
     fn resolve(&self, importer: Option<&str>, specifier: &str) -> Result<String, SourceLoadError> {
-        let base = if let Some(importer) = importer {
+        let path = if let Some(importer) = importer {
             let importing_path = self.path(importer);
             let parent = importing_path
                 .parent()
                 .ok_or_else(|| path_error("importing source has no parent"))?;
-            parent
-                .strip_prefix(&self.root)
-                .map_err(|_| path_error("importer is outside the trusted source root"))?
-                .to_str()
-                .ok_or_else(|| path_error("source paths must be valid Unicode"))?
-                .replace('\\', "/")
+            native_import_path(&self.root, parent, specifier, true)?
         } else {
-            String::new()
+            native_import_path(&self.root, &self.root, specifier, false)?
         };
-        let relative = relative_path(&base, specifier, importer.is_some())?;
-        self.identify(&self.root.join(relative))
+        self.identify(&path)
     }
     fn load(&self, identity: &str, max_bytes: usize) -> Result<String, SourceLoadError> {
         // Recheck canonical containment immediately before opening. This is a

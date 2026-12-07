@@ -14,7 +14,7 @@ use crate::{
         AssignmentOperator, BinaryOperator, CallArgument, ConditionalBranch,
         ConditionalExpressionBranch, Contract, Expression, ExpressionKind, ExpressionNode,
         FunctionDeclaration, GenericParameter, LogicalOperator, OutputTarget, Parameter,
-        PrintArgument, Program, Statement, MAX_ASSERT_MESSAGE_BYTES,
+        PrintArgument, Program, Statement, MAX_ASSERT_MESSAGE_BYTES, MAX_FUNCTION_PARAMETERS,
     },
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     lexer::{Token, TokenKind},
@@ -1696,6 +1696,22 @@ impl Parser<'_> {
         self.punctuation(TokenKind::LeftParen, "'('")?;
         let mut parameters = Vec::new();
         while !self.at(&TokenKind::RightParen) {
+            // Stop at the excess name, before allocating its type or default.
+            // A punctuation error still belongs to the identifier parser.
+            if parameters.len() == MAX_FUNCTION_PARAMETERS {
+                if let Some(Token {
+                    kind: TokenKind::Identifier(_),
+                    span,
+                }) = self.current()
+                {
+                    return Err(ParseError::new(
+                        DiagnosticKind::FunctionDefinition,
+                        *span,
+                        format!("function supports at most {MAX_FUNCTION_PARAMETERS} parameters"),
+                    )
+                    .with_help("remove parameters or group related inputs into a record"));
+                }
+            }
             let (name, span) = self.identifier()?;
             self.punctuation(TokenKind::Colon, "':' before the parameter type")?;
             let kind = self.value_type(false)?;

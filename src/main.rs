@@ -151,7 +151,8 @@ const EXEC_HELP: &str = "Usage: scarp exec [budget options] [--] [file.srp|proje
 
 Run the current project or a selected source file with the interpreter.
 Without a path, use the current scarp.project/Scarp.project entrypoint, then
-src/main.srp, then main.srp. No parent-directory or arbitrary-file search.
+src/main.srp, then main.srp. An invalid preferred candidate is reported
+instead of running another source. No parent-directory or arbitrary-file search.
 Explicit source paths and project directories remain supported. An explicit
 directory must contain a valid project manifest; it is not searched for main.srp.
 Terminal prompts and typed input work by default; no --interactive needed.
@@ -161,7 +162,7 @@ Execution-limit options: --max-steps, --max-prints, --max-call-depth, --max-call
 --max-live-slots, --max-capture-bytes, --max-vector-bytes, --max-text-bytes,
 --max-tuple-bytes, --max-array-bytes, --max-bigint-digits, --max-bigint-bytes,
 --max-input-line-bytes, --max-input-bytes, --max-input-reads.
---input-file PATH uses an explicit file instead of stdin for program input.
+--input-file PATH uses an explicit regular file instead of stdin for program input.
 --interactive is accepted for compatibility but not required for exec.
 Prompts are flushed before reading stdin or --input-file.
 Options precede the source path. -- permits filenames beginning with a dash.
@@ -395,16 +396,32 @@ fn main() -> ExitCode {
 // A zero-argument exec runs the active project's declared source, with a
 // predictable fallback for tiny standalone examples. Do not scan arbitrary
 // files or parent directories: that could execute an unrelated program.
-fn default_exec_target() -> Option<&'static str> {
+fn default_exec_target() -> Result<Option<&'static str>, String> {
     if project::has_manifest_candidate(Path::new(".")) {
-        Some(".")
-    } else if Path::new("src/main.srp").is_file() {
-        Some("src/main.srp")
-    } else if Path::new("main.srp").is_file() {
-        Some("main.srp")
-    } else {
-        None
+        return Ok(Some("."));
     }
+    for candidate in ["src/main.srp", "main.srp"] {
+        let metadata = match fs::symlink_metadata(candidate) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("could not inspect {candidate}: {error}")),
+        };
+        // A symlink was accepted before when it led to a regular source.
+        // Check its destination separately so a dangling link is not absence.
+        let metadata = if metadata.file_type().is_symlink() {
+            fs::metadata(candidate)
+                .map_err(|error| format!("could not resolve {candidate}: {error}"))?
+        } else {
+            metadata
+        };
+        if !metadata.is_file() {
+            return Err(format!(
+                "implicit entrypoint {candidate} must be a regular file"
+            ));
+        }
+        return Ok(Some(candidate));
+    }
+    Ok(None)
 }
 
 fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl Write) -> u8 {
@@ -863,8 +880,16 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
     let filename = match filename {
         Some(filename) => filename,
         None if command == "exec" => match default_exec_target() {
-            Some(target) => OsStr::new(target),
-            None => return file_usage_error(
+            Ok(Some(target)) => OsStr::new(target),
+            Err(message) => {
+                if json_diagnostics {
+                    let _ = scarp::diagnostics::write_json_message(&message, None, errors);
+                } else {
+                    let _ = writeln!(errors, "error: {message}");
+                }
+                return 1;
+            }
+            Ok(None) => return file_usage_error(
                 "no Scarp entrypoint found in the current directory; add scarp.project, src/main.srp or main.srp, or pass an explicit .srp path",
                 EXEC_HELP,
                 errors,
@@ -968,7 +993,7 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             let result = if let Some(input_path) = input_file {
                 // Explicit file selection never touches ambient stdin. Open
                 // only after source graph compilation and static checks pass.
-                let file = match fs::File::open(input_path) {
+                let file = match open_program_input_file(Path::new(input_path)) {
                     Ok(file) => file,
                     Err(error) => {
                         let message = format!(
@@ -1069,6 +1094,27 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
     } else {
         unreachable!("run/check handled by the module compiler")
     }
+}
+
+// Validate an explicit input path even if the program will not read it.
+fn open_program_input_file(path: &Path) -> io::Result<fs::File> {
+    fn require_regular(metadata: fs::Metadata) -> io::Result<()> {
+        if metadata.is_file() {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a regular file (use redirected stdin for a stream)",
+            ))
+        }
+    }
+
+    // Check before opening so a directory or special file is not passed to
+    // the runtime. Check the opened handle as well; preserve ordinary symlinks.
+    require_regular(fs::metadata(path)?)?;
+    let file = fs::File::open(path)?;
+    require_regular(file.metadata()?)?;
+    Ok(file)
 }
 
 fn read_frontend_source(path: &Path) -> io::Result<String> {

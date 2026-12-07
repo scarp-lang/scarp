@@ -31,7 +31,7 @@ use crate::{
     },
     native_platform::{NativeIntrinsic, NativeProfile, NativeStatement},
 };
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range};
 
 // Bound both the public signature and the number of caller-stack loads.
 pub(super) const MAX_INTEGER_ARGUMENTS: usize = 16;
@@ -309,13 +309,20 @@ impl Code {
     }
 
     fn charge_work(&mut self, span: Span) -> Result<(), Diagnostic> {
+        self.charge_work_units(1, span)
+    }
+
+    fn charge_work_units(&mut self, units: u8, span: Span) -> Result<(), Diagnostic> {
         if !self.metered {
             return Ok(());
         }
         let id = self.record_failure_span(span)?;
-        // Unsigned subtraction borrows exactly when the old allowance was zero.
-        // The failure branch preserves CF and returns before the wrapped value is used.
-        self.push(&[0x41, 0x83, 0xea, 0x01])?; // sub r10d, 1
+        if !(1..=127).contains(&units) {
+            return Err(invalid(span));
+        }
+        // Borrow means the remaining allowance was smaller than this event.
+        // The failure branch returns before the wrapped value can be used.
+        self.push(&[0x41, 0x83, 0xea, units])?; // sub r10d, units
         self.branch_to_failure(Condition::Below, CHECKED_KERNEL_WORK_LIMIT, id)
     }
 
@@ -549,7 +556,14 @@ fn text(program: &ScalarProgramIr, checked_arithmetic: bool) -> Result<Code, Dia
         packed: None,
     };
     for (slot, expr) in program.integer_stores() {
-        expression(&mut code, expr, &slots, checked_arithmetic, None, None)?;
+        expression(
+            &mut code,
+            expr,
+            &slots,
+            checked_arithmetic,
+            None,
+            ExpressionOutput::Register,
+        )?;
         code.store_rax(slot)?;
     }
 
@@ -579,13 +593,26 @@ fn consecutive_stack_lanes(
     Ok(Some(first))
 }
 
+enum ExpressionOutput<'a> {
+    Register,
+    Local {
+        first: usize,
+        debit: Option<(u8, Span)>,
+    },
+    Pattern {
+        stores: &'a [(usize, Range<usize>)],
+        work: u8,
+        span: Span,
+    },
+}
+
 fn expression(
     code: &mut Code,
     expr: &ScalarExpressionIr,
     slots: &StackSlots,
     checked: bool,
     layout: Option<&TemporaryLayout>,
-    destination: Option<usize>,
+    destination: ExpressionOutput<'_>,
 ) -> Result<(), Diagnostic> {
     let mut offsets = Vec::new();
     let mut branches = Vec::new();
@@ -804,14 +831,34 @@ fn expression(
         offsets.push(code.data.len());
         resolve_branches(&mut code.data, &offsets, branches)?;
     }
-    if let Some(destination) = destination {
-        for (offset, register) in expr.results().enumerate() {
+    let publish = |code: &mut Code, destination, source: Range<usize>| -> Result<(), Diagnostic> {
+        for (offset, register) in source.enumerate() {
             code.load_temporary(home(register)?, 0)?;
             code.store_rax(slots.local(destination + offset)?)?;
         }
         Ok(())
-    } else {
-        code.load_temporary(home(expr.root)?, 0)
+    };
+    match destination {
+        ExpressionOutput::Register => code.load_temporary(home(expr.root)?, 0),
+        ExpressionOutput::Local { first, debit } => {
+            if let Some((units, span)) = debit {
+                code.charge_work_units(units, span)?;
+            }
+            publish(code, first, expr.results())
+        }
+        ExpressionOutput::Pattern { stores, work, span } => {
+            // Evaluate and check all payloads before charging for the pattern
+            // or publishing any of its local bindings.
+            code.charge_work_units(work, span)?;
+            for (destination, source) in stores {
+                publish(
+                    code,
+                    *destination,
+                    expr.root + source.start..expr.root + source.end,
+                )?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -933,14 +980,34 @@ fn append_function(
             code.charge_work(step.span)?;
         }
         if let Some((value, layout)) = planned {
-            let destination = match step.kind {
-                ProgramOp::Store { slot, .. } => Some(slot),
-                _ => None,
+            let destination = match &step.kind {
+                ProgramOp::Store { slot, .. } => ExpressionOutput::Local {
+                    first: *slot,
+                    debit: None,
+                },
+                ProgramOp::TupleSet {
+                    slot,
+                    member,
+                    index_span,
+                    work,
+                    ..
+                } => ExpressionOutput::Local {
+                    first: *slot + member.start,
+                    debit: Some((*work, *index_span)),
+                },
+                ProgramOp::Destructure { stores, work, .. } => ExpressionOutput::Pattern {
+                    stores,
+                    work: *work,
+                    span: step.span,
+                },
+                _ => ExpressionOutput::Register,
             };
             expression(code, value, slots, true, Some(layout), destination)?;
         }
         match &step.kind {
-            ProgramOp::Store { .. } => {}
+            ProgramOp::Store { .. }
+            | ProgramOp::Destructure { .. }
+            | ProgramOp::TupleSet { .. } => {}
             ProgramOp::Update {
                 slot,
                 operator,

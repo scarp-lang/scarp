@@ -110,3 +110,101 @@ fn dense_result_can_use_a_small_scratch_budget() {
         DiagnosticKind::BigIntLimit,
     );
 }
+
+// Decimal digit recurrence: independent of the compiler's prime sieve
+// and decimal limb groups.
+fn decimal_binomial(n: u32, k: u32) -> String {
+    let k = k.min(n - k);
+    let mut digits = vec![1_u32];
+    for i in 1..=k {
+        let mut carry = 0;
+        for digit in &mut digits {
+            carry += *digit * (n - k + i);
+            *digit = carry % 10;
+            carry /= 10;
+        }
+        while carry != 0 {
+            digits.push(carry % 10);
+            carry /= 10;
+        }
+        let mut rem = 0;
+        for digit in digits.iter_mut().rev() {
+            let column = rem * 10 + *digit;
+            *digit = column / i;
+            rem = column % i;
+        }
+        assert_eq!(rem, 0);
+        while digits.last() == Some(&0) {
+            digits.pop();
+        }
+    }
+    digits
+        .into_iter()
+        .rev()
+        .map(|d| char::from(b'0' + d as u8))
+        .collect()
+}
+
+#[test]
+fn bounded_central_prime_factors_match_decimal_recurrence_near_crossover() {
+    for (n, k) in [
+        (1023, 511),
+        (1024, 255),
+        (1024, 256),
+        (1024, 512),
+        (2048, 777),
+        (4096, 2048),
+        (8192, 4096),
+        (8193, 2048),
+    ] {
+        let exact = decimal_binomial(n, k);
+        let source = format!(
+            "print(bigint_binomial({n},{k}),bigint_binomial({n},{}));",
+            n - k
+        );
+        let options = ExecutionOptions {
+            max_bigint_digits: exact.len(),
+            limits: ExecutionLimits {
+                max_steps: 20_000_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(execute(&source, options), format!("{exact} {exact}\n"));
+    }
+}
+
+#[test]
+fn central_prime_factor_product_prepays_and_obeys_exact_digit_bounds() {
+    let exact = decimal_binomial(8192, 4096);
+    let source = "print(\"pending\"); print(bigint_binomial(8192,4096));";
+    let options = ExecutionOptions {
+        max_bigint_digits: exact.len(),
+        max_bigint_bytes: 2_200,
+        limits: ExecutionLimits {
+            max_steps: 450_000,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(execute(source, options), format!("pending\n{exact}\n"));
+    expect_failure(
+        source,
+        ExecutionOptions {
+            max_bigint_digits: exact.len() - 1,
+            ..options
+        },
+        DiagnosticKind::BigIntLimit,
+    );
+    expect_failure(
+        source,
+        ExecutionOptions {
+            limits: ExecutionLimits {
+                max_steps: 9_000,
+                ..options.limits
+            },
+            ..options
+        },
+        DiagnosticKind::ExecutionLimit,
+    );
+}

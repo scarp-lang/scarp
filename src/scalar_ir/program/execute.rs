@@ -146,6 +146,8 @@ impl ScalarProgramIr {
                 ProgramOp::Return { .. }
                 | ProgramOp::NativeStatement(_)
                 | ProgramOp::Assert { .. }
+                | ProgramOp::Destructure { .. }
+                | ProgramOp::TupleSet { .. }
                 | ProgramOp::Evaluate { .. } => return Err(invalid(span)),
                 ProgramOp::Store { slot, value } => {
                     storage[*slot] = value.execute(&storage, &mut budget)?;

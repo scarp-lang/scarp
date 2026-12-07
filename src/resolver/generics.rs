@@ -575,6 +575,11 @@ pub(super) fn call_expectations(
                 pending.push((*left, ValueType::Boolean.into()));
                 pending.push((*right, ValueType::Boolean.into()));
             }
+            // Every supported subscript requires an integer. Tuple access
+            // still separately requires a *source literal*, not just its type.
+            ExpressionKind::Index { index, .. } => {
+                pending.push((*index, ValueType::Integer.into()));
+            }
             // Unlike lists, fixed arrays, and maps, these literal kinds
             // supply their element type without a surrounding annotation.
             ExpressionKind::Vector { elements } | ExpressionKind::Tensor { elements, .. } => {

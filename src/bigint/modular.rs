@@ -31,24 +31,40 @@ impl BigInt {
         budget.charge(m.limbs.len().max(n.limbs.len()) as u64, span)?;
         // Put the larger modulus first so products of two residues mod
         // n/g fit within the final period m*(n/g).
-        let (a, m, b, n) = if m < n { (b, n, a, m) } else { (a, m, b, n) };
+        let periods = m.cmp(n);
+        let (a, m, b, n) = if periods == Ordering::Less {
+            (b, n, a, m)
+        } else {
+            (a, m, b, n)
+        };
         let a = Self::modular_remainder(a, m, budget, span)?;
+        if n.limbs.as_slice() == [1] {
+            // Every integer meets the unit congruence.
+            return Ok((a, m.clone()));
+        }
         let b = Self::modular_remainder(b, n, budget, span)?;
+        if periods == Ordering::Equal {
+            check_crt_residues(&a, &b, budget, span)?;
+            return Ok((a, m.clone()));
+        }
+
         let g = m.gcd(n, budget, span)?;
+        if g.limbs.len() == n.limbs.len() {
+            budget.charge(n.limbs.len() as u64, span)?;
+            if &g == n {
+                // n divides m, so a (mod m) already fixes the residue
+                // modulo n. Compare directly without creating b-a.
+                let residue = Self::modular_remainder(&a, n, budget, span)?;
+                check_crt_residues(&residue, &b, budget, span)?;
+                return Ok((a, m.clone()));
+            }
+        }
         let delta = add(&b, &a.negated(), budget, span)?;
         let (rhs, incompatible) = divmod(&delta, &g, budget, span)?;
         if !incompatible.is_zero() {
-            return Err(Diagnostic::new(
-                DiagnosticKind::NumericDomain,
-                span,
-                "bigint_crt congruences are inconsistent",
-            )
-            .with_help("the residue difference must be divisible by the moduli's gcd"));
+            return Err(inconsistent_crt(span));
         }
         let reduced_n = quotient(n, &g, budget, span)?;
-        if reduced_n.limbs.as_slice() == [1] {
-            return Ok((a, m.clone()));
-        }
         let period = multiply(m, &reduced_n, budget, span)?;
         let reduced_m = quotient(m, &g, budget, span)?;
         let inverse = reduced_m.mod_inverse(&reduced_n, budget, span)?;
@@ -285,6 +301,29 @@ impl BigInt {
     ) -> Result<Self, Diagnostic> {
         let product = multiply(left, right, budget, span)?;
         remainder(&product, modulus, budget, span)
+    }
+}
+
+fn inconsistent_crt(span: Span) -> Diagnostic {
+    Diagnostic::new(
+        DiagnosticKind::NumericDomain,
+        span,
+        "bigint_crt congruences are inconsistent",
+    )
+    .with_help("the residue difference must be divisible by the moduli's gcd")
+}
+
+fn check_crt_residues(
+    left: &BigInt,
+    right: &BigInt,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    budget.charge(left.limbs.len().max(right.limbs.len()) as u64, span)?;
+    if left == right {
+        Ok(())
+    } else {
+        Err(inconsistent_crt(span))
     }
 }
 

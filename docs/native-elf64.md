@@ -512,6 +512,20 @@ toward the normal frame and entry stack limits. Aggregates have no external
 calling convention in this release. Integer parameters and results retain
 the checked SysV AMD64 ABI.
 
+Bounded scalar functions also support flat tuple and fixed-array binding
+patterns with named members and `_` discards. The initializer is evaluated
+once, including discarded components, before the pattern work is charged and
+the selected lanes are published. A bound member can be a supported inline
+aggregate; nested pattern syntax and record patterns remain unsupported.
+See [the native flat-pattern fixture](../examples/native_flat_patterns.srp).
+
+Bounded scalar `var` tuples also support literal-index member replacement.
+A replacement may itself be a supported inline aggregate. The right-hand
+side and replacement work are checked before writing the selected lanes;
+older tuple bindings keep their snapshots. The existing resolver still
+rejects invalid indices and incompatible member types. See
+[the tuple member update fixture](../examples/native_tuple_member_updates.srp).
+
 A negative array index or one at or above the array length returns status
 `CHECKED_KERNEL_ARRAY_INDEX` (6), with the subscript's source byte span.
 Aggregate construction preserves interpreter work charges. Native values use

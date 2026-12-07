@@ -1,5 +1,8 @@
 //! Resumable expressions and isolated call frames; no host recursion.
 
+use std::collections::VecDeque;
+
+mod literal_dispatch;
 mod storage_pool;
 
 use super::{OutputEvent, PrintValue};
@@ -16,6 +19,7 @@ use crate::{
     },
     value::{TupleValue, Value},
 };
+use literal_dispatch::{LiteralDispatch, MIN_DENSE_CASES};
 use storage_pool::{FrameStoragePool, MAX_SPARE_BUFFER_ITEMS};
 
 enum Stage {
@@ -318,12 +322,33 @@ fn preserved_postcondition_slots(
     Some(live)
 }
 
+const MAX_CALL_TRACE_SITES: usize = 16;
+
+/// A tail transfer retains diagnostic locations without retaining frames.
+/// A ring overwrites the oldest location without moving the surviving ones.
+#[derive(Default)]
+struct TailSites(VecDeque<Span>);
+
+impl TailSites {
+    fn remember(&mut self, span: Span) {
+        // The active call site is not stored here.
+        if self.0.len() == MAX_CALL_TRACE_SITES - 1 {
+            let _ = self.0.pop_front();
+        }
+        self.0.push_back(span);
+    }
+
+    fn newest_first(&self) -> impl Iterator<Item = Span> + '_ {
+        self.0.iter().rev().copied()
+    }
+}
+
 struct Frame<'a> {
     function: Option<usize>,
     call_span: Span,
     /// Up to 15 earlier call sites from terminal self-transfers. The active
     /// call site is stored separately to keep total diagnostics bounded.
-    tail_sites: Vec<Span>,
+    tail_sites: TailSites,
     operations: &'a [ResolvedOperation],
     retirement: Option<&'a RetirementPlan>,
     previous_operation: Option<usize>,
@@ -587,7 +612,7 @@ fn run_plan<'a>(
         Frame {
             function: Some(id),
             call_span: span,
-            tail_sites: Vec::new(),
+            tail_sites: Default::default(),
             operations: &function.statements,
             retirement: function.retirement.as_deref(),
             previous_operation: None,
@@ -613,7 +638,7 @@ fn run_plan<'a>(
         Frame {
             function: None,
             call_span: Span::default(),
-            tail_sites: Vec::new(),
+            tail_sites: Default::default(),
             operations: &program.statements,
             retirement: program.retirement.as_deref(),
             previous_operation: None,
@@ -631,6 +656,7 @@ fn run_plan<'a>(
     let mut live_slots = initial.environment.len();
     let mut frames = vec![initial];
     let mut spares = FrameStoragePool::default();
+    let mut literal_dispatch = LiteralDispatch::default();
     let mut events = QueuedOutput::default();
     let mut output_spare = Vec::new();
     let mut literals = LiteralCache::default();
@@ -790,15 +816,12 @@ fn run_plan<'a>(
                             // The workspace is now the new invocation's scratch.
                             workspace.clear();
                         }
-                        let mut tail_sites = Vec::new();
+                        let mut tail_sites = TailSites::default();
                         if terminal {
                             // Keep a bounded source trace of the logical
                             // invocations, without retaining their storage.
                             tail_sites = std::mem::take(&mut frame.tail_sites);
-                            if tail_sites.len() == 15 {
-                                tail_sites.remove(0);
-                            }
-                            tail_sites.push(frame.call_span);
+                            tail_sites.remember(frame.call_span);
                         }
                         let new_frame = Frame {
                             function: Some(*id),
@@ -905,6 +928,21 @@ fn run_plan<'a>(
                                 frame.pc = target.instruction;
                             }
                             Completion::LiteralMatch(cases, otherwise, span) => {
+                                if cases.len() >= MIN_DENSE_CASES {
+                                    if let Value::Integer(actual) = &value {
+                                        if let Some((ordinal, work)) = literal_dispatch.lookup(
+                                            cases,
+                                            *actual,
+                                            budget.remaining_steps(),
+                                        ) {
+                                            budget.charge(work, span)?;
+                                            frame.pc = cases
+                                                .get(ordinal)
+                                                .map_or(otherwise, |(_, target)| *target);
+                                            continue;
+                                        }
+                                    }
+                                }
                                 let mut target = otherwise;
                                 for (case, instruction) in cases {
                                     // The number of cases is statically bounded and
@@ -1310,12 +1348,10 @@ fn run_plan<'a>(
     usage.capture_bytes = captured;
     (usage.input_reads, usage.input_bytes) = input.usage();
     outcome.map_err(|mut error| {
-        let mut remaining = 16;
+        let mut remaining = MAX_CALL_TRACE_SITES;
         for frame in frames.iter().rev().filter(|f| f.function.is_some()) {
             let name = &program.function_metadata(frame.function.unwrap()).name;
-            for span in
-                std::iter::once(frame.call_span).chain(frame.tail_sites.iter().rev().copied())
-            {
+            for span in std::iter::once(frame.call_span).chain(frame.tail_sites.newest_first()) {
                 if remaining == 0 {
                     break;
                 }
@@ -1425,6 +1461,29 @@ mod retirement_runtime_tests {
     use std::sync::Arc;
 
     #[test]
+    fn tail_history_retains_only_the_latest_alias_free_spans_after_wraparound() {
+        use super::{TailSites, MAX_CALL_TRACE_SITES};
+        let mut history = TailSites::default();
+        for start in 0..100 {
+            history.remember(Span {
+                start,
+                end: start + 1,
+            });
+        }
+        let retained: Vec<_> = history.newest_first().collect();
+        assert_eq!(retained.len(), MAX_CALL_TRACE_SITES - 1);
+        for (i, span) in retained.iter().enumerate() {
+            assert_eq!(
+                *span,
+                Span {
+                    start: 99 - i,
+                    end: 100 - i
+                }
+            );
+        }
+    }
+
+    #[test]
     fn output_spare_is_empty_reused_and_bounded() {
         use super::{
             OutputTarget, OutputValues, PrintValue, QueuedOutput, MAX_SPARE_OUTPUT_VALUES,
@@ -1477,7 +1536,7 @@ mod retirement_runtime_tests {
         let mut frame = Frame {
             function: Some(0),
             call_span: Span::default(),
-            tail_sites: Vec::new(),
+            tail_sites: Default::default(),
             operations: &[],
             retirement: None,
             previous_operation: None,
@@ -1518,7 +1577,7 @@ mod retirement_runtime_tests {
         let mut frame = Frame {
             function: Some(0),
             call_span: Span::default(),
-            tail_sites: Vec::new(),
+            tail_sites: Default::default(),
             operations: &function.statements,
             retirement: function.retirement.as_deref(),
             previous_operation: None,
@@ -1578,7 +1637,7 @@ mod retirement_runtime_tests {
         let mut frame = Frame {
             function: Some(0),
             call_span: Span::default(),
-            tail_sites: Vec::new(),
+            tail_sites: Default::default(),
             operations: &function.statements,
             retirement: function.retirement.as_deref(),
             previous_operation: Some(0),
@@ -1629,7 +1688,7 @@ mod retirement_runtime_tests {
         let mut frame = Frame {
             function: Some(0),
             call_span: Span::default(),
-            tail_sites: Vec::new(),
+            tail_sites: Default::default(),
             operations: &function.statements,
             retirement: function.retirement.as_deref(),
             previous_operation: None,
@@ -1675,7 +1734,7 @@ mod retirement_runtime_tests {
         let mut frame = Frame {
             function: Some(0),
             call_span: Span::default(),
-            tail_sites: Vec::new(),
+            tail_sites: Default::default(),
             operations: &function.statements,
             retirement: function.retirement.as_deref(),
             previous_operation: None,

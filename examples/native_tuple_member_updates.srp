@@ -1,0 +1,13 @@
+pure funcra entry(n: integer, divisor: integer) -> integer {
+    var state = ((n, n + 1), n + 2, true);
+    bind snapshot = state;
+    if n == -99 {
+        return snapshot[0][1];
+    }
+    state[0] = (state[0][1] + 10, 12 / divisor);
+    state[1] = state[0][0] + snapshot[0][0];
+    return state[0][1] + state[1] + snapshot[0][1];
+}
+
+print(entry(3, 2));
+print(entry(-2, 3));

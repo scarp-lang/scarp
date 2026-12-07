@@ -29,6 +29,7 @@ use crate::{
     ast::{
         AssignmentOperator, BinaryOperator, BindingPattern, Expression, ExpressionKind,
         FunctionDeclaration, OutputTarget, PatternKind, PrintArgument, Program, Statement,
+        MAX_FUNCTION_PARAMETERS,
     },
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     native_platform::{NativeIntrinsic, NativeProfile},
@@ -607,11 +608,11 @@ fn resolve_for_target(
                 )
                 .with_related(metadata[previous].span, "the first definition is here"));
             }
-            if metadata.len() >= 4096 || function.parameters.len() > 1024 {
+            if metadata.len() >= 4096 || function.parameters.len() > MAX_FUNCTION_PARAMETERS {
                 return Err(Diagnostic::new(
                     DiagnosticKind::FunctionDefinition,
                     function.span,
-                    "function declarations exceed 4096 functions or 1024 parameters per function",
+                    format!("function declarations exceed 4096 functions or {MAX_FUNCTION_PARAMETERS} parameters per function"),
                 ));
             }
             let bindings = generics::declare(
@@ -1349,7 +1350,8 @@ impl<'a> Resolver<'a> {
         statements: Vec<Statement>,
         span: Span,
     ) -> Result<(), Diagnostic> {
-        let count = self.expression(count)?;
+        let count =
+            self.expression_with_expected(count, Some(&SourceType::from(ValueType::Integer)))?;
         let count_span = count.syntax.nodes()[count.syntax.root()].span;
         require_type(&count.kind, ValueType::Integer, count_span).map_err(|error| {
             error.with_help("repeat needs an integer count: repeat 5 as index { statements }")

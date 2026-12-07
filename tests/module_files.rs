@@ -550,3 +550,141 @@ fn inspection_cli_handles_native_non_unicode_entry_paths_according_to_the_filesy
         Err(error) => panic!("could not create native-path fixture: {error}"),
     }
 }
+
+#[cfg(unix)]
+fn run_native_parent_project(fixture: &Fixture, name: &str) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_scarp"))
+        .current_dir(&fixture.directory)
+        .args(["run", name])
+        .output()
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn portable_alias_imports_relative_to_native_parent_with_literal_backslash() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    fixture.file(
+        "main.srp",
+        "import \"portable.srp\" as actual; print(actual.answer);",
+    );
+    let native = fixture.file(
+        "native\\directory/logic.srp",
+        "import \"./values.srp\" as v; import \"../shared.srp\" as s; pub bind answer=v.value+s.base;",
+    );
+    fixture.file("native\\directory/values.srp", "pub bind value=40;");
+    fixture.file("native/directory/values.srp", "pub bind value=97;");
+    fixture.file("shared.srp", "pub bind base=2;");
+    symlink(native, fixture.directory.join("portable.srp")).unwrap();
+
+    let observed = run_native_parent_project(&fixture, "main.srp");
+    assert!(
+        observed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&observed.stderr)
+    );
+    assert_eq!(observed.stdout, b"42\n");
+    assert!(observed.stderr.is_empty());
+
+    let loader = modules::FileSourceLoader::new(&fixture.directory).unwrap();
+    let program =
+        modules::compile_with_loader("main.srp", &loader, ModuleLimits::default()).unwrap();
+    let imports = program.imports_in(1).unwrap();
+    assert_eq!(
+        imports
+            .iter()
+            .map(|item| item.path.as_str())
+            .collect::<Vec<_>>(),
+        ["./values.srp", "../shared.srp"]
+    );
+    assert!(program.sources().files()[imports[0].target]
+        .name
+        .contains("native\\directory"));
+}
+
+#[cfg(unix)]
+#[test]
+fn portable_alias_imports_through_a_non_unicode_native_directory() {
+    use std::{
+        ffi::OsString,
+        os::unix::{ffi::OsStringExt, fs::symlink},
+    };
+    let fixture = Fixture::new();
+    let native = fixture
+        .directory
+        .join(OsString::from_vec(b"native-\xff".to_vec()));
+    match fs::create_dir(&native) {
+        Ok(()) => {}
+        // Some macOS filesystems reject the native byte sequence itself.
+        Err(error) if cfg!(target_os = "macos") && error.raw_os_error() == Some(92) => return,
+        Err(error) => panic!("could not create native directory test: {error}"),
+    }
+    fixture.file(
+        "main.srp",
+        "import \"portable.srp\" as native; print(native.answer);",
+    );
+    fs::write(
+        native.join("logic.srp"),
+        "import \"inner/values.srp\" as v; pub bind answer=v.value;",
+    )
+    .unwrap();
+    fs::create_dir(native.join("inner")).unwrap();
+    fs::write(
+        native.join("inner").join("values.srp"),
+        "pub bind value=67;",
+    )
+    .unwrap();
+    symlink(
+        native.join("logic.srp"),
+        fixture.directory.join("portable.srp"),
+    )
+    .unwrap();
+
+    let observed = run_native_parent_project(&fixture, "main.srp");
+    assert!(
+        observed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&observed.stderr)
+    );
+    assert_eq!(observed.stdout, b"67\n");
+    assert!(observed.stderr.is_empty());
+
+    let metadata = Command::new(env!("CARGO_BIN_EXE_scarp"))
+        .current_dir(&fixture.directory)
+        .args(["modules", "--json", "main.srp"])
+        .output()
+        .unwrap();
+    assert!(
+        metadata.status.success(),
+        "{}",
+        String::from_utf8_lossy(&metadata.stderr)
+    );
+    let json = String::from_utf8(metadata.stdout).unwrap();
+    assert!(json.contains("\"path\":\"inner/values.srp\""));
+    assert!(json.contains("\"name\":\"value\""));
+}
+
+#[cfg(unix)]
+#[test]
+fn portable_specifiers_still_apply_root_and_spelling_rules_at_native_parents() {
+    use scarp::modules::{FileSourceLoader, SourceLoader};
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let native = fixture.file("generated\\code/lib.srp", "pub bind answer=0;");
+    symlink(native, fixture.directory.join("portable.srp")).unwrap();
+    let loader = FileSourceLoader::new(&fixture.directory).unwrap();
+    let identity = loader.resolve(None, "portable.srp").unwrap();
+    for invalid in [
+        "../../up.srp",
+        "inner\\values.srp",
+        "dir//file.srp",
+        "file.txt",
+    ] {
+        assert_eq!(
+            loader.resolve(Some(&identity), invalid).unwrap_err().kind,
+            modules::SourceLoadKind::InvalidPath,
+            "{invalid}"
+        );
+    }
+}

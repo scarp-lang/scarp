@@ -63,6 +63,23 @@ impl BigInt {
         // decimal bound cheaply rejects unrepresentably large selections.
         let lower_digits = k * 3 / 10 + 1;
         budget.check_bigint_digits(usize::try_from(lower_digits).unwrap_or(usize::MAX), span)?;
+        if (1024..=8192).contains(&n) && k >= n as u64 / 4 {
+            let n = n as usize;
+            let bitmap_words = n / u32::BITS as usize + 1;
+            // C(n,k) <= 2^n and log10(2) < 30103 / 100000.
+            let result_limbs = (n * 30_103 / 100_000 + 1).div_ceil(9);
+            let bytes = (bitmap_words + result_limbs) * std::mem::size_of::<u32>();
+            if budget.check_bigint_allocation(bytes, span).is_ok() {
+                return binomial_prime_factors(
+                    n,
+                    k as usize,
+                    bitmap_words,
+                    result_limbs,
+                    budget,
+                    span,
+                );
+            }
+        }
         let mut result = buffer(1, budget, span)?;
         result.push(1);
         let base = n as u64 - k;
@@ -416,6 +433,55 @@ fn validate_selection(n: i64, k: i64, span: Span) -> Result<(), Diagnostic> {
         return Err(domain(span, "combinatorics requires 0 <= k <= n"));
     }
     Ok(())
+}
+
+/// Construct C(n,k) from prime powers. Unlike multiply-then-divide,
+/// every partial product divides the final exact result.
+fn binomial_prime_factors(
+    n: usize,
+    k: usize,
+    bitmap_words: usize,
+    result_limbs: usize,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<BigInt, Diagnostic> {
+    let word_bits = u32::BITS as usize;
+    budget.charge(bitmap_words as u64, span)?;
+    let mut composite = buffer(bitmap_words, budget, span)?;
+    composite.resize(bitmap_words, 0);
+    let mut result = buffer(result_limbs, budget, span)?;
+    result.push(1);
+    for prime in 2..=n {
+        budget.charge(1, span)?;
+        if composite[prime / word_bits] & (1 << (prime % word_bits)) != 0 {
+            continue;
+        }
+        if prime <= n / prime {
+            let first = prime * prime;
+            budget.charge(((n - first) / prime + 1) as u64, span)?;
+            for multiple in (first..=n).step_by(prime) {
+                composite[multiple / word_bits] |= 1 << (multiple % word_bits);
+            }
+        }
+        let mut power = 1_u64;
+        let (mut total, mut left, mut right) = (n, k, n - k);
+        while total >= prime {
+            budget.charge(1, span)?;
+            total /= prime;
+            left /= prime;
+            right /= prime;
+            // For every prime power, floor(n/p^i) minus the floors
+            // of the parts is zero or one. Hence power never exceeds n.
+            if total > left + right {
+                power *= prime as u64;
+            }
+        }
+        if power != 1 {
+            multiply_selection_limb_buffer(&mut result, power, budget, span)?;
+            budget.check_bigint_digits(digits(&result), span)?;
+        }
+    }
+    finish(result, false, budget, span)
 }
 
 fn bounded_word_gcd(
