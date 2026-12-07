@@ -117,6 +117,91 @@ fn embedding_bag_mean_divides_by_members_and_empty_bag_is_zero() {
 }
 
 #[test]
+fn embedding_bag_mean_keeps_finite_extreme_results_and_small_residuals() {
+    let smallest = f64::from_bits(1);
+    let table = t(
+        &[f64::MAX, smallest, -f64::MAX, smallest, 20.0, smallest],
+        &[3, 2],
+    );
+    let indices = [0, 0, 1, 1, 2, 0, 0, 0];
+    let offsets = [0, 5, 5, 8];
+    let actual = embedding_bag(&table, &indices, &offsets, EmbeddingBagMode::Mean, LIMITS).unwrap();
+    assert_eq!(
+        actual,
+        t(&[4.0, smallest, 0.0, 0.0, f64::MAX, smallest], &[3, 2])
+    );
+    // Sum intentionally still rejects a nonrepresentable sum; the new
+    // range fallback is not a change to the sum-reduction operation.
+    assert_eq!(
+        embedding_bag(&table, &indices, &offsets, EmbeddingBagMode::Sum, LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber
+    );
+}
+
+#[test]
+fn embedding_bag_range_retry_charges_work_without_extra_vector_storage() {
+    let table = t(&[f64::MAX], &[1, 1]);
+    let indices = [0, 0];
+    let offsets = [0, 2];
+    let exact = TensorLimits {
+        max_steps: 17,
+        max_vector_bytes: 8,
+    };
+    assert_eq!(
+        embedding_bag(&table, &indices, &offsets, EmbeddingBagMode::Mean, exact).unwrap(),
+        table
+    );
+    assert_eq!(
+        embedding_bag(
+            &table,
+            &indices,
+            &offsets,
+            EmbeddingBagMode::Mean,
+            TensorLimits {
+                max_steps: 16,
+                ..exact
+            },
+        )
+        .unwrap_err()
+        .kind,
+        Kind::ExecutionLimit
+    );
+    assert_eq!(
+        embedding_bag(
+            &table,
+            &indices,
+            &offsets,
+            EmbeddingBagMode::Mean,
+            TensorLimits {
+                max_vector_bytes: 7,
+                ..exact
+            },
+        )
+        .unwrap_err()
+        .kind,
+        Kind::VectorBudget
+    );
+    // Unexceptional mean keeps the original work threshold (2*4+1).
+    let cheap = t(&[2.0], &[1, 1]);
+    assert_eq!(
+        embedding_bag(
+            &cheap,
+            &indices,
+            &offsets,
+            EmbeddingBagMode::Mean,
+            TensorLimits {
+                max_steps: 9,
+                ..exact
+            },
+        )
+        .unwrap(),
+        cheap
+    );
+}
+
+#[test]
 fn embedding_bag_backward_sum_and_mean_match_closed_form() {
     let indices = [0, 2, 1, 1, 2];
     let offsets = [0, 2, 5];
