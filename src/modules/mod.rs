@@ -127,12 +127,11 @@ impl SourceMap {
         })
     }
     fn locate(&self, span: Span) -> Option<(&SourceFile, Span, &str)> {
-        let file = self
+        let id = self
             .files
-            .iter()
-            .rev()
-            .find(|file| file.start <= span.start)
-            .or(self.files.first())?;
+            .partition_point(|file| file.start <= span.start)
+            .saturating_sub(1);
+        let file = self.files.get(id)?;
         let local = Span::new(
             span.start.saturating_sub(file.start).min(file.length),
             span.end.saturating_sub(file.start).min(file.length),
@@ -143,7 +142,12 @@ impl SourceMap {
         let mut text = error.to_string();
         if let Some((file, span, source)) = self.locate(error.span) {
             text.push('\n');
-            text.push_str(&diagnostics::excerpt(span, &file.name, source));
+            text.push_str(&diagnostics::indexed_excerpt(
+                span,
+                &file.name,
+                source,
+                &file.location_index,
+            ));
         } else {
             text.push_str(&format!("\n --> {}", self.entry));
         }
@@ -151,7 +155,12 @@ impl SourceMap {
             text.push_str(&format!("\n = note: {}", note.message));
             if let Some((file, span, source)) = self.locate(note.span) {
                 text.push('\n');
-                text.push_str(&diagnostics::excerpt(span, &file.name, source));
+                text.push_str(&diagnostics::indexed_excerpt(
+                    span,
+                    &file.name,
+                    source,
+                    &file.location_index,
+                ));
             }
         }
         if let Some(help) = &error.help {

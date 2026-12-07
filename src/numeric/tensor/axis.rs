@@ -11,7 +11,11 @@ use crate::{
     value::{finite_number, FiniteFloat, NumericTensor, MAX_TENSOR_RANK},
 };
 
-use super::{checked_shape, finish, shape_error, variance::VarianceGroup, TensorLimits};
+use super::{
+    checked_shape, finish, shape_error,
+    variance::{weighted_exponential_tail, VarianceGroup, MIN_WEIGHTED_SHIFT},
+    TensorLimits,
+};
 
 #[derive(Clone, Copy, Debug)]
 struct AxisPlan {
@@ -535,8 +539,22 @@ pub(crate) fn logsumexp_axis_backward_with_budget(
         let upstream_value = upstream.cells()[group].get();
         for axis_index in 0..plan.extent {
             let index = plan.input_index(group, axis_index);
-            let probability = shifted_exp(input.cells()[index].get(), maximum) / normalization;
-            output[index] = finite_number(upstream_value * probability, span)?;
+            let shift = input.cells()[index].get() - maximum;
+            let probability = shift.exp() / normalization;
+            let value =
+                if !probability.is_normal() && shift >= MIN_WEIGHTED_SHIFT && upstream_value != 0.0
+                {
+                    // A rounded-to-zero tail can contribute a finite gradient
+                    // when multiplied by a large cotangent. Carry the four
+                    // exponent factors separately until the final rounding.
+                    // Below -1456, even MAX * exp(shift) is below half the
+                    // least subnormal, so no finite cotangent can rescue it.
+                    budget.charge(8, span)?;
+                    weighted_exponential_tail(shift, normalization, upstream_value)
+                } else {
+                    upstream_value * probability
+                };
+            output[index] = finite_number(value, span)?;
         }
     }
     finish(output, input.shape())

@@ -41,7 +41,7 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Diagnostic> {
         type_end: 0,
         builtin_variants: BTreeMap::new(),
         type_parameters: Vec::new(),
-        last_brace_match: None,
+        last_delimiter_match: None,
     }
     .program()
     .map_err(|error| *error.0)
@@ -68,7 +68,7 @@ struct Parser<'a> {
     type_end: usize,
     builtin_variants: BTreeMap<String, crate::ast::VariantDeclaration>,
     type_parameters: Vec<(GenericParameter, SourceType)>,
-    last_brace_match: Option<(usize, Option<usize>)>,
+    last_delimiter_match: Option<(usize, Option<usize>)>,
 }
 
 // A physical >-family token can leave at most two more '>' bytes followed
@@ -267,6 +267,9 @@ impl Parser<'_> {
 
     fn module_start(&self) -> bool {
         (self.keyword("import") || self.keyword("pub"))
+            // An explicit type argument list is call syntax, even when the
+            // callable's name also serves as a contextual module keyword.
+            && !self.explicit_type_arguments_at(self.cursor + 1)
             && !self.tokens.get(self.cursor + 1).is_some_and(|token| {
                 matches!(token.kind, TokenKind::LeftParen | TokenKind::Dot)
                     || token.kind == TokenKind::LeftBracket
@@ -506,6 +509,16 @@ impl Parser<'_> {
                 && third.kind == TokenKind::Less)
     }
 
+    // A single colon after the first name is a collection tag. The '::<'
+    // sequence belongs to a generic call used as the first element instead.
+    fn collection_tag_at(&self, name_cursor: usize) -> bool {
+        let colon = name_cursor + 1;
+        self.tokens
+            .get(colon)
+            .is_some_and(|token| token.kind == TokenKind::Colon)
+            && !self.explicit_type_arguments_at(colon)
+    }
+
     fn qualified_atom(
         &mut self,
         nodes: &mut Vec<ExpressionNode>,
@@ -591,7 +604,7 @@ impl Parser<'_> {
         // child, fallback visits shorter suffixes of the same run. Those
         // suffixes have the same inner opener. Keep only its last match (or
         // failed match) rather than scanning a large body once per parent.
-        if let Some((cached_opening, closing)) = self.last_brace_match {
+        if let Some((cached_opening, closing)) = self.last_delimiter_match {
             if cached_opening == opening {
                 return closing;
             }
@@ -612,7 +625,7 @@ impl Parser<'_> {
                 _ => {}
             }
         }
-        self.last_brace_match = Some((opening, closing));
+        self.last_delimiter_match = Some((opening, closing));
         closing
     }
 
@@ -1021,10 +1034,7 @@ impl Parser<'_> {
                 .as_tensor()
                 .is_some_and(|tensor| !tensor.dimensions().is_empty())
                 && self.at(&TokenKind::LeftBracket)
-                && !self
-                    .tokens
-                    .get(self.cursor + 2)
-                    .is_some_and(|t| t.kind == TokenKind::Colon)
+                && !self.collection_tag_at(self.cursor + 1)
         });
         if let Some(type_) = bare_tensor {
             let opening = self.current().expect("opening tensor bracket").span;
@@ -1938,13 +1948,16 @@ impl Parser<'_> {
         nodes: &mut Vec<ExpressionNode>,
         depth: usize,
     ) -> Result<usize, ParseError> {
-        let mut operators = Vec::new();
+        // Keyword tokens cannot come from the virtual type-closer tail.
+        // Their immutable token range already stores all the original spans.
+        let prefix_start = self.cursor;
         while self.keyword("not") {
-            operators.push(self.current().unwrap().span);
             self.advance();
         }
+        let prefix_end = self.cursor;
         let mut operand = self.comparison(nodes, depth)?;
-        for operator_span in operators.into_iter().rev() {
+        for token in self.tokens[prefix_start..prefix_end].iter().rev() {
+            let operator_span = token.span;
             let span = Span::new(operator_span.start, nodes[operand].span.end);
             operand = push(
                 nodes,
@@ -2186,11 +2199,7 @@ impl Parser<'_> {
         self.expression_depth(depth, opening)?;
         // This prefix extends previously invalid syntax; [integer] still reads
         // a normal binding named integer and does not change float vectors.
-        let tagged = self
-            .tokens
-            .get(self.cursor + 1)
-            .is_some_and(|token| token.kind == TokenKind::Colon)
-            && !self.explicit_type_arguments_at(self.cursor + 1);
+        let tagged = self.collection_tag_at(self.cursor);
         if tagged && self.keyword("tensor") {
             self.advance();
             self.advance();
@@ -2806,6 +2815,96 @@ impl Parser<'_> {
         Ok(operands.pop())
     }
 
+    // Compact a chain whose enclosing groups contain only their next group.
+    // The innermost grammar still handles any expression (including tuples,
+    // calls, and collections); the outer shapes and exact spans stay intact.
+    #[inline(never)]
+    fn compact_group_chain(
+        &mut self,
+        nodes: &mut Vec<ExpressionNode>,
+        depth: usize,
+    ) -> Result<Option<usize>, ParseError> {
+        if self.pending.is_some() {
+            return Ok(None);
+        }
+        let start = self.cursor;
+        // Skip preflight entirely on ordinary expressions with <4 openers.
+        if !self.tokens.get(start..start + 4).is_some_and(|tokens| {
+            tokens
+                .iter()
+                .all(|token| token.kind == TokenKind::LeftParen)
+        }) {
+            return Ok(None);
+        }
+        let mut count = 4;
+        while count <= MAX_EXPRESSION_DEPTH
+            && self
+                .tokens
+                .get(start + count)
+                .is_some_and(|token| token.kind == TokenKind::LeftParen)
+        {
+            count += 1;
+        }
+        if depth + count > MAX_EXPRESSION_DEPTH {
+            let excess = MAX_EXPRESSION_DEPTH.saturating_sub(depth);
+            self.expression_depth(depth + excess, self.tokens[start + excess].span)?;
+        }
+        let wrappers = count - 1;
+        let Some(close) = self.match_inner_group(start + wrappers) else {
+            return Ok(None);
+        };
+        if !self
+            .tokens
+            .get(close + 1..close + count)
+            .is_some_and(|tokens| {
+                tokens
+                    .iter()
+                    .all(|token| token.kind == TokenKind::RightParen)
+            })
+        {
+            return Ok(None);
+        }
+        self.cursor += wrappers;
+        let mut expression = self.group_expression(nodes, depth + wrappers)?;
+        for offset in (0..wrappers).rev() {
+            let end = self.punctuation(TokenKind::RightParen, "')'")?.end;
+            expression = push(
+                nodes,
+                ExpressionKind::Group { expression },
+                Span::new(self.tokens[start + offset].span.start, end),
+            );
+        }
+        Ok(Some(expression))
+    }
+
+    fn match_inner_group(&mut self, opening: usize) -> Option<usize> {
+        // A chain with siblings falls back through shorter opening suffixes
+        // with the same innermost opener. Reuse its match on that path.
+        if let Some((cached_opening, closing)) = self.last_delimiter_match {
+            if cached_opening == opening {
+                return closing;
+            }
+        }
+        let mut balance = 1;
+        let mut closing = None;
+        for (offset, token) in self.tokens[opening + 1..].iter().enumerate() {
+            match token.kind {
+                TokenKind::LeftParen => balance += 1,
+                TokenKind::RightParen => {
+                    balance -= 1;
+                    if balance == 0 {
+                        closing = Some(opening + 1 + offset);
+                        break;
+                    }
+                }
+                TokenKind::Eof => break,
+                _ => {}
+            }
+        }
+        self.last_delimiter_match = Some((opening, closing));
+        closing
+    }
+
     // Keep the nested expression stack bounded even with 64 nested groups.
     #[inline(never)]
     fn group_expression(
@@ -2813,6 +2912,15 @@ impl Parser<'_> {
         nodes: &mut Vec<ExpressionNode>,
         depth: usize,
     ) -> Result<usize, ParseError> {
+        if self
+            .tokens
+            .get(self.cursor + 3)
+            .is_some_and(|token| token.kind == TokenKind::LeftParen)
+        {
+            if let Some(compact) = self.compact_group_chain(nodes, depth)? {
+                return Ok(compact);
+            }
+        }
         if let Some(compact) = self.grouped_integer_infix(nodes, depth)? {
             return Ok(compact);
         }

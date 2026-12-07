@@ -341,3 +341,154 @@ fn power_of_two_residue_screen_rejects_wide_values_with_no_scratch() {
         Kind::ExecutionLimit,
     );
 }
+
+#[test]
+fn word_inverse_matches_an_exhaustive_small_multiplication_oracle() {
+    use std::fmt::Write;
+    let mut source = String::new();
+    let mut expected = String::new();
+    for modulus in 2..=43_i64 {
+        for n in -32..=32_i64 {
+            if let Some(answer) = (0..modulus).find(|&x| (n * x).rem_euclid(modulus) == 1) {
+                writeln!(
+                    source,
+                    "print(bigint_mod_inverse(bigint(\"{n}\"),bigint(\"{modulus}\")));"
+                )
+                .unwrap();
+                writeln!(expected, "{answer}").unwrap();
+            }
+        }
+    }
+    assert_eq!(run(&source), expected);
+}
+
+#[test]
+fn full_unsigned_word_inverse_avoids_magnitude_scratch_and_preserves_floor_residue() {
+    // Independently computed signed inverses at the native-word boundary.
+    let canonical = "18446744073709551615";
+    assert_eq!(run(&format!(
+        "print(bigint_mod_inverse(bigint(\"-18446744073709551616\"),bigint(\"{canonical}\")),bigint_mod_inverse(bigint(\"18446744073709551617\"),bigint(\"{canonical}\")),bigint_mod_inverse(bigint(\"-17\"),bigint(\"18446744073709551616\")));"
+    )), "18446744073709551614 9223372036854775808 1085102592571150095\n");
+    let magnitude = format!("{}8", "8".repeat(8999));
+    let source = format!(
+        "print(\"pending\"); print(bigint_mod_inverse(bigint(\"-{magnitude}\"),bigint(\"97\")));"
+    );
+    let options = ExecutionOptions {
+        max_bigint_bytes: 4 * (magnitude.len().div_ceil(9) + 2),
+        limits: ExecutionLimits {
+            max_steps: 10_200,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let residue = magnitude
+        .bytes()
+        .fold(0_i64, |r, digit| (r * 10 + i64::from(digit - b'0')) % 97);
+    let inverse = (0..97)
+        .find(|n| (-residue * n).rem_euclid(97) == 1)
+        .unwrap();
+    let mut output = Vec::new();
+    scarp::run_with_options(&source, &mut output, options).unwrap();
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        format!("pending\n{inverse}\n")
+    );
+    fails(
+        &source,
+        ExecutionOptions {
+            max_bigint_bytes: options.max_bigint_bytes - 4,
+            ..options
+        },
+        Kind::BigIntLimit,
+    );
+    fails(
+        &source,
+        ExecutionOptions {
+            limits: ExecutionLimits {
+                max_steps: 9_500,
+                ..options.limits
+            },
+            ..options
+        },
+        Kind::ExecutionLimit,
+    );
+}
+
+#[test]
+fn next_prime_word_matches_trial_division_and_preserves_unsigned_edge() {
+    use std::fmt::Write;
+    let mut source = String::new();
+    let mut expected = String::new();
+    let prime = |n: u64| n > 1 && !(2..).take_while(|&d| d * d <= n).any(|d| n % d == 0);
+    for n in (0..=300_u64).chain((209..200_000).step_by(2_947)) {
+        let next = (n + 1..).find(|&x| prime(x)).unwrap();
+        writeln!(source, "print(bigint_next_prime(bigint(\"{n}\")));").unwrap();
+        writeln!(expected, "{next}").unwrap();
+    }
+    assert_eq!(run(&source), expected);
+    assert_eq!(
+        run("print(bigint_next_prime(bigint(\"18446744073709551550\")));"),
+        "18446744073709551557\n",
+    );
+    for operand in [
+        "18446744073709551557",
+        "18446744073709551615",
+        "18446744073709551616",
+    ] {
+        let source =
+            format!("print(\"pending\"); print(bigint_next_prime(bigint(\"{operand}\")));");
+        fails(
+            &source,
+            ExecutionOptions {
+                limits: ExecutionLimits {
+                    max_steps: 30_000,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Kind::ExecutionLimit,
+        );
+    }
+}
+
+#[test]
+fn next_prime_word_allocates_only_the_result_and_keeps_atomic_quota_errors() {
+    let source = "print(\"pending\"); print(bigint_next_prime(bigint(\"18446744073709551550\")));";
+    let options = ExecutionOptions {
+        max_bigint_bytes: 24,
+        ..Default::default()
+    };
+    let mut output = Vec::new();
+    scarp::run_with_options(source, &mut output, options).unwrap();
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        "pending\n18446744073709551557\n"
+    );
+    fails(
+        source,
+        ExecutionOptions {
+            max_bigint_bytes: 23,
+            ..options
+        },
+        Kind::BigIntLimit,
+    );
+    fails(
+        source,
+        ExecutionOptions {
+            limits: ExecutionLimits {
+                max_steps: 100,
+                ..Default::default()
+            },
+            ..options
+        },
+        Kind::ExecutionLimit,
+    );
+    fails(
+        "print(\"pending\"); print(bigint_next_prime(bigint(\"997\")));",
+        ExecutionOptions {
+            max_bigint_digits: 3,
+            ..Default::default()
+        },
+        Kind::BigIntLimit,
+    );
+}

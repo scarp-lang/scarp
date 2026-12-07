@@ -1,6 +1,6 @@
 //! Byte spans and source diagnostics. Columns count Unicode scalar values.
 
-use std::fmt;
+use std::fmt::{self, Write};
 
 mod json;
 mod location_index;
@@ -261,9 +261,27 @@ impl Diagnostic {
 }
 
 pub(crate) fn excerpt(span: Span, filename: &str, source: &str) -> String {
+    excerpt_at(span, filename, source, |start| location(source, start))
+}
+
+pub(crate) fn indexed_excerpt(
+    span: Span,
+    filename: &str,
+    source: &str,
+    index: &LocationIndex,
+) -> String {
+    excerpt_at(span, filename, source, |start| index.at(source, start))
+}
+
+fn excerpt_at(
+    span: Span,
+    filename: &str,
+    source: &str,
+    position_of: impl FnOnce(usize) -> Location,
+) -> String {
     let start = boundary(source, span.start);
     let end = boundary(source, span.end).max(start);
-    let position = location(source, start);
+    let position = position_of(start);
     let line_start = source[..start].rfind('\n').map_or(0, |index| index + 1);
     let line_end = source[start..]
         .find('\n')
@@ -280,25 +298,43 @@ pub(crate) fn excerpt(span: Span, filename: &str, source: &str) -> String {
         position.column,
         "",
         position.line,
-        display_text(line),
+        DisplayText(line),
         "",
         " ".repeat(indent),
         "^".repeat(width),
     )
 }
 
-fn display_text(text: &str) -> String {
-    text.chars()
-        .map(|character| match character {
-            '\t' => "    ".to_string(),
-            ch if ch.is_control() => ch.escape_default().to_string(),
-            ch => ch.to_string(),
-        })
-        .collect()
+struct DisplayText<'a>(&'a str);
+
+impl fmt::Display for DisplayText<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Copy ordinary spans in batches. Only controls need a replacement,
+        // and neither a scalar nor its escape needs its own heap string.
+        let mut start = 0;
+        for (offset, character) in self.0.char_indices().filter(|(_, ch)| ch.is_control()) {
+            formatter.write_str(&self.0[start..offset])?;
+            if character == '\t' {
+                formatter.write_str("    ")?;
+            } else {
+                for escaped in character.escape_default() {
+                    formatter.write_char(escaped)?;
+                }
+            }
+            start = offset + character.len_utf8();
+        }
+        formatter.write_str(&self.0[start..])
+    }
 }
 
 fn display_width(text: &str) -> usize {
-    display_text(text).chars().count()
+    text.chars()
+        .map(|character| match character {
+            '\t' => 4,
+            ch if ch.is_control() => ch.escape_default().count(),
+            _ => 1,
+        })
+        .sum()
 }
 
 impl fmt::Display for Diagnostic {

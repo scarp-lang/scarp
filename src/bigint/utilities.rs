@@ -343,7 +343,7 @@ fn pow_mod_u64(mut base: u64, mut exponent: u64, modulus: u64) -> u64 {
 
 // Deterministic Miller-Rabin for every u64, using the proven seven-base set.
 // Prepay a conservative bound for all modular squarings and products.
-fn prime_u64(n: u64, budget: &mut Budget, span: Span) -> Result<bool, Diagnostic> {
+pub(super) fn prime_u64(n: u64, budget: &mut Budget, span: Span) -> Result<bool, Diagnostic> {
     budget.charge(12, span)?;
     if n < 2 {
         return Ok(false);

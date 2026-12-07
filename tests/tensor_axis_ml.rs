@@ -456,6 +456,58 @@ fn logsumexp_backward_matches_finite_differences() {
 }
 
 #[test]
+fn logsumexp_backward_weights_exponential_tails_before_underflow() {
+    let x = t(&[0.0, -800.0, -1400.0, -1600.0], &[4]);
+    let upstream = 2.0_f64.powi(1000);
+    let limits = TensorLimits {
+        max_steps: 64,
+        max_vector_bytes: 32,
+    };
+    for sign in [-1.0, 1.0] {
+        let g = t(&[sign * upstream], &[]);
+        let grad = values(&logsumexp_axis_backward(&x, 0, false, &g, limits).unwrap());
+        assert_eq!(grad[0], sign * upstream);
+        // Decimal reference: 2^1000 * exp(-x), rounded to binary64.
+        // The denominator differs from one by less than 10^-347.
+        assert_eq!(grad[1].signum(), sign);
+        assert_eq!(grad[2].signum(), sign);
+        assert!(grad[1].abs().to_bits().abs_diff(0x364c_b83c_5252_2378) <= 7);
+        assert!(grad[2].abs().to_bits().abs_diff(0x0032_b9c3_3b18_b060) <= 7);
+        assert_eq!(grad[3], 0.0);
+        assert_eq!(
+            logsumexp_axis_backward(
+                &x,
+                0,
+                false,
+                &g,
+                TensorLimits {
+                    max_steps: 63,
+                    ..limits
+                }
+            )
+            .unwrap_err()
+            .kind,
+            Kind::ExecutionLimit
+        );
+        assert_eq!(
+            logsumexp_axis_backward(
+                &x,
+                0,
+                false,
+                &g,
+                TensorLimits {
+                    max_vector_bytes: 31,
+                    ..limits
+                }
+            )
+            .unwrap_err()
+            .kind,
+            Kind::VectorBudget
+        );
+    }
+}
+
+#[test]
 fn backward_reductions_require_exact_upstream_shape() {
     let input = t(&[1.0; 6], &[2, 3]);
     let wrong = t(&[1.0, 1.0], &[2, 1]);

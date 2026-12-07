@@ -141,6 +141,14 @@ impl Code {
         self.stack_operand(0x8b, 1, slot_offset(src)?)
     }
 
+    fn load_indexed_rax(&mut self, first_slot: usize) -> Result<(), Diagnostic> {
+        // mov rax, [rsp + rcx*8 + disp32]; the caller already checked the
+        // original lane count and verified contiguous stack homes.
+        let displacement = slot_offset(first_slot)?;
+        self.push(&[0x48, 0x8b, 0x84, 0xcc])?;
+        self.push(&displacement)
+    }
+
     fn move_register(&mut self, destination: u8, source: u8) -> Result<(), Diagnostic> {
         if destination >= 16 || source >= 16 {
             return Err(failure());
@@ -526,6 +534,25 @@ fn text(program: &ScalarProgramIr, checked_arithmetic: bool) -> Result<Code, Dia
     Ok(code)
 }
 
+fn consecutive_stack_lanes(
+    elements: &[usize],
+    home: impl Fn(usize) -> Result<TemporaryHome, Diagnostic>,
+) -> Result<Option<usize>, Diagnostic> {
+    if elements.len() < 2 {
+        return Ok(None);
+    }
+    let TemporaryHome::Stack(first) = home(elements[0])? else {
+        return Ok(None);
+    };
+    for (position, &element) in elements.iter().enumerate().skip(1) {
+        let expected = first.checked_add(position).ok_or_else(failure)?;
+        if home(element)? != TemporaryHome::Stack(expected) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(first))
+}
+
 fn expression(
     code: &mut Code,
     expr: &ScalarExpressionIr,
@@ -539,6 +566,12 @@ fn expression(
     // Binding-only kernels keep their original byte-for-byte layout. Only
     // the function backends opt in to verified temporary slot reuse.
     let control_flow = layout.is_some();
+    let needs_labels = layout.is_some_and(TemporaryLayout::has_branches);
+    if needs_labels {
+        offsets
+            .try_reserve_exact(expr.steps.len() + 1)
+            .map_err(|_| failure())?;
+    }
     let home = |index| {
         let home = match layout {
             Some(layout) => layout.home(index)?,
@@ -550,7 +583,7 @@ fn expression(
         }
     };
     for step in &expr.steps {
-        if control_flow {
+        if needs_labels {
             offsets.push(code.data.len());
         }
         match step.kind {
@@ -645,11 +678,15 @@ fn expression(
                 code.push(&[0x48, 0x83, 0xf9, elements.len() as u8])?; // cmp rcx, len
                 let span_id = code.record_failure_span(step.span)?;
                 code.branch_to_failure(Condition::AboveEqual, CHECKED_KERNEL_ARRAY_INDEX, span_id)?;
-                code.load_temporary(home(elements[0])?, 0)?;
-                for (position, &element) in elements.iter().enumerate().skip(1) {
-                    code.load_temporary(home(element)?, 2)?;
-                    code.push(&[0x48, 0x83, 0xf9, position as u8])?; // cmp rcx, position
-                    code.push(&[0x48, 0x0f, 0x44, 0xc2])?; // cmove rax, rdx
+                if let Some(first) = consecutive_stack_lanes(elements, home)? {
+                    code.load_indexed_rax(first)?;
+                } else {
+                    code.load_temporary(home(elements[0])?, 0)?;
+                    for (position, &element) in elements.iter().enumerate().skip(1) {
+                        code.load_temporary(home(element)?, 2)?;
+                        code.push(&[0x48, 0x83, 0xf9, position as u8])?; // cmp rcx, position
+                        code.push(&[0x48, 0x0f, 0x44, 0xc2])?; // cmove rax, rdx
+                    }
                 }
                 code.store_temporary(home(dst)?)?;
             }
@@ -657,7 +694,7 @@ fn expression(
                 condition,
                 when_true,
                 target,
-            } if control_flow => {
+            } if needs_labels => {
                 code.load_temporary(home(condition)?, 0)?;
                 code.push(&[0x48, 0x85, 0xc0])?; // test rax, rax
                 let condition = if when_true {
@@ -667,7 +704,7 @@ fn expression(
                 };
                 branches.push((code.near_branch(condition)?, target));
             }
-            Operation::Jump { target } if control_flow => {
+            Operation::Jump { target } if needs_labels => {
                 branches.push((code.jump()?, target));
             }
             Operation::Call {
@@ -716,7 +753,7 @@ fn expression(
             _ => return Err(invalid(step.span)),
         }
     }
-    if control_flow {
+    if needs_labels {
         offsets.push(code.data.len());
         resolve_branches(&mut code.data, &offsets, branches)?;
     }

@@ -6,7 +6,7 @@ use super::{OutputEvent, PrintValue};
 use crate::{
     ast::{BinaryOperator, MatchLiteral, OutputTarget},
     diagnostics::{Diagnostic, DiagnosticKind, Span},
-    evaluator::{self, Evaluation, Workspace},
+    evaluator::{self, Evaluation, LiteralCache, Workspace},
     input::{InputState, IoBuiltin},
     limits::{Budget, ExecutionOptions, ExecutionUsage},
     resolver::{
@@ -589,6 +589,7 @@ fn run_plan<'a>(
     let mut spares = FrameStoragePool::default();
     let mut events: Vec<OutputEvent> = Vec::new();
     let mut output_spare = Vec::new();
+    let mut literals = LiteralCache::default();
     let mut calls = u64::from(is_host_call);
     let mut prints = 0;
     let mut captured = 0_usize;
@@ -600,10 +601,12 @@ fn run_plan<'a>(
             let depth = frames.len() + usize::from(is_host_call);
             let frame = frames.last_mut().unwrap();
             if let Some(expression) = frame.expression {
-                match frame
-                    .workspace
-                    .resume(expression, &frame.environment, &mut budget)?
-                {
+                match frame.workspace.resume(
+                    expression,
+                    &frame.environment,
+                    &mut budget,
+                    Some(&mut literals),
+                )? {
                     Evaluation::Io {
                         builtin,
                         prompt,

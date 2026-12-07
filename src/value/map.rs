@@ -131,7 +131,8 @@ impl MapValue {
 
 impl PartialEq for MapValue {
     fn eq(&self, other: &Self) -> bool {
-        self.kind() == other.kind() && self.entries() == other.entries()
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.kind() == other.kind() && self.entries() == other.entries())
     }
 }
 impl Eq for MapValue {}

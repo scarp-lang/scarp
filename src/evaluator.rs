@@ -38,6 +38,40 @@ pub fn evaluate_value(expression: &Expression) -> Result<Value, Diagnostic> {
     )
 }
 
+const LITERAL_CACHE_SLOTS: usize = 32;
+const MAX_CACHED_LITERAL_BYTES: usize = 256;
+
+/// Keep a bounded number of small literal payloads for one execution. The
+/// identity key is borrowed from the resolved program, so an evicted or
+/// out-of-scope source allocation cannot be mistaken for another string.
+#[derive(Default)]
+pub(crate) struct LiteralCache<'a> {
+    entries: [Option<(&'a str, std::sync::Arc<str>)>; LITERAL_CACHE_SLOTS],
+}
+
+impl<'a> LiteralCache<'a> {
+    fn index(text: &str) -> usize {
+        // Heap addresses are aligned, while the length helps distribute
+        // short neighboring literals. Collisions only affect reuse.
+        ((text.as_ptr() as usize >> 4) ^ text.len()) & (LITERAL_CACHE_SLOTS - 1)
+    }
+
+    fn intern(&mut self, text: &'a str) -> std::sync::Arc<str> {
+        if text.len() > MAX_CACHED_LITERAL_BYTES {
+            return std::sync::Arc::from(text);
+        }
+        let entry = &mut self.entries[Self::index(text)];
+        if let Some((source, value)) = entry {
+            if std::ptr::eq(*source, text) {
+                return value.clone();
+            }
+        }
+        let value: std::sync::Arc<str> = std::sync::Arc::from(text);
+        *entry = Some((text, value.clone()));
+        value
+    }
+}
+
 /// Scratch storage belongs to one execution, never to the immutable program.
 #[derive(Default)]
 pub(crate) struct Workspace {
@@ -162,7 +196,7 @@ impl Workspace {
         budget: &mut Budget,
     ) -> Result<Value, Diagnostic> {
         self.start(expression);
-        match self.resume(expression, environment, budget)? {
+        match self.resume(expression, environment, budget, None)? {
             Evaluation::Complete(value) => Ok(value),
             Evaluation::Io {
                 builtin,
@@ -228,11 +262,12 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn resume(
+    pub(crate) fn resume<'a>(
         &mut self,
-        expression: &ResolvedExpression,
+        expression: &'a ResolvedExpression,
         environment: &[Value],
         budget: &mut Budget,
+        mut literals: Option<&mut LiteralCache<'a>>,
     ) -> Result<Evaluation, Diagnostic> {
         let Self {
             values,
@@ -422,7 +457,10 @@ impl Workspace {
                         ExpressionKind::Boolean(value) => values.push(Value::Boolean(*value)),
                         ExpressionKind::String(value) => {
                             budget.charge_text_allocation(value.len(), node.span)?;
-                            values.push(Value::from(value.as_str()));
+                            values.push(match literals.as_deref_mut() {
+                                Some(cache) => Value::String(cache.intern(value)),
+                                None => Value::from(value.as_str()),
+                            });
                         }
                         ExpressionKind::Name(name) => {
                             let value = expression.slots[index]
@@ -932,9 +970,14 @@ impl Workspace {
                             let first = check_index(1)?;
                             if operation == ArrayIntrinsic::Swap {
                                 let second = check_index(2)?;
-                                snapshot_array(array, budget, span, |items| {
-                                    items.swap(first, second);
-                                })?
+                                if first == second {
+                                    charge_array_snapshot(array, array.len(), budget, span)?;
+                                    Value::Array(array.clone())
+                                } else {
+                                    snapshot_array(array, budget, span, |items| {
+                                        items.swap(first, second);
+                                    })?
+                                }
                             } else {
                                 let mut items =
                                     reserve_array_snapshot(array, array.len(), budget, span)?;
@@ -947,6 +990,10 @@ impl Workspace {
                                 );
                                 Value::Array(ArrayValue::from_checked(array.kind().clone(), items))
                             }
+                        }
+                        ArrayIntrinsic::Reverse if array.len() <= 1 => {
+                            charge_array_snapshot(array, array.len(), budget, span)?;
+                            Value::Array(array.clone())
                         }
                         ArrayIntrinsic::Reverse => snapshot_array(array, budget, span, |items| {
                             items.reverse();
@@ -1048,6 +1095,14 @@ impl Workspace {
                                 )
                             })?;
                         budget.charge_list_allocation(bytes, span)?;
+                        if (operation == ListIntrinsic::Swap && index == second_index)
+                            || (operation == ListIntrinsic::Reverse && length <= 1)
+                        {
+                            let unchanged = Value::List(list.clone());
+                            values.truncate(start);
+                            values.push(unchanged);
+                            continue;
+                        }
                         let mut items = Vec::new();
                         items.try_reserve_exact(length).map_err(|_| {
                             Diagnostic::new(
@@ -1737,14 +1792,14 @@ fn snapshot_array(
     )))
 }
 
-fn reserve_array_snapshot(
+fn charge_array_snapshot(
     array: &ArrayValue,
     length: usize,
     budget: &mut Budget,
     span: Span,
-) -> Result<Vec<Value>, Diagnostic> {
-    // Each snapshot owns a new immutable backing. Charge work and the shared
-    // array/list/map allocation quota before attempting a fallible reservation.
+) -> Result<(), Diagnostic> {
+    // Work and bytes describe the logical snapshot, regardless of whether
+    // an exact identity reorder has to reserve physical storage.
     budget.charge((length + array.kind().node_count() + 1) as u64, span)?;
     let bytes = ArrayValue::allocation_bytes(array.element_type(), length).ok_or_else(|| {
         Diagnostic::new(
@@ -1753,7 +1808,16 @@ fn reserve_array_snapshot(
             "array snapshot allocation size overflow",
         )
     })?;
-    budget.charge_array_allocation(bytes, span)?;
+    budget.charge_array_allocation(bytes, span)
+}
+
+fn reserve_array_snapshot(
+    array: &ArrayValue,
+    length: usize,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Vec<Value>, Diagnostic> {
+    charge_array_snapshot(array, length, budget, span)?;
     let mut elements = Vec::new();
     elements.try_reserve_exact(length).map_err(|_| {
         Diagnostic::new(
@@ -1915,6 +1979,45 @@ fn numeric_tuple_cmp(left: &TupleValue, right: &TupleValue) -> Option<std::cmp::
 mod workspace_retirement_tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn literal_cache_distinguishes_colliding_sources_and_keeps_old_snapshots() {
+        let sources: Vec<_> = (0..=LITERAL_CACHE_SLOTS)
+            .map(|index| format!("literal {index}"))
+            .collect();
+        let mut by_slot = [None; LITERAL_CACHE_SLOTS];
+        let (first, second) = sources
+            .iter()
+            .find_map(|source| {
+                let slot = LiteralCache::index(source);
+                by_slot[slot].replace(source).map(|first| (first, source))
+            })
+            .expect("one more source than cache slots must collide");
+        let mut cache = LiteralCache::default();
+        let before = cache.intern(first);
+        assert!(Arc::ptr_eq(&before, &cache.intern(first)));
+        let other = cache.intern(second);
+        assert_eq!(other.as_ref(), second);
+        assert_eq!(before.as_ref(), first);
+        let rebuilt = cache.intern(first);
+        assert!(!Arc::ptr_eq(&before, &rebuilt));
+        assert_eq!(before, rebuilt);
+        assert!(!Arc::ptr_eq(
+            &before,
+            &LiteralCache::default().intern(first)
+        ));
+    }
+
+    #[test]
+    fn large_literals_bypass_cache_to_bound_retained_payload() {
+        let text = "é".repeat(MAX_CACHED_LITERAL_BYTES / 2 + 1);
+        let mut cache = LiteralCache::default();
+        let first = cache.intern(&text);
+        let second = cache.intern(&text);
+        assert_eq!(first, second);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(cache.entries.iter().all(Option::is_none));
+    }
 
     #[test]
     fn argument_transfer_moves_only_the_suffix_and_keeps_caller_storage() {

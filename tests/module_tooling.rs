@@ -541,3 +541,42 @@ fn cycle_notes_skip_completed_siblings_and_keep_active_edges_in_order() {
         [("a.srp", 2, "\"b.srp\""), ("b.srp", 3, "\"c.srp\"")]
     );
 }
+
+#[test]
+fn indexed_module_excerpts_match_single_source_rendering_at_unicode_and_eof_offsets() {
+    use scarp::diagnostics::Diagnostic;
+
+    let mut source = "// é🌍\tन\r\n".repeat(1500);
+    let start = source.len();
+    source.push_str("// 👋 trailing context");
+    let program = compile(&[
+        (
+            "main.srp",
+            "import \"empty.srp\" as empty; import \"long.srp\" as long;",
+        ),
+        ("empty.srp", ""),
+        ("long.srp", &source),
+    ]);
+    let map = program.sources();
+    let file = &map.files()[2];
+    let base = file.range().start;
+    for local in [
+        Span::new(start + 4, start + 7), // Mid-scalar start clamps to the emoji.
+        Span::new(start + 7, start + 3), // Reversed end clamps to the start.
+        Span::new(source.len(), source.len()),
+        Span::new(source.len() + 60, source.len() + 500),
+    ] {
+        let global = Span::new(base + local.start, base + local.end);
+        let plain = Diagnostic::new(Kind::TypeMismatch, local, "excerpt");
+        let mapped = Diagnostic::new(Kind::TypeMismatch, global, "excerpt");
+        assert_eq!(map.render(&mapped), plain.render("long.srp", &source));
+    }
+    let empty = &map.files()[1];
+    let plain = Diagnostic::new(Kind::TypeMismatch, Span::default(), "empty");
+    let mapped = Diagnostic::new(
+        Kind::TypeMismatch,
+        Span::new(empty.range().start, empty.range().start),
+        "empty",
+    );
+    assert_eq!(map.render(&mapped), plain.render("empty.srp", ""));
+}

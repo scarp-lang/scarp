@@ -84,3 +84,52 @@ fn large_literal_still_reports_original_duplicate_and_discards_output() {
     assert!(stdout.is_empty());
     assert_eq!(scarp::check(&source).unwrap_err(), error);
 }
+
+#[test]
+fn identity_reorders_preserve_typed_empty_snapshots_and_signed_value_order() {
+    let source = r#"
+        bind a = [array: -0.0, 0.0];
+        bind l = [list: -0.0, 0.0];
+        print(array_swap(a, 1, 1), list_swap(l, 0, 0));
+        print(array_swap(a, 1, 0), list_swap(l, 0, 1));
+        print(array_reverse([array: -0.0]), list_reverse([list: -0.0]));
+        print(array_reverse([array: <float>]), list_reverse([list: <float>]));
+        print(a, l);
+    "#;
+    let checked = compile(source).unwrap();
+    let mut stdout = Vec::new();
+    execute(&checked, &mut stdout).unwrap();
+    assert_eq!(
+        stdout,
+        b"[array: -0.0, 0.0] [list: -0.0, 0.0]\n\
+          [array: 0.0, -0.0] [list: 0.0, -0.0]\n\
+          [array: -0.0] [list: -0.0]\n\
+          [array: <float>] [list: <float>]\n\
+          [array: -0.0, 0.0] [list: -0.0, 0.0]\n"
+    );
+}
+
+#[test]
+fn matching_invalid_indices_are_not_identity_shortcuts() {
+    for (expression, kind) in [
+        (
+            "array_swap([array: 1], 2, 2)",
+            scarp::diagnostics::DiagnosticKind::ArrayIndex,
+        ),
+        (
+            "list_swap([list: 1], 2, 2)",
+            scarp::diagnostics::DiagnosticKind::ListIndex,
+        ),
+    ] {
+        let source = format!("print(\"pending\"); print({expression});");
+        let checked = compile(&source).unwrap();
+        let mut stdout = Vec::new();
+        let scarp::RunError::Diagnostic(error) = execute(&checked, &mut stdout).unwrap_err() else {
+            panic!("expected runtime bounds diagnostic");
+        };
+        assert_eq!(error.kind, kind);
+        assert_eq!(&source[error.span.start..error.span.end], "2");
+        assert!(stdout.is_empty());
+        assert_eq!(scarp::check(&source).unwrap_err(), error);
+    }
+}

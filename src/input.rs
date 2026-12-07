@@ -350,6 +350,20 @@ impl<'a> InputState<'a> {
             // Charge raw payload before reserving, including terminators. This
             // bounds temporary input storage, not just the final shared string.
             budget.charge_text_allocation(count, span)?;
+            if let Some(index) = newline.filter(|_| bytes.is_empty()) {
+                // The first bounded chunk already contains a complete line.
+                // The old scratch growth would charge zero existing bytes.
+                // Copy directly into the immutable string; raw consumption
+                // still happens on UTF-8 errors, just as for chunked input.
+                let payload = &scan[..index];
+                let payload = payload.strip_suffix(b"\r").unwrap_or(payload);
+                let line = std::str::from_utf8(payload)
+                    .map(Value::from)
+                    .map_err(|_| invalid_line_encoding(span));
+                reader.consume(count);
+                self.consumed += count;
+                return line;
+            }
             let needed = bytes.len() + count;
             if needed > bytes.capacity() {
                 // Bounded geometric growth avoids quadratic reallocation with
@@ -376,16 +390,18 @@ impl<'a> InputState<'a> {
                 break;
             }
         }
-        let text = String::from_utf8(bytes).map_err(|_| {
-            Diagnostic::new(
-                Kind::InputEncoding,
-                span,
-                "program input line is not valid UTF-8",
-            )
-            .with_help("encode program input as UTF-8; invalid bytes are never replaced silently")
-        })?;
+        let text = String::from_utf8(bytes).map_err(|_| invalid_line_encoding(span))?;
         Ok(Value::from(text))
     }
+}
+
+fn invalid_line_encoding(span: Span) -> Diagnostic {
+    Diagnostic::new(
+        Kind::InputEncoding,
+        span,
+        "program input line is not valid UTF-8",
+    )
+    .with_help("encode program input as UTF-8; invalid bytes are never replaced silently")
 }
 
 fn prompt_io(span: Span) -> Diagnostic {

@@ -181,3 +181,36 @@ fn terminal_child_groups_resume_an_earlier_parent() {
     assert_eq!(run.stdout, b"1 2 3 4\n");
     assert!(run.stderr.is_empty());
 }
+
+#[test]
+fn repeated_unicode_literal_charges_bytes_per_visit_without_committing_output_on_failure() {
+    let program = Program::new(
+        r#"
+        pure funcra label() -> string { return "éन"; }
+        print("pending");
+        var count = 0;
+        repeat 20 as index { count += text_len(label()); }
+        print(count);
+        "#,
+    );
+    // "éन" occupies 5 UTF-8 bytes even when every call returns the same
+    // physical backing. Raw output literals belong to the capture budget.
+    for mode in ["run", "check"] {
+        let exact = program.invoke(mode, &["--max-text-bytes", "100"]);
+        assert!(exact.status.success(), "{exact:?}");
+        assert_eq!(
+            exact.stdout,
+            if mode == "run" {
+                b"pending\n40\n".as_slice()
+            } else {
+                b""
+            }
+        );
+        assert!(exact.stderr.is_empty());
+        let rejected = program.invoke(mode, &["--max-text-bytes", "99"]);
+        assert_eq!(rejected.status.code(), Some(1));
+        assert!(rejected.stdout.is_empty());
+        let diagnostic = String::from_utf8(rejected.stderr).unwrap();
+        assert!(diagnostic.contains("--max-text-bytes"), "{diagnostic}");
+    }
+}

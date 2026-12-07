@@ -8,6 +8,7 @@ pub(super) struct TemporaryLayout {
     slots: Vec<usize>,
     count: usize,
     r11: bool,
+    has_branches: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +105,7 @@ impl TemporaryLayout {
             slots,
             count,
             r11: false,
+            has_branches: false,
         })
     }
 
@@ -215,6 +217,7 @@ impl TemporaryLayout {
             slots,
             count,
             r11: false,
+            has_branches: true,
         })
     }
 
@@ -237,6 +240,10 @@ impl TemporaryLayout {
                 | Operation::Index { .. }
                 | Operation::Native { .. } => true,
             });
+    }
+
+    pub(super) fn has_branches(&self) -> bool {
+        self.has_branches
     }
 
     pub(super) fn count(&self) -> usize {
@@ -299,6 +306,7 @@ mod tests {
         let expression = expression(&source);
         let layout = plan(&expression).unwrap();
         assert_eq!(layout.count(), 3);
+        assert!(!layout.has_branches());
         assert!(expression.registers.len() > 400);
         assert_eq!(layout, plan(&expression).unwrap());
         assert!(layout.slot(expression.root).is_ok());
@@ -365,6 +373,7 @@ mod tests {
             .unwrap();
         let layout = plan(expression).unwrap();
         assert_eq!(layout.count(), 3);
+        assert!(layout.has_branches());
         assert_eq!(layout, plan(expression).unwrap());
         let mut allocated = plan(expression).unwrap();
         allocated.allocate_r11(expression);

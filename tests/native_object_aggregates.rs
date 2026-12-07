@@ -225,3 +225,40 @@ int main(int argc, char **argv) {
     }
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn wide_stack_lane_inventories_emit_one_indexed_load_after_a_bounds_check() {
+    // The live left operand keeps R11 occupied while the array lanes are
+    // loaded into consecutive stack slots. A direct return also exercises
+    // the fallback where one lane is held in R11.
+    let lanes = (0..32)
+        .map(|lane| (lane * 3).to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let emit = |expression| {
+        let source = format!(
+            "pure funcra entry(index: integer, x: integer) -> integer {{
+                bind lanes = [array: {lanes}];
+                return {expression};
+            }}"
+        );
+        emit_elf64_bounded_integer_entry_with_layout(
+            &source,
+            "entry",
+            200,
+            BOUNDED_INTEGER_ENTRY_MAX_STACK_BYTES,
+        )
+        .unwrap()
+        .kernel
+    };
+    let indexed = emit("x + lanes[index]");
+    let fallback = emit("lanes[index]");
+    let has_indexed_load = |object: &[u8]| {
+        object
+            .windows(4)
+            .any(|bytes| bytes == [0x48, 0x8b, 0x84, 0xcc])
+    };
+    assert!(has_indexed_load(&indexed.object));
+    assert!(!has_indexed_load(&fallback.object));
+    assert!(indexed.object.len() + 200 < fallback.object.len());
+}
