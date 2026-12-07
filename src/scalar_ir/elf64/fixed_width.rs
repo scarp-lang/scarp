@@ -7,15 +7,19 @@ use crate::native_object::{
 };
 
 impl Code {
-    /// All signed values are sign-extended and unsigned values zero-extended.
+    /// Restore canonical lane bits without modifying arithmetic flags.
     pub(super) fn normalize_width(&mut self, width: IntegerWidth) -> Result<(), Diagnostic> {
-        let shift = 64 - width.bits;
-        if shift != 0 {
-            self.push(&[0x48, 0xc1, 0xe0, shift])?; // shl rax, shift
-            let mod_rm = if width.signed { 0xf8 } else { 0xe8 };
-            self.push(&[0x48, 0xc1, mod_rm, shift])?;
-        }
-        Ok(())
+        let instruction: &[u8] = match (width.bits, width.signed) {
+            (8, true) => &[0x48, 0x0f, 0xbe, 0xc0],  // movsx rax, al
+            (16, true) => &[0x48, 0x0f, 0xbf, 0xc0], // movsx rax, ax
+            (32, true) => &[0x48, 0x63, 0xc0],       // movsxd rax, eax
+            (8, false) => &[0x0f, 0xb6, 0xc0],       // movzx eax, al
+            (16, false) => &[0x0f, 0xb7, 0xc0],      // movzx eax, ax
+            (32, false) => &[0x89, 0xc0],            // mov eax, eax clears upper bits
+            (64, _) => return Ok(()),
+            _ => return Err(invalid(Span::default())),
+        };
+        self.push(instruction)
     }
 
     fn check_width(
@@ -145,6 +149,29 @@ impl Code {
                 self.check_width(width, CHECKED_KERNEL_INTEGER_OVERFLOW, span)
             }
             _ => Err(invalid(span)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lane_normalization_uses_one_extension_and_no_instruction_at_full_width() {
+        for (bits, signed, expected) in [
+            (8, true, &[0x48, 0x0f, 0xbe, 0xc0][..]),
+            (16, true, &[0x48, 0x0f, 0xbf, 0xc0][..]),
+            (32, true, &[0x48, 0x63, 0xc0][..]),
+            (8, false, &[0x0f, 0xb6, 0xc0][..]),
+            (16, false, &[0x0f, 0xb7, 0xc0][..]),
+            (32, false, &[0x89, 0xc0][..]),
+            (64, false, &[][..]),
+            (64, true, &[][..]),
+        ] {
+            let mut code = Code::new(1, true).unwrap();
+            code.normalize_width(IntegerWidth { bits, signed }).unwrap();
+            assert_eq!(code.data, expected, "{bits}/{signed}");
         }
     }
 }

@@ -182,6 +182,51 @@ fn filter_keeps_global_test_limit_and_help_contracts() {
     }
 }
 
+#[test]
+fn non_source_files_count_toward_the_directory_scan_limit() {
+    let ws = Workspace::new();
+    let root = ws.project();
+    let test_dir = root.join("tests");
+    fs::write(test_dir.join("selected.srp"), "assert(true);").unwrap();
+    for n in 0..4095 {
+        fs::write(test_dir.join(format!("ignored-{n:04}.txt")), []).unwrap();
+    }
+    let at_limit = run(
+        &root,
+        &["test", "--list", "--json=v2", "--filter", "selected"],
+    );
+    assert!(at_limit.status.success(), "{at_limit:?}");
+    assert!(at_limit.stderr.is_empty());
+    assert_eq!(
+        at_limit.stdout,
+        b"{\"schema_version\":2,\"mode\":\"list\",\"discovered\":1,\"passed\":0,\"failed\":0,\"tests\":[{\"path\":\"tests/selected.srp\",\"status\":\"discovered\"}]}\n"
+    );
+
+    // A non-.srp directory also counts as one immediate entry. Discovery
+    // never descends into it, even for the filter matching its name.
+    let extra = test_dir.join("selected-directory");
+    fs::create_dir(&extra).unwrap();
+    fs::write(extra.join("ignored.srp"), "assert(false);").unwrap();
+    for args in [
+        &["test", "--list"][..],
+        &["test", "--list", "--json", "--filter", "selected"][..],
+        &["test", "--json=v2", "--filter", "no-match"][..],
+        &["test", "--filter", "selected"][..],
+    ] {
+        let rejected = run(&root, args);
+        assert_eq!(rejected.status.code(), Some(1), "{args:?}: {rejected:?}");
+        assert!(rejected.stdout.is_empty(), "{args:?}: {rejected:?}");
+        assert_eq!(
+            rejected.stderr,
+            b"error: too many entries in project tests/ (scan limit 4096)\n"
+        );
+    }
+    fs::remove_file(test_dir.join("ignored-0000.txt")).unwrap();
+    let admitted = run(&root, &["test", "--list", "--filter", "selected"]);
+    assert!(admitted.status.success(), "{admitted:?}");
+    assert_eq!(admitted.stdout, b"tests/selected.srp\n1 tests discovered\n");
+}
+
 #[cfg(unix)]
 #[test]
 fn unmatched_symlink_still_fails_discovery_without_running_sources() {

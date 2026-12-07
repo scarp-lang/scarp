@@ -96,7 +96,7 @@ struct Line {
 }
 #[derive(Debug)]
 struct EditorData {
-    lines: Vec<Vec<Line>>,
+    files: Vec<FileCoordinates>,
     total_lines: usize,
 }
 
@@ -129,70 +129,181 @@ fn append_line(
     Ok(())
 }
 
-fn index_lines(
-    source: &str,
-    total: &mut usize,
-    limits: EditorLimits,
-) -> Result<Vec<Line>, EditorBuildError> {
-    let bytes = source.as_bytes();
-    let mut lines = Vec::new();
-    let mut start = 0;
-    let mut offset = 0;
-    while offset < bytes.len() {
-        let byte = bytes[offset];
-        if byte == b'\n' || byte == b'\r' {
-            append_line(&mut lines, total, limits, Line { start, end: offset })?;
-            if byte == b'\r' && bytes.get(offset + 1) == Some(&b'\n') {
-                offset += 1;
-            }
-            start = offset + 1;
-        }
-        offset += 1;
-    }
-    append_line(
-        &mut lines,
-        total,
-        limits,
-        Line {
-            start,
-            end: bytes.len(),
-        },
-    )?;
-    Ok(lines)
+// At most one entry per 256 source bytes; no per-line checkpoint
+// allocation or additional per-line metadata. UTF-8 scalars may move a
+// checkpoint up to three bytes past the intended boundary.
+const CHECKPOINT_STRIDE: usize = 256;
+
+#[derive(Debug, Clone, Copy)]
+struct Checkpoint {
+    byte: usize,
+    units: u32,
+}
+#[derive(Debug)]
+struct FileCoordinates {
+    lines: Vec<Line>,
+    checkpoints: Vec<Checkpoint>,
 }
 
-fn utf16_to_offset(source: &str, lines: &[Line], at: Utf16Position) -> Option<usize> {
-    let line = *lines.get(at.line as usize)?;
-    let contents = source.get(line.start..line.end)?;
-    let mut units = 0u32;
-    for (offset, scalar) in contents.char_indices() {
-        if units == at.character {
-            return Some(line.start + offset);
+impl FileCoordinates {
+    fn index(
+        source: &str,
+        total: &mut usize,
+        limits: EditorLimits,
+    ) -> Result<Self, EditorBuildError> {
+        let bytes = source.as_bytes();
+        let mut index = Self {
+            lines: Vec::new(),
+            checkpoints: Vec::new(),
+        };
+        let mut start = 0;
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let byte = bytes[offset];
+            if byte == b'\n' || byte == b'\r' {
+                index.push_line(source, total, limits, Line { start, end: offset })?;
+                if byte == b'\r' && bytes.get(offset + 1) == Some(&b'\n') {
+                    offset += 1;
+                }
+                start = offset + 1;
+            }
+            offset += 1;
         }
-        units = units.checked_add(scalar.len_utf16() as u32)?;
-        if units > at.character {
+        index.push_line(
+            source,
+            total,
+            limits,
+            Line {
+                start,
+                end: bytes.len(),
+            },
+        )?;
+        Ok(index)
+    }
+
+    fn push_line(
+        &mut self,
+        source: &str,
+        total: &mut usize,
+        limits: EditorLimits,
+        line: Line,
+    ) -> Result<(), EditorBuildError> {
+        append_line(&mut self.lines, total, limits, line)?;
+        if line.end - line.start <= CHECKPOINT_STRIDE {
+            return Ok(());
+        }
+        let mut last = 0;
+        let mut units = 0u32;
+        for (relative, scalar) in source[line.start..line.end].char_indices() {
+            if relative - last >= CHECKPOINT_STRIDE {
+                self.checkpoints
+                    .try_reserve(1)
+                    .map_err(|_| EditorBuildError::Allocation)?;
+                self.checkpoints.push(Checkpoint {
+                    byte: line.start + relative,
+                    units,
+                });
+                last = relative;
+            }
+            // Keep the same query-time rejection if a caller admits files
+            // larger than the representable UTF-16 coordinate range.
+            let Some(next) = units.checked_add(scalar.len_utf16() as u32) else {
+                break;
+            };
+            units = next;
+        }
+        Ok(())
+    }
+
+    fn line_checkpoints(&self, line: Line) -> &[Checkpoint] {
+        let start = self
+            .checkpoints
+            .partition_point(|point| point.byte < line.start);
+        let end = self.checkpoints[start..].partition_point(|point| point.byte < line.end);
+        &self.checkpoints[start..start + end]
+    }
+
+    fn byte_at(&self, source: &str, at: Utf16Position) -> Option<usize> {
+        let line = *self.lines.get(at.line as usize)?;
+        let anchor = if line.end - line.start <= CHECKPOINT_STRIDE {
+            Checkpoint {
+                byte: line.start,
+                units: 0,
+            }
+        } else {
+            nearest(
+                self.line_checkpoints(line),
+                |point| point.units <= at.character,
+                line.start,
+            )
+        };
+        let contents = source.get(anchor.byte..line.end)?;
+        let mut units = anchor.units;
+        for (offset, scalar) in contents.char_indices() {
+            if units == at.character {
+                return Some(anchor.byte + offset);
+            }
+            units = units.checked_add(scalar.len_utf16() as u32)?;
+            if units > at.character {
+                return None;
+            }
+        }
+        (units == at.character).then_some(line.end)
+    }
+
+    fn position_at(&self, source: &str, byte: usize) -> Option<Utf16Position> {
+        if !source.is_char_boundary(byte) {
             return None;
         }
+        let id = self
+            .lines
+            .partition_point(|line| line.start <= byte)
+            .checked_sub(1)?;
+        let line = self.lines[id];
+        if byte > line.end {
+            return None; // Inside CRLF, outside the line contents.
+        }
+        // Absolute bytes are already ordered across the entire file. The
+        // preceding point belongs to this line only if it follows its start.
+        let anchor = if byte - line.start >= CHECKPOINT_STRIDE {
+            let candidate = nearest(&self.checkpoints, |point| point.byte <= byte, line.start);
+            if candidate.byte >= line.start {
+                candidate
+            } else {
+                Checkpoint {
+                    byte: line.start,
+                    units: 0,
+                }
+            }
+        } else {
+            Checkpoint {
+                byte: line.start,
+                units: 0,
+            }
+        };
+        let contents = source.get(anchor.byte..byte)?;
+        let units = contents.chars().try_fold(anchor.units, |units, scalar| {
+            units.checked_add(scalar.len_utf16() as u32)
+        })?;
+        Some(Utf16Position::new(u32::try_from(id).ok()?, units))
     }
-    (units == at.character).then_some(line.end)
 }
-fn offset_to_utf16(source: &str, lines: &[Line], offset: usize) -> Option<Utf16Position> {
-    if !source.is_char_boundary(offset) {
-        return None;
-    }
-    let id = lines
-        .partition_point(|line| line.start <= offset)
-        .checked_sub(1)?;
-    let line = lines[id];
-    if offset > line.end {
-        return None; // Within CRLF or after a line's content boundary.
-    }
-    let contents = source.get(line.start..offset)?;
-    let mut units = 0u32;
-    for scalar in contents.chars() {
-        units = units.checked_add(scalar.len_utf16() as u32)?;
-    }
-    Some(Utf16Position::new(u32::try_from(id).ok()?, units))
+
+fn nearest(
+    checkpoints: &[Checkpoint],
+    predicate: impl FnMut(&Checkpoint) -> bool,
+    start: usize,
+) -> Checkpoint {
+    checkpoints
+        .partition_point(predicate)
+        .checked_sub(1)
+        .map_or(
+            Checkpoint {
+                byte: start,
+                units: 0,
+            },
+            |i| checkpoints[i],
+        )
 }
 
 impl EditorSnapshot {
@@ -214,8 +325,8 @@ impl EditorSnapshot {
                 actual: versions.len(),
             });
         }
-        let mut lines = Vec::new();
-        lines
+        let mut coordinates = Vec::new();
+        coordinates
             .try_reserve(files.len())
             .map_err(|_| EditorBuildError::Allocation)?;
         let mut total_lines = 0;
@@ -224,7 +335,7 @@ impl EditorSnapshot {
                 .sources()
                 .source(source)
                 .expect("source map file count is authoritative");
-            lines.push(index_lines(text, &mut total_lines, limits)?);
+            coordinates.push(FileCoordinates::index(text, &mut total_lines, limits)?);
         }
         let mut retained_versions = Vec::new();
         retained_versions
@@ -234,7 +345,10 @@ impl EditorSnapshot {
         Ok(Self {
             index: index.clone(),
             versions: Arc::new(retained_versions),
-            data: Arc::new(EditorData { lines, total_lines }),
+            data: Arc::new(EditorData {
+                files: coordinates,
+                total_lines,
+            }),
         })
     }
 
@@ -254,7 +368,7 @@ impl EditorSnapshot {
         self.data.total_lines
     }
     pub fn line_count(&self, source: SourceId) -> Option<usize> {
-        self.data.lines.get(source).map(Vec::len)
+        self.data.files.get(source).map(|index| index.lines.len())
     }
 
     /// Check *all* loaded documents before any symbol/range lookup. A changed
@@ -286,20 +400,13 @@ impl EditorSnapshot {
         position: Utf16Position,
     ) -> Result<usize, EditorQueryError> {
         self.ensure_current(versions)?;
-        let text = self
-            .index
-            .sources()
-            .source(source)
-            .ok_or(EditorQueryError::UnknownSource)?;
-        let lines = self
-            .data
-            .lines
-            .get(source)
-            .ok_or(EditorQueryError::UnknownSource)?;
-        utf16_to_offset(text, lines, position).ok_or(EditorQueryError::InvalidCoordinate)
+        let (text, coordinates) = self.file_coordinates(source)?;
+        coordinates
+            .byte_at(text, position)
+            .ok_or(EditorQueryError::InvalidCoordinate)
     }
 
-    /// Binary-search the source line before scanning just that line's scalars.
+    /// Binary-search the line and start from its nearest scalar checkpoint.
     pub fn byte_to_utf16(
         &self,
         versions: &[u64],
@@ -307,17 +414,27 @@ impl EditorSnapshot {
         byte: usize,
     ) -> Result<Utf16Position, EditorQueryError> {
         self.ensure_current(versions)?;
+        let (text, coordinates) = self.file_coordinates(source)?;
+        coordinates
+            .position_at(text, byte)
+            .ok_or(EditorQueryError::InvalidCoordinate)
+    }
+
+    fn file_coordinates(
+        &self,
+        source: SourceId,
+    ) -> Result<(&str, &FileCoordinates), EditorQueryError> {
         let text = self
             .index
             .sources()
             .source(source)
             .ok_or(EditorQueryError::UnknownSource)?;
-        let lines = self
+        let coordinates = self
             .data
-            .lines
+            .files
             .get(source)
             .ok_or(EditorQueryError::UnknownSource)?;
-        offset_to_utf16(text, lines, byte).ok_or(EditorQueryError::InvalidCoordinate)
+        Ok((text, coordinates))
     }
 
     /// Ok(None) means a valid coordinate without a symbol; errors mean the
@@ -341,8 +458,13 @@ impl EditorSnapshot {
         if location.span.start > location.span.end {
             return Err(EditorQueryError::InvalidCoordinate);
         }
-        let start = self.byte_to_utf16(versions, location.source, location.span.start)?;
-        let end = self.byte_to_utf16(versions, location.source, location.span.end)?;
+        let (text, coordinates) = self.file_coordinates(location.source)?;
+        let start = coordinates
+            .position_at(text, location.span.start)
+            .ok_or(EditorQueryError::InvalidCoordinate)?;
+        let end = coordinates
+            .position_at(text, location.span.end)
+            .ok_or(EditorQueryError::InvalidCoordinate)?;
         Ok(Utf16Range { start, end })
     }
 

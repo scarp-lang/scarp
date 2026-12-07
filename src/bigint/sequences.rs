@@ -93,7 +93,7 @@ impl BigInt {
         if k == 0 {
             return Self::from_integer(1, budget, span);
         }
-        range_product(n - k + 1, n, budget, span)
+        super::utilities::product_range(n - k + 1, n, budget, span)
     }
 
     pub(crate) fn next_prime(&self, budget: &mut Budget, span: Span) -> Result<Self, Diagnostic> {
@@ -213,20 +213,33 @@ impl BigInt {
     ) -> Result<Self, Diagnostic> {
         let digits = self.decimal_digits();
         budget.check_bigint_digits(digits, span)?;
-        budget.charge((digits as u64).saturating_mul(3), span)?;
-        if self.is_zero() {
+        budget.charge(self.limbs.len().max(1) as u64, span)?;
+        let Some(first) = self.limbs.iter().position(|&limb| limb != 0) else {
             return Ok(self.clone());
+        };
+        // Trailing base-10^9 zero groups would become leading zeroes in
+        // the reversal. Omit them before charging the output allocation.
+        let active = &self.limbs[first..];
+        let active_digits = (digits - first * 9) as u64;
+        budget.charge(
+            active_digits.saturating_add((active.len() as u64).saturating_mul(3)),
+            span,
+        )?;
+        let mut limbs = buffer(active.len(), budget, span)?;
+        let (leading, rest) = active.split_last().expect("nonzero magnitude");
+        let width = (digits - 1) % 9 + 1;
+        let scale = 10_u64.pow(width as u32);
+        let mut carry = u64::from(reverse_decimal_block(*leading, width));
+        for &limb in rest.iter().rev() {
+            // The reversed partial leading group is the least-significant
+            // part of the output. Each following full block is offset by
+            // that width, so one carry assembles adjacent reversed blocks.
+            let column = u64::from(reverse_decimal_block(limb, 9)) * scale + carry;
+            limbs.push((column % BASE) as u32);
+            carry = column / BASE;
         }
-        let mut limbs = buffer(digits.div_ceil(9), budget, span)?;
-        limbs.resize(digits.div_ceil(9), 0);
-        let mut position = digits;
-        for &limb in self.limbs.iter() {
-            let mut value = limb;
-            for _ in 0..9.min(position) {
-                position -= 1;
-                limbs[position / 9] += (value % 10) * 10_u32.pow((position % 9) as u32);
-                value /= 10;
-            }
+        if carry != 0 {
+            limbs.push(carry as u32);
         }
         finish(limbs, self.is_negative(), budget, span)
     }
@@ -385,6 +398,15 @@ fn next_prime_word(n: u64, budget: &mut Budget, span: Span) -> Result<Option<u64
     }
 }
 
+fn reverse_decimal_block(mut limb: u32, width: usize) -> u32 {
+    let mut reversed = 0;
+    for _ in 0..width {
+        reversed = reversed * 10 + limb % 10;
+        limb /= 10;
+    }
+    reversed
+}
+
 fn domain(span: Span, message: &str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::NumericDomain, span, message)
 }
@@ -485,17 +507,6 @@ fn multiply_selection_limb_buffer(
         carry /= radix;
     }
     Ok(())
-}
-
-fn range_product(lo: i64, hi: i64, budget: &mut Budget, span: Span) -> Result<BigInt, Diagnostic> {
-    budget.charge(1, span)?;
-    if lo == hi {
-        return BigInt::from_integer(lo, budget, span);
-    }
-    let mid = lo + (hi - lo) / 2;
-    let a = range_product(lo, mid, budget, span)?;
-    let b = range_product(mid + 1, hi, budget, span)?;
-    multiply(&a, &b, budget, span)
 }
 
 // Size-decreasing recursion: at most 63 frames for an i64 index.

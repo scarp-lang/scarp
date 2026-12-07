@@ -63,25 +63,105 @@ fn distance_components(
     Ok((scale, compensated(squares, Span::default())?))
 }
 
-fn cosine_components(
-    tensor: &NumericTensor,
-    row: usize,
+// Backward Euclidean distance needs only a direction. An unrepresentable
+// forward distance does not make that direction, or its adjoint, invalid.
+fn backward_distance_components(
+    left: &NumericTensor,
+    right: &NumericTensor,
+    left_row: usize,
+    right_row: usize,
     width: usize,
-) -> Result<(f64, f64), Diagnostic> {
-    let scale = (0..width)
-        .map(|column| tensor.cells()[row * width + column].get().abs())
-        .fold(0.0_f64, f64::max);
-    if scale == 0.0 {
-        return Err(domain(
-            Span::default(),
-            "cosine similarity requires nonzero row vectors",
-        ));
+) -> Result<(f64, f64, bool), Diagnostic> {
+    match distance_components(left, right, left_row, right_row, width) {
+        Ok((scale, sum)) => return Ok((scale, sum, false)),
+        Err(error) if error.kind == DiagnosticKind::NonFiniteNumber => {}
+        Err(error) => return Err(error),
     }
-    let squares = (0..width).map(|column| {
-        let value = tensor.cells()[row * width + column].get() / scale;
-        Ok(value * value)
+    // At least one raw difference is out of range. Its half is finite and
+    // nonzero; every other component is bounded by the same scaled maximum.
+    let half_differences = || {
+        (0..width).map(|column| {
+            left.cells()[left_row * width + column].get() * 0.5
+                - right.cells()[right_row * width + column].get() * 0.5
+        })
+    };
+    let scale = half_differences().map(f64::abs).fold(0.0, f64::max);
+    let squares = half_differences().map(|value| {
+        let normalized = value / scale;
+        Ok(normalized * normalized)
     });
-    Ok((scale, compensated(squares, Span::default())?.sqrt()))
+    Ok((scale, compensated(squares, Span::default())?, true))
+}
+
+fn weighted_euclidean_direction(
+    left: f64,
+    right: f64,
+    scale: f64,
+    norm: f64,
+    half_scale: bool,
+    upstream: f64,
+) -> f64 {
+    let difference = left - right;
+    if !difference.is_finite() {
+        let half_difference = left * 0.5 - right * 0.5;
+        return upstream * ((half_difference / scale) / norm);
+    }
+    if difference == 0.0 {
+        return 0.0;
+    }
+    let factor = if half_scale { 0.5 } else { 1.0 };
+    let normalization = (difference / scale) * factor;
+    let direction = normalization / norm;
+    if direction.is_normal() && normalization.is_normal() {
+        upstream * direction
+    } else {
+        // Carry the small raw component and the upstream exponent together;
+        // rounding a direction before weighting can erase a finite result.
+        exponent_product_ratio([upstream, difference, factor, norm.recip()], scale)
+    }
+}
+
+/// A borrowed, already checked view of one cosine row. Forward similarity
+/// and its adjoint use exactly the same dot normalization.
+struct CosineRow<'a> {
+    cells: &'a [FiniteFloat],
+    scale: f64,
+    norm: f64,
+}
+
+impl<'a> CosineRow<'a> {
+    fn new(tensor: &'a NumericTensor, row: usize, width: usize) -> Result<Self, Diagnostic> {
+        let cells = &tensor.cells()[row * width..(row + 1) * width];
+        let scale = cells
+            .iter()
+            .map(|cell| cell.get().abs())
+            .fold(0.0, f64::max);
+        if scale == 0.0 {
+            return Err(domain(
+                Span::default(),
+                "cosine similarity requires nonzero row vectors",
+            ));
+        }
+        let squares = cells.iter().map(|cell| {
+            let value = cell.get() / scale;
+            Ok(value * value)
+        });
+        let norm = compensated(squares, Span::default())?.sqrt();
+        Ok(Self { cells, scale, norm })
+    }
+
+    fn normalized(&self) -> impl Iterator<Item = f64> + '_ {
+        self.cells.iter().map(|cell| cell.get() / self.scale)
+    }
+
+    fn similarity(&self, other: &Self) -> Result<f64, Diagnostic> {
+        let terms = self
+            .normalized()
+            .zip(other.normalized())
+            .map(|(left, right)| Ok(left * right));
+        let dot = compensated(terms, Span::default())?;
+        finite_number(dot / (self.norm * other.norm), Span::default()).map(FiniteFloat::get)
+    }
 }
 
 fn pair_value(
@@ -106,14 +186,9 @@ fn pair_value(
             }
         }
         PairwiseMetric::CosineSimilarity => {
-            let (left_scale, left_norm) = cosine_components(left, left_row, width)?;
-            let (right_scale, right_norm) = cosine_components(right, right_row, width)?;
-            let terms = (0..width).map(|column| {
-                Ok((left.cells()[left_row * width + column].get() / left_scale)
-                    * (right.cells()[right_row * width + column].get() / right_scale))
-            });
-            let dot = compensated(terms, Span::default())?;
-            finite_number(dot / (left_norm * right_norm), Span::default()).map(FiniteFloat::get)
+            let left = CosineRow::new(left, left_row, width)?;
+            let right = CosineRow::new(right, right_row, width)?;
+            left.similarity(&right)
         }
     }
 }
@@ -247,8 +322,8 @@ pub(crate) fn pairwise_backward_with_budget(
                     }
                 }
                 PairwiseMetric::Euclidean => {
-                    let (scale, sum) =
-                        distance_components(left, right, left_row, right_row, width)?;
+                    let (scale, sum, half_scale) =
+                        backward_distance_components(left, right, left_row, right_row, width)?;
                     if scale == 0.0 {
                         continue;
                     }
@@ -256,10 +331,18 @@ pub(crate) fn pairwise_backward_with_budget(
                     for column in 0..width {
                         let li = left_row * width + column;
                         let ri = right_row * width + column;
-                        let direction = ((left.cells()[li].get() - right.cells()[ri].get())
-                            / scale)
-                            / normalized_norm;
-                        let contribution = finite_number(g * direction, Span::default())?.get();
+                        let contribution = finite_number(
+                            weighted_euclidean_direction(
+                                left.cells()[li].get(),
+                                right.cells()[ri].get(),
+                                scale,
+                                normalized_norm,
+                                half_scale,
+                                g,
+                            ),
+                            Span::default(),
+                        )?
+                        .get();
                         grad_left[li] =
                             finite_number(grad_left[li].get() + contribution, Span::default())?;
                         grad_right[ri] =
@@ -267,18 +350,22 @@ pub(crate) fn pairwise_backward_with_budget(
                     }
                 }
                 PairwiseMetric::CosineSimilarity => {
-                    let (ls, ln) = cosine_components(left, left_row, width)?;
-                    let (rs, rn) = cosine_components(right, right_row, width)?;
-                    let cosine = pair_value(metric, left, right, left_row, right_row, width)?;
-                    for column in 0..width {
+                    let left_row_view = CosineRow::new(left, left_row, width)?;
+                    let right_row_view = CosineRow::new(right, right_row, width)?;
+                    let cosine = left_row_view.similarity(&right_row_view)?;
+                    let ln = left_row_view.norm;
+                    let rn = right_row_view.norm;
+                    for (column, (a, b)) in left_row_view
+                        .normalized()
+                        .zip(right_row_view.normalized())
+                        .enumerate()
+                    {
                         let li = left_row * width + column;
                         let ri = right_row * width + column;
-                        let a = left.cells()[li].get() / ls;
-                        let b = right.cells()[ri].get() / rs;
                         let da = b / (ln * rn) - cosine * a / (ln * ln);
                         let db = a / (ln * rn) - cosine * b / (rn * rn);
-                        let left = weighted_cosine_direction(da, ls, g);
-                        let right = weighted_cosine_direction(db, rs, g);
+                        let left = weighted_cosine_direction(da, left_row_view.scale, g);
+                        let right = weighted_cosine_direction(db, right_row_view.scale, g);
                         grad_left[li] = finite_number(
                             grad_left[li].get() + finite_number(left, Span::default())?.get(),
                             Span::default(),
