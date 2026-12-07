@@ -108,6 +108,80 @@ fn current_directory_project_verify_is_static_and_requires_a_project() {
 }
 
 #[test]
+fn verify_options_without_a_target_select_the_current_manifest() {
+    let workspace = Workspace::new();
+    let project = workspace.child("verify-options");
+    init(&project);
+    let entry = project.join("src/main.srp");
+    fs::write(&entry, "assert(false);\n").unwrap();
+    let implicit = inside(&["verify", "--diagnostic-format=json", "--"], &project);
+    assert!(implicit.status.success(), "{implicit:?}");
+    assert!(implicit.stdout.is_empty() && implicit.stderr.is_empty());
+
+    fs::write(&entry, "print(missing);\n").unwrap();
+    let implicit = inside(&["verify", "--diagnostic-format=json"], &project);
+    let explicit = inside(&["verify", "--diagnostic-format=json", "."], &project);
+    assert_eq!(implicit.status.code(), Some(1), "{implicit:?}");
+    assert_eq!(implicit.stdout, explicit.stdout);
+    assert_eq!(implicit.stderr, explicit.stderr);
+    assert!(String::from_utf8_lossy(&implicit.stderr).contains("\"code\":\"E0010\""));
+}
+
+#[test]
+fn run_options_without_a_target_keep_budgets_on_the_current_manifest() {
+    let workspace = Workspace::new();
+    let project = workspace.child("run-options");
+    init(&project);
+    let implicit = inside(&["run", "--max-steps", "50"], &project);
+    assert!(implicit.status.success(), "{implicit:?}");
+    assert_eq!(implicit.stdout, b"Hello from Scarp!\n");
+    assert!(implicit.stderr.is_empty());
+
+    let implicit = inside(
+        &["run", "--diagnostic-format=json", "--max-steps", "0"],
+        &project,
+    );
+    let explicit = inside(
+        &["run", "--diagnostic-format=json", "--max-steps", "0", "."],
+        &project,
+    );
+    assert_eq!(implicit.status.code(), Some(1), "{implicit:?}");
+    assert!(implicit.stdout.is_empty());
+    assert_eq!(implicit.stderr, explicit.stderr);
+    assert!(String::from_utf8_lossy(&implicit.stderr).contains("\"code\":\"E0017\""));
+}
+
+#[test]
+fn flags_preserve_explicit_priority_and_do_not_discover_parent_projects() {
+    let workspace = Workspace::new();
+    let project = workspace.child("no-ancestor-with-flags");
+    init(&project);
+    fs::write(project.join("scarp.project"), "not a valid manifest").unwrap();
+    fs::write(project.join("main.srp"), "print(44);\n").unwrap();
+    fs::write(project.join("examples/main.srp"), "print(33);\n").unwrap();
+
+    let invalid_manifest = inside(&["verify", "--diagnostic-format=json"], &project);
+    assert_eq!(
+        invalid_manifest.status.code(),
+        Some(1),
+        "{invalid_manifest:?}"
+    );
+    assert!(invalid_manifest.stdout.is_empty());
+    let explicit = inside(&["run", "--max-steps", "50", "main.srp"], &project);
+    assert!(explicit.status.success(), "{explicit:?}");
+    assert_eq!(explicit.stdout, b"44\n");
+
+    for args in [
+        &["verify", "--diagnostic-format=json"][..],
+        &["run", "--max-steps", "50"][..],
+    ] {
+        let nested = inside(args, &project.join("examples"));
+        assert_eq!(nested.status.code(), Some(2), "{args:?}: {nested:?}");
+        assert!(nested.stdout.is_empty(), "{args:?}: {nested:?}");
+    }
+}
+
+#[test]
 fn modern_projects_load_real_imports_and_verify_without_runtime_execution() {
     let workspace = Workspace::new();
     let project = workspace.child("multi-file");

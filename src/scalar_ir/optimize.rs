@@ -235,10 +235,13 @@ impl ScalarExpressionIr {
         let mut kept = vec![true; self.steps.len()];
         for (step, keep) in self.steps.iter().zip(&mut kept).rev() {
             let (writes, reads, _) = step.kind.register_accesses();
-            // Literals and moves have no runtime effects after verification.
-            // Work checks, calls and possibly failing operators remain.
+            // Literals and moves have no runtime effects. The enclosing
+            // program's definite-slot verifier proved every local load
+            // reads initialized storage. Keep the original Work checks and
+            // all calls or potentially failing operations.
             if matches!(writes, [Some(dst), None] if uses[dst] == 0)
-                && (literal(&step.kind) || matches!(step.kind, Operation::Move { .. }))
+                && (literal(&step.kind)
+                    || matches!(step.kind, Operation::Move { .. } | Operation::Load { .. }))
             {
                 *keep = false;
                 for source in reads.into_iter().flatten() {
@@ -415,6 +418,49 @@ mod tests {
         assert!(target > pc + 1);
         assert_eq!(jumps.next(), None);
         optimized.verify().unwrap();
+    }
+
+    #[test]
+    fn folding_a_constant_index_discards_only_unneeded_verified_local_loads() {
+        let lanes = (0..32)
+            .map(|x| x.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        for (index, expected_loads) in [("3 * 5 + 2", 2), ("x", 34), ("-1", 33)] {
+            let source = format!(
+                "pure funcra f(x: integer) -> integer {{
+                    bind lanes = [array: {lanes}];
+                    return x + lanes[{index}];
+                }}"
+            );
+            let compiled = crate::compile(&source).unwrap();
+            let program = ScalarProgramIr::lower_bounded_integer_function(&compiled, 16).unwrap();
+            program.verify().unwrap();
+            let original = program
+                .operations()
+                .iter()
+                .find_map(|step| match &step.kind {
+                    ProgramOp::Return { value } => Some(value),
+                    _ => None,
+                })
+                .unwrap();
+            let optimized = original.optimize_verified(None).unwrap();
+            let loads = |ir: &ScalarExpressionIr| {
+                ir.steps
+                    .iter()
+                    .filter(|step| matches!(step.kind, Operation::Load { .. }))
+                    .count()
+            };
+            assert_eq!(loads(&optimized), expected_loads, "{index}");
+            assert_eq!(work_spans(original), work_spans(&optimized), "{index}");
+            assert_eq!(
+                optimized
+                    .steps
+                    .iter()
+                    .any(|step| matches!(step.kind, Operation::Index { .. })),
+                index != "3 * 5 + 2",
+            );
+        }
     }
 
     #[test]

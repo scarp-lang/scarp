@@ -112,6 +112,70 @@ fn legacy_v1_manifest_has_unspecified_version_and_same_entry() {
 }
 
 #[test]
+fn project_consumers_accept_one_leading_utf8_bom_for_both_formats() {
+    let ws = Workspace::new();
+    let root = init(&ws, "bom-नमस्ते");
+    let modern = root.join("scarp.project");
+    let plain = fs::read_to_string(&modern).unwrap();
+    fs::write(&modern, format!("\u{feff}{plain}")).unwrap();
+
+    for args in [
+        &["verify"][..],
+        &["exec"][..],
+        &["project", "info", "--json"][..],
+    ] {
+        let result = cli(args, &root);
+        assert!(result.status.success(), "{args:?}: {result:?}");
+        assert!(result.stderr.is_empty());
+    }
+    let info = cli(&["project", "info", "--json"], &root);
+    let text = std::str::from_utf8(&info.stdout).unwrap();
+    assert!(text.contains("\"name\":\"bom-नमस्ते\""));
+    assert!(text.contains("\"format\":\"v2\""));
+
+    fs::remove_file(modern).unwrap();
+    fs::write(
+        root.join("Scarp.project"),
+        "\u{feff}scarp-project: 1\r\nname: legacy\r\nentry: src/main.srp\r\n",
+    )
+    .unwrap();
+    let info = cli(&["project", "info", "--json"], &root);
+    assert!(info.status.success(), "{info:?}");
+    assert!(String::from_utf8_lossy(&info.stdout).contains("\"format\":\"legacy-v1\""));
+    assert_eq!(cli(&["exec"], &root).stdout, b"Hello from Scarp!\n");
+}
+
+#[test]
+fn a_bom_counts_against_manifest_size_and_is_not_general_whitespace() {
+    let ws = Workspace::new();
+    let root = init(&ws, "bom-limits");
+    let manifest = root.join("scarp.project");
+    let plain = fs::read_to_string(&manifest).unwrap();
+    let mut exact = format!("\u{feff}{plain}").into_bytes();
+    exact.resize(4096, b' ');
+    fs::write(&manifest, &exact).unwrap();
+    assert!(cli(&["verify"], &root).status.success());
+    exact.push(b' ');
+    fs::write(&manifest, &exact).unwrap();
+    let oversized = cli(&["verify"], &root);
+    assert_eq!(oversized.status.code(), Some(1), "{oversized:?}");
+    assert!(String::from_utf8_lossy(&oversized.stderr).contains("exceeds 4096 bytes"));
+
+    for malformed in [
+        format!("\u{feff}\u{feff}{plain}"),
+        format!(" \u{feff}{plain}"),
+    ] {
+        fs::write(&manifest, malformed).unwrap();
+        let result = cli(&["project", "info", "--json"], &root);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(result.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("unexpected character in manifest")
+        );
+    }
+}
+
+#[test]
 fn json_metadata_escapes_quotes_and_keeps_unicode_readable() {
     let ws = Workspace::new();
     let root = init(&ws, "quoted");

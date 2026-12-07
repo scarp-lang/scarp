@@ -294,3 +294,93 @@ fn squared_vjp_retains_real_overflow_zero_weight_and_vector_budget() {
         Kind::VectorBudget
     );
 }
+
+#[test]
+fn cosine_vjp_compensates_extreme_scales_at_both_ends() {
+    let metric = PairwiseMetric::CosineSimilarity;
+    let tiny = f64::from_bits(1);
+    let min_normal = f64::MIN_POSITIVE;
+    for (left_scale, right_scale, weight, left_gradient, right_gradient) in [
+        (tiny, tiny, tiny, 1.0, 1.0),
+        (
+            tiny,
+            min_normal,
+            f64::from_bits(3),
+            3.0,
+            3.0 * 2.0_f64.powi(-52),
+        ),
+        (f64::MAX, f64::MAX, f64::MAX, 1.0, 1.0),
+        (min_normal, tiny, -tiny, -2.0_f64.powi(-52), -1.0),
+        (f64::MAX, 1.0, f64::MAX, 1.0, f64::MAX),
+    ] {
+        let a = t(&[left_scale, 0.0], &[1, 2]);
+        let b = t(&[0.0, right_scale], &[1, 2]);
+        let g = t(&[weight], &[1, 1]);
+        let (left, right) = pairwise_backward(metric, &a, &b, &g, LIMITS).unwrap();
+        assert_eq!(left, t(&[0.0, left_gradient], &[1, 2]));
+        assert_eq!(right, t(&[right_gradient, 0.0], &[1, 2]));
+        let (swapped_right, swapped_left) = pairwise_backward(metric, &b, &a, &g, LIMITS).unwrap();
+        assert_eq!((swapped_left, swapped_right), (left, right));
+    }
+}
+
+#[test]
+fn cosine_vjp_at_tiny_parallel_rows_does_not_construct_an_infinite_derivative() {
+    let minimum = f64::from_bits(1);
+    let x = t(&[minimum, 0.0], &[1, 2]);
+    let positive = t(&[minimum, 0.0], &[1, 2]);
+    let negative = t(&[-minimum, 0.0], &[1, 2]);
+    let metric = PairwiseMetric::CosineSimilarity;
+    for y in [positive, negative] {
+        let weight = t(&[f64::MAX], &[1, 1]);
+        let (left, right) = pairwise_backward(metric, &x, &y, &weight, LIMITS).unwrap();
+        assert_eq!(left, t(&[0.0, 0.0], &[1, 2]));
+        assert_eq!(right, left);
+    }
+    let other = t(&[0.0, minimum], &[1, 2]);
+    let weight = t(&[1.0], &[1, 1]);
+    assert_eq!(
+        pairwise_backward(metric, &x, &other, &weight, LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber,
+    );
+}
+
+fn exact_binary_power(exponent: i32) -> f64 {
+    match exponent {
+        ..=-1075 => 0.0,
+        -1074..=-1023 => f64::from_bits(1_u64 << (exponent + 1074)),
+        -1022..=1023 => f64::from_bits(((exponent + 1023) as u64) << 52),
+        _ => f64::INFINITY,
+    }
+}
+
+#[test]
+fn cosine_vjp_matches_exact_weight_over_scale_across_binary64_exponents() {
+    // The orthogonal basis rows have unit normalized norms, so each
+    // nonzero derivative is exactly ±2^(weight_exp - row_exp).
+    let exponents = [-1074, -1073, -1040, -1022, -511, -51, 0, 51, 512, 1023];
+    let metric = PairwiseMetric::CosineSimilarity;
+    for left_exp in exponents {
+        let a = t(&[exact_binary_power(left_exp), 0.0], &[1, 2]);
+        for right_exp in exponents {
+            let b = t(&[0.0, exact_binary_power(right_exp)], &[1, 2]);
+            for weight_exp in exponents {
+                for sign in [-1.0, 1.0] {
+                    let g = t(&[sign * exact_binary_power(weight_exp)], &[1, 1]);
+                    let left = exact_binary_power(weight_exp - left_exp);
+                    let right = exact_binary_power(weight_exp - right_exp);
+                    let result = pairwise_backward(metric, &a, &b, &g, LIMITS);
+                    if !left.is_finite() || !right.is_finite() {
+                        assert_eq!(result.unwrap_err().kind, Kind::NonFiniteNumber);
+                    } else {
+                        let (left_actual, right_actual) = result.unwrap();
+                        assert_eq!(left_actual, t(&[0.0, sign * left], &[1, 2]));
+                        assert_eq!(right_actual, t(&[sign * right, 0.0], &[1, 2]));
+                    }
+                }
+            }
+        }
+    }
+}

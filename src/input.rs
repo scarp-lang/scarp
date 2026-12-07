@@ -166,6 +166,11 @@ pub(crate) fn prompt_unavailable(span: Span) -> Diagnostic {
     )
 }
 
+pub(crate) fn end_of_input(span: Span) -> Diagnostic {
+    Diagnostic::new(Kind::InputEof, span, "end of input before a new line")
+        .with_help("supply another line; an empty line needs an LF or CRLF terminator")
+}
+
 fn limit(span: Span, message: &str) -> Diagnostic {
     Diagnostic::new(Kind::InputLimit, span, message).with_help(
         "reduce input or raise the relevant InputLimits / --max-input-* quota; line limits include CR/LF and the string ceiling still applies",
@@ -244,7 +249,7 @@ impl<'a> InputState<'a> {
         prompt: &str,
         budget: &mut Budget,
         span: Span,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Option<Value>, Diagnostic> {
         if self.reader.is_none() || self.prompt_writer.is_none() {
             return Err(prompt_unavailable(span));
         }
@@ -291,7 +296,7 @@ impl<'a> InputState<'a> {
         &mut self,
         budget: &mut Budget,
         span: Span,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Option<Value>, Diagnostic> {
         if self.reader.is_none() {
             return Err(unavailable(span));
         }
@@ -318,14 +323,9 @@ impl<'a> InputState<'a> {
             };
             if available.is_empty() {
                 if bytes.is_empty() {
-                    return Err(Diagnostic::new(
-                        Kind::InputEof,
-                        span,
-                        "end of input before a new line",
-                    )
-                    .with_help(
-                        "supply another line; an empty line needs an LF or CRLF terminator",
-                    ));
+                    // A caller may handle EOF as an ordinary result. Only
+                    // required reads construct a diagnostic for it.
+                    return Ok(None);
                 }
                 break;
             }
@@ -358,7 +358,7 @@ impl<'a> InputState<'a> {
                 let payload = &scan[..index];
                 let payload = payload.strip_suffix(b"\r").unwrap_or(payload);
                 let line = std::str::from_utf8(payload)
-                    .map(Value::from)
+                    .map(|text| Some(Value::from(text)))
                     .map_err(|_| invalid_line_encoding(span));
                 reader.consume(count);
                 self.consumed += count;
@@ -391,7 +391,7 @@ impl<'a> InputState<'a> {
             }
         }
         let text = String::from_utf8(bytes).map_err(|_| invalid_line_encoding(span))?;
-        Ok(Value::from(text))
+        Ok(Some(Value::from(text)))
     }
 }
 
@@ -443,8 +443,8 @@ mod tests {
         {
             let mut input =
                 InputState::interactive(&mut reader, &mut stdout, InputLimits::default());
-            let error = input.ask(">", &mut budget, span).unwrap_err();
-            assert_eq!(error.kind, Kind::InputEof);
+            assert!(input.ask(">", &mut budget, span).unwrap().is_none());
+            assert_eq!(input.usage(), (1, 0));
         }
         assert_eq!(stdout, b">");
         assert_eq!(reader.position(), 0);
@@ -505,10 +505,11 @@ mod tests {
 
         let mut writer = InterruptOnce(Vec::new(), false);
         let mut input = InputState::interactive(&mut reader, &mut writer, InputLimits::default());
-        let error = input
+        assert!(input
             .ask(">", &mut Budget::new(3), Span::default())
-            .unwrap_err();
-        assert_eq!(error.kind, Kind::InputEof);
+            .unwrap()
+            .is_none());
+        assert_eq!(input.usage(), (1, 0));
         assert_eq!(writer.0, b">");
     }
 
@@ -545,7 +546,8 @@ mod tests {
                 InputState::interactive(&mut reader, &mut writer, InputLimits::default());
             let result = input
                 .ask("Name: ", &mut Budget::new(64), Span::default())
-                .unwrap();
+                .unwrap()
+                .expect("a terminated input line");
             assert_eq!(result.as_str(), Some("Ada"));
         }
         assert_eq!(writer.bytes, b"Name: ");

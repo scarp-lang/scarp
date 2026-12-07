@@ -210,7 +210,7 @@ impl<'a> OutputValues<'a> {
         self,
         target: OutputTarget,
         newline: bool,
-        events: &mut Vec<OutputEvent<'a>>,
+        events: &mut QueuedOutput<'a>,
         spare: &mut Vec<PrintValue<'a>>,
     ) {
         let (first, mut rest) = match self {
@@ -239,6 +239,56 @@ impl<'a> OutputValues<'a> {
         if rest.capacity() > spare.capacity() && rest.capacity() <= MAX_SPARE_OUTPUT_VALUES {
             *spare = rest;
         }
+    }
+}
+
+/// Preserve total event order without scanning the other stream when an
+/// explicit flush selects a stream with no pending events.
+#[derive(Default)]
+struct QueuedOutput<'a> {
+    entries: Vec<OutputEvent<'a>>,
+    present: [bool; 2],
+}
+
+impl<'a> QueuedOutput<'a> {
+    fn stream_index(target: OutputTarget) -> usize {
+        match target {
+            OutputTarget::Stdout => 0,
+            OutputTarget::Stderr => 1,
+        }
+    }
+
+    fn push(&mut self, event: OutputEvent<'a>) {
+        self.present[Self::stream_index(event.target)] = true;
+        self.entries.push(event);
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn flush_selected(
+        &mut self,
+        target: OutputTarget,
+        writer: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        let stream = Self::stream_index(target);
+        if !self.present[stream] {
+            return writer.flush();
+        }
+        let mut kept = 0;
+        for index in 0..self.entries.len() {
+            if self.entries[index].target == target {
+                self.entries[index].write_to(writer)?;
+            } else {
+                self.entries.swap(kept, index);
+                kept += 1;
+            }
+        }
+        writer.flush()?;
+        self.entries.truncate(kept);
+        self.present[stream] = false;
+        Ok(())
     }
 }
 
@@ -587,7 +637,7 @@ fn run_plan<'a>(
     let mut live_slots = initial.environment.len();
     let mut frames = vec![initial];
     let mut spares = FrameStoragePool::default();
-    let mut events: Vec<OutputEvent> = Vec::new();
+    let mut events = QueuedOutput::default();
     let mut output_spare = Vec::new();
     let mut literals = LiteralCache::default();
     let mut calls = u64::from(is_host_call);
@@ -628,18 +678,10 @@ fn run_plan<'a>(
                                     )
                                     .with_help("check the selected host writer and its destination")
                                 };
+                                // Charge the same ordered queue work even
+                                // when presence metadata makes the scan unnecessary.
                                 budget.charge(events.len() as u64, span)?;
-                                let mut kept = 0;
-                                for index in 0..events.len() {
-                                    if events[index].target == target {
-                                        events[index].write_to(writer).map_err(failure)?;
-                                    } else {
-                                        events.swap(kept, index);
-                                        kept += 1;
-                                    }
-                                }
-                                writer.flush().map_err(failure)?;
-                                events.truncate(kept);
+                                events.flush_selected(target, writer).map_err(failure)?;
                             } else if capture {
                                 events.push(OutputEvent::flush(target));
                             }
@@ -650,28 +692,18 @@ fn run_plan<'a>(
                             input.ask(prompt.as_str().expect("typed prompt"), &mut budget, span)
                         } else {
                             input.read_line(&mut budget, span)
-                        };
+                        }?;
                         if builtin == IoBuiltin::TryReadLine {
-                            let (present, line) = match read {
-                                Ok(line) => (true, line),
-                                Err(error) if error.kind == DiagnosticKind::InputEof => {
-                                    (false, Value::from(""))
-                                }
-                                Err(error) => return Err(error),
-                            };
+                            let present = read.is_some();
+                            let line = read.unwrap_or_else(|| Value::from(""));
                             frame
                                 .workspace
                                 .accept_input_tuple(present, line, &mut budget, span)?;
                             continue;
                         }
-                        let value = match (read, fallback) {
-                            (Err(error), Some(fallback))
-                                if error.kind == DiagnosticKind::InputEof =>
-                            {
-                                fallback
-                            }
-                            (result, _) => result?,
-                        };
+                        let value = read
+                            .or(fallback)
+                            .ok_or_else(|| crate::input::end_of_input(span))?;
                         frame
                             .workspace
                             .accept(builtin.convert(value, &mut budget, span)?);
@@ -1302,7 +1334,7 @@ fn run_plan<'a>(
         }
         error
     })?;
-    Ok((final_result, events))
+    Ok((final_result, events.entries))
 }
 
 fn limit(
@@ -1399,10 +1431,12 @@ mod retirement_runtime_tests {
 
     #[test]
     fn output_spare_is_empty_reused_and_bounded() {
-        use super::{OutputTarget, OutputValues, PrintValue, MAX_SPARE_OUTPUT_VALUES};
+        use super::{
+            OutputTarget, OutputValues, PrintValue, QueuedOutput, MAX_SPARE_OUTPUT_VALUES,
+        };
 
         let mut spare = Vec::new();
-        let mut events = Vec::new();
+        let mut events = QueuedOutput::default();
         let text: Arc<str> = Arc::from("capture belongs to the output, not the spare");
         let weak = Arc::downgrade(&text);
         let mut first = OutputValues::default();
@@ -1411,7 +1445,7 @@ mod retirement_runtime_tests {
         first.finish(OutputTarget::Stdout, true, &mut events, &mut spare);
         assert!(spare.is_empty() && spare.capacity() >= 4);
         assert!(weak.upgrade().is_some());
-        events.clear();
+        events = QueuedOutput::default();
         assert!(weak.upgrade().is_none());
 
         let mut second = OutputValues::default();
@@ -1423,7 +1457,7 @@ mod retirement_runtime_tests {
         assert_eq!(spare.capacity(), 0, "oversized scratch was not retained");
         assert_eq!(events.len(), 2 * (MAX_SPARE_OUTPUT_VALUES + 1) - 1);
 
-        events.clear();
+        events = QueuedOutput::default();
         let mut third = OutputValues::default();
         third.push(PrintValue::String("a"), &mut spare);
         third.push(PrintValue::String("b"), &mut spare);

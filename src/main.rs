@@ -816,8 +816,9 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                 json_diagnostics,
             ),
         },
-        None if args.len() == 1
-            && (command == "run" || command == "verify")
+        // Options have already been parsed. A missing positional target
+        // still selects the current project when valid flags were supplied.
+        None if (command == "run" || command == "verify")
             && project::has_manifest_candidate(Path::new(".")) => OsStr::new("."),
         None => return file_usage_error(
             "expected a command and a file path",

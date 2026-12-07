@@ -149,7 +149,10 @@ impl SourceMap {
                 &file.location_index,
             ));
         } else {
-            text.push_str(&format!("\n --> {}", self.entry));
+            text.push_str(&format!(
+                "\n --> {}",
+                diagnostics::DiagnosticPath(&self.entry)
+            ));
         }
         for note in &error.related {
             text.push_str(&format!("\n = note: {}", note.message));

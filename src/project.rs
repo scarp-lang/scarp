@@ -213,6 +213,9 @@ pub fn info(directory: &Path) -> Result<ProjectInfo, String> {
         return Err("project manifest exceeds 4096 bytes".into());
     }
     let content = std::str::from_utf8(&bytes).map_err(|_| "project manifest must be UTF-8")?;
+    // Editors may save UTF-8 manifests with a single leading BOM. Keep it
+    // inside the raw byte limit, but out of format detection and grammar.
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let (name, version, entry, kind, format, manifest_filename) = if content
         .starts_with("scarp-project:")
     {

@@ -13,7 +13,7 @@ use crate::{
 
 use super::{finish, TensorLimits};
 
-mod exact_products;
+pub(super) mod exact_products;
 
 fn shape_error(message: &str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::VectorLength, Span::default(), message)

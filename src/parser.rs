@@ -1732,20 +1732,22 @@ impl Parser<'_> {
         let condition = self.expression()?;
         let message = if self.at(&TokenKind::Comma) {
             self.advance();
-            let text = match self.current() {
+            let (text, span) = match self.current() {
                 Some(Token {
                     kind: TokenKind::String(text),
-                    ..
-                }) => text.clone(),
+                    span,
+                }) => (text, *span),
                 _ => return Err(self.expected("a quoted assertion message")),
             };
             if text.len() > MAX_ASSERT_MESSAGE_BYTES {
                 return Err(ParseError::new(
                     DiagnosticKind::CallArguments,
-                    self.current().expect("quoted message is present").span,
+                    span,
                     format!("assertion message exceeds {MAX_ASSERT_MESSAGE_BYTES} UTF-8 bytes"),
                 ));
             }
+            // Only a message that fits the AST budget needs owned storage.
+            let text = text.clone();
             self.advance();
             Some(text)
         } else {

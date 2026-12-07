@@ -568,27 +568,46 @@ impl Lexer<'_> {
 
     fn string(&mut self) -> Result<String, Diagnostic> {
         let start = self.cursor;
-        self.bump();
+        self.cursor += 1;
+        let mut fragment = self.cursor;
         let mut value = String::new();
-        while let Some(character) = self.peek() {
-            match character {
-                '"' => {
-                    self.bump();
+        loop {
+            let bytes = &self.source.as_bytes()[self.cursor..];
+            // These ASCII delimiters cannot occur inside a UTF-8 encoding.
+            // Find and copy ordinary text as one slice, not one scalar at a
+            // time. Do not copy the trailing fragment on an error.
+            let Some(marker) = bytes
+                .iter()
+                .position(|&byte| matches!(byte, b'"' | b'\\' | b'\n' | b'\r'))
+            else {
+                self.cursor = self.source.len();
+                break;
+            };
+            self.cursor += marker;
+            match bytes[marker] {
+                b'"' => {
+                    let tail = &self.source[fragment..self.cursor];
+                    self.cursor += 1;
+                    if value.is_empty() {
+                        return Ok(tail.to_owned());
+                    }
+                    value.push_str(tail);
                     return Ok(value);
                 }
-                '\n' | '\r' => break,
-                '\\' => {
+                b'\n' | b'\r' => break,
+                b'\\' => {
                     let escape_start = self.cursor;
-                    self.bump();
-                    let escaped = match self.peek() {
-                        Some('\\') => '\\',
-                        Some('"') => '"',
-                        Some('n') => '\n',
-                        Some('t') => '\t',
-                        Some('r') => '\r',
-                        Some('u') => {
-                            value.push(self.unicode_escape(escape_start)?);
-                            continue;
+                    self.cursor += 1;
+                    let decoded = match self.peek() {
+                        Some('u') => self.unicode_escape(escape_start)?,
+                        Some(ch @ ('\\' | '"' | 'n' | 't' | 'r')) => {
+                            self.cursor += 1;
+                            match ch {
+                                'n' => '\n',
+                                't' => '\t',
+                                'r' => '\r',
+                                _ => ch,
+                            }
                         }
                         Some('\n' | '\r') | None => break,
                         Some(ch) => {
@@ -600,13 +619,11 @@ impl Lexer<'_> {
                             .with_help(r#"supported escapes are \\, \", \n, \t, \r and \u{HEX}"#));
                         }
                     };
-                    self.bump();
-                    value.push(escaped);
+                    value.push_str(&self.source[fragment..escape_start]);
+                    value.push(decoded);
+                    fragment = self.cursor;
                 }
-                ch => {
-                    self.bump();
-                    value.push(ch);
-                }
+                _ => unreachable!("marker classified by the byte scan"),
             }
         }
         Err(Diagnostic::new(

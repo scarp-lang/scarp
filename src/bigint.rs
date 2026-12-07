@@ -595,13 +595,46 @@ fn divide(
                 .with_help("the bigint divisor must be nonzero"),
         );
     }
-    let (n, m) = (left.limbs.len(), right.limbs.len());
-    budget.charge(n.max(m).max(1) as u64, span)?;
-    if magnitude_cmp(&left.limbs, &right.limbs) == Ordering::Less {
+    if right.limbs.as_slice() == [1] {
+        // The quotient is exactly the dividend magnitude; a sign change
+        // can share the immutable limbs and the remainder is zero.
+        budget.charge(1, span)?;
         let quotient = keep_quotient
+            .then(|| {
+                budget.check_bigint_digits(left.decimal_digits(), span)?;
+                Ok::<_, Diagnostic>(if right.negative {
+                    left.negated()
+                } else {
+                    left.clone()
+                })
+            })
+            .transpose()?;
+        let remainder = keep_remainder
             .then(|| finish(Vec::new(), false, budget, span))
             .transpose()?;
-        return Ok((quotient, keep_remainder.then(|| left.clone())));
+        return Ok((quotient, remainder));
+    }
+    let (n, m) = (left.limbs.len(), right.limbs.len());
+    budget.charge(n.max(m).max(1) as u64, span)?;
+    match magnitude_cmp(&left.limbs, &right.limbs) {
+        Ordering::Less => {
+            let quotient = keep_quotient
+                .then(|| finish(Vec::new(), false, budget, span))
+                .transpose()?;
+            return Ok((quotient, keep_remainder.then(|| left.clone())));
+        }
+        Ordering::Equal => {
+            let quotient = keep_quotient
+                .then(|| {
+                    BigInt::from_word_magnitude(1, left.negative != right.negative, budget, span)
+                })
+                .transpose()?;
+            let remainder = keep_remainder
+                .then(|| finish(Vec::new(), false, budget, span))
+                .transpose()?;
+            return Ok((quotient, remainder));
+        }
+        Ordering::Greater => {}
     }
     let count = n - m + 1;
     let shift = m - 1;
@@ -616,6 +649,12 @@ fn divide(
     } else {
         false
     };
+    if !shifted_limb && m <= 3 {
+        budget.charge(m as u64, span)?;
+        if let Some(divisor) = right.magnitude_u64() {
+            return divide_word(left, right, divisor, outputs, budget, span);
+        }
+    }
     let work = if shift == 0 {
         n as u64
     } else if shifted_limb {
@@ -713,6 +752,45 @@ fn divide(
         .transpose()?;
     Ok((quotient, remainder))
 }
+/// A dense divisor of up to 64 bits admits u128 columns without a
+/// trial product or vector remainder. This also works on 32-bit hosts.
+fn divide_word(
+    left: &BigInt,
+    right: &BigInt,
+    divisor: u64,
+    outputs: DivisionOutputs,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<(Option<BigInt>, Option<BigInt>), Diagnostic> {
+    let count = left.limbs.len() - right.limbs.len() + 1;
+    budget.charge((left.limbs.len() as u64).saturating_mul(2), span)?;
+    let mut quotient = if matches!(outputs, DivisionOutputs::Remainder) {
+        None
+    } else {
+        let mut limbs = buffer(count, budget, span)?;
+        limbs.resize(count, 0);
+        Some(limbs)
+    };
+    let divisor = u128::from(divisor);
+    let mut remainder = 0_u128;
+    for (index, &limb) in left.limbs.iter().enumerate().rev() {
+        let column = remainder * u128::from(BASE) + u128::from(limb);
+        if let Some(out) = &mut quotient {
+            if index < count {
+                out[index] = (column / divisor) as u32;
+            }
+        }
+        remainder = column % divisor;
+    }
+    let quotient = quotient
+        .map(|limbs| finish(limbs, left.negative != right.negative, budget, span))
+        .transpose()?;
+    let remainder = (!matches!(outputs, DivisionOutputs::Quotient))
+        .then(|| BigInt::from_word_magnitude(remainder as u64, left.negative, budget, span))
+        .transpose()?;
+    Ok((quotient, remainder))
+}
+
 /// Let T = BASE^(m-2), D = a*T + d and R = b*T + r, with 0 <= d,r < T.
 /// D has m limbs and the long-division invariant is 0 <= R < BASE*D.
 /// Then floor(b/(a+1)) <= floor(R/D) <= floor(b/a): the upper

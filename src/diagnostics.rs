@@ -293,7 +293,8 @@ fn excerpt_at(
     let width = display_width(&source[visible_start..visible_end]).max(1);
     let gutter = position.line.to_string().len();
     format!(
-        " --> {filename}:{}:{}\n{:gutter$} |\n{} | {}\n{:gutter$} | {}{}",
+        " --> {}:{}:{}\n{:gutter$} |\n{} | {}\n{:gutter$} | {}{}",
+        DiagnosticPath(filename),
         position.line,
         position.column,
         "",
@@ -307,24 +308,38 @@ fn excerpt_at(
 
 struct DisplayText<'a>(&'a str);
 
+/// Text-report location labels stay on one line even when a valid native
+/// filename contains control characters. JSON still serializes the raw path.
+pub(crate) struct DiagnosticPath<'a>(pub(crate) &'a str);
+
+impl fmt::Display for DiagnosticPath<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_visible(self.0, formatter, false)
+    }
+}
+
 impl fmt::Display for DisplayText<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Copy ordinary spans in batches. Only controls need a replacement,
-        // and neither a scalar nor its escape needs its own heap string.
-        let mut start = 0;
-        for (offset, character) in self.0.char_indices().filter(|(_, ch)| ch.is_control()) {
-            formatter.write_str(&self.0[start..offset])?;
-            if character == '\t' {
-                formatter.write_str("    ")?;
-            } else {
-                for escaped in character.escape_default() {
-                    formatter.write_char(escaped)?;
-                }
-            }
-            start = offset + character.len_utf8();
-        }
-        formatter.write_str(&self.0[start..])
+        write_visible(self.0, formatter, true)
     }
+}
+
+fn write_visible(text: &str, formatter: &mut fmt::Formatter<'_>, expand_tab: bool) -> fmt::Result {
+    // Copy ordinary spans in batches. Only controls need a replacement,
+    // and neither a scalar nor its escape needs its own heap string.
+    let mut start = 0;
+    for (offset, character) in text.char_indices().filter(|(_, ch)| ch.is_control()) {
+        formatter.write_str(&text[start..offset])?;
+        if expand_tab && character == '\t' {
+            formatter.write_str("    ")?;
+        } else {
+            for escaped in character.escape_default() {
+                formatter.write_char(escaped)?;
+            }
+        }
+        start = offset + character.len_utf8();
+    }
+    formatter.write_str(&text[start..])
 }
 
 fn display_width(text: &str) -> usize {

@@ -290,12 +290,22 @@ pub(crate) fn matmul_with_budget(
         decode(batch, &shape[..batch_rank], coordinates);
         let lbase = projected_offset(&lshape[..lrank], coordinates) * rows * inner;
         let rbase = projected_offset(&rshape[..rrank], coordinates) * inner * columns;
-        let terms = (0..inner).map(|k| {
-            let a = left.cells()[lbase + row * inner + k].get();
-            let b = right.cells()[rbase + k * columns + column].get();
-            finite_number(a * b, span).map(crate::value::FiniteFloat::get)
-        });
-        output.push(finite_number(compensated(terms, span)?, span)?);
+        let inputs = || {
+            (0..inner).map(|k| {
+                let a = left.cells()[lbase + row * inner + k].get();
+                let b = right.cells()[rbase + k * columns + column].get();
+                (a, b)
+            })
+        };
+        let terms =
+            inputs().map(|(a, b)| finite_number(a * b, span).map(crate::value::FiniteFloat::get));
+        let cell = match compensated(terms, span) {
+            Ok(value) => value,
+            // An overflowing product or partial sum need not imply an
+            // overflowing final dot. Replay only this exceptional cell.
+            Err(_) => linear::exact_products::dot_terms(inputs(), budget)?,
+        };
+        output.push(finite_number(cell, span)?);
     }
     finish(output, shape)
 }
