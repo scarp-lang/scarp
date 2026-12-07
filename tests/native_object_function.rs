@@ -347,3 +347,41 @@ fn native_assertions_accept_only_the_bounded_scalar_message_free_subset() {
         DiagnosticKind::NativeUnsupported,
     );
 }
+
+#[test]
+fn bounded_native_integer_cases_keep_the_wildcard_and_reject_text_match() {
+    use scarp::native_object::{
+        emit_elf64_bounded_integer_entry, emit_elf64_bounded_integer_function,
+    };
+
+    let example = include_str!("../examples/native_integer_literal_match.srp");
+    let source = example.split_once("\nprint(").unwrap().0;
+    assert!(emit_elf64_bounded_integer_function(source, 200).is_ok());
+    assert!(emit_elf64_bounded_integer_entry(source, "entry", 200).is_ok());
+    assert_eq!(
+        emit_elf64_checked_integer_function(source)
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::NativeUnsupported,
+    );
+    let mut output = Vec::new();
+    scarp::run(example, &mut output).unwrap();
+    assert_eq!(
+        output,
+        include_bytes!("../examples/native_integer_literal_match.stdout")
+    );
+
+    let text = r#"pure funcra entry() -> integer {
+        match on "text" { case "text" { return 2; } case _ { return 3; } }
+    }"#;
+    assert_eq!(
+        emit_elf64_bounded_integer_entry(text, "entry", 200)
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::NativeUnsupported,
+    );
+    let wildcard = "pure funcra entry(n: integer) -> integer {
+        match on n { case _ { return 18; } }
+    }";
+    assert!(emit_elf64_bounded_integer_entry(wildcard, "entry", 200).is_ok());
+}

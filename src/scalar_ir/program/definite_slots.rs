@@ -242,6 +242,7 @@ impl ScalarProgramIr {
                 | ProgramOp::Destructure { value, .. }
                 | ProgramOp::RepeatInit { count: value, .. }
                 | ProgramOp::Assert { condition: value }
+                | ProgramOp::MatchInteger { value, .. }
                 | ProgramOp::PrintValue { value }
                 | ProgramOp::Evaluate { value } => needs_expression(known, value)?,
                 ProgramOp::TupleSet { slot, value, .. } => {

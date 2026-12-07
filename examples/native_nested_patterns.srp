@@ -1,0 +1,18 @@
+record Sample {
+    first: integer,
+    row: array<tuple<integer, integer>, 2>,
+    last: integer,
+}
+
+pure funcra entry(n: integer) -> integer {
+    bind {last: right, row: [(left, _), (middle, _)], first: _} = new Sample {
+        last: 7,
+        row: [array: (n, n * 2), (3, 11)],
+        first: 5,
+    };
+    return left + middle * right;
+}
+
+print(entry(-4));
+print(entry(0));
+print(entry(12));

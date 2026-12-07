@@ -69,7 +69,10 @@ fn segment_metadata(length: usize) -> Result<Vec<usize>, Diagnostic> {
     Ok(metadata)
 }
 
-fn segment_counts(segment_ids: &[usize], segments: usize) -> Result<Vec<usize>, Diagnostic> {
+pub(super) fn segment_counts(
+    segment_ids: &[usize],
+    segments: usize,
+) -> Result<Vec<usize>, Diagnostic> {
     let mut counts = segment_metadata(segments)?;
     for &id in segment_ids {
         counts[id] += 1;
@@ -81,14 +84,14 @@ fn segment_counts(segment_ids: &[usize], segments: usize) -> Result<Vec<usize>, 
 ///
 /// Offsets and row indices are integer metadata, not tensor payload. Both
 /// dimensions are independently bounded by the existing tensor shape limits.
-struct SegmentRows {
+pub(super) struct SegmentRows {
     offsets: Vec<usize>,
     rows: Vec<usize>,
     single_segment_rows: usize,
 }
 
 impl SegmentRows {
-    fn from_counts(segment_ids: &[usize], counts: &[usize]) -> Result<Self, Diagnostic> {
+    pub(super) fn from_counts(segment_ids: &[usize], counts: &[usize]) -> Result<Self, Diagnostic> {
         if counts.len() == 1 {
             return Ok(Self {
                 offsets: Vec::new(),
@@ -117,7 +120,7 @@ impl SegmentRows {
         })
     }
 
-    fn members(&self, segment: usize) -> impl Iterator<Item = usize> + Clone + '_ {
+    pub(super) fn members(&self, segment: usize) -> impl Iterator<Item = usize> + Clone + '_ {
         let indexed = if self.offsets.is_empty() {
             debug_assert_eq!(segment, 0);
             &[]

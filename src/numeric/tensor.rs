@@ -694,11 +694,25 @@ struct BinaryGradient<'a> {
     upstream: &'a NumericTensor,
 }
 
+// A division adjoint is -g*a/b². Keep the established multiplication
+// when both divided intermediates are normal, but transfer a premature
+// subnormal division into a weighted product when the other is normal.
+fn division_right_gradient(g: f64, a: f64, b: f64, left: f64, quotient: f64) -> f64 {
+    if !left.is_normal() && quotient.is_normal() {
+        variance::exponent_product_ratio([-g, quotient, b.signum()], b.abs())
+    } else if left.is_normal() && !quotient.is_normal() {
+        variance::exponent_product_ratio([-a, left, b.signum()], b.abs())
+    } else {
+        -left * quotient
+    }
+}
+
 impl BinaryGradient<'_> {
     fn accumulate(
         &self,
         for_left: bool,
         output: &mut Vec<crate::value::FiniteFloat>,
+        budget: &mut Budget,
     ) -> Result<(), Diagnostic> {
         let span = Span::default();
         let own = if for_left { self.left } else { self.right };
@@ -716,11 +730,15 @@ impl BinaryGradient<'_> {
         let coordinates = &mut coordinates[..shape.len()];
         for index in 0..own.len() {
             plan.fixed_coordinates(index, coordinates);
-            let terms = (0..plan.repeats).map(|term| {
+            let operands = |term: usize, coordinates: &mut [usize]| {
                 let flat = plan.select_batch(term, coordinates);
                 let g = self.upstream.cells()[flat].get();
                 let a = self.left.cells()[projected_offset(self.left.shape(), coordinates)].get();
                 let b = self.right.cells()[projected_offset(self.right.shape(), coordinates)].get();
+                (g, a, b)
+            };
+            let terms = (0..plan.repeats).map(|term| {
+                let (g, a, b) = operands(term, coordinates);
                 let value = match self.operation {
                     TensorBinary::Add => g,
                     TensorBinary::Subtract if for_left => g,
@@ -736,13 +754,35 @@ impl BinaryGradient<'_> {
                             left
                         } else {
                             let quotient = finite_number(a / b, span)?.get();
-                            -left * quotient
+                            division_right_gradient(g, a, b, left, quotient)
                         }
                     }
                 };
                 finite_number(value, span).map(crate::value::FiniteFloat::get)
             });
-            output.push(finite_number(compensated(terms, span)?, span)?);
+            let value = match compensated(terms, span) {
+                Ok(value) => value,
+                Err(error) if self.operation == TensorBinary::Divide => return Err(error),
+                Err(_) => {
+                    // These adjoints are exact sums of finite products.
+                    // Division has a different domain and is not replayed.
+                    plan.fixed_coordinates(index, coordinates);
+                    let pairs = (0..plan.repeats).map(|term| {
+                        let (g, a, b) = operands(term, coordinates);
+                        let factor = match self.operation {
+                            TensorBinary::Add => 1.0,
+                            TensorBinary::Subtract if for_left => 1.0,
+                            TensorBinary::Subtract => -1.0,
+                            TensorBinary::Multiply if for_left => b,
+                            TensorBinary::Multiply => a,
+                            TensorBinary::Divide => unreachable!("division is not replayed"),
+                        };
+                        (g, factor)
+                    });
+                    linear::exact_products::dot_terms(pairs, budget)?
+                }
+            };
+            output.push(finite_number(value, span)?);
         }
         Ok(())
     }
@@ -796,8 +836,8 @@ pub(crate) fn binary_backward_with_budget(
         right,
         upstream,
     };
-    gradient.accumulate(true, &mut left_output)?;
-    gradient.accumulate(false, &mut right_output)?;
+    gradient.accumulate(true, &mut left_output, budget)?;
+    gradient.accumulate(false, &mut right_output, budget)?;
     Ok((
         finish(left_output, left.shape())?,
         finish(right_output, right.shape())?,

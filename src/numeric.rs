@@ -158,6 +158,8 @@ pub enum Builtin {
     BigIntPow,
     BigIntPowBig,
     BigIntBitLength,
+    BigIntPopcount,
+    BigIntTrailingZeroBits,
     BigIntToText,
     BigIntGcd,
     BigIntJacobi,
@@ -251,6 +253,8 @@ impl Builtin {
             "bigint_pow" => Self::BigIntPow,
             "bigint_pow_big" => Self::BigIntPowBig,
             "bigint_bit_length" => Self::BigIntBitLength,
+            "bigint_popcount" => Self::BigIntPopcount,
+            "bigint_trailing_zero_bits" => Self::BigIntTrailingZeroBits,
             "bigint_to_text" => Self::BigIntToText,
             "bigint_gcd" => Self::BigIntGcd,
             "bigint_jacobi" => Self::BigIntJacobi,
@@ -460,6 +464,8 @@ impl Builtin {
             Self::BigIntToInteger
             | Self::BigIntAbs
             | Self::BigIntBitLength
+            | Self::BigIntPopcount
+            | Self::BigIntTrailingZeroBits
             | Self::BigIntToText => &[ValueType::BigInt],
             Self::BigIntDigits
             | Self::BigIntDigitSum
@@ -628,6 +634,8 @@ impl Builtin {
             | Self::BigIntShl
             | Self::BigIntShr => ValueType::BigInt,
             Self::BigIntBitLength
+            | Self::BigIntPopcount
+            | Self::BigIntTrailingZeroBits
             | Self::BigIntJacobi
             | Self::BigIntDigits
             | Self::BigIntDigitSum
@@ -784,6 +792,8 @@ impl Builtin {
                 | Self::BigIntPow
                 | Self::BigIntPowBig
                 | Self::BigIntBitLength
+                | Self::BigIntPopcount
+                | Self::BigIntTrailingZeroBits
                 | Self::BigIntToText
                 | Self::BigIntGcd
                 | Self::BigIntJacobi
@@ -1643,6 +1653,8 @@ pub(crate) fn evaluate_with_spans(
         | Builtin::BigIntPow
         | Builtin::BigIntPowBig
         | Builtin::BigIntBitLength
+        | Builtin::BigIntPopcount
+        | Builtin::BigIntTrailingZeroBits
         | Builtin::BigIntToText
         | Builtin::BigIntGcd
         | Builtin::BigIntJacobi

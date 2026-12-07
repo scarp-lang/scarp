@@ -57,6 +57,19 @@ impl<'a> AggregateLayouts<'a> {
         Ok(&self.get(id, span)?.lanes)
     }
 
+    pub(super) fn component(
+        &self,
+        id: TypeId,
+        index: usize,
+        span: Span,
+    ) -> Result<Range<usize>, Diagnostic> {
+        self.get(id, span)?
+            .components
+            .get(index)
+            .cloned()
+            .ok_or_else(|| invalid(span))
+    }
+
     pub(super) fn tuple_member(
         &mut self,
         id: TypeId,

@@ -277,6 +277,12 @@ pub(super) fn evaluate(
                 Builtin::BigIntBitLength => value
                     .bit_length(budget, argument_span(0))
                     .map(Value::Integer),
+                Builtin::BigIntPopcount => {
+                    value.popcount(budget, argument_span(0)).map(Value::Integer)
+                }
+                Builtin::BigIntTrailingZeroBits => value
+                    .trailing_zero_bits(budget, argument_span(0))
+                    .map(Value::Integer),
                 Builtin::BigIntToText => value.to_text(budget, argument_span(0)).map(Value::String),
                 _ => unreachable!("checked bigint dispatch"),
             }
