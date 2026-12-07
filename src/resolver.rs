@@ -1223,25 +1223,17 @@ impl<'a> Resolver<'a> {
                 )
                 .with_help("use var tuple = (...); or replace a non-tuple collection as a whole")
             })?;
-            let mut literal = index_expression.root();
-            while let ExpressionKind::Group { expression } = index_expression.nodes()[literal].kind
-            {
-                literal = expression;
-            }
-            let element = match &index_expression.nodes()[literal].kind {
-                ExpressionKind::Integer(n) if *n >= 0 => usize::try_from(*n)
-                    .ok()
-                    .and_then(|n| members.get(n).map(|member| (n, member.clone()))),
-                _ => None,
-            }
-            .ok_or_else(|| {
-                Diagnostic::new(
+            let element = integer_literal_under_groups(&index_expression, index_expression.root())
+                .and_then(|n| usize::try_from(n).ok())
+                .and_then(|n| members.get(n).map(|member| (n, member.clone())))
+                .ok_or_else(|| {
+                    Diagnostic::new(
                     DiagnosticKind::TupleIndex,
                     index_span,
                     "tuple assignment index must be a nonnegative integer literal within its arity",
                 )
                 .with_help("use tuple[0] = value; dynamic and computed indices are not supported")
-            })?;
+                })?;
             let value = self.expression_with_expected(value, Some(&element.1))?;
             if value.kind != element.1 {
                 let span = value.syntax.nodes()[value.syntax.root()].span;
@@ -1784,6 +1776,18 @@ fn require_integer_operation(
     integer_operator_requirement(kind, bound, supported, span)
 }
 
+/// Parentheses do not turn a literal into a computed value. This deliberately
+/// does not walk arithmetic, variables, or other constant-looking syntax.
+fn integer_literal_under_groups(syntax: &Expression, mut index: usize) -> Option<i64> {
+    loop {
+        match syntax.nodes()[index].kind {
+            ExpressionKind::Group { expression } => index = expression,
+            ExpressionKind::Integer(value) => return Some(value),
+            _ => return None,
+        }
+    }
+}
+
 // Keep collection-specific type resolution out of the general expression
 // frame. Deeply nested match blocks have a bounded host stack in debug builds.
 #[inline(never)]
@@ -1819,23 +1823,22 @@ fn resolve_collection_call(
             let count = arguments[1].expression;
             let count_node = &syntax.nodes()[count];
             require_type(&types[count], ValueType::Integer, count_node.span)?;
-            let ExpressionKind::Integer(length) = &count_node.kind else {
-                return Err(Diagnostic::new(
-                    DiagnosticKind::ArrayLimit,
-                    count_node.span,
-                    "array_fill requires a nonnegative integer literal length",
-                ));
-            };
-            let kind = usize::try_from(*length)
-                .ok()
-                .and_then(|length| SourceType::array(&types[first], length))
+            let length = integer_literal_under_groups(syntax, count)
+                .and_then(|length| usize::try_from(length).ok())
                 .ok_or_else(|| {
                     Diagnostic::new(
                         DiagnosticKind::ArrayLimit,
                         count_node.span,
-                        "array_fill exceeds fixed array length or expanded shape limits",
+                        "array_fill requires a nonnegative integer literal length",
                     )
                 })?;
+            let kind = SourceType::array(&types[first], length).ok_or_else(|| {
+                Diagnostic::new(
+                    DiagnosticKind::ArrayLimit,
+                    count_node.span,
+                    "array_fill exceeds fixed array length or expanded shape limits",
+                )
+            })?;
             return Ok(Some((kind, ResolvedCall::Array(operation))));
         }
         let array = types[first].as_array().ok_or_else(|| {
@@ -2350,19 +2353,14 @@ fn resolve_expression(
                     continue;
                 }
                 if let Some(elements) = types[*vector].tuple_elements() {
-                    let mut literal = *index;
-                    while let ExpressionKind::Group { expression } = syntax.nodes()[literal].kind {
-                        literal = expression;
-                    }
                     let index_span = syntax.nodes()[*index].span;
-                    let element = match (&syntax.nodes()[literal].kind, source_literal) {
-                        (ExpressionKind::Integer(n), true) => {
-                            usize::try_from(*n).ok().and_then(|n| elements.get(n))
-                        }
-                        _ => None,
-                    }
-                    .ok_or_else(|| {
-                        Diagnostic::new(
+                    let element = source_literal
+                        .then(|| integer_literal_under_groups(&syntax, *index))
+                        .flatten()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .and_then(|n| elements.get(n))
+                        .ok_or_else(|| {
+                            Diagnostic::new(
                             DiagnosticKind::TupleIndex,
                             index_span,
                             "tuple index must be a nonnegative integer literal within its arity",
@@ -2370,7 +2368,7 @@ fn resolve_expression(
                         .with_help(
                             "use t[0], t[1], ...; dynamic and computed tuple indices are deferred",
                         )
-                    })?;
+                        })?;
                     slots.push(None);
                     calls.push(None);
                     types.push(element.clone());
@@ -2840,7 +2838,12 @@ fn resolve_expression(
                 operand,
                 operator_span,
             } => {
-                require_type(&types[*operand], ValueType::Boolean, *operator_span)?;
+                require_logical_operand(
+                    &types[*operand],
+                    syntax.nodes()[*operand].span,
+                    *operator_span,
+                    "not needs one boolean operand",
+                )?;
                 (SourceType::from(ValueType::Boolean), None)
             }
             ExpressionKind::Logical {
@@ -2849,8 +2852,18 @@ fn resolve_expression(
                 operator_span,
                 ..
             } => {
-                require_type(&types[*left], ValueType::Boolean, *operator_span)?;
-                require_type(&types[*right], ValueType::Boolean, *operator_span)?;
+                require_logical_operand(
+                    &types[*left],
+                    syntax.nodes()[*left].span,
+                    *operator_span,
+                    "the left operand must be boolean",
+                )?;
+                require_logical_operand(
+                    &types[*right],
+                    syntax.nodes()[*right].span,
+                    *operator_span,
+                    "the right operand must be boolean, even when skipped at runtime",
+                )?;
                 (SourceType::from(ValueType::Boolean), None)
             }
             ExpressionKind::Binary {
@@ -3070,6 +3083,20 @@ pub(crate) fn require_type(
         }
         Err(error)
     }
+}
+
+#[inline(never)]
+fn require_logical_operand(
+    found: &SourceType,
+    operand_span: Span,
+    operator_span: Span,
+    requirement: &'static str,
+) -> Result<(), Diagnostic> {
+    require_type(found, ValueType::Boolean, operator_span).map_err(|error| {
+        error
+            .with_related(operand_span, requirement)
+            .with_help("use a boolean expression, such as an explicit comparison")
+    })
 }
 
 fn check_pattern_arity(

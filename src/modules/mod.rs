@@ -371,7 +371,6 @@ struct ParsedModule {
     diagnostic_qualifier: Option<String>,
     revision: Option<u64>,
     program: Program,
-    imports: Vec<Import>,
     dependencies: Vec<(Import, SourceId)>,
 }
 
@@ -404,7 +403,7 @@ impl ModuleGraph {
         span: Span,
         token_cache: Option<&mut cache::TokenCache>,
         mut syntax_cache: Option<&mut cache::SyntaxCache>,
-    ) -> Result<SourceId, Diagnostic> {
+    ) -> Result<(SourceId, Vec<Import>), Diagnostic> {
         if self.modules.len() >= self.limits.max_files {
             return Err(limit(span, "unique module file count"));
         }
@@ -459,10 +458,9 @@ impl ModuleGraph {
             identity,
             revision,
             program,
-            imports,
             dependencies: Vec::new(),
         });
-        Ok(id)
+        Ok((id, imports))
     }
     fn discover(
         &mut self,
@@ -478,7 +476,13 @@ impl ModuleGraph {
                 .resolve(None, entry)
                 .map_err(|e| load_error(e, Span::default()))?,
         };
-        self.load_one(
+        struct Frame {
+            id: SourceId,
+            imports: std::vec::IntoIter<Import>,
+            incoming: Option<Span>,
+        }
+
+        let (entry_id, imports) = self.load_one(
             loader,
             identity.clone(),
             entry.to_string(),
@@ -486,19 +490,22 @@ impl ModuleGraph {
             token_cache.as_deref_mut(),
             syntax_cache.as_deref_mut(),
         )?;
-        let mut known = HashMap::from([(identity, 0)]);
+        let mut known = HashMap::from([(identity, entry_id)]);
         let mut active = vec![true];
-        let mut stack = vec![(0usize, 0usize)];
+        let mut stack = vec![Frame {
+            id: entry_id,
+            imports: imports.into_iter(),
+            incoming: None,
+        }];
         let mut ordered = Vec::new();
-        while let Some(&(id, index)) = stack.last() {
-            if index == self.modules[id].imports.len() {
+        while let Some(frame) = stack.last_mut() {
+            let id = frame.id;
+            let Some(import) = frame.imports.next() else {
                 ordered.push(id);
                 active[id] = false;
                 stack.pop();
                 continue;
-            }
-            stack.last_mut().unwrap().1 += 1;
-            let import = self.modules[id].imports[index].clone();
+            };
             let identity = loader
                 .resolve(Some(&self.modules[id].identity), &import.path)
                 .map_err(|e| load_error(e, import.span))?;
@@ -515,12 +522,13 @@ impl ModuleGraph {
                     .with_help(
                         "remove an import edge; mutually recursive functions belong in one module",
                     );
-                    let cycle_start = stack.iter().position(|&(node, _)| node == child).unwrap();
-                    // The closing edge is primary. Related spans are only the
-                    // remaining actual edges in this cycle, not its prefix.
-                    for &(node, next) in &stack[cycle_start..stack.len() - 1] {
+                    let cycle_start = stack.iter().position(|frame| frame.id == child).unwrap();
+                    // Each descendant frame stores the edge that entered it.
+                    // Exclude the edge into the cycle and use the closing edge
+                    // as the primary diagnostic rather than a redundant note.
+                    for frame in &stack[cycle_start + 1..] {
                         error = error.with_related(
-                            self.modules[node].imports[next - 1].span,
+                            frame.incoming.unwrap(),
                             "this import continues the cycle",
                         );
                     }
@@ -531,7 +539,7 @@ impl ModuleGraph {
                 if stack.len() > self.limits.max_depth {
                     return Err(limit(import.span, "import depth"));
                 }
-                let child = self.load_one(
+                let (child, imports) = self.load_one(
                     loader,
                     identity.clone(),
                     loader.display_name(&identity),
@@ -541,7 +549,11 @@ impl ModuleGraph {
                 )?;
                 known.insert(identity, child);
                 active.push(true);
-                stack.push((child, 0));
+                stack.push(Frame {
+                    id: child,
+                    imports: imports.into_iter(),
+                    incoming: Some(import.span),
+                });
                 child
             };
             self.modules[id].dependencies.push((import, child));

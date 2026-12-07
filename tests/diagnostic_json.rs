@@ -172,3 +172,44 @@ fn intentional_type_error_example_has_a_verified_json_snapshot() {
         include_bytes!("../examples/diagnostics/type_error.diagnostic.json")
     );
 }
+
+#[test]
+fn long_single_file_json_preserves_nonmonotonic_scalar_positions_and_invalid_spans() {
+    use scarp::diagnostics::location;
+
+    let pattern = format!("{}🌍\r\nन", "x".repeat(4094));
+    let source = pattern.repeat(12);
+    let first_emoji = 4094;
+    let eof = source.len();
+    let spans = [
+        Span::new(eof, eof),
+        Span::new(first_emoji, first_emoji + 4),
+        Span::new(first_emoji + 1, first_emoji + 4),
+        Span::new(eof - 3, eof),
+        Span::new(0, 1),
+        Span::new(0, usize::MAX),
+    ];
+    let mut report = Diagnostic::new(K::TypeMismatch, spans[0], "primary");
+    for (index, &span) in spans.iter().enumerate().skip(1) {
+        report = report.with_related(span, format!("note {index}"));
+    }
+    let value = json(&report, &source);
+    for (index, span) in spans.into_iter().enumerate() {
+        let at = if index == 0 {
+            "\"primary\":".to_string()
+        } else {
+            format!("\"message\":\"note {index}\",\"location\":")
+        };
+        if !source.is_char_boundary(span.start) || !source.is_char_boundary(span.end) {
+            assert!(value.contains(&format!("{at}null")));
+            continue;
+        }
+        let start = location(&source, span.start);
+        let end = location(&source, span.end);
+        let expected = format!(
+            "{at}{{\"path\":\"test.srp\",\"span\":[{},{}],\"start\":{{\"line\":{},\"column\":{}}},\"end\":{{\"line\":{},\"column\":{}}}}}",
+            span.start, span.end, start.line, start.column, end.line, end.column
+        );
+        assert!(value.contains(&expected), "missing {expected} in {value}");
+    }
+}

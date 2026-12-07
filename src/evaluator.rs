@@ -85,7 +85,7 @@ pub(crate) enum Evaluation {
     },
     Call {
         node: usize,
-        arguments: Vec<Value>,
+        argument_count: usize,
         span: Span,
     },
 }
@@ -201,6 +201,26 @@ impl Workspace {
 
     pub(crate) fn accept(&mut self, value: Value) {
         self.values.push(value);
+    }
+
+    /// Consume only the completed arguments at the end of the operand stack.
+    /// The earlier values belong to the suspended caller expression.
+    pub(crate) fn transfer_call_arguments(
+        &mut self,
+        count: usize,
+        parameters: &[usize],
+        environment: &mut [Value],
+        supplied: &mut [bool],
+    ) {
+        debug_assert_eq!(count, parameters.len());
+        if count == 0 {
+            return;
+        }
+        let start = self.values.len() - count;
+        for (&parameter, value) in parameters.iter().zip(self.values.drain(start..)) {
+            environment[parameter] = value;
+            supplied[parameter] = true;
+        }
     }
 
     pub(crate) fn resume(
@@ -1230,10 +1250,10 @@ impl Workspace {
                     });
                 }
                 Task::UserCall(node, count, span) => {
-                    let arguments = values.split_off(values.len() - count);
+                    // Leave the arguments in their existing workspace buffer.
                     return Ok(Evaluation::Call {
                         node,
-                        arguments,
+                        argument_count: count,
                         span,
                     });
                 }
@@ -1811,6 +1831,33 @@ fn numeric_tuple_cmp(left: &TupleValue, right: &TupleValue) -> Option<std::cmp::
 mod workspace_retirement_tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn argument_transfer_moves_only_the_suffix_and_keeps_caller_storage() {
+        let mut workspace = Workspace::default();
+        let outside: Arc<str> = Arc::from("an operand from the parent expression");
+        let inside: Arc<str> = Arc::from("an owned call argument");
+        let weak = Arc::downgrade(&inside);
+        workspace.accept(Value::String(outside.clone()));
+        workspace.accept(Value::String(inside));
+        workspace.accept(Value::Integer(7));
+        let buffer = workspace.values.as_ptr();
+        let mut environment = [Value::Unit, Value::Unit, Value::Unit];
+        let mut supplied = [false; 3];
+
+        workspace.transfer_call_arguments(0, &[], &mut environment, &mut supplied);
+        assert_eq!(workspace.values.len(), 3);
+        assert_eq!(supplied, [false; 3]);
+        workspace.transfer_call_arguments(2, &[2, 0], &mut environment, &mut supplied);
+        assert_eq!(workspace.values.as_ptr(), buffer);
+        assert_eq!(workspace.values.as_slice(), &[Value::String(outside)]);
+        assert_eq!(supplied, [true, false, true]);
+        assert_eq!(environment[0], Value::Integer(7));
+        assert_eq!(environment[1], Value::Unit);
+        assert_eq!(weak.strong_count(), 1);
+        environment[2] = Value::Unit;
+        assert!(weak.upgrade().is_none());
+    }
 
     #[test]
     fn retirement_drops_values_and_only_keeps_buffers_within_the_cap() {

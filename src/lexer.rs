@@ -140,6 +140,21 @@ impl Lexer<'_> {
         Some(character)
     }
 
+    fn consume_ascii(&mut self, accepts: impl Fn(u8) -> bool) {
+        let bytes = &self.source.as_bytes()[self.cursor..];
+        // Every accepted byte is ASCII. In particular, a UTF-8 leading byte
+        // always stops this scan without moving into the scalar's encoding.
+        let length = bytes
+            .iter()
+            .position(|&byte| !byte.is_ascii() || !accepts(byte))
+            .unwrap_or(bytes.len());
+        self.cursor += length;
+    }
+
+    fn identifier_tail(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'_'
+    }
+
     fn scan(mut self) -> Result<Vec<Token>, Diagnostic> {
         let mut tokens = Vec::new();
         // Some editors save UTF-8 files with a leading byte order mark.
@@ -153,9 +168,14 @@ impl Lexer<'_> {
                 continue;
             }
             if self.source[self.cursor..].starts_with("//") {
-                while self.peek().is_some_and(|ch| ch != '\n' && ch != '\r') {
-                    self.bump();
-                }
+                let bytes = &self.source.as_bytes()[self.cursor + 2..];
+                // CR and LF cannot occur inside a multibyte scalar. Other
+                // Unicode separators still belong to the comment.
+                let length = bytes
+                    .iter()
+                    .position(|&byte| matches!(byte, b'\r' | b'\n'))
+                    .unwrap_or(bytes.len());
+                self.cursor += 2 + length;
                 continue;
             }
             if self.source[self.cursor..].starts_with("/*") {
@@ -332,13 +352,7 @@ impl Lexer<'_> {
                     TokenKind::Dot
                 }
                 ch if ch.is_ascii_alphabetic() || ch == '_' => {
-                    self.bump();
-                    while self
-                        .peek()
-                        .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-                    {
-                        self.bump();
-                    }
+                    self.consume_ascii(Self::identifier_tail);
                     TokenKind::Identifier(self.source[start..self.cursor].to_string())
                 }
                 ch => {
@@ -363,25 +377,17 @@ impl Lexer<'_> {
     }
 
     fn number(&mut self, start: usize) -> Result<TokenKind, Diagnostic> {
-        if ["0x", "0X", "0b", "0B"]
-            .iter()
-            .any(|prefix| self.source[start..].starts_with(prefix))
-        {
-            self.bump();
-            self.bump();
-            while self
-                .peek()
-                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-            {
-                self.bump();
-            }
+        if matches!(
+            self.source.as_bytes().get(start..start + 2),
+            Some(b"0x" | b"0X" | b"0b" | b"0B")
+        ) {
+            self.cursor += 2;
+            self.consume_ascii(Self::identifier_tail);
             return Ok(TokenKind::Integer(
                 self.source[start..self.cursor].to_string(),
             ));
         }
-        while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
-            self.bump();
-        }
+        self.consume_ascii(|byte| byte.is_ascii_digit());
         let mut float = false;
         let mut exponent = false;
         if self.peek() == Some('.') {
@@ -401,18 +407,10 @@ impl Lexer<'_> {
         // The `d` suffix explicitly chooses exact decimal arithmetic.
         // Exponents remain binary-float-only; never silently convert f64.
         if !exponent && self.peek() == Some('d') {
-            let digits = self.source[start..self.cursor].to_string();
+            let digits_end = self.cursor;
             self.bump();
-            if self
-                .peek()
-                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-            {
-                while self
-                    .peek()
-                    .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-                {
-                    self.bump();
-                }
+            self.consume_ascii(Self::identifier_tail);
+            if self.cursor != digits_end + 1 {
                 return Err(Diagnostic::new(
                     DiagnosticKind::InvalidDecimal,
                     Span::new(start, self.cursor),
@@ -420,19 +418,16 @@ impl Lexer<'_> {
                 )
                 .with_help("write an exact decimal as 0.1d or 42d"));
             }
-            return Ok(TokenKind::Decimal(digits));
+            return Ok(TokenKind::Decimal(
+                self.source[start..digits_end].to_string(),
+            ));
         }
         if float
             && self
                 .peek()
                 .is_some_and(|ch| ch == '.' || ch == '_' || ch.is_ascii_alphabetic())
         {
-            while self
-                .peek()
-                .is_some_and(|ch| ch == '.' || ch == '_' || ch.is_ascii_alphanumeric())
-            {
-                self.bump();
-            }
+            self.consume_ascii(|byte| matches!(byte, b'.' | b'_') || byte.is_ascii_alphanumeric());
             return Err(Diagnostic::new(
                 DiagnosticKind::InvalidFloat,
                 Span::new(start, self.cursor),
@@ -486,9 +481,7 @@ impl Lexer<'_> {
 
     fn decimal_digits(&mut self, start: usize) -> Result<(), Diagnostic> {
         let digits_start = self.cursor;
-        while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
-            self.bump();
-        }
+        self.consume_ascii(|byte| byte.is_ascii_digit());
         if self.cursor == digits_start {
             return Err(Diagnostic::new(
                 DiagnosticKind::InvalidFloat,

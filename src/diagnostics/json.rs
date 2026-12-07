@@ -1,6 +1,9 @@
-use super::{location, Diagnostic, Location, Span};
+use super::{location, Diagnostic, Location, LocationIndex, Span};
 use crate::{json::string, modules::ModuleDiagnostic};
-use std::io::{self, Write};
+use std::{
+    cell::OnceCell,
+    io::{self, Write},
+};
 
 struct SourceLocation<'a> {
     path: &'a str,
@@ -112,25 +115,65 @@ fn prefix(value: &str, limit: usize) -> &str {
         .nth(limit)
         .map_or(value, |(end, _)| &value[..end])
 }
+fn valid_span(source: &str, span: Span) -> bool {
+    span.start <= span.end
+        && source.is_char_boundary(span.start)
+        && source.is_char_boundary(span.end)
+}
+
+fn index_report_prefix<'a>(
+    diagnostic: &Diagnostic,
+    source: &'a str,
+) -> Option<(&'a str, LocationIndex)> {
+    // Indexing short reports or just a few locations costs more than scanning
+    // their prefixes directly. Avoid scanning unreferenced source suffixes.
+    if diagnostic.related.len() < 4 {
+        return None;
+    }
+    let mut last = 0;
+    let mut direct_cost = 0usize;
+    for span in
+        std::iter::once(diagnostic.span).chain(diagnostic.related.iter().map(|note| note.span))
+    {
+        if valid_span(source, span) {
+            last = last.max(span.end);
+            direct_cost = direct_cost
+                .saturating_add(span.start)
+                .saturating_add(span.end);
+        }
+    }
+    // Do not index a deep prefix just for one distant location surrounded by
+    // invalid spans or notes near the beginning.
+    if last < 8 * 1024 || direct_cost / last < 4 {
+        return None;
+    }
+    let prefix = &source[..last];
+    LocationIndex::new(prefix).ok().map(|index| (prefix, index))
+}
+
 impl Diagnostic {
     // Schema 1: half-open local UTF-8 byte spans, one-based scalar positions.
     // Invalid source spans are null. Source excerpts are not serialized.
     pub fn write_json(&self, filename: &str, source: &str, out: &mut impl Write) -> io::Result<()> {
+        // Defer the allocation and scan until a valid location is requested;
+        // writers failing during the header should fail without indexing.
+        let index = OnceCell::new();
         diagnostic(
             self,
             out,
             |span| {
-                if span.start > span.end
-                    || !source.is_char_boundary(span.start)
-                    || !source.is_char_boundary(span.end)
-                {
+                if !valid_span(source, span) {
                     return None;
                 }
+                let at = |offset| match index.get_or_init(|| index_report_prefix(self, source)) {
+                    Some((prefix, index)) => index.at(prefix, offset),
+                    None => location(source, offset),
+                };
                 Some(SourceLocation {
                     path: filename,
                     span,
-                    start: location(source, span.start),
-                    end: location(source, span.end),
+                    start: at(span.start),
+                    end: at(span.end),
                 })
             },
             UNRESTRICTED,

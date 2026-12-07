@@ -18,6 +18,17 @@ fn fill_supports_typed_empty_and_full_length_arrays() {
 }
 
 #[test]
+fn grouped_lengths_keep_the_same_static_shape_and_single_evaluation() {
+    let source = r#"
+        funcra ingredient() -> integer { print("once"); return 7; }
+        bind empty: array<integer, 0> = array_fill(0, ((0)));
+        bind values: array<integer, 3> = array_fill(ingredient(), (((3))));
+        print(array_len(empty), values[2]);
+    "#;
+    assert_eq!(run(source), "once\n0 7\n");
+}
+
+#[test]
 fn composite_elements_remain_immutable_snapshots() {
     let source = r#"
         bind seed = [array: "नमस्ते", "Scarp"];
@@ -47,6 +58,11 @@ fn count_checks_precede_execution_and_preserve_source_spans() {
         ("1 + 1", Kind::ArrayLimit),
         ("size", Kind::ArrayLimit),
         ("true", Kind::TypeMismatch),
+        ("((4097))", Kind::ArrayLimit),
+        ("((-1))", Kind::ArrayLimit),
+        ("((1 + 1))", Kind::ArrayLimit),
+        ("((size))", Kind::ArrayLimit),
+        ("((true))", Kind::TypeMismatch),
     ] {
         let source = format!("// नमस्ते\r\nbind size = 1; bind a = array_fill(0, {count});");
         let diagnostic = scarp::compile(&source).unwrap_err();

@@ -116,6 +116,53 @@ fn skipped_operands_still_resolve_names_and_check_types() {
 }
 
 #[test]
+fn logical_type_errors_identify_exact_operand_and_explain_its_role() {
+    for (expression, operand, operator, role, found) in [
+        (
+            "(total) or true",
+            "(total)",
+            "or",
+            "left operand",
+            "integer",
+        ),
+        ("true or total", "total", "or", "right operand", "integer"),
+        (
+            "false and (total + 1)",
+            "(total + 1)",
+            "and",
+            "skipped at runtime",
+            "integer",
+        ),
+        (
+            r#"not ("नाम")"#,
+            r#"("नाम")"#,
+            "not",
+            "one boolean operand",
+            "string",
+        ),
+    ] {
+        let source =
+            format!("// नमस्ते\r\nbind total = 12; print(\"buffered\"); print({expression});");
+        let diagnostic = error(&source);
+        assert_eq!(diagnostic.kind, DiagnosticKind::TypeMismatch);
+        assert_eq!(
+            diagnostic.message,
+            format!("expected boolean, found {found}")
+        );
+        assert_eq!(
+            &source[diagnostic.span.start..diagnostic.span.end],
+            operator
+        );
+        let [related] = diagnostic.related.as_slice() else {
+            panic!("expected precisely one operand note");
+        };
+        assert_eq!(&source[related.span.start..related.span.end], operand);
+        assert!(related.message.contains(role));
+        assert!(diagnostic.help.unwrap().contains("explicit comparison"));
+    }
+}
+
+#[test]
 fn boolean_words_are_reserved_but_longer_names_are_allowed() {
     for name in ["true", "false", "and", "or", "not"] {
         assert_eq!(

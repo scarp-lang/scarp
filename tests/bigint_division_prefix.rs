@@ -128,3 +128,86 @@ fn fixed_work_allowance_is_bounded_and_errors_remain_atomic() {
     );
     assert!(out.is_empty() && err.is_empty());
 }
+
+#[test]
+fn shifted_limb_division_matches_wide_integer_oracle_for_all_signs() {
+    for shift in 1..=3 {
+        for digit in [1, 7, 999_999_937, 999_999_999] {
+            let unit = BASE.pow(shift);
+            let d = digit * unit;
+            for (q, r) in [(0, d - 1), (1, 0), (1, 1), (1, d - 1), (2, unit - 1)] {
+                let n = d * q + r;
+                for (left_negative, right_negative) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    assert_eq!(
+                        execute(
+                            &script(
+                                n,
+                                d,
+                                if left_negative { "-" } else { "" },
+                                if right_negative { "-" } else { "" },
+                            ),
+                            ExecutionOptions::default(),
+                        )
+                        .unwrap(),
+                        expected(n, d, left_negative, right_negative),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn zero_endpoints_do_not_misclassify_a_divisor_with_an_interior_limb() {
+    let divisor = BASE.pow(3) * 7 + BASE * 3;
+    let dividend = divisor * 17 + 222;
+    assert_eq!(
+        execute(
+            &script(dividend, divisor, "", ""),
+            ExecutionOptions::default(),
+        )
+        .unwrap(),
+        expected(dividend, divisor, false, false),
+    );
+}
+
+#[test]
+fn shifted_limb_division_obeys_small_work_and_output_allocation_caps() {
+    let divisor = format!("7{}", "0".repeat(1800));
+    let dividend = format!("7{}314159", "0".repeat(4094));
+    let quotient = format!("1{}", "0".repeat(2300));
+    let mut options = ExecutionOptions {
+        limits: ExecutionLimits {
+            max_steps: 15_000,
+            ..ExecutionLimits::default()
+        },
+        max_bigint_bytes: 4 * (456 + 201 + 256 + 1),
+        ..ExecutionOptions::default()
+    };
+    let operands = format!("bind a=bigint(\"{dividend}\"); bind d=bigint(\"{divisor}\");");
+    assert_eq!(
+        execute(&format!("{operands} print(bigint_divmod(a,d));"), options).unwrap(),
+        format!("({quotient}, 314159)\n"),
+    );
+    options.max_bigint_bytes -= 4;
+    assert_eq!(
+        execute(&format!("{operands} print(a/d);"), options).unwrap(),
+        format!("{quotient}\n"),
+    );
+    let source = format!("{operands} print(\"pending\"); print(bigint_divmod(a,d));");
+    let mut stdout = Vec::new();
+    let RunError::Diagnostic(error) =
+        scarp::run_with_options(&source, &mut stdout, options).unwrap_err()
+    else {
+        panic!("expected output allocation limit");
+    };
+    assert_eq!(error.kind, DiagnosticKind::BigIntLimit);
+    assert!(stdout.is_empty());
+    options.max_bigint_bytes = 4 * (456 + 201 + 1);
+    assert_eq!(
+        execute(&format!("{operands} print(a%d);"), options).unwrap(),
+        "314159\n",
+    );
+}

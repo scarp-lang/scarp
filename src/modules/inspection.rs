@@ -242,15 +242,19 @@ impl ModuleProgram {
 }
 
 fn closure(links: &[Vec<SourceId>], source: SourceId) -> Option<Vec<SourceId>> {
-    let mut stack = links.get(source)?.clone();
+    links.get(source)?;
     let mut seen = vec![false; links.len()];
+    let mut stack = vec![source];
     seen[source] = true;
     while let Some(id) = stack.pop() {
-        if seen[id] {
-            continue;
+        // Mark on discovery, not removal. Dense overlapping branches can
+        // otherwise queue the same target repeatedly before visiting it.
+        for &next in &links[id] {
+            if !seen[next] {
+                seen[next] = true;
+                stack.push(next);
+            }
         }
-        seen[id] = true;
-        stack.extend(links[id].iter().copied().filter(|&next| !seen[next]));
     }
     Some(
         seen.into_iter()

@@ -139,3 +139,74 @@ fn radix_limits_bound_input_work_scratch_and_text() {
         Kind::ExecutionLimit,
     );
 }
+
+#[test]
+fn decimal_radix_conversion_keeps_groups_signs_and_leading_zeroes_exact() {
+    for digits in 1..=28 {
+        let number = "1234567890".repeat(3)[..digits].to_string();
+        for sign in ["", "+", "-"] {
+            let source =
+                format!("print(bigint_to_radix(bigint_from_radix(\"{sign}000{number}\",10),10));");
+            let expected = if sign == "-" {
+                format!("-{number}\n")
+            } else {
+                format!("{number}\n")
+            };
+            assert_eq!(run(&source), expected);
+        }
+    }
+    assert_eq!(
+        run("print(bigint_to_radix(bigint_from_radix(\"-000000000000000000\",10),10));"),
+        "0\n",
+    );
+    assert_eq!(
+        run("print(bigint_to_radix(bigint_from_radix(\"1A\",11),10));"),
+        "21\n",
+    );
+}
+
+#[test]
+fn decimal_radix_converts_a_long_magnitude_without_scratch_or_quadratic_work() {
+    let numeral = "100000009".repeat(1000);
+    let source = format!("print(bigint_to_radix(bigint_from_radix(\"-{numeral}\",10),10));");
+    let options = ExecutionOptions {
+        limits: scarp::ExecutionLimits {
+            max_steps: 22_000,
+            ..Default::default()
+        },
+        max_bigint_bytes: 4 * 1000,
+        ..ExecutionOptions::default()
+    };
+    let mut stdout = Vec::new();
+    scarp::run_with_options(&source, &mut stdout, options).unwrap();
+    assert_eq!(String::from_utf8(stdout).unwrap(), format!("-{numeral}\n"));
+
+    let pending = format!("print(\"pending\"); {source}");
+    fail(
+        &pending,
+        ExecutionOptions {
+            max_bigint_bytes: options.max_bigint_bytes - 1,
+            ..options
+        },
+        Kind::BigIntLimit,
+    );
+    fail(
+        &pending,
+        ExecutionOptions {
+            max_text_bytes: numeral.len(),
+            ..options
+        },
+        Kind::TextConstruction,
+    );
+    fail(
+        &pending,
+        ExecutionOptions {
+            limits: scarp::ExecutionLimits {
+                max_steps: 12_000,
+                ..options.limits
+            },
+            ..options
+        },
+        Kind::ExecutionLimit,
+    );
+}

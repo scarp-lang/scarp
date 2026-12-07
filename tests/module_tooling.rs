@@ -468,3 +468,76 @@ fn random_access_spans_match_direct_locations_in_long_utf8_modules() {
         assert_eq!(eof.start, location(source, source.len()));
     }
 }
+
+#[test]
+fn dense_dependency_queries_keep_discovery_order_and_ignore_repeated_targets() {
+    const COUNT: usize = 32;
+    let mut loader = MemorySourceLoader::new();
+    for index in 0..COUNT {
+        let mut source = String::new();
+        // Install the deepest node first to produce a discovery order that
+        // differs from lexical import traversal at every later node.
+        for target in (index + 1..COUNT).rev() {
+            source.push_str(&format!("import \"m{target}.srp\" as m{target};\n"));
+        }
+        if index + 1 < COUNT {
+            source.push_str(&format!("import \"./m{}.srp\" as repeated;\n", index + 1));
+        }
+        loader.insert(format!("m{index}.srp"), source).unwrap();
+    }
+    let program = modules::compile_with_loader("m0.srp", &loader, ModuleLimits::default()).unwrap();
+    let ids: Vec<_> = (0..COUNT).collect();
+    assert_eq!(program.transitive_dependencies(0), Some(ids[1..].to_vec()));
+    assert_eq!(
+        program.transitive_dependents(1),
+        Some(ids.into_iter().filter(|&id| id != 1).collect())
+    );
+    assert_eq!(program.transitive_dependencies(1), Some(vec![]));
+    assert_eq!(program.transitive_dependents(0), Some(vec![]));
+    assert_eq!(program.imports().len(), COUNT * (COUNT - 1) / 2 + COUNT - 1);
+}
+
+#[test]
+fn cycle_notes_skip_completed_siblings_and_keep_active_edges_in_order() {
+    let files = [
+        (
+            "main.srp",
+            "import \"side.srp\" as side;\nimport \"a.srp\" as a;",
+        ),
+        (
+            "a.srp",
+            "import \"side.srp\" as side;\nimport \"b.srp\" as b;",
+        ),
+        (
+            "b.srp",
+            "import \"side.srp\" as side;\n\nimport \"c.srp\" as c;",
+        ),
+        ("c.srp", "import \"a.srp\" as back;"),
+        ("side.srp", ""),
+    ];
+    let error = modules::load("main.srp", &loader(&files), ModuleLimits::default()).unwrap_err();
+    assert_eq!(error.diagnostic.kind, Kind::ModuleCycle);
+    let coordinates = |span| {
+        let location = error.sources.locate_span(span).unwrap();
+        let path = &error.sources.files()[location.source].name;
+        let text = error.sources.source(location.source).unwrap();
+        (
+            path.as_str(),
+            location.start.line,
+            &text[location.span.start..location.span.end],
+        )
+    };
+    assert_eq!(
+        coordinates(error.diagnostic.span),
+        ("c.srp", 1, "\"a.srp\"")
+    );
+    assert_eq!(
+        error
+            .diagnostic
+            .related
+            .iter()
+            .map(|note| coordinates(note.span))
+            .collect::<Vec<_>>(),
+        [("a.srp", 2, "\"b.srp\""), ("b.srp", 3, "\"c.srp\"")]
+    );
+}

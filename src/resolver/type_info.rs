@@ -119,7 +119,8 @@ pub(super) fn operation_expressions(
             ResolvedStatement::Return { value } => (value.as_ref(), &[]),
             ResolvedStatement::Call { expression } => (Some(expression), &[]),
             ResolvedStatement::RepeatInit { count, .. } => (Some(count), &[]),
-            ResolvedStatement::JumpIfFalse { condition, .. } => (Some(condition), &[]),
+            ResolvedStatement::Assert { condition, .. }
+            | ResolvedStatement::JumpIfFalse { condition, .. } => (Some(condition), &[]),
             ResolvedStatement::Store { value, .. }
             | ResolvedStatement::Propagate { value, .. }
             | ResolvedStatement::Destructure { value, .. }
@@ -128,7 +129,11 @@ pub(super) fn operation_expressions(
             | ResolvedStatement::Update { value, .. }
             | ResolvedStatement::TupleSet { value, .. } => (Some(value), &[]),
             ResolvedStatement::Output { arguments, .. } => (None, arguments),
-            _ => (None, &[]),
+            ResolvedStatement::RepeatGuard { .. }
+            | ResolvedStatement::RepeatNext { .. }
+            | ResolvedStatement::LoopControl { .. }
+            | ResolvedStatement::Retire { .. }
+            | ResolvedStatement::Jump { .. } => (None, &[]),
         };
     single
         .into_iter()

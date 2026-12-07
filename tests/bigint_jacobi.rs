@@ -118,3 +118,96 @@ fn jacobi_charges_repeated_halving_and_stops_atomically() {
     reject(source, limits(60), Kind::ExecutionLimit);
     assert_eq!(run(source, limits(1_000)), "pending\n1\n");
 }
+
+// Construct exact literals independently of the compiler's multiplication
+// and power routines, with ordinary base-ten schoolbook carry.
+fn decimal_powers_of(factors: &[(u32, usize)]) -> String {
+    let mut digits = vec![1_u32];
+    for &(base, exponent) in factors {
+        for _ in 0..exponent {
+            let mut carry = 0;
+            for digit in &mut digits {
+                carry += *digit * base;
+                *digit = carry % 10;
+                carry /= 10;
+            }
+            while carry > 0 {
+                digits.push(carry % 10);
+                carry /= 10;
+            }
+        }
+    }
+    digits
+        .iter()
+        .rev()
+        .map(|d| char::from(b'0' + *d as u8))
+        .collect()
+}
+
+// Since the denominator is given as prime powers, enumerate quadratic
+// residues of the small primes instead of stripping powers or recursing.
+fn factored_power_symbol(exponent: usize, coefficient: i64, factors: &[(i64, usize)]) -> i64 {
+    let mut symbol = 1;
+    for &(p, count) in factors {
+        let residue = (0..exponent).fold(coefficient.rem_euclid(p), |a, _| a * 2 % p);
+        if residue == 0 {
+            return 0;
+        }
+        if count & 1 == 1 && !(1..p).any(|x| x * x % p == residue) {
+            symbol = -symbol;
+        }
+    }
+    symbol
+}
+
+#[test]
+fn jacobi_exact_at_probe_boundaries_and_for_composite_denominators() {
+    let mut source = String::new();
+    let mut expected = String::new();
+    for factors in [&[(3, 91), (5, 93)][..], &[(3, 92), (7, 77)]] {
+        let n = decimal_powers_of(factors);
+        let oracle: Vec<_> = factors.iter().map(|&(p, e)| (i64::from(p), e)).collect();
+        for exponent in [
+            0, 8, 9, 10, 17, 18, 19, 26, 27, 28, 33, 34, 35, 67, 68, 69, 100, 136, 250,
+        ] {
+            for coefficient in [1, 3, 11] {
+                let a = decimal_powers_of(&[(2, exponent), (coefficient, 1)]);
+                writeln!(
+                    source,
+                    "print(bigint_jacobi(bigint(\"{a}\"), bigint(\"{n}\")));"
+                )
+                .unwrap();
+                writeln!(
+                    expected,
+                    "{}",
+                    factored_power_symbol(exponent, i64::from(coefficient), &oracle)
+                )
+                .unwrap();
+            }
+        }
+    }
+    assert_eq!(run(&source, ExecutionOptions::default()), expected);
+}
+
+#[test]
+fn jacobi_strips_wide_two_power_within_bounded_work() {
+    let a = decimal_powers_of(&[(2, 4097)]);
+    let n = decimal_powers_of(&[(3, 3001)]);
+    let source =
+        format!("print(\"pending\"); print(bigint_jacobi(bigint(\"{a}\"), bigint(\"{n}\")));");
+    let expected = factored_power_symbol(4097, 1, &[(3, 3001)]);
+    let limits = |max_steps| ExecutionOptions {
+        limits: ExecutionLimits {
+            max_steps,
+            ..ExecutionLimits::default()
+        },
+        ..ExecutionOptions::default()
+    };
+    // The old nine-bit passes exhausted this cap. More aggressive
+    // halving still cannot bypass a smaller prepaid work budget.
+    assert_eq!(
+        run(&source, limits(16_000)),
+        format!("pending\n{expected}\n")
+    );
+    reject(&source, limits(8_000), Kind::ExecutionLimit);
+}

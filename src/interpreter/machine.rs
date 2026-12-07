@@ -127,13 +127,79 @@ fn destructure_children<'a>(
         })
 }
 
+/// Delay outer print events until its arguments finish evaluating. An argument
+/// may start another function that writes or flushes first. Most output
+/// statements have at most one argument and need no temporary allocation.
+#[derive(Default)]
+enum OutputValues<'a> {
+    #[default]
+    Empty,
+    One(PrintValue<'a>),
+    Several(Vec<PrintValue<'a>>),
+}
+
+impl<'a> OutputValues<'a> {
+    fn push(&mut self, value: PrintValue<'a>) {
+        if let Self::Several(values) = self {
+            values.push(value);
+        } else {
+            *self = match std::mem::take(self) {
+                Self::Empty => Self::One(value),
+                Self::One(first) => {
+                    // Match the usual first buffer growth so three- and
+                    // four-argument output does not allocate twice.
+                    let mut values = Vec::with_capacity(4);
+                    values.extend([first, value]);
+                    Self::Several(values)
+                }
+                Self::Several(_) => unreachable!("handled above"),
+            };
+        }
+    }
+
+    fn into_values(self) -> (usize, impl Iterator<Item = PrintValue<'a>>) {
+        let (first, rest) = match self {
+            Self::Empty => (None, Vec::new()),
+            Self::One(value) => (Some(value), Vec::new()),
+            Self::Several(values) => (None, values),
+        };
+        (
+            usize::from(first.is_some()) + rest.len(),
+            first.into_iter().chain(rest),
+        )
+    }
+}
+
 struct PendingOutput<'a> {
     arguments: &'a [ResolvedArgument],
     target: OutputTarget,
     newline: bool,
     span: Span,
     index: usize,
-    values: Vec<PrintValue<'a>>,
+    values: OutputValues<'a>,
+}
+
+/// Return-time release is optional: keep the conservative behavior when
+/// contracts have too many references for a small allocation-free scan.
+fn preserved_postcondition_slots(
+    contracts: &[crate::resolver::ResolvedContract],
+    parameters: usize,
+) -> Option<u64> {
+    const MAX_SCAN_ITEMS: usize = 256;
+    if parameters > u64::BITS as usize || contracts.len() > MAX_SCAN_ITEMS {
+        return None;
+    }
+    let mut remaining = MAX_SCAN_ITEMS - contracts.len();
+    let mut live = 0;
+    for contract in contracts.iter().filter(|contract| contract.postcondition) {
+        remaining = remaining.checked_sub(contract.expression.slots.len())?;
+        for &slot in contract.expression.slots.iter().flatten() {
+            if slot < parameters {
+                live |= 1u64 << slot;
+            }
+        }
+    }
+    Some(live)
 }
 
 struct Frame<'a> {
@@ -169,13 +235,6 @@ impl<'a> Frame<'a> {
             std::mem::take(&mut self.supplied),
             std::mem::take(&mut self.workspace),
         )
-    }
-
-    fn recycle_storage(&mut self) -> FrameStorage {
-        // A terminal transfer reuses the active evaluator buffers for the
-        // same function. Clear their values before moving the storage.
-        self.workspace.clear();
-        self.take_storage()
     }
 
     fn take_spare_storage(&mut self) -> Option<FrameStorage> {
@@ -238,8 +297,25 @@ impl<'a> Frame<'a> {
         } else {
             0
         };
-        // Contracts can inspect only parameters and the result. Release all
-        // other values, including locals bypassed by an early return.
+        // Contracts can inspect only parameters and the result. In a small
+        // contract, keep only the parameters it can actually read. This also
+        // releases arguments whose last use was inside the return expression:
+        // an explicit return never follows a normal retirement edge.
+        if preserved_parameters != 0 {
+            if let Some(live) =
+                preserved_postcondition_slots(&function.contracts, preserved_parameters)
+            {
+                for (slot, value) in self.environment[..preserved_parameters]
+                    .iter_mut()
+                    .enumerate()
+                {
+                    if live & (1u64 << slot) == 0 {
+                        *value = Value::Unit;
+                    }
+                }
+            }
+        }
+        // Release locals, including those bypassed by an early return.
         for slot in &mut self.environment[preserved_parameters..] {
             *slot = Value::Unit;
         }
@@ -526,7 +602,7 @@ fn run_plan<'a>(
                     }
                     Evaluation::Call {
                         node,
-                        arguments,
+                        argument_count,
                         span,
                     } => {
                         let call = expression.calls[node]
@@ -580,8 +656,10 @@ fn run_plan<'a>(
                         if !terminal {
                             live_slots += function.slots;
                         }
-                        let (mut environment, mut supplied, workspace) = if terminal {
-                            frame.recycle_storage()
+                        let (mut environment, mut supplied, mut workspace) = if terminal {
+                            // Outgoing values are owned by the workspace. Clear
+                            // the old bindings but move the workspace intact.
+                            frame.take_storage()
                         } else if let Some((mut environment, mut supplied, workspace)) =
                             spares.take(function.slots, function.defaults.len())
                         {
@@ -595,9 +673,20 @@ fn run_plan<'a>(
                                 Workspace::default(),
                             )
                         };
-                        for (parameter, value) in parameters.iter().zip(arguments) {
-                            environment[*parameter] = value;
-                            supplied[*parameter] = true;
+                        let caller = if terminal {
+                            &mut workspace
+                        } else {
+                            &mut frame.workspace
+                        };
+                        caller.transfer_call_arguments(
+                            argument_count,
+                            parameters,
+                            &mut environment,
+                            &mut supplied,
+                        );
+                        if terminal {
+                            // The workspace is now the new invocation's scratch.
+                            workspace.clear();
                         }
                         let mut tail_sites = Vec::new();
                         if terminal {
@@ -897,8 +986,8 @@ fn run_plan<'a>(
                             });
                         }
                     }
-                    let length = output.values.len();
-                    for (index, value) in output.values.into_iter().enumerate() {
+                    let (length, values) = output.values.into_values();
+                    for (index, value) in values.enumerate() {
                         if index > 0 {
                             events.push(OutputEvent {
                                 target: output.target,
@@ -1097,7 +1186,7 @@ fn run_plan<'a>(
                                 newline: *newline,
                                 span: operation.span,
                                 index: 0,
-                                values: Vec::new(),
+                                values: OutputValues::default(),
                             });
                         }
                     }
@@ -1321,12 +1410,77 @@ mod retirement_runtime_tests {
         assert_eq!(Arc::strong_count(&returned), 2);
         let slots_pointer = frame.environment.as_ptr();
         let supplied_pointer = frame.supplied.as_ptr();
-        let (environment, supplied, _) = frame.recycle_storage();
+        let (environment, supplied, _) = frame.take_storage();
         assert_eq!(environment.as_ptr(), slots_pointer);
         assert_eq!(supplied.as_ptr(), supplied_pointer);
         assert!(environment.iter().all(|value| *value == Value::Unit));
         assert!(supplied.iter().all(|&supplied| !supplied));
         assert_eq!(result.as_str(), Some("parameter"));
+    }
+
+    #[test]
+    fn return_releases_unread_parameters_before_running_ensures() {
+        let program = crate::compile(
+            r#"
+            pure funcra example(consumed: string, needed: string) -> string
+                needs text_len(consumed) > 0;
+                ensures text_len(result) > 0;
+                ensures text_len(needed) > 0;
+                { return text_concat(consumed, needed); }
+            "#,
+        )
+        .unwrap();
+        let function = &program.functions[0];
+        let consumed: Arc<str> = Arc::from("owned argument spent computing the return");
+        let needed: Arc<str> = Arc::from("still readable by a later postcondition");
+        let (consumed_ref, needed_ref) = (Arc::downgrade(&consumed), Arc::downgrade(&needed));
+        let mut environment = vec![Value::Unit; function.slots];
+        environment[0] = Value::String(consumed);
+        environment[1] = Value::String(needed);
+        let mut frame = Frame {
+            function: Some(0),
+            call_span: Span::default(),
+            tail_sites: Vec::new(),
+            operations: &function.statements,
+            retirement: function.retirement.as_deref(),
+            previous_operation: Some(0),
+            environment,
+            supplied: vec![true, true],
+            pc: 1,
+            stage: Stage::Body,
+            expression: None,
+            completion: Completion::Discard,
+            workspace: Workspace::default(),
+            output: None,
+            result: Value::Unit,
+        };
+
+        frame.finish(&program, Value::from("return"));
+        assert!(consumed_ref.upgrade().is_none());
+        assert!(needed_ref.upgrade().is_some());
+        assert_eq!(frame.environment[0], Value::Unit);
+        assert_eq!(
+            frame.environment[1].as_str(),
+            Some("still readable by a later postcondition")
+        );
+        assert_eq!(frame.environment[2].as_str(), Some("return"));
+    }
+
+    #[test]
+    fn wide_or_expensive_postconditions_use_conservative_parameter_retention() {
+        use super::preserved_postcondition_slots;
+
+        let expression = std::iter::repeat("text_len(parameter) > 0")
+            .take(100)
+            .collect::<Vec<_>>()
+            .join("; ensures ");
+        let source = format!(
+            "pure funcra large(parameter: string) -> string ensures {expression}; {{ return parameter; }}"
+        );
+        let program = crate::compile(&source).unwrap();
+        let contracts = &program.functions[0].contracts;
+        assert_eq!(preserved_postcondition_slots(contracts, 1), None);
+        assert_eq!(preserved_postcondition_slots(&[], 65), None);
     }
 
     #[test]

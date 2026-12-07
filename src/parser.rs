@@ -41,6 +41,7 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Diagnostic> {
         type_end: 0,
         builtin_variants: BTreeMap::new(),
         type_parameters: Vec::new(),
+        last_brace_match: None,
     }
     .program()
     .map_err(|error| *error.0)
@@ -67,6 +68,7 @@ struct Parser<'a> {
     type_end: usize,
     builtin_variants: BTreeMap<String, crate::ast::VariantDeclaration>,
     type_parameters: Vec<(GenericParameter, SourceType)>,
+    last_brace_match: Option<(usize, Option<usize>)>,
 }
 
 impl Parser<'_> {
@@ -506,23 +508,13 @@ impl Parser<'_> {
         if count < 2 {
             return Ok(None);
         }
-        let mut balance = 0usize;
-        let mut inner_close = None;
-        for (position, token) in self.tokens.iter().enumerate().skip(start + count - 1) {
-            match token.kind {
-                TokenKind::LeftBrace => balance += 1,
-                TokenKind::RightBrace => {
-                    balance -= 1;
-                    if balance == 0 {
-                        inner_close = Some(position);
-                        break;
-                    }
-                }
-                TokenKind::Eof => return Ok(None),
-                _ => {}
-            }
+        // Every brace in this consecutive run immediately begins a block.
+        // Thus excessive depth is the first error, independent of the body.
+        if depth + count > MAX_BLOCK_DEPTH {
+            let opening = self.tokens[start + MAX_BLOCK_DEPTH - depth].span;
+            return Err(Self::block_nesting_error(opening));
         }
-        let Some(inner_close) = inner_close else {
+        let Some(inner_close) = self.match_compact_inner_brace(start + count - 1) else {
             return Ok(None);
         };
         // A string with an unmatched parent block is still handled by the
@@ -534,19 +526,6 @@ impl Parser<'_> {
             )
         }) {
             return Ok(None);
-        }
-        // Check the same nesting limit as one-by-one block() calls, before
-        // advancing cursor or allocating any AST nodes.
-        for offset in 0..count {
-            if depth + offset >= MAX_BLOCK_DEPTH {
-                let opening = self.tokens[start + offset].span;
-                return Err(ParseError::new(
-                    DiagnosticKind::BlockNesting,
-                    opening,
-                    format!("block nesting exceeds {MAX_BLOCK_DEPTH} levels"),
-                )
-                .with_help("reduce the number of nested statement blocks"));
-            }
         }
         self.cursor += count;
         let mut body = self.statement_list(depth + count, true)?;
@@ -560,6 +539,36 @@ impl Parser<'_> {
             body = vec![node];
         }
         Ok(body.pop())
+    }
+
+    fn match_compact_inner_brace(&mut self, opening: usize) -> Option<usize> {
+        // When a consecutive opening run has a sibling after its deepest
+        // child, fallback visits shorter suffixes of the same run. Those
+        // suffixes have the same inner opener. Keep only its last match (or
+        // failed match) rather than scanning a large body once per parent.
+        if let Some((cached_opening, closing)) = self.last_brace_match {
+            if cached_opening == opening {
+                return closing;
+            }
+        }
+        let mut balance = 1;
+        let mut closing = None;
+        for (offset, token) in self.tokens[opening + 1..].iter().enumerate() {
+            match token.kind {
+                TokenKind::LeftBrace => balance += 1,
+                TokenKind::RightBrace => {
+                    balance -= 1;
+                    if balance == 0 {
+                        closing = Some(opening + 1 + offset);
+                        break;
+                    }
+                }
+                TokenKind::Eof => break,
+                _ => {}
+            }
+        }
+        self.last_brace_match = Some((opening, closing));
+        closing
     }
 
     fn container_statement(
@@ -1781,15 +1790,19 @@ impl Parser<'_> {
         })
     }
 
+    fn block_nesting_error(opening: Span) -> ParseError {
+        ParseError::new(
+            DiagnosticKind::BlockNesting,
+            opening,
+            format!("block nesting exceeds {MAX_BLOCK_DEPTH} levels"),
+        )
+        .with_help("reduce the number of nested statement blocks")
+    }
+
     fn block(&mut self, depth: usize) -> Result<(Vec<Statement>, Span), ParseError> {
         let opening = self.punctuation(TokenKind::LeftBrace, "'{'")?;
         if depth >= MAX_BLOCK_DEPTH {
-            return Err(ParseError::new(
-                DiagnosticKind::BlockNesting,
-                opening,
-                format!("block nesting exceeds {MAX_BLOCK_DEPTH} levels"),
-            )
-            .with_help("reduce the number of nested statement blocks"));
+            return Err(Self::block_nesting_error(opening));
         }
         let inner = self.statement_list(depth + 1, true)?;
         let end = self.punctuation(TokenKind::RightBrace, "'}'")?.end;
@@ -2632,19 +2645,14 @@ impl Parser<'_> {
         }
         let mut operators: Vec<Operator> = Vec::new();
         let mut operands: Vec<usize> = Vec::new();
+        let mut open_groups = 0;
         while self.cursor <= final_position {
             let token = self.current().expect("preflight validated expression");
             match &token.kind {
                 TokenKind::LeftParen => {
                     let span = token.span;
-                    self.expression_depth(
-                        depth
-                            + operators
-                                .iter()
-                                .filter(|op| matches!(op, Operator::Opening(_)))
-                                .count(),
-                        span,
-                    )?;
+                    self.expression_depth(depth + open_groups, span)?;
+                    open_groups += 1;
                     operators.push(Operator::Opening(span));
                     self.advance();
                 }
@@ -2652,6 +2660,7 @@ impl Parser<'_> {
                     operands.push(self.atom(nodes)?);
                 }
                 TokenKind::RightParen => {
+                    open_groups -= 1;
                     let closing = token.span;
                     self.advance();
                     loop {

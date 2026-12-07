@@ -953,24 +953,46 @@ pub(crate) fn vector(values: Vec<FiniteFloat>, span: Span) -> Result<Value, Diag
 
 // Neumaier's ordered compensation keeps small cancellation terms. Every stored
 // intermediate stays finite; this is not an exact or overflow-proof sum.
+#[derive(Default)]
+struct CompensatedSum {
+    sum: f64,
+    correction: f64,
+}
+
+impl CompensatedSum {
+    fn add<const CHECK: bool>(&mut self, value: f64, span: Span) -> Result<(), Diagnostic> {
+        let next = self.sum + value;
+        if CHECK {
+            finite_number(next, span)?;
+        }
+        let delta = if self.sum.abs() >= value.abs() {
+            (self.sum - next) + value
+        } else {
+            (value - next) + self.sum
+        };
+        let correction = self.correction + delta;
+        if CHECK {
+            finite_number(correction, span)?;
+        }
+        self.correction = correction;
+        self.sum = next;
+        Ok(())
+    }
+
+    fn finish(self, span: Span) -> Result<f64, Diagnostic> {
+        Ok(finite_number(self.sum + self.correction, span)?.get())
+    }
+}
+
 fn compensated(
     values: impl Iterator<Item = Result<f64, Diagnostic>>,
     span: Span,
 ) -> Result<f64, Diagnostic> {
-    let mut sum: f64 = 0.0;
-    let mut correction = 0.0;
+    let mut sum = CompensatedSum::default();
     for value in values {
-        let value = value?;
-        let next = finite_number(sum + value, span)?.get();
-        let delta = if sum.abs() >= value.abs() {
-            (sum - next) + value
-        } else {
-            (value - next) + sum
-        };
-        correction = finite_number(correction + delta, span)?.get();
-        sum = next;
+        sum.add::<true>(value?, span)?;
     }
-    Ok(finite_number(sum + correction, span)?.get())
+    sum.finish(span)
 }
 
 fn mean(values: &NumericVector, span: Span) -> Result<f64, Diagnostic> {
