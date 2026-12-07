@@ -235,6 +235,7 @@ impl ScalarProgramIr {
                 ProgramOp::Return { value }
                 | ProgramOp::Store { value, .. }
                 | ProgramOp::RepeatInit { count: value, .. }
+                | ProgramOp::Assert { condition: value }
                 | ProgramOp::PrintValue { value }
                 | ProgramOp::Evaluate { value } => needs_expression(known, value)?,
                 ProgramOp::Update { slot, value, .. } => {

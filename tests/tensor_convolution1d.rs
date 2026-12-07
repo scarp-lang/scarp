@@ -720,3 +720,72 @@ fn generated_small_cases_match_independent_reference() {
         }
     }
 }
+
+#[test]
+fn exact_conv1d_replays_only_exceptional_windows_within_a_fixed_budget() {
+    let x = t(&[f64::MAX, 3.0, -f64::MAX], &[3]);
+    let k = t(&[2.0, 1.0, 2.0], &[3]);
+    let limits = |max_steps, max_vector_bytes| TensorLimits {
+        max_steps,
+        max_vector_bytes,
+    };
+    assert_eq!(
+        conv1d(&x, &k, 1, 1, 0, 0, limits(1111, 8)).unwrap(),
+        t(&[3.0], &[1]),
+    );
+    assert_eq!(
+        conv1d(&x, &k, 1, 1, 0, 0, limits(1110, 8))
+            .unwrap_err()
+            .kind,
+        Kind::ExecutionLimit,
+    );
+    assert_eq!(
+        conv1d(&x, &k, 1, 1, 0, 0, limits(1111, 7))
+            .unwrap_err()
+            .kind,
+        Kind::VectorBudget,
+    );
+    let wrong_sign = t(&[2.0, 1.0, -2.0], &[3]);
+    assert_eq!(
+        conv1d(&x, &wrong_sign, 1, 1, 0, 0, LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber,
+    );
+}
+
+#[test]
+fn exact_conv1d_recovers_shared_kernel_gradients_across_batches() {
+    let x = t(&[f64::MAX, f64::from_bits(1), -f64::MAX], &[3, 1]);
+    let k = t(&[0.0], &[1]);
+    let upstream = t(&[2.0, 1.0, 2.0], &[3, 1]);
+    let (dx, dk) = conv1d_backward(&x, &k, 1, 1, 0, 0, &upstream, LIMITS).unwrap();
+    assert_eq!(dx, t(&[0.0; 3], &[3, 1]));
+    assert_eq!(dk, t(&[f64::from_bits(1)], &[1]));
+}
+
+#[test]
+fn transposed_and_backward_conv1d_agree_when_an_interior_partial_sum_overflows() {
+    let x = t(&[0.0; 5], &[5]);
+    let k = t(&[0.75, 0.5, 0.25], &[3]);
+    let upstream = t(&[-f64::MAX, f64::MAX, f64::MAX], &[3]);
+    let (dx, dk) = conv1d_backward(&x, &k, 1, 1, 0, 0, &upstream, LIMITS).unwrap();
+    let adjoint = conv_transpose1d(&upstream, &k, 5, 1, 1, 0, 0, LIMITS).unwrap();
+    assert_eq!(dx, adjoint);
+    assert_eq!(dx.cells()[2].get(), f64::MAX);
+    close_tensor(
+        &dx,
+        &t(
+            &[
+                -0.75 * f64::MAX,
+                0.25 * f64::MAX,
+                f64::MAX,
+                0.75 * f64::MAX,
+                0.25 * f64::MAX,
+            ],
+            &[5],
+        ),
+        f64::EPSILON,
+    );
+    assert_eq!(dk, t(&[0.0; 3], &[3]));
+}

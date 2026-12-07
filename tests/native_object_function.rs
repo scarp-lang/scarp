@@ -314,3 +314,36 @@ int main(void) {
     }
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn native_assertions_accept_only_the_bounded_scalar_message_free_subset() {
+    use scarp::native_object::{
+        emit_elf64_bounded_integer_entry, emit_elf64_bounded_integer_function,
+    };
+
+    let source = include_str!("../examples/native_assertions.srp");
+    assert!(emit_elf64_bounded_integer_function(source, 100).is_ok());
+    assert!(emit_elf64_bounded_integer_entry(source, "entry", 100).is_ok());
+    assert_eq!(
+        emit_elf64_checked_integer_function(source)
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::NativeUnsupported,
+    );
+    let message = r#"pure funcra entry(n: integer) -> integer {
+        assert(n > 0, "positive value required");
+        return n;
+    }"#;
+    assert_eq!(
+        emit_elf64_bounded_integer_entry(message, "entry", 100)
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::NativeUnsupported,
+    );
+    assert_eq!(
+        emit_elf64_bounded_integer_function(message, 100)
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::NativeUnsupported,
+    );
+}

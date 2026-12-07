@@ -775,3 +775,44 @@ fn sparse_reference_path_preserves_zero_buckets_and_work_limits() {
         D::SymbolIndexLimit
     );
 }
+
+#[test]
+fn large_module_positions_agree_with_source_map_and_independent_scalar_rules() {
+    let main = format!(
+        "\u{feff}// {}\r\nimport \"lib.srp\" as a;\n// {}\r\nprint(a.f(value: a.n));\n",
+        "x".repeat(9_113),
+        "😀λé".repeat(1_901)
+    );
+    let lib = format!("// {}\r\n pub bind n=3;\r\n// {}\n pub pure funcra f(value: integer)->integer{{return value+n;}}",
+                      "z".repeat(17_013),"界😀क".repeat(2_005));
+    let compiled = compile(&[("main.srp", &main), ("lib.srp", &lib)]);
+    let index = compiled.index();
+    let locations = index
+        .symbols()
+        .iter()
+        .filter_map(|d| d.location)
+        .chain(index.references().iter().map(|r| r.location));
+    for site in locations {
+        let source = [&main, &lib][site.source];
+        let base = index.sources().files()[site.source].range().start;
+        assert_eq!(
+            (site.start, site.end),
+            (
+                scarp::diagnostics::location(source, site.span.start),
+                scarp::diagnostics::location(source, site.span.end),
+            )
+        );
+        assert_eq!(
+            index.sources().locate_span(scarp::diagnostics::Span::new(
+                site.span.start + base,
+                site.span.end + base
+            )),
+            Some(site)
+        );
+    }
+    let mut bytes = Vec::new();
+    index.write_references_json(&mut bytes).unwrap();
+    assert!(String::from_utf8(bytes)
+        .unwrap()
+        .contains("\"argument_label\""));
+}

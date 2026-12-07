@@ -725,3 +725,37 @@ fn generated_small_spatial_cases_match_reference() {
         }
     }
 }
+
+#[test]
+fn exact_conv2d_recovers_a_dilated_window_without_expanding_padding() {
+    let x = t(
+        &[f64::MAX, 0.0, 3.0, 0.0, 0.0, 0.0, -f64::MAX, 0.0, 2.0],
+        &[3, 3],
+    );
+    let k = t(&[2.0, 1.0, 2.0, -0.5], &[2, 2]);
+    // Taps at (0,0), (0,2), (2,0), (2,2) contribute 2*MAX,
+    // 3, -2*MAX and -1. The exact contraction is 2.
+    assert_eq!(
+        conv2d(&x, &k, 1, 1, 2, 2, 0, 0, 0, 0, LIMITS).unwrap(),
+        t(&[2.0], &[1, 1]),
+    );
+}
+
+#[test]
+fn exact_conv2d_handles_shared_kernel_and_input_gradient_replay() {
+    let input = t(&[f64::MAX, -f64::MAX, 11.0], &[3, 1, 1]);
+    let incoming = t(&[3.0, 3.0, 0.5], &[3, 1, 1]);
+    let kernel = t(&[0.0], &[1, 1]);
+    let (dx, dk) =
+        conv2d_backward(&input, &kernel, 1, 1, 1, 1, 0, 0, 0, 0, &incoming, LIMITS).unwrap();
+    assert_eq!(dx, t(&[0.0; 3], &[3, 1, 1]));
+    assert_eq!(dk, t(&[5.5], &[1, 1]));
+
+    let input = t(&[0.0; 5], &[5, 1]);
+    let kernel = t(&[0.75, 0.5, 0.25], &[3, 1]);
+    let incoming = t(&[-f64::MAX, f64::MAX, f64::MAX], &[3, 1]);
+    let (dx, dk) =
+        conv2d_backward(&input, &kernel, 1, 1, 1, 1, 0, 0, 0, 0, &incoming, LIMITS).unwrap();
+    assert_eq!(dx.cells()[2].get(), f64::MAX);
+    assert_eq!(dk, t(&[0.0; 3], &[3, 1]));
+}

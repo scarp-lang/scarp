@@ -316,6 +316,159 @@ fn rejects_symlinked_manifests_and_outside_entrypoints() {
 }
 
 #[test]
+fn info_diagnostics_select_stderr_independently_of_metadata_stdout() {
+    let ws = Workspace::new();
+    let root = init(&ws, "structured");
+    for metadata in [None, Some("--json")] {
+        let mut args = vec!["project", "info"];
+        args.extend(metadata);
+        let prior = cli(&args, &root);
+        args.push("--diagnostic-format=json");
+        let opted_in = cli(&args, &root);
+        assert!(opted_in.status.success(), "{opted_in:?}");
+        assert_eq!(opted_in.stdout, prior.stdout);
+        assert!(opted_in.stderr.is_empty());
+    }
+
+    // A manifest error is the same structured diagnostic as verify, not a
+    // metadata object or a usage error; no successful payload may be printed.
+    fs::write(root.join("scarp.project"), "project \"नमस्ते\" { ! }").unwrap();
+    let default = cli(&["project", "info", "--json"], &root);
+    let explicit = cli(
+        &["project", "info", "--json", "--diagnostic-format=text"],
+        &root,
+    );
+    assert_eq!(default.status.code(), Some(1));
+    assert_eq!(default.stderr, explicit.stderr);
+    let opted_in = cli(
+        &["project", "info", "--json", "--diagnostic-format=json"],
+        &root,
+    );
+    let verify = cli(&["verify", "--diagnostic-format=json"], &root);
+    assert_eq!(opted_in.status.code(), Some(1));
+    assert!(opted_in.stdout.is_empty());
+    assert_eq!(opted_in.stderr, verify.stderr);
+    let diagnostic = std::str::from_utf8(&opted_in.stderr).unwrap();
+    assert!(diagnostic.starts_with("{\"schema_version\":1,"));
+    assert!(diagnostic.contains("unexpected character in manifest"));
+    assert_eq!(diagnostic.lines().count(), 1);
+}
+
+#[test]
+fn info_json_usage_rejects_bad_options_without_crossing_separator() {
+    let ws = Workspace::new();
+    init(&ws, "--diagnostic-format=json");
+    for (flags, message) in [
+        (
+            &["--unknown", "--diagnostic-format=json"][..],
+            "unknown option",
+        ),
+        (
+            &["--diagnostic-format=text", "--diagnostic-format=json"][..],
+            "diagnostic format cannot be repeated",
+        ),
+        (
+            &["--diagnostic-format=xml", "--diagnostic-format=json"][..],
+            "diagnostic format must be json",
+        ),
+    ] {
+        let mut args = vec!["project", "info"];
+        args.extend(flags);
+        let result = cli(&args, &ws.0);
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        assert!(result.stdout.is_empty());
+        let diagnostic = std::str::from_utf8(&result.stderr).unwrap();
+        assert!(diagnostic.starts_with("{\"schema_version\":1,"));
+        assert!(diagnostic.contains(message), "{diagnostic}");
+        assert!(diagnostic.contains("Usage:"), "{diagnostic}");
+        assert_eq!(diagnostic.lines().count(), 1);
+    }
+    let result = cli(
+        &["project", "info", "--", "--diagnostic-format=json"],
+        &ws.0,
+    );
+    assert!(result.status.success(), "{result:?}");
+    assert!(result.stdout.starts_with(b"Name: --diagnostic-format=json"));
+    assert!(result.stderr.is_empty());
+    let invalid = cli(
+        &[
+            "project",
+            "info",
+            "--unknown",
+            "--",
+            "--diagnostic-format=json",
+        ],
+        &ws.0,
+    );
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(invalid.stderr.starts_with(b"error: "));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn buffered_output_failures_use_each_projects_parsed_diagnostic_format() {
+    use std::process::Stdio;
+
+    let ws = Workspace::new();
+    let root = init(&ws, "buffered");
+    init(&ws, "--diagnostic-format=json");
+    fs::write(root.join("tests/only.srp"), "assert(true);").unwrap();
+    for (cwd, args, expect_json) in [
+        (
+            &root,
+            &["project", "info", "--json", "--diagnostic-format=json"][..],
+            true,
+        ),
+        (
+            &ws.0,
+            &["project", "info", "--", "--diagnostic-format=json"][..],
+            false,
+        ),
+        (
+            &root,
+            &[
+                "test",
+                "--list",
+                "--case",
+                "tests/only.srp",
+                "--diagnostic-format=json",
+            ][..],
+            true,
+        ),
+        (
+            &root,
+            &["test", "--list", "--diagnostic-format=text"][..],
+            false,
+        ),
+    ] {
+        // A small successful payload stays buffered. /dev/full causes its
+        // first actual write to fail in main's final output flush.
+        let result = Command::new(env!("CARGO_BIN_EXE_scarp"))
+            .args(args)
+            .current_dir(cwd)
+            .stdout(Stdio::from(
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open("/dev/full")
+                    .unwrap(),
+            ))
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1), "{args:?}: {result:?}");
+        let diagnostic = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            diagnostic.contains("could not write output"),
+            "{diagnostic}"
+        );
+        assert_eq!(
+            diagnostic.starts_with("{\"schema_version\":1,"),
+            expect_json
+        );
+        assert_eq!(diagnostic.lines().count(), 1, "{diagnostic}");
+    }
+}
+
+#[test]
 fn accepts_utf8_bom_in_modern_and_legacy_projects() {
     let ws = Workspace::new();
     let modern = init(&ws, "utf8-bom");

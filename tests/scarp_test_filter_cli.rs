@@ -241,3 +241,92 @@ fn unmatched_symlink_still_fails_discovery_without_running_sources() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stdout.is_empty());
 }
+
+#[test]
+fn exact_report_label_selects_one_result_with_the_same_fixtures_and_schema() {
+    let ws = Workspace::new();
+    let root = ws.project();
+    let label = "tests/math जोड़.srp";
+    fs::write(root.join(label), "print(42);").unwrap();
+    fs::write(root.join(label).with_extension("stdout"), "42\n").unwrap();
+    fs::write(root.join("tests/math जोड़.srp.extra.srp"), "assert(false);").unwrap();
+
+    let substring = run(&root, &["test", "--filter", "math जोड़.srp"]);
+    assert_eq!(substring.status.code(), Some(1), "{substring:?}");
+    let expected = b"{\"schema_version\":1,\"mode\":\"run\",\"discovered\":1,\"passed\":1,\"failed\":0,\"tests\":[{\"path\":\"tests/math ";
+    let only = run(&root, &["test", "--case", label, "--json"]);
+    assert!(only.status.success(), "{only:?}");
+    assert!(only.stderr.is_empty());
+    assert!(only.stdout.starts_with(expected));
+    assert!(String::from_utf8_lossy(&only.stdout).contains(label));
+    assert!(!String::from_utf8_lossy(&only.stdout).contains("extra.srp"));
+
+    let listing = run(&root, &["test", "--json=v2", "--list", "--case", label]);
+    assert!(listing.status.success(), "{listing:?}");
+    let report = String::from_utf8(listing.stdout).unwrap();
+    assert!(report.contains("\"schema_version\":2"));
+    assert!(report.contains("\"mode\":\"list\""));
+    assert!(report.contains(label));
+    assert!(!report.contains("extra.srp"));
+
+    fs::write(root.join(label).with_extension("stdout"), "41\n").unwrap();
+    let mismatch = run(&root, &["test", "--case", label, "--json"]);
+    assert_eq!(mismatch.status.code(), Some(1), "{mismatch:?}");
+    assert!(mismatch.stderr.is_empty());
+    assert!(String::from_utf8_lossy(&mismatch.stdout).contains("\"failed\":1"));
+}
+
+#[test]
+fn missing_case_is_an_error_in_run_list_and_structured_diagnostics() {
+    let ws = Workspace::new();
+    let root = ws.project();
+    fs::write(root.join("tests/math.srp"), "assert(true);").unwrap();
+    for label in ["tests/Math.srp", "tests/absent.srp"] {
+        for flags in [&["--json"][..], &["--list", "--json=v2"][..]] {
+            let mut args = vec!["test", "--case", label, "--diagnostic-format=json"];
+            args.extend(flags);
+            let result = run(&root, &args);
+            assert_eq!(result.status.code(), Some(1), "{result:?}");
+            assert!(result.stdout.is_empty());
+            let diagnostic = String::from_utf8(result.stderr).unwrap();
+            assert!(diagnostic.starts_with("{\"schema_version\":1,"));
+            assert!(diagnostic.contains(&format!("no discovered test has the label '{label}'")));
+        }
+    }
+}
+
+#[test]
+fn exact_case_is_a_single_literal_report_label_and_not_a_directory() {
+    let ws = Workspace::new();
+    let root = ws.project();
+    let label = "tests/math.srp";
+    for invalid in [
+        &["--case"][..],
+        &["--case", "math.srp"][..],
+        &["--case", "./tests/math.srp"][..],
+        &["--case", "tests/../math.srp"][..],
+        &["--case", "tests/folder/math.srp"][..],
+        &["--case", "tests/.srp"][..],
+        &["--case", "tests/math.SRP"][..],
+        &["--case", "tests\\math.srp"][..],
+        &["--case", "tests/math\n.srp"][..],
+        &["--case", label, "--case", label][..],
+        &["--case", label, "--filter", "math"][..],
+        &["--filter", "math", "--case", label][..],
+    ] {
+        let mut args = vec!["test"];
+        args.extend(invalid);
+        args.push("--diagnostic-format=json");
+        let result = run(&root, &args);
+        assert_eq!(result.status.code(), Some(2), "{args:?}: {result:?}");
+        assert!(result.stdout.is_empty());
+        assert!(result.stderr.starts_with(b"{\"schema_version\":1,"));
+    }
+
+    fs::write(root.join(label), "assert(true);").unwrap();
+    fs::create_dir(root.join("tests/unselected.srp")).unwrap();
+    let unsafe_suite = run(&root, &["test", "--case", label, "--list"]);
+    assert_eq!(unsafe_suite.status.code(), Some(1), "{unsafe_suite:?}");
+    assert!(unsafe_suite.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&unsafe_suite.stderr).contains("must be a regular .srp file"));
+}

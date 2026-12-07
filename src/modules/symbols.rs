@@ -622,8 +622,13 @@ impl Builder {
             remap[old] = SymbolId(new as u32);
         }
         let mut symbols = Vec::with_capacity(order.len());
-        let mut trackers: Vec<_> = (0..sources.files.len())
-            .map(|id| LocationTracker::new(sources.source(id).unwrap()))
+        let mut trackers: Vec<_> = sources
+            .files
+            .iter()
+            .enumerate()
+            .map(|(id, file)| {
+                LocationTracker::with_index(sources.source(id).unwrap(), &file.location_index)
+            })
             .collect();
         for old in order {
             let d = &self.definitions[old];
@@ -644,8 +649,13 @@ impl Builder {
         }
         self.references
             .sort_unstable_by_key(|r| (r.source, r.span.start, r.span.end, r.target));
-        let mut trackers: Vec<_> = (0..sources.files.len())
-            .map(|id| LocationTracker::new(sources.source(id).unwrap()))
+        let mut trackers: Vec<_> = sources
+            .files
+            .iter()
+            .enumerate()
+            .map(|(id, file)| {
+                LocationTracker::with_index(sources.source(id).unwrap(), &file.location_index)
+            })
             .collect();
         let references: Vec<_> = self
             .references
@@ -697,11 +707,12 @@ fn locate(
 ) -> SourceLocation {
     let base = sources.files[source].start;
     let span = Span::new(span.start - base, span.end - base);
+    let (start, end) = trackers[source].span_positions(span);
     SourceLocation {
         source,
         span,
-        start: trackers[source].at(span.start),
-        end: trackers[source].at(span.end),
+        start,
+        end,
     }
 }
 

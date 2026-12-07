@@ -23,17 +23,31 @@ impl BigInt {
         decimal.extend_from_slice(&self.limbs);
         let mut words = Vec::new();
         while !decimal.is_empty() {
-            budget.charge(decimal.len() as u64 + 1, span)?;
-            let mut remainder = 0_u64;
+            budget.charge(decimal.len() as u64 + 2, span)?;
+            let mut remainder = 0_u128;
             for digit in decimal.iter_mut().rev() {
-                let current = (remainder * BASE) + u64::from(*digit);
-                *digit = (current >> 32) as u32;
-                remainder = current & 0xffff_ffff;
+                // One scan yields two output words. The remainder is
+                // below 2^64, so a full decimal column fits in u128.
+                let current = remainder * u128::from(BASE) + u128::from(*digit);
+                *digit = (current >> 64) as u32;
+                remainder = current & u128::from(u64::MAX);
             }
             normalize(&mut decimal);
-            budget.charge_bigint_allocation(std::mem::size_of::<u32>(), span)?;
-            words.try_reserve_exact(1).map_err(|_| allocation(span))?;
+            let upper = (remainder >> 32) as u32;
+            // A zero high word is interior if a higher group remains.
+            let count = if decimal.is_empty() && upper == 0 {
+                1
+            } else {
+                2
+            };
+            budget.charge_bigint_allocation(count * std::mem::size_of::<u32>(), span)?;
+            words
+                .try_reserve_exact(count)
+                .map_err(|_| allocation(span))?;
             words.push(remainder as u32);
+            if count == 2 {
+                words.push(upper);
+            }
         }
         Ok(words)
     }
@@ -86,20 +100,24 @@ impl BigInt {
             words.pop();
         }
         let mut limbs = Vec::new();
-        for &word in words.iter().rev() {
-            budget.charge(limbs.len() as u64 + 1, span)?;
-            let mut carry = u64::from(word);
+        let radix = u128::from(BASE);
+        // Work from high words down. The lowest chunk may have just
+        // one word; its width determines the exact Horner multiplier.
+        for chunk in words.rchunks(2) {
+            budget.charge(limbs.len() as u64 + chunk.len() as u64, span)?;
+            let power = 1_u128 << (32 * chunk.len());
+            let mut carry =
+                u128::from(chunk[0]) | (u128::from(chunk.get(1).copied().unwrap_or(0)) << 32);
             for limb in &mut limbs {
-                // (BASE - 1) * 2^32 + (2^32 - 1) < 2^64.
-                let current = u64::from(*limb) * (1_u64 << 32) + carry;
-                *limb = (current % BASE) as u32;
-                carry = current / BASE;
+                let current = u128::from(*limb) * power + carry;
+                *limb = (current % radix) as u32;
+                carry = current / radix;
             }
             while carry != 0 {
                 budget.charge_bigint_allocation(std::mem::size_of::<u32>(), span)?;
                 limbs.try_reserve_exact(1).map_err(|_| allocation(span))?;
-                limbs.push((carry % BASE) as u32);
-                carry /= BASE;
+                limbs.push((carry % radix) as u32);
+                carry /= radix;
             }
         }
         finish(limbs, negative, budget, span)
