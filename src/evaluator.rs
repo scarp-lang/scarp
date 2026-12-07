@@ -603,12 +603,27 @@ impl Workspace {
                             right,
                             operator_span,
                         } => {
-                            tasks.push(match expression.calls[index] {
-                                Some(ResolvedCall::Tensor(operation)) => {
-                                    Task::Numeric(NumericTask::Tensor(operation, 2), *operator_span)
-                                }
-                                _ => Task::Binary(*operator, *operator_span),
-                            });
+                            if let Some(ResolvedCall::Tensor(operation)) = expression.calls[index] {
+                                tasks.push(Task::Numeric(
+                                    NumericTask::Tensor(operation, 2),
+                                    *operator_span,
+                                ));
+                            } else if direct_operand(&expression.syntax.nodes()[*left].kind)
+                                && direct_operand(&expression.syntax.nodes()[*right].kind)
+                            {
+                                values.push(evaluate_direct_binary(
+                                    expression,
+                                    environment,
+                                    *left,
+                                    *right,
+                                    *operator,
+                                    *operator_span,
+                                    budget,
+                                )?);
+                                continue;
+                            } else {
+                                tasks.push(Task::Binary(*operator, *operator_span));
+                            }
                             tasks.push(Task::Visit(*right));
                             tasks.push(Task::Visit(*left));
                         }
@@ -1477,19 +1492,7 @@ impl Workspace {
                 Task::Binary(operator, span) => {
                     let right = values.pop().unwrap();
                     let left = values.pop().unwrap();
-                    if let (Some(a), Some(b)) = (left.as_vector(), right.as_vector()) {
-                        budget.charge(a.len().max(b.len()) as u64, span)?;
-                    }
-                    if let (Some(a), Some(b)) = (left.as_tile(), right.as_tile()) {
-                        budget.charge(a.len().max(b.len()) as u64, span)?;
-                    }
-                    if let (Some(a), Some(b)) = (left.as_integers(), right.as_integers()) {
-                        budget.charge(a.len().max(b.len()) as u64, span)?;
-                    }
-                    if let (Some(a), Some(b)) = (left.composite_work(), right.composite_work()) {
-                        budget.charge(a.max(b), span)?;
-                    }
-                    values.push(apply_binary_with_budget(
+                    values.push(evaluate_binary_operands(
                         operator, &left, &right, budget, span,
                     )?);
                 }
@@ -1530,6 +1533,77 @@ impl Workspace {
                 .expect("a resolved expression produces one value"),
         ))
     }
+}
+
+fn direct_operand(kind: &ExpressionKind) -> bool {
+    matches!(
+        kind,
+        ExpressionKind::Integer(_)
+            | ExpressionKind::Float(_)
+            | ExpressionKind::Decimal(_)
+            | ExpressionKind::Boolean(_)
+            | ExpressionKind::Name(_)
+    )
+}
+
+/// Two leaf visits cannot suspend. Keep their original left-to-right charges
+/// and spans, then use the same metering and kernels as the task path.
+#[inline(never)]
+fn evaluate_direct_binary(
+    expression: &ResolvedExpression,
+    environment: &[Value],
+    left: usize,
+    right: usize,
+    operator: BinaryOperator,
+    span: Span,
+    budget: &mut Budget,
+) -> Result<Value, Diagnostic> {
+    let mut read_operand = |index: usize| -> Result<Value, Diagnostic> {
+        let node = &expression.syntax.nodes()[index];
+        budget.charge(1, node.span)?;
+        Ok(match &node.kind {
+            ExpressionKind::Integer(value) => Value::Integer(*value),
+            ExpressionKind::Float(value) => Value::Float(*value),
+            ExpressionKind::Decimal(value) => Value::Decimal(*value),
+            ExpressionKind::Boolean(value) => Value::Boolean(*value),
+            ExpressionKind::Name(name) => expression.slots[index]
+                .and_then(|slot| environment.get(slot))
+                .cloned()
+                .ok_or_else(|| resolver::unknown_name(name, node.span))?,
+            _ => unreachable!("checked direct operand syntax"),
+        })
+    };
+    let left = read_operand(left)?;
+    let right = read_operand(right)?;
+    budget.charge(1, span)?;
+    evaluate_binary_operands(operator, &left, &right, budget, span)
+}
+
+fn evaluate_binary_operands(
+    operator: BinaryOperator,
+    left: &Value,
+    right: &Value,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Value, Diagnostic> {
+    // Plain integers never need composite, text or fixed-width type work
+    // charges. Use the same checked kernel as the general dispatch directly.
+    if let (Value::Integer(left), Value::Integer(right)) = (left, right) {
+        return apply_integer_binary(operator, *left, *right, span);
+    }
+    if let (Some(a), Some(b)) = (left.as_vector(), right.as_vector()) {
+        budget.charge(a.len().max(b.len()) as u64, span)?;
+    }
+    if let (Some(a), Some(b)) = (left.as_tile(), right.as_tile()) {
+        budget.charge(a.len().max(b.len()) as u64, span)?;
+    }
+    if let (Some(a), Some(b)) = (left.as_integers(), right.as_integers()) {
+        budget.charge(a.len().max(b.len()) as u64, span)?;
+    }
+    if let (Some(a), Some(b)) = (left.composite_work(), right.composite_work()) {
+        budget.charge(a.max(b), span)?;
+    }
+    apply_binary_with_budget(operator, left, right, budget, span)
 }
 
 #[inline(never)]
@@ -1747,8 +1821,20 @@ pub(crate) fn apply_binary(
             _ => Err(type_mismatch(span, ValueType::Integer, ValueType::Float)),
         };
     }
-    let left = left.require_integer(span)?;
-    let right = right.require_integer(span)?;
+    apply_integer_binary(
+        operator,
+        left.require_integer(span)?,
+        right.require_integer(span)?,
+        span,
+    )
+}
+
+fn apply_integer_binary(
+    operator: BinaryOperator,
+    left: i64,
+    right: i64,
+    span: Span,
+) -> Result<Value, Diagnostic> {
     let result = match operator {
         BinaryOperator::BitAnd => return Ok(Value::Integer(left & right)),
         BinaryOperator::BitOr => return Ok(Value::Integer(left | right)),
@@ -1789,7 +1875,8 @@ pub(crate) fn apply_binary(
         BinaryOperator::LessEqual => return Ok(Value::Boolean(left <= right)),
         BinaryOperator::Greater => return Ok(Value::Boolean(left > right)),
         BinaryOperator::GreaterEqual => return Ok(Value::Boolean(left >= right)),
-        BinaryOperator::Equal | BinaryOperator::NotEqual => unreachable!("equality handled above"),
+        BinaryOperator::Equal => return Ok(Value::Boolean(left == right)),
+        BinaryOperator::NotEqual => return Ok(Value::Boolean(left != right)),
     };
     result.map(Value::Integer).ok_or_else(|| overflow(span))
 }

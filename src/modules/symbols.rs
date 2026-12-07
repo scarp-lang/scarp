@@ -141,9 +141,71 @@ struct Data {
     sources: Arc<SourceMap>,
     symbols: Vec<SymbolDefinition>,
     references: Vec<SymbolReference>,
-    by_target: Vec<usize>,
+    by_target: ReferencesByTarget,
     sites: Vec<(SourceId, Span, SymbolId)>,
 }
+/// References stay in source order for publication; this secondary index
+/// stably groups occurrence indices by dense SymbolId in linear time.
+#[derive(Debug)]
+struct ReferencesByTarget {
+    offsets: Vec<usize>,
+    occurrences: Vec<usize>,
+}
+
+impl ReferencesByTarget {
+    fn new(symbols: usize, references: &[SymbolReference]) -> Self {
+        // Tiny reference sets should not allocate a large symbol-sized
+        // array just because the graph declares many unused symbols.
+        if symbols > references.len().saturating_mul(4) || references.is_empty() {
+            let mut occurrences: Vec<_> = (0..references.len()).collect();
+            occurrences.sort_unstable_by_key(|&i| (references[i].target, i));
+            return Self {
+                offsets: Vec::new(),
+                occurrences,
+            };
+        }
+        let mut offsets = vec![0; symbols + 1];
+        for reference in references {
+            offsets[reference.target.index()] += 1;
+        }
+        let mut end = 0;
+        for slot in &mut offsets[..symbols] {
+            end += *slot;
+            *slot = end;
+        }
+        offsets[symbols] = end;
+        let mut occurrences = vec![0; references.len()];
+        // Walk original indices backwards, consuming each bucket from
+        // the end. The cursors then become the final range starts, so
+        // we don't allocate a separate set of write cursors.
+        for (ordinal, reference) in references.iter().enumerate().rev() {
+            let cursor = &mut offsets[reference.target.index()];
+            *cursor -= 1;
+            occurrences[*cursor] = ordinal;
+        }
+        Self {
+            offsets,
+            occurrences,
+        }
+    }
+
+    fn get(&self, references: &[SymbolReference], target: SymbolId) -> &[usize] {
+        if self.offsets.is_empty() {
+            let first = self
+                .occurrences
+                .partition_point(|&i| references[i].target < target);
+            let end =
+                self.occurrences[first..].partition_point(|&i| references[i].target == target);
+            return &self.occurrences[first..first + end];
+        }
+        let id = target.index();
+        if id >= self.offsets.len().saturating_sub(1) {
+            return &[];
+        }
+        &self.occurrences[self.offsets[id]..self.offsets[id + 1]]
+    }
+}
+
 /// IDs are dense and local to this snapshot, not persistent identities across edits.
 #[derive(Debug, Clone)]
 pub struct SymbolIndex {
@@ -182,10 +244,11 @@ impl SymbolIndex {
     }
     /// Declaration sites are excluded; references include writes and named labels.
     pub fn find_references(&self, id: SymbolId) -> impl Iterator<Item = &SymbolReference> {
-        let order = &self.data.by_target;
-        let first = order.partition_point(|&i| self.references()[i].target < id);
-        let last = order.partition_point(|&i| self.references()[i].target <= id);
-        order[first..last].iter().map(|&i| &self.references()[i])
+        self.data
+            .by_target
+            .get(self.references(), id)
+            .iter()
+            .map(|&i| &self.references()[i])
     }
 }
 
@@ -593,8 +656,7 @@ impl Builder {
                 location: locate(&sources, &mut trackers, r.source, r.span),
             })
             .collect();
-        let mut by_target: Vec<_> = (0..references.len()).collect();
-        by_target.sort_unstable_by_key(|&i| (references[i].target, i));
+        let by_target = ReferencesByTarget::new(symbols.len(), &references);
         let mut sites: Vec<_> = symbols
             .iter()
             .filter_map(|d| {
@@ -640,5 +702,62 @@ fn locate(
         span,
         start: trackers[source].at(span.start),
         end: trackers[source].at(span.end),
+    }
+}
+
+#[cfg(test)]
+mod reference_order_tests {
+    use super::*;
+
+    fn occurrences(targets: &[u32]) -> Vec<SymbolReference> {
+        targets
+            .iter()
+            .enumerate()
+            .map(|(ordinal, &index)| SymbolReference {
+                target: SymbolId(index),
+                kind: ReferenceKind::Read,
+                location: SourceLocation {
+                    source: ordinal / 16,
+                    span: Span::new(ordinal, ordinal + 1),
+                    start: crate::diagnostics::Location {
+                        line: 1,
+                        column: ordinal + 1,
+                    },
+                    end: crate::diagnostics::Location {
+                        line: 1,
+                        column: ordinal + 2,
+                    },
+                },
+            })
+            .collect()
+    }
+
+    #[test]
+    fn groups_are_stable_with_gaps_duplicate_targets_and_descending_occurrences() {
+        let refs = occurrences(&[6, 3, 6, 0, 8, 3, 6, 0, 8]);
+        let dense = ReferencesByTarget::new(9, &refs);
+        assert_eq!(dense.offsets.len(), 10);
+        let sparse = ReferencesByTarget::new(100, &refs);
+        assert!(sparse.offsets.is_empty());
+        for target in 0..=104 {
+            let id = SymbolId(target);
+            let expected: Vec<_> = refs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| (r.target == id).then_some(i))
+                .collect();
+            assert_eq!(dense.get(&refs, id), expected);
+            assert_eq!(sparse.get(&refs, id), expected);
+        }
+        assert_eq!(dense.get(&refs, SymbolId(6)), [0, 2, 6]);
+    }
+
+    #[test]
+    fn empty_occurrences_allocate_no_offsets_and_return_empty_for_every_key() {
+        let empty = ReferencesByTarget::new(65_536, &[]);
+        assert_eq!(empty.offsets.capacity(), 0);
+        assert_eq!(empty.occurrences.capacity(), 0);
+        assert!(empty.get(&[], SymbolId(0)).is_empty());
+        assert!(empty.get(&[], SymbolId(u32::MAX)).is_empty());
     }
 }

@@ -419,3 +419,140 @@ fn softmax_adjoint_scales_the_difference_when_only_the_difference_overflows() {
     assert_eq!(dk, t(&[0.0, 0.0, 0.0], &[3, 1]));
     assert_eq!(dv, t(&[1.0 / 3.0; 3], &[3, 1]));
 }
+
+#[test]
+fn scaled_attention_recovers_a_finite_score_after_individually_overflowing_products() {
+    let q = t(&[f64::MAX, f64::MAX, 2.0, 0.0], &[1, 4]);
+    let k = t(
+        &[f64::MAX, -f64::MAX, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        &[2, 4],
+    );
+    let simplified_q = t(&[0.0, 0.0, 2.0, 0.0], &[1, 4]);
+    let simplified_k = t(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], &[2, 4]);
+    let v = t(&[1.0, 0.0], &[2, 1]);
+    let expected = 1.0 / (1.0 + (-1.0_f64).exp());
+    let output = scaled_dot_product_attention(&q, &k, &v, false, LIMITS).unwrap();
+    assert_eq!(output, t(&[expected], &[1, 1]));
+    assert_eq!(
+        output,
+        scaled_dot_product_attention(&simplified_q, &simplified_k, &v, false, LIMITS).unwrap()
+    );
+    let upstream = t(&[1.0], &[1, 1]);
+    let (dq, dk, dv) =
+        scaled_dot_product_attention_backward(&q, &k, &v, false, &upstream, LIMITS).unwrap();
+    let (sq, sk, sv) = scaled_dot_product_attention_backward(
+        &simplified_q,
+        &simplified_k,
+        &v,
+        false,
+        &upstream,
+        LIMITS,
+    )
+    .unwrap();
+    assert_eq!(dv, sv);
+    assert_eq!(dq.cells()[2], sq.cells()[2]);
+    assert_eq!(dk.cells()[2], sk.cells()[2]);
+    assert_eq!(dk.cells()[6], sk.cells()[6]);
+    assert!(dq.cells()[0].get() > 0.0);
+    assert_eq!(dq.cells()[0].get(), -dq.cells()[1].get());
+}
+
+#[test]
+fn exceptional_attention_score_still_enforces_finite_results_and_exact_work() {
+    let q = t(&[f64::MAX, f64::MAX, 2.0, 0.0], &[1, 4]);
+    let k = t(
+        &[f64::MAX, -f64::MAX, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        &[2, 4],
+    );
+    let v = t(&[1.0, 0.0], &[2, 1]);
+    let run = |steps, bytes| {
+        scaled_dot_product_attention(
+            &q,
+            &k,
+            &v,
+            false,
+            TensorLimits {
+                max_steps: steps,
+                max_vector_bytes: bytes,
+            },
+        )
+    };
+    assert!(run(1556, 24).is_ok());
+    assert_eq!(run(1555, 24).unwrap_err().kind, Kind::ExecutionLimit);
+    assert_eq!(run(1556, 23).unwrap_err().kind, Kind::VectorBudget);
+    let impossible = t(&[f64::MAX, f64::MAX, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], &[2, 4]);
+    assert_eq!(
+        scaled_dot_product_attention(&q, &impossible, &v, false, LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber,
+    );
+}
+
+fn close_tail(actual: f64, expected: f64) {
+    assert!(
+        (actual / expected - 1.0).abs() < 8.0e-15,
+        "tail {actual:e} != {expected:e}",
+    );
+}
+
+#[test]
+fn underflowing_attention_probability_preserves_forward_and_gradient_products() {
+    assert_eq!((-800.0_f64).exp(), 0.0);
+    let q = t(&[1.0, 0.0, 0.0, 0.0], &[1, 4]);
+    let k = t(&[0.0, 0.0, 0.0, 0.0, -1600.0, f64::MAX, 0.0, 0.0], &[2, 4]);
+    let v = t(&[0.0, f64::MAX], &[2, 1]);
+    // Decimal reference: p = exp(-800)/(1+exp(-800)).
+    let output = scaled_dot_product_attention(&q, &k, &v, false, LIMITS).unwrap();
+    let pv = 6.593_712_959_512_199e-40;
+    close_tail(output.cells()[0].get(), pv);
+    let one = t(&[1.0], &[1, 1]);
+    let (dq, dk, dv) =
+        scaled_dot_product_attention_backward(&q, &k, &v, false, &one, LIMITS).unwrap();
+    close_tail(dq.cells()[0].get(), -5.274_970_367_609_76e-37);
+    close_tail(dq.cells()[1].get(), 5.926_736_260_283_881_5e268);
+    close_tail(dk.cells()[0].get(), -3.296_856_479_756_099_7e-40);
+    close_tail(dk.cells()[4].get(), 3.296_856_479_756_099_7e-40);
+    assert_eq!(dv, t(&[1.0, 0.0], &[2, 1]));
+
+    let unit_values = t(&[0.0, -1.0], &[2, 1]);
+    let upstream = t(&[f64::MAX], &[1, 1]);
+    let (dq, _, dv) =
+        scaled_dot_product_attention_backward(&q, &k, &unit_values, false, &upstream, LIMITS)
+            .unwrap();
+    close_tail(dq.cells()[1].get(), -5.926_736_260_283_881_5e268);
+    close_tail(dv.cells()[1].get(), pv);
+    assert_eq!(dv.cells()[0].get(), f64::MAX);
+}
+
+#[test]
+fn attention_tail_recovery_has_a_bounded_work_charge_and_no_extra_vector_storage() {
+    let q = t(&[1.0, 0.0, 0.0, 0.0], &[1, 4]);
+    let k = t(&[0.0, 0.0, 0.0, 0.0, -1600.0, f64::MAX, 0.0, 0.0], &[2, 4]);
+    let v = t(&[0.0, f64::MAX], &[2, 1]);
+    let g = t(&[1.0], &[1, 1]);
+    let limits = |max_steps, max_vector_bytes| TensorLimits {
+        max_steps,
+        max_vector_bytes,
+    };
+    assert!(scaled_dot_product_attention(&q, &k, &v, false, limits(42, 24)).is_ok());
+    assert_eq!(
+        scaled_dot_product_attention(&q, &k, &v, false, limits(41, 24))
+            .unwrap_err()
+            .kind,
+        Kind::ExecutionLimit,
+    );
+    assert!(scaled_dot_product_attention_backward(&q, &k, &v, false, &g, limits(248, 144)).is_ok());
+    assert_eq!(
+        scaled_dot_product_attention_backward(&q, &k, &v, false, &g, limits(247, 144))
+            .unwrap_err()
+            .kind,
+        Kind::ExecutionLimit,
+    );
+    assert_eq!(
+        scaled_dot_product_attention_backward(&q, &k, &v, false, &g, limits(248, 143))
+            .unwrap_err()
+            .kind,
+        Kind::VectorBudget,
+    );
+}

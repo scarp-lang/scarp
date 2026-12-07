@@ -608,7 +608,11 @@ fn expression(
             TemporaryHome::R11 => Ok(TemporaryHome::R11),
         }
     };
+    let mut checked_subscript = None;
     for step in &expr.steps {
+        // A non-index instruction invalidates the cached RCX value. We
+        // likewise avoid carrying a check across any possible branch entry.
+        let prior_subscript = checked_subscript.take();
         if needs_labels {
             offsets.push(code.data.len());
         }
@@ -702,11 +706,20 @@ fn expression(
                 index,
                 ref elements,
             } if code.metered => {
-                code.load_temporary(home(index)?, 1)?;
-                // Unsigned comparison also rejects negative signed indices.
-                code.push(&[0x48, 0x83, 0xf9, elements.len() as u8])?; // cmp rcx, len
+                let subscript = (index, elements.len());
+                // Keep failure metadata indices unchanged even when a
+                // preceding lane already performed the identical check.
                 let span_id = code.record_failure_span(step.span)?;
-                code.branch_to_failure(Condition::AboveEqual, CHECKED_KERNEL_ARRAY_INDEX, span_id)?;
+                if prior_subscript != Some(subscript) {
+                    code.load_temporary(home(index)?, 1)?;
+                    // Unsigned comparison also rejects negative signed indices.
+                    code.push(&[0x48, 0x83, 0xf9, elements.len() as u8])?; // cmp rcx, len
+                    code.branch_to_failure(
+                        Condition::AboveEqual,
+                        CHECKED_KERNEL_ARRAY_INDEX,
+                        span_id,
+                    )?;
+                }
                 if let Some(first) = consecutive_stack_lanes(elements, home)? {
                     code.load_indexed_rax(first)?;
                 } else {
@@ -718,6 +731,11 @@ fn expression(
                     }
                 }
                 code.store_temporary(home(dst)?)?;
+                // Neither lane selection sequence touches RCX. Reuse it only
+                // when storing this lane did not overwrite the IR subscript.
+                if !needs_labels && dst != index {
+                    checked_subscript = Some(subscript);
+                }
             }
             Operation::Branch {
                 condition,

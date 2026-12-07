@@ -262,3 +262,35 @@ fn wide_stack_lane_inventories_emit_one_indexed_load_after_a_bounds_check() {
     assert!(!has_indexed_load(&fallback.object));
     assert!(indexed.object.len() + 200 < fallback.object.len());
 }
+
+#[test]
+fn multi_lane_index_checks_once_only_when_every_lane_has_the_same_entry() {
+    let emit = |selection: &str| {
+        let source = format!(
+            "pure funcra entry(index: integer, toggle: integer) -> integer {{
+                bind rows = [array: (1, 2, 3, 4), (5, 6, 7, 8), (9, 10, 11, 12), (13, 14, 15, 16)];
+                bind row = {selection};
+                return row[0] + row[1] + row[2] + row[3];
+            }}"
+        );
+        emit_elf64_bounded_integer_entry_with_layout(
+            &source,
+            "entry",
+            200,
+            BOUNDED_INTEGER_ENTRY_MAX_STACK_BYTES,
+        )
+        .unwrap()
+        .kernel
+    };
+    let checks = |object: &[u8]| {
+        object
+            .windows(4)
+            .filter(|bytes| *bytes == [0x48, 0x83, 0xf9, 4])
+            .count()
+    };
+    assert_eq!(checks(&emit("rows[index]").object), 1);
+    assert_eq!(
+        checks(&emit("if toggle > 0 { rows[index] } else { rows[0] }").object),
+        4
+    );
+}

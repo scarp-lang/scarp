@@ -442,18 +442,27 @@ impl ModuleGraph {
         let program = if let Some(program) = reused {
             program
         } else {
-            let mut tokens = match token_cache {
-                Some(cache) => cache.lex(&identity, &source),
-                None => lexer::lex(&source),
-            }
-            .map_err(|mut error| {
-                shift(&mut error.span, base);
-                error
-            })?;
-            for token in &mut tokens {
-                shift(&mut token.span, base);
-            }
-            let program = parser::parse(&tokens)?;
+            let program = if let Some(cache) = token_cache {
+                // Cached tokens are intentionally file-local and may be
+                // borrowed directly. Parse without copying their strings
+                // or changing cached spans. Relocate only the parsed output.
+                let tokens = cache
+                    .lex(&identity, &source)
+                    .map_err(|error| shift_diagnostic(error, base))?;
+                let mut program =
+                    parser::parse(&tokens).map_err(|error| shift_diagnostic(error, base))?;
+                if base != 0 {
+                    crate::ast::relocate(&mut program, base, false);
+                }
+                program
+            } else {
+                let mut tokens =
+                    lexer::lex(&source).map_err(|error| shift_diagnostic(error, base))?;
+                for token in &mut tokens {
+                    shift(&mut token.span, base);
+                }
+                parser::parse(&tokens)?
+            };
             if let Some(cache) = syntax_cache {
                 cache.store(&identity, &source, base, &program);
             }
@@ -673,8 +682,8 @@ pub fn load(
 /// Discover and parse a complete source graph with optional lexical token reuse.
 ///
 /// The trusted loader, import resolver, parser, cycle checks and all module
-/// budgets still execute on EVERY call. Cached token spans are source-relative
-/// and shifted to the newly assigned source-map base before parsing.
+/// budgets still execute on EVERY call. Parsing borrows source-relative
+/// cached tokens; its AST and diagnostics are relocated to the new source map.
 pub fn load_with_token_cache(
     entry: &str,
     loader: &dyn SourceLoader,
@@ -869,6 +878,13 @@ fn load_file(path: &Path, limits: ModuleLimits) -> Result<ModuleGraph, ModuleDia
 fn shift(span: &mut Span, base: usize) {
     span.start += base;
     span.end += base;
+}
+fn shift_diagnostic(mut error: Diagnostic, base: usize) -> Diagnostic {
+    shift(&mut error.span, base);
+    for detail in &mut error.related {
+        shift(&mut detail.span, base);
+    }
+    error
 }
 fn limit(span: Span, what: &str) -> Diagnostic {
     Diagnostic::new(

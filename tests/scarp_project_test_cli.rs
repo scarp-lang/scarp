@@ -173,7 +173,7 @@ fn tests_reject_bad_usage_and_accept_help() {
     for args in [
         &["test", "--unknown"][..],
         &["test", "one", "two"][..],
-        &["test", "--diagnostic-format=json", "."][..],
+        &["test", "--diagnostic-format=custom", "."][..],
     ] {
         let result = command(args, &ws.0);
         assert_eq!(result.status.code(), Some(2), "{args:?}: {result:?}");

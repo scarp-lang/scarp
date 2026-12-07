@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+mod argument_lookup;
 mod callable;
 mod functions;
 mod generics;
@@ -21,6 +22,7 @@ pub use callable::{
 pub use type_info::{ExpressionContext, TypedExpression, TypedNode};
 #[cfg(test)]
 mod retirement_audit;
+use argument_lookup::CallParameterLookup;
 use functions::{build_call_graph, resolve_function};
 
 use crate::{
@@ -841,6 +843,13 @@ impl<'a> Resolver<'a> {
         resolve_expression(syntax, self, expected)
     }
 
+    fn condition_expression(
+        &mut self,
+        syntax: Expression,
+    ) -> Result<ResolvedExpression, Diagnostic> {
+        self.expression_with_expected(syntax, Some(&SourceType::from(ValueType::Boolean)))
+    }
+
     fn binding_name(&self, name: &str, span: Span) -> Result<(), Diagnostic> {
         check_name(name, span)?;
         if let Some(&function) = self.names.get(name) {
@@ -994,7 +1003,7 @@ impl<'a> Resolver<'a> {
                         "assertion message exceeds 256 UTF-8 bytes",
                     ));
                 }
-                let condition = self.expression(condition)?;
+                let condition = self.condition_expression(condition)?;
                 let condition_span = condition.syntax.nodes()[condition.syntax.root()].span;
                 require_type(&condition.kind, ValueType::Boolean, condition_span)?;
                 self.emit(ResolvedStatement::Assert { condition, message }, span);
@@ -1413,7 +1422,7 @@ impl<'a> Resolver<'a> {
         statements: Vec<Statement>,
         span: Span,
     ) -> Result<(), Diagnostic> {
-        let condition = self.expression(condition)?;
+        let condition = self.condition_expression(condition)?;
         let condition_span = condition.syntax.nodes()[condition.syntax.root()].span;
         require_type(&condition.kind, ValueType::Boolean, condition_span).map_err(|error|
             error.with_help("while needs a boolean guard; compare values, for example while index < count { statements }"))?;
@@ -1456,7 +1465,7 @@ impl<'a> Resolver<'a> {
         }
         let mut exits = Vec::new();
         for branch in branches {
-            let condition = self.expression(branch.condition)?;
+            let condition = self.condition_expression(branch.condition)?;
             let condition_span = condition.syntax.nodes()[condition.syntax.root()].span;
             require_type(&condition.kind, ValueType::Boolean, condition_span)?;
             let guard = self.emit(
@@ -2640,21 +2649,18 @@ fn resolve_expression(
                 .transpose()?;
                 let mut parameters = Vec::new();
                 let mut supplied = vec![false; function.parameters.len()];
+                let parameter_lookup = CallParameterLookup::new(&function.parameters, arguments);
                 let mut first_named = None;
                 for (position, argument) in arguments.iter().enumerate() {
                     let parameter = if let Some((label, span)) = &argument.label {
                         first_named.get_or_insert(*span);
-                        function
-                            .parameters
-                            .iter()
-                            .position(|p| &p.name == label)
-                            .ok_or_else(|| {
-                                Diagnostic::new(
-                                    DiagnosticKind::CallArguments,
-                                    *span,
-                                    format!("unknown parameter {label:?} in {name:?}"),
-                                )
-                            })?
+                        parameter_lookup.named(label).ok_or_else(|| {
+                            Diagnostic::new(
+                                DiagnosticKind::CallArguments,
+                                *span,
+                                format!("unknown parameter {label:?} in {name:?}"),
+                            )
+                        })?
                     } else {
                         let span = syntax.nodes()[argument.expression].span;
                         if let Some(first) = first_named {

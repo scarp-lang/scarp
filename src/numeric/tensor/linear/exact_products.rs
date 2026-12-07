@@ -60,12 +60,12 @@ fn subtract(dest: &mut Magnitude, smaller: &Magnitude) {
     debug_assert!(!borrow);
 }
 
-fn round(magnitude: &Magnitude, negative: bool) -> f64 {
+fn round(magnitude: &[u64], negative: bool, min_discard: usize) -> f64 {
     let Some(index) = magnitude.iter().rposition(|&word| word != 0) else {
         return 0.0;
     };
     let top_bit = 64 * index + 63 - magnitude[index].leading_zeros() as usize;
-    let mut discard = top_bit.saturating_sub(52).max(1074);
+    let mut discard = top_bit.saturating_sub(52).max(min_discard);
     let limb = discard / 64;
     let bits = discard % 64;
     let mut significant = magnitude[limb] >> bits;
@@ -90,7 +90,7 @@ fn round(magnitude: &Magnitude, negative: bool) -> f64 {
         significant >>= 1;
         discard += 1;
     }
-    let exponent = (discard - 1073).min(2047);
+    let exponent = (discard - min_discard + 1).min(2047);
     let fraction = if exponent == 2047 {
         0
     } else {
@@ -117,11 +117,31 @@ pub(in crate::numeric::tensor) fn dot_terms(
     terms: impl ExactSizeIterator<Item = (f64, f64)>,
     budget: &mut Budget,
 ) -> Result<f64, Diagnostic> {
+    exact_dot(terms, None, budget)
+}
+
+/// Replay first, then multiply the exact dot magnitude by the given
+/// binary64 scale. Rounding an unscaled dot could already yield infinity
+/// or erase a remainder that the scaled result can represent.
+pub(in crate::numeric::tensor) fn scaled_dot_terms(
+    terms: impl ExactSizeIterator<Item = (f64, f64)>,
+    scale: f64,
+    budget: &mut Budget,
+) -> Result<f64, Diagnostic> {
+    debug_assert!(scale > 0.0 && scale <= 1.0);
+    exact_dot(terms, Some(scale), budget)
+}
+
+fn exact_dot(
+    terms: impl ExactSizeIterator<Item = (f64, f64)>,
+    scale: Option<f64>,
+    budget: &mut Budget,
+) -> Result<f64, Diagnostic> {
     debug_assert!(terms.len() <= MAX_VECTOR_LENGTH);
     // Charge the bounded carry walks, accumulator initialization and final
     // comparison/subtraction/rounding before starting the exceptional replay.
     budget.charge(
-        (terms.len() as u64 + 2) * (3 * LIMBS as u64 + 20),
+        (terms.len() as u64 + 2 + u64::from(scale.is_some())) * (3 * LIMBS as u64 + 20),
         Span::default(),
     )?;
     let mut positive = [0; LIMBS];
@@ -137,17 +157,33 @@ pub(in crate::numeric::tensor) fn dot_terms(
         };
         add_product(dest, u128::from(a) * u128::from(b), ea + eb);
     }
-    match positive.iter().rev().cmp(negative.iter().rev()) {
+    let (magnitude, negative) = match positive.iter().rev().cmp(negative.iter().rev()) {
         Ordering::Greater => {
             subtract(&mut positive, &negative);
-            Ok(round(&positive, false))
+            (positive, false)
         }
         Ordering::Less => {
             subtract(&mut negative, &positive);
-            Ok(round(&negative, true))
+            (negative, true)
         }
-        Ordering::Equal => Ok(0.0),
+        Ordering::Equal => return Ok(0.0),
+    };
+    let Some(scale) = scale else {
+        return Ok(round(&magnitude, negative, 1074));
+    };
+    let (sig, shift) = parts(scale);
+    let mut scaled = [0; LIMBS + 1];
+    // Multiplying a limb by ≤53 bits plus a ≤53-bit carry fits u128.
+    // The exact scale representation contributes a factor 2^(shift-1074)
+    // to the dot's existing 2^-2148. One additional limb is sufficient.
+    let mut carry = 0_u128;
+    for (out, word) in scaled.iter_mut().zip(magnitude) {
+        let product = u128::from(word) * u128::from(sig) + carry;
+        *out = product as u64;
+        carry = product >> 64;
     }
+    scaled[LIMBS] = carry as u64;
+    Ok(round(&scaled, negative, 2148 - shift))
 }
 
 #[cfg(test)]
@@ -198,6 +234,29 @@ mod tests {
             ),
             f64::INFINITY
         );
+    }
+
+    #[test]
+    fn exact_scaled_replay_rounds_after_scaling_the_exact_magnitude() {
+        let tiny = f64::from_bits(1);
+        let large = f64::MAX;
+        type Trial<'a> = (&'a [(f64, f64)], f64, f64);
+        let trials: &[Trial<'_>] = &[
+            (&[(large, 2.0)], 0.5, large),
+            (&[(large, 2.0), (-large, 2.0), (6.0, 1.0)], 0.5, 3.0),
+            (&[(large, 2.0), (-large, 2.0), (tiny, 3.0)], 0.5, 2.0 * tiny),
+            (&[(-tiny, 2.0)], 0.25, -0.0),
+            (&[(large, 4.0)], 0.5, f64::INFINITY),
+        ];
+        for &(terms, scale, expected) in trials {
+            let mut budget = crate::numeric::tensor::TensorLimits {
+                max_steps: 10_000,
+                max_vector_bytes: 0,
+            }
+            .budget();
+            let actual = scaled_dot_terms(terms.iter().copied(), scale, &mut budget).unwrap();
+            assert_eq!(actual.to_bits(), expected.to_bits(), "{terms:?} * {scale}");
+        }
     }
 
     #[test]

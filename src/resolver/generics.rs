@@ -561,6 +561,20 @@ pub(super) fn call_expectations(
     let mut pending = Vec::new();
     for (index, node) in syntax.nodes().iter().enumerate() {
         match &node.kind {
+            ExpressionKind::Conditional { branches, .. } => {
+                pending.extend(
+                    branches
+                        .iter()
+                        .map(|branch| (branch.condition, ValueType::Boolean.into())),
+                );
+            }
+            ExpressionKind::Not { operand, .. } => {
+                pending.push((*operand, ValueType::Boolean.into()));
+            }
+            ExpressionKind::Logical { left, right, .. } => {
+                pending.push((*left, ValueType::Boolean.into()));
+                pending.push((*right, ValueType::Boolean.into()));
+            }
             ExpressionKind::Record { name, fields, .. } => {
                 let Some(record) = resolver.layouts.get(name).and_then(SourceType::as_record)
                 else {
@@ -697,14 +711,16 @@ fn parameter_expectations(
     } else {
         None
     };
+    let parameter_lookup = CallParameterLookup::new(&function.parameters, arguments);
     arguments
         .iter()
         .enumerate()
         .filter_map(|(index, argument)| {
-            let parameter = match &argument.label {
-                Some((label, _)) => function.parameters.iter().find(|p| &p.name == label),
-                None => function.parameters.get(index),
-            }?;
+            let index = match &argument.label {
+                Some((label, _)) => parameter_lookup.named(label)?,
+                None => index,
+            };
+            let parameter = function.parameters.get(index)?;
             let kind = if !parameter.kind.has_parameter() {
                 parameter.kind.clone()
             } else {

@@ -123,8 +123,12 @@ CI users who require tests must explicitly check this count.
 
 Unsafe project/test paths, malformed manifests, and invalid CLI arguments
 produce an error on stderr and **no JSON stdout**.
-The `--json` flag does not make these setup errors machine-readable yet.
-The normal human-readable `scarp test` format is unchanged.
+To get machine-readable setup and usage failures on stderr, add
+`--diagnostic-format=json`. It is independent of the stdout report flag:
+`scarp test --json=v2 --diagnostic-format=json` keeps the schema-2 report
+and sends a standalone diagnostic envelope only for setup or usage errors.
+With a JSON report, per-test failures still appear only in that report; the human-readable
+default and `--diagnostic-format=text` retain ordinary text stderr.
 
 ### Structured failure reports
 

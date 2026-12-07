@@ -176,6 +176,38 @@ fn a_bom_counts_against_manifest_size_and_is_not_general_whitespace() {
 }
 
 #[test]
+fn declarative_manifests_keep_comments_and_diagnostic_locations_across_newlines() {
+    let ws = Workspace::new();
+    let root = init(&ws, "line-endings");
+    let path = root.join("scarp.project");
+    let text = "project \"नमस्ते\" {\n// editor comment\nversion: \"1.2.3\"\nentry: \"src/main.srp\"\ntype: \"application\"\n}\n// trailing comment";
+    let mut expected = None;
+    for newline in ["\n", "\r\n", "\r"] {
+        fs::write(&path, text.replace('\n', newline)).unwrap();
+        let inspected = cli(&["project", "info", "--json"], &root);
+        assert!(inspected.status.success(), "{newline:?}: {inspected:?}");
+        assert!(inspected.stderr.is_empty());
+        assert!(cli(&["verify"], &root).status.success());
+        if let Some(previous) = &expected {
+            assert_eq!(&inspected.stdout, previous);
+        } else {
+            expected = Some(inspected.stdout);
+        }
+    }
+
+    fs::write(
+        path,
+        "project \"नमस्ते\" {\r\n// CR-only comment ending\rentry: \"नमस्ते.srp\" !\n}",
+    )
+    .unwrap();
+    let invalid = cli(&["verify", "--diagnostic-format=json"], &root);
+    assert_eq!(invalid.status.code(), Some(1), "{invalid:?}");
+    assert!(invalid.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&invalid.stderr)
+        .contains("scarp.project:3:21: unexpected character in manifest"));
+}
+
+#[test]
 fn json_metadata_escapes_quotes_and_keeps_unicode_readable() {
     let ws = Workspace::new();
     let root = init(&ws, "quoted");

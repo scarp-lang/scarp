@@ -65,8 +65,9 @@ string        = '"', { unicode-character | '\"' | '\\' }, '"' ;
 ```
 
 The lexer ignores Unicode-independent ASCII whitespace and line comments
-beginning with `//` outside strings. Unescaped newlines inside strings are
-illegal. The two supported escape sequences are quote (`\"`) and backslash
+beginning with `//` outside strings. LF, CRLF, and CR terminate line
+comments and each counts as one line break in diagnostics. Unescaped
+newlines inside strings are illegal. The two supported escape sequences are quote (`\"`) and backslash
 (`\\`); no variables, interpolation, environment substitution, expression
 evaluation, or arbitrary user-defined grammar rules are available.
 

@@ -407,3 +407,96 @@ fn shrinking_then_expanding_preserves_cold_results_for_renamed_and_deleted_modul
         }
     }
 }
+
+#[test]
+fn borrowed_tokens_keep_precise_child_diagnostics_for_two_absolute_bases() {
+    for (invalid, lexically_valid) in [
+        (
+            "pub pure funcra broken(n: integer)->integer { return n + ; }",
+            true,
+        ),
+        ("pub pure funcra broken()->string { return \"😀", false),
+        ("import \"x.srp\" as a; import \"y.srp\" as a;", true),
+    ] {
+        let mut tokens = TokenCache::new(TokenCacheLimits::default());
+        let mut previous_span = None;
+        for prefix in ["", "// λ😀 with CRLF\r\n// much longer entry prefix\n"] {
+            let root = format!("{prefix}import \"bad.srp\" as bad; print(1);");
+            let source = loader(&[("main.srp", &root), ("bad.srp", invalid)]);
+            let expected = modules::load("main.srp", &source, ModuleLimits::default()).unwrap_err();
+            let cached = modules::load_with_token_cache(
+                "main.srp",
+                &source,
+                ModuleLimits::default(),
+                &mut tokens,
+            )
+            .unwrap_err();
+            assert_eq!(cached.diagnostic, expected.diagnostic);
+            assert_eq!(cached.render(), expected.render());
+            let location = cached.sources.locate_span(cached.diagnostic.span).unwrap();
+            assert_eq!(location.source, 1);
+            if let Some(previous) = previous_span {
+                assert_ne!(previous, cached.diagnostic.span);
+            }
+            previous_span = Some(cached.diagnostic.span);
+        }
+        let stats = tokens.stats();
+        assert_eq!(stats.hits, u64::from(lexically_valid));
+        assert_eq!(stats.entries, 2 + usize::from(lexically_valid));
+    }
+}
+
+#[test]
+fn borrowed_token_relocation_preserves_nested_symbol_spans_and_syntax_hits() {
+    use scarp::modules::cache::{SyntaxCache, SyntaxCacheLimits};
+    let child = "pub pure funcra identity<T>(value: T) -> T { return value; }\n\
+                 pub pure funcra twice(label: integer) -> integer {\n\
+                     bind (left,right) = (identity::<integer>(value: label),identity::<integer>(value: label));\n\
+                     return left + right;\n\
+                 }";
+    let mut tokens = TokenCache::new(TokenCacheLimits::default());
+    let mut syntax = SyntaxCache::new(SyntaxCacheLimits::default());
+    for (step, prefix) in [
+        "",
+        "// français😀\r\n",
+        "// a larger edit across lines\r\n\r\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let root = format!("{prefix}import \"lib.srp\" as lib; print(lib.twice(label: 10));");
+        let source = loader(&[("main.srp", &root), ("lib.srp", child)]);
+        let limits = ModuleLimits::default();
+        let index_limits = IndexLimits::default();
+        let cold = modules::compile_indexed_with_loader("main.srp", &source, limits, index_limits)
+            .unwrap();
+        let token = modules::resolve_indexed(
+            modules::load_with_token_cache("main.srp", &source, limits, &mut tokens).unwrap(),
+            index_limits,
+        )
+        .unwrap();
+        let both = modules::resolve_indexed(
+            modules::load_with_frontend_caches(
+                "main.srp",
+                &source,
+                limits,
+                &mut tokens,
+                &mut syntax,
+            )
+            .unwrap(),
+            index_limits,
+        )
+        .unwrap();
+        let json = |result: &modules::symbols::IndexedProgram| {
+            let mut out = Vec::new();
+            result.index().write_references_json(&mut out).unwrap();
+            out
+        };
+        assert_eq!(json(&cold), json(&token), "token result at edit {step}");
+        assert_eq!(json(&cold), json(&both), "AST result at edit {step}");
+        assert_eq!(cold.program().imports(), token.program().imports());
+        assert_eq!(run(both.program()), b"20\n");
+    }
+    assert_eq!(syntax.stats().hits, 2);
+    assert!(tokens.stats().hits >= 3);
+}

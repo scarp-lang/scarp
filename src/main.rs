@@ -193,7 +193,7 @@ Use scarp verify DIRECTORY and scarp run DIRECTORY afterwards.
 ";
 
 const TEST_HELP: &str =
-    "Usage: scarp test [--json|--json=v2] [--list] [--require-tests] [--filter SUBSTRING] [--] [project-directory]
+    "Usage: scarp test [--json|--json=v2] [--diagnostic-format=json|text] [--list] [--require-tests] [--filter SUBSTRING] [--] [project-directory]
 
 Run the immediate tests/*.srp files, or list them without source execution.
 Without a directory argument, use the current project directory.
@@ -216,6 +216,8 @@ Tests run only trusted Scarp code with existing deterministic default budgets.
 Interactive stdin and ordinary program stdout are not forwarded.
 A suite with no tests succeeds by default and reports an explicit zero-test result.
 Project/CLI errors go to stderr and do not output successful-report JSON.
+--diagnostic-format=json formats setup and usage errors on stderr; it does
+not change stdout or the selected schema for per-test failures.
 No dependency installation, per-test timeout, or custom budgets are supported.
 ";
 
@@ -604,7 +606,7 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         };
     }
     if args.first().is_some_and(|command| command == "test") {
-        use project_tests::JsonVersion;
+        use project_tests::{JsonVersion, TestOptions};
 
         let mut json = None;
         let mut list_only = false;
@@ -613,10 +615,14 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         let mut separator = false;
         let mut directory = None;
         let mut invalid = false;
+        let mut diagnostic_format = ProjectDiagnosticFormat::default();
+        let mut format_error = None;
         let mut arguments = args.iter().skip(1);
         while let Some(arg) = arguments.next() {
             if !separator && arg == "--" {
                 separator = true;
+            } else if !separator && diagnostic_format.read(arg, &mut format_error) {
+                continue;
             } else if !separator && (arg == "--json" || arg == "--json=v2") {
                 if json.is_some() {
                     invalid = true;
@@ -653,21 +659,26 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                 directory = Some(Path::new(arg));
             }
         }
-        if invalid {
-            let _ = writeln!(
+        if invalid || format_error.is_some() {
+            return file_usage_error(
+                format_error
+                    .unwrap_or("expected at most one project directory and optional test flags"),
+                TEST_HELP,
                 errors,
-                "error: expected at most one project directory and optional test flags\n\n{TEST_HELP}"
+                diagnostic_format.json,
             );
-            return 2;
         }
         return project_tests::run(
             directory.unwrap_or(Path::new(".")),
             output,
             errors,
-            json,
-            list_only,
-            require_tests,
-            filter.as_deref(),
+            TestOptions {
+                json,
+                json_diagnostics: diagnostic_format.json,
+                list_only,
+                require_tests,
+                filter: filter.as_deref(),
+            },
         );
     }
     if args
@@ -1105,6 +1116,33 @@ fn execution_limit_flag(flag: &str) -> bool {
             | "--max-input-bytes"
             | "--max-input-reads"
     )
+}
+
+#[derive(Default)]
+struct ProjectDiagnosticFormat {
+    seen: bool,
+    json: bool,
+}
+
+impl ProjectDiagnosticFormat {
+    fn read(&mut self, arg: &OsStr, error: &mut Option<&'static str>) -> bool {
+        let Some(value) = arg
+            .to_str()
+            .and_then(|arg| arg.strip_prefix("--diagnostic-format="))
+        else {
+            return false;
+        };
+        // Honor a valid JSON request even when another option causes usage
+        // to fail, but never scan after an argument separator.
+        self.json |= value == "json";
+        if self.seen {
+            error.get_or_insert("diagnostic format cannot be repeated");
+        } else if !matches!(value, "json" | "text") {
+            error.get_or_insert("diagnostic format must be json or text");
+        }
+        self.seen = true;
+        true
+    }
 }
 
 // Usage errors can occur before a complete invocation exists. Respect a JSON

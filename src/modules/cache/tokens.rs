@@ -8,7 +8,7 @@ use crate::{
     diagnostics::Diagnostic,
     lexer::{self, Token},
 };
-use std::collections::VecDeque;
+use std::{borrow::Cow, collections::VecDeque};
 
 /// Logical resource limits; neither source bytes nor token counts measure
 /// allocator overhead or decoded token-string capacity.
@@ -162,19 +162,24 @@ impl TokenCache {
         removed
     }
 
-    /// Return freshly owned, source-relative tokens. Failure diagnostics are
-    /// also relative to this source and must be shifted by the caller.
+    /// Borrow retained source-relative tokens or return an owned token vector
+    /// if this source bypasses retention. The caller must not mutate cached
+    /// spans; failed lexing diagnostics are source-relative as well.
     ///
     /// Lexical errors are NEVER cached. A syntactically invalid but lexically
     /// valid source may retain tokens, but still must run the parser anew.
-    pub(crate) fn lex(&mut self, identity: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
-        if let Some(entry) = self
+    pub(crate) fn lex(
+        &mut self,
+        identity: &str,
+        source: &str,
+    ) -> Result<Cow<'_, [Token]>, Diagnostic> {
+        if let Some(hit) = self
             .entries
             .iter()
-            .find(|entry| entry.identity == identity && entry.source == source)
+            .position(|entry| entry.identity == identity && entry.source == source)
         {
             self.hits = self.hits.saturating_add(1);
-            return Ok(entry.tokens.clone());
+            return Ok(Cow::Borrowed(&self.entries[hit].tokens));
         }
 
         // No result is cached on lex errors; every invocation gets its own
@@ -188,13 +193,13 @@ impl TokenCache {
             || tokens.len() > self.limits.max_tokens
         {
             self.bypasses = self.bypasses.saturating_add(1);
-            return Ok(tokens);
+            return Ok(Cow::Owned(tokens));
         }
 
         // Failure to reserve a cache entry must not invalidate good source.
         if self.entries.try_reserve(1).is_err() {
             self.bypasses = self.bypasses.saturating_add(1);
-            return Ok(tokens);
+            return Ok(Cow::Owned(tokens));
         }
 
         // An individually admissible entry leaves this much room for older snapshots.
@@ -211,8 +216,54 @@ impl TokenCache {
         self.entries.push_back(TokenEntry {
             identity: identity.to_owned(),
             source: source.to_owned(),
-            tokens: tokens.clone(),
+            tokens,
         });
-        Ok(tokens)
+        Ok(Cow::Borrowed(&self.entries.back().unwrap().tokens))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_tokens_borrow_the_original_lexical_payload_on_miss_and_hit() {
+        let mut cache = TokenCache::new(TokenCacheLimits::default());
+        let text = "bind some_identifier = \"test λ\";";
+        let address = match cache.lex("main.srp", text).unwrap() {
+            Cow::Borrowed(tokens) => tokens.as_ptr(),
+            Cow::Owned(_) => panic!("admitted miss should move tokens into the cache"),
+        };
+        match cache.lex("main.srp", text).unwrap() {
+            Cow::Borrowed(tokens) => assert_eq!(tokens.as_ptr(), address),
+            Cow::Owned(_) => panic!("an exact hit should not copy cached tokens"),
+        }
+        assert_eq!((cache.stats().hits, cache.stats().misses), (1, 1));
+        let edited = "bind some_identifier = \"test 😀\";";
+        assert_ne!(cache.lex("main.srp", edited).unwrap().as_ptr(), address);
+        assert_eq!(cache.stats().entries, 2);
+    }
+
+    #[test]
+    fn lexical_bypass_owns_tokens_and_failures_do_not_publish() {
+        let mut cache = TokenCache::new(TokenCacheLimits {
+            max_tokens: 0,
+            ..TokenCacheLimits::default()
+        });
+        assert!(matches!(
+            cache.lex("main.srp", "print(1);").unwrap(),
+            Cow::Owned(_)
+        ));
+        let after_bypass = cache.stats();
+        assert!(cache.lex("main.srp", "\"no end").is_err());
+        assert_eq!(cache.stats(), after_bypass);
+        assert_eq!(
+            (
+                after_bypass.entries,
+                after_bypass.misses,
+                after_bypass.bypasses
+            ),
+            (0, 1, 1)
+        );
     }
 }

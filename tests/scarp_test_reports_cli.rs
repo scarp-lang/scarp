@@ -444,3 +444,97 @@ fn listing_observes_the_same_symlink_safety_rules_as_execution() {
     assert_eq!(listed.status.code(), Some(1), "{listed:?}");
     assert!(listed.stdout.is_empty());
 }
+
+#[test]
+fn opt_in_json_test_diagnostics_cover_setup_and_usage_without_partial_stdout() {
+    let workspace = Workspace::new();
+    let root = project(&workspace, "json-setup");
+    let manifest = root.join("scarp.project");
+    let valid = fs::read(&manifest).unwrap();
+    fs::write(&manifest, "not a manifest").unwrap();
+
+    let setup = cli(&["test", "--json=v2", "--diagnostic-format=json"], &root);
+    assert_eq!(setup.status.code(), Some(1));
+    assert!(setup.stdout.is_empty());
+    let diagnostic = String::from_utf8(setup.stderr).unwrap();
+    assert!(diagnostic.starts_with("{\"schema_version\":1,\"severity\":\"error\",\"code\":null,"));
+    assert!(diagnostic.contains("scarp.project:1:1"));
+    assert_eq!(diagnostic.lines().count(), 1);
+
+    let default = cli(&["test", "--json=v2"], &root);
+    let explicit_text = cli(&["test", "--json=v2", "--diagnostic-format=text"], &root);
+    assert_eq!(default.status.code(), Some(1));
+    assert_eq!(default.stderr, explicit_text.stderr);
+    assert!(default.stderr.starts_with(b"error: scarp.project:1:1"));
+
+    let usage = cli(
+        &["test", "--list", "--diagnostic-format=json", "--unknown"],
+        &root,
+    );
+    assert_eq!(usage.status.code(), Some(2));
+    assert!(usage.stdout.is_empty());
+    assert!(usage.stderr.starts_with(b"{\"schema_version\":1,"));
+    assert!(String::from_utf8_lossy(&usage.stderr).contains("Usage: scarp test"));
+
+    for args in [
+        &[
+            "test",
+            "--diagnostic-format=json",
+            "--diagnostic-format=json",
+        ][..],
+        &[
+            "test",
+            "--diagnostic-format=json",
+            "--diagnostic-format=custom",
+        ][..],
+    ] {
+        let duplicate = cli(args, &root);
+        assert_eq!(duplicate.status.code(), Some(2));
+        assert!(duplicate.stdout.is_empty());
+        assert!(duplicate.stderr.starts_with(b"{\"schema_version\":1,"));
+        assert!(String::from_utf8_lossy(&duplicate.stderr).contains("cannot be repeated"));
+    }
+    let bad_value = cli(&["test", "--diagnostic-format=custom"], &root);
+    assert_eq!(bad_value.status.code(), Some(2));
+    assert!(bad_value.stdout.is_empty());
+    assert!(bad_value
+        .stderr
+        .starts_with(b"error: diagnostic format must be json or text"));
+
+    fs::write(manifest, valid).unwrap();
+    fs::write(root.join("tests/failing.srp"), "assert(false);").unwrap();
+    let default = cli(&["test", "--json=v2"], &root);
+    let explicit = cli(&["test", "--diagnostic-format=json", "--json=v2"], &root);
+    assert_eq!(default.status.code(), Some(1));
+    assert_eq!(default.status, explicit.status);
+    assert_eq!(default.stdout, explicit.stdout);
+    assert!(explicit.stderr.is_empty());
+}
+
+#[test]
+fn json_test_diagnostic_flag_after_separator_is_an_explicit_directory() {
+    let workspace = Workspace::new();
+    let target = workspace.child("--diagnostic-format=json");
+    let initialized = Command::new(env!("CARGO_BIN_EXE_scarp"))
+        .arg("init")
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(initialized.status.success(), "{initialized:?}");
+    let result = cli(
+        &["test", "--json=v2", "--", "--diagnostic-format=json"],
+        &workspace.0,
+    );
+    assert!(result.status.success(), "{result:?}");
+    assert!(result.stderr.is_empty());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("\"discovered\":0"));
+
+    fs::remove_file(target.join("scarp.project")).unwrap();
+    let invalid = cli(
+        &["test", "--json=v2", "--", "--diagnostic-format=json"],
+        &workspace.0,
+    );
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(invalid.stdout.is_empty());
+    assert!(invalid.stderr.starts_with(b"error: "));
+}
