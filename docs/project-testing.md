@@ -84,7 +84,11 @@ scarp test --json --list calculator # Read-only discovery as JSON
 
 `--list` inspects the same validated manifest, entrypoint and immediate
 `tests/*.srp` files as a normal test run, including symlink and 64-test
-limits. It **does not compile or execute any Scarp test source**. Plain-text
+limits. Both listing and execution inspect at most 4,096 immediate entries
+in `tests/`, including non-source files and directories. A filter does not
+bypass either limit. Move unrelated files into a subdirectory if necessary;
+the scanner does not descend into it. It **does not compile or execute any
+Scarp test source during listing**. Plain-text
 listing prints the sorted relative filenames followed by the test count.
 For empty suites it prints an explicit zero-discovered message.
 
@@ -149,8 +153,12 @@ messages can still include source text such as an explicit assertion message.
 
 Messages are capped at 1600 Unicode scalar values. Help and each of the first
 eight related notes are capped at 512 scalar values. A location path longer
-than 4096 UTF-8 bytes is null. Discovery remains read-only. Passing and listed
-cases carry no failure fields. Project setup errors remain on stderr, while
+than 4096 UTF-8 bytes is null. A schema-2 report fits in 256 KiB, including
+JSON escaping. A large failure is summarized within its share of the budget:
+it retains its diagnostic code and a short message; related notes and help
+are omitted, and the primary location may be omitted if it cannot fit.
+Test paths, counts, phases and statuses are never silently dropped.
+Discovery remains read-only. Passing and listed cases carry no failure fields. Project setup errors remain on stderr, while
 per-test failures and strict empty selections return status 1 with a complete
 JSON report.
 

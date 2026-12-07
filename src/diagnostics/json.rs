@@ -83,6 +83,7 @@ fn diagnostic<'a>(
         value
             .help
             .as_deref()
+            .filter(|_| limits.detail != 0)
             .map(|text| prefix(text, limits.detail)),
     )
 }
@@ -190,6 +191,25 @@ impl ModuleDiagnostic {
     /// Locations without a portable relative path are omitted.
     pub fn write_project_json(&self, out: &mut impl Write) -> io::Result<()> {
         self.write_json_with_paths(out, PROJECT, project_path)
+    }
+
+    /// Keep the diagnostic identity and an optional bounded primary location
+    /// when a full envelope will not fit the enclosing project report.
+    pub fn write_project_json_summary(
+        &self,
+        out: &mut impl Write,
+        include_primary: bool,
+    ) -> io::Result<()> {
+        const SUMMARY: ReportLimits = ReportLimits {
+            message: 96,
+            detail: 0,
+            related: 0,
+        };
+        self.write_json_with_paths(out, SUMMARY, |path| {
+            (include_primary && path.len() <= 768)
+                .then(|| project_path(path))
+                .flatten()
+        })
     }
 
     fn write_json_with_paths<'a>(

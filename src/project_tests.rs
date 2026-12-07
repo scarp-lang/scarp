@@ -17,6 +17,12 @@ use scarp::{
 };
 
 const MAX_TESTS: usize = 64;
+const MAX_TEST_DIRECTORY_ENTRIES: usize = 4096;
+// Match the bounded report transport used by Studio and other clients.
+const MAX_V2_REPORT_BYTES: usize = 256 * 1024;
+const V2_HEADER_RESERVE: usize = 256;
+const V2_CASE_SYNTAX_RESERVE: usize = 128;
+const V2_MIN_DIAGNOSTIC_BYTES: usize = 1024;
 const FAILURE_DETAIL_CHARS: usize = 1600;
 const MAX_FILTER_BYTES: usize = 128;
 const MAX_FIXTURE_BYTES: usize = 1024 * 1024;
@@ -63,9 +69,15 @@ fn discover(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
         return Err("project tests directory resolves outside the project root".into());
     }
     let mut files = Vec::new();
-    for entry in
-        fs::read_dir(&test_dir).map_err(|error| format!("could not read project tests: {error}"))?
-    {
+    let entries = fs::read_dir(&test_dir)
+        .map_err(|error| format!("could not read project tests: {error}"))?;
+    for (index, entry) in entries.enumerate() {
+        // Bound the whole scan, including entries that will not be retained.
+        if index >= MAX_TEST_DIRECTORY_ENTRIES {
+            return Err(format!(
+                "too many entries in project tests/ (scan limit {MAX_TEST_DIRECTORY_ENTRIES})"
+            ));
+        }
         let entry = entry.map_err(|error| format!("could not enumerate tests: {error}"))?;
         let path = entry.path();
         if path
@@ -261,39 +273,41 @@ impl Failure {
             .collect()
     }
 
-    fn structured(&self) -> io::Result<ReportFailure> {
-        let mut diagnostic = Vec::new();
-        let phase = match self {
-            Self::Compile(error) => {
-                error.write_project_json(&mut diagnostic)?;
-                "compile"
-            }
-            Self::Fixture(_) => {
-                write_json_message(&self.text(), None, &mut diagnostic)?;
-                "fixture"
-            }
-            Self::OutputMismatch(_) => {
-                write_json_message(
-                    &self.text(),
-                    Some(
-                        "compare the expected fixture with program output using exact UTF-8 bytes",
-                    ),
-                    &mut diagnostic,
-                )?;
-                "runtime"
-            }
-            Self::Runtime(error) => {
-                match error {
-                    ModuleRunError::Diagnostic(error) => {
-                        error.write_project_json(&mut diagnostic)?;
-                    }
-                    ModuleRunError::Output(_) => {
-                        write_json_message(&self.text(), None, &mut diagnostic)?;
-                    }
-                }
-                "runtime"
-            }
+    fn structured(&self, bytes: usize) -> io::Result<ReportFailure> {
+        let (phase, source) = match self {
+            Self::Compile(error) => ("compile", Some(error)),
+            Self::Fixture(_) => ("fixture", None),
+            Self::OutputMismatch(_) | Self::Runtime(ModuleRunError::Output(_)) => ("runtime", None),
+            Self::Runtime(ModuleRunError::Diagnostic(error)) => ("runtime", Some(error)),
         };
+        let mut diagnostic = Vec::new();
+        if let Some(error) = source {
+            error.write_project_json(&mut diagnostic)?;
+            if diagnostic.len() > bytes {
+                diagnostic.clear();
+                error.write_project_json_summary(&mut diagnostic, true)?;
+            }
+            if diagnostic.len() > bytes {
+                diagnostic.clear();
+                error.write_project_json_summary(&mut diagnostic, false)?;
+            }
+        } else {
+            let help = matches!(self, Self::OutputMismatch(_)).then_some(
+                "compare the expected fixture with program output using exact UTF-8 bytes",
+            );
+            let message = self.text();
+            write_json_message(&message, help, &mut diagnostic)?;
+            if diagnostic.len() > bytes {
+                diagnostic.clear();
+                let summary: String = message.chars().take(96).collect();
+                write_json_message(&summary, None, &mut diagnostic)?;
+            }
+        }
+        if diagnostic.len() > bytes {
+            return Err(io::Error::other(
+                "project test diagnostic exceeded its JSON byte budget",
+            ));
+        }
         // The compiler writer terminates a standalone diagnostic with LF.
         // Strip that terminator when embedding it in the single-line report.
         if diagnostic.last() == Some(&b'\n') {
@@ -366,6 +380,15 @@ fn write_report(
     writeln!(stdout, "]}}")
 }
 
+fn v2_diagnostic_budget(label: &str, case_count: usize) -> Option<usize> {
+    let path_bytes = super::project_info::quote_json(label).len();
+    // Reserve worst-case case framing, including delimiters, and the full
+    // outer report framing. Unused case shares need not be allocated.
+    ((MAX_V2_REPORT_BYTES - V2_HEADER_RESERVE) / case_count)
+        .checked_sub(path_bytes + V2_CASE_SYNTAX_RESERVE)
+        .filter(|&bytes| bytes >= V2_MIN_DIAGNOSTIC_BYTES)
+}
+
 /// Discover direct project tests without compiling or executing anything,
 /// or execute them through the real compiler with the original default
 /// budgets. JSON reports emit one object in the selected schema.
@@ -400,6 +423,16 @@ pub fn run(
         None => files,
     };
     let discovered = files.len();
+    if matches!(json, Some(JsonVersion::V2))
+        && files
+            .iter()
+            .any(|(label, _)| v2_diagnostic_budget(label, discovered).is_none())
+    {
+        return report(
+            "project test filename exceeds the structured report budget",
+            stderr,
+        );
+    }
     // Optional CI gate: a valid but empty suite must not silently pass.
     // Preserve the original zero-test text or JSON report for inspection.
     let empty_status = u8::from(require_tests && discovered == 0);
@@ -497,10 +530,14 @@ pub fn run(
                 if let Some(version) = json {
                     let error = match version {
                         JsonVersion::V1 => ReportFailure::Text(error.text()),
-                        JsonVersion::V2 => match error.structured() {
-                            Ok(failure) => failure,
-                            Err(error) => return report(error, stderr),
-                        },
+                        JsonVersion::V2 => {
+                            let budget = v2_diagnostic_budget(&label, discovered)
+                                .expect("project test report budget checked");
+                            match error.structured(budget) {
+                                Ok(failure) => failure,
+                                Err(error) => return report(error, stderr),
+                            }
+                        }
                     };
                     cases.push(Case {
                         path: label,
@@ -538,6 +575,44 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complete_v2_report_fits_when_every_case_uses_its_escaped_byte_share() {
+        let cases: Vec<_> = (0..MAX_TESTS)
+            .map(|index| {
+                let label = format!("tests/{}-{index}.srp", "\"न".repeat(85));
+                let bytes = v2_diagnostic_budget(&label, MAX_TESTS).unwrap();
+                let mut diagnostic = Vec::new();
+                write_json_message("", None, &mut diagnostic).unwrap();
+                let filler = "x".repeat(bytes - diagnostic.len());
+                diagnostic.clear();
+                write_json_message(&filler, None, &mut diagnostic).unwrap();
+                assert_eq!(diagnostic.len(), bytes);
+                diagnostic.pop();
+                Case {
+                    path: label,
+                    error: Some(ReportFailure::Structured {
+                        phase: "runtime",
+                        diagnostic,
+                    }),
+                }
+            })
+            .collect();
+        let mut report = Vec::new();
+        write_report(
+            &mut report,
+            MAX_TESTS,
+            0,
+            MAX_TESTS,
+            false,
+            JsonVersion::V2,
+            &cases,
+        )
+        .unwrap();
+        assert!(report.len() <= MAX_V2_REPORT_BYTES);
+        let report = String::from_utf8(report).unwrap();
+        assert_eq!(report.matches("\"status\":\"failed\"").count(), MAX_TESTS);
+    }
 
     #[test]
     fn filename_filter_rejects_paths_options_controls_and_oversized_text() {

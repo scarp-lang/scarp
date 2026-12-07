@@ -75,6 +75,52 @@ fn machine_report_has_sorted_results_with_bounded_failure_details() {
 }
 
 #[test]
+#[cfg(unix)]
+fn schema_two_keeps_every_failure_inside_the_studio_capture_budget() {
+    let ws = Workspace::new();
+    let root = project(&ws, "budgeted-report");
+    let lib_parent = format!("src/{}/{}", "d".repeat(180), "e".repeat(180));
+    fs::create_dir_all(root.join(&lib_parent)).unwrap();
+    fs::write(
+        root.join(&lib_parent).join("library.srp"),
+        r#"pub pure funcra depth(n: integer) -> integer {
+            if n == 0 { assert(false, "deep failure"); return 0; }
+            return 1 + depth(n - 1);
+        }"#,
+    )
+    .unwrap();
+    for index in 0..64 {
+        fs::write(
+            root.join(format!("tests/test-{index:02}.srp")),
+            format!("import \"../{lib_parent}/library.srp\" as lib;\nprint(lib.depth(18));\n"),
+        )
+        .unwrap();
+    }
+
+    let report = cli(&["test", "--json=v2"], &root);
+    assert_eq!(report.status.code(), Some(1), "{report:?}");
+    assert!(report.stderr.is_empty());
+    assert!(report.stdout.len() <= 256 * 1024, "{}", report.stdout.len());
+    let text = std::str::from_utf8(&report.stdout).unwrap();
+    assert!(text.starts_with(
+        "{\"schema_version\":2,\"mode\":\"run\",\"discovered\":64,\"passed\":0,\"failed\":64,\"tests\":["
+    ));
+    assert_eq!(text.matches("\"status\":\"failed\"").count(), 64);
+    assert_eq!(text.matches("\"phase\":\"runtime\"").count(), 64);
+    assert_eq!(text.matches("\"code\":\"E0065\"").count(), 64);
+    assert_eq!(text.matches("/library.srp").count(), 64);
+    assert!(text.ends_with("]}\n"));
+    for index in 0..64 {
+        assert!(text.contains(&format!("\"path\":\"tests/test-{index:02}.srp\"")));
+    }
+
+    // The same failure retains rich call notes in a selected, small report.
+    let one = cli(&["test", "--json=v2", "--filter", "test-42.srp"], &root);
+    assert_eq!(one.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&one.stdout).contains("\"related\":[{"));
+}
+
+#[test]
 fn v2_report_classifies_failures_and_keeps_unicode_source_coordinates() {
     let ws = Workspace::new();
     let root = project(&ws, "structured हिंदी");

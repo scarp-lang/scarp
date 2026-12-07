@@ -67,7 +67,7 @@ pub struct EditImpact {
 
 /// Compare successful graphs by exact source and loader metadata, never
 /// mtimes or unstable SourceIds.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TransitionImpact {
     /// Removed files in old-graph discovery order.
     pub removed_old: Vec<SourceId>,
@@ -85,19 +85,102 @@ pub struct TransitionImpact {
 ///
 /// SourceId and SymbolId are not stable across graph rebuilds. Keep this
 /// snapshot scoped to its original compilation and compare canonical loader
-/// identities to bridge versions. Clones share the original validated text
-/// and compiler-owned diagnostic qualifiers.
+/// identities to bridge versions. Clones are cheap: all validated metadata
+/// and source text are immutable and shared.
 #[derive(Debug, Clone)]
 pub struct InvalidationSnapshot {
-    identities: Vec<String>,
+    metadata: Arc<SnapshotMetadata>,
+    limits: InvalidationLimits,
+}
+
+#[derive(Debug)]
+struct SnapshotMetadata {
+    identities: Identities,
     // Source IDs sorted by canonical identity; the text is owned only once.
     identity_order: Vec<SourceId>,
     sources: Arc<SourceMap>,
     diagnostic_qualifiers: Arc<[Option<String>]>,
     // Per-import target IDs, in original declaration order (duplicates kept).
-    forward: Vec<Vec<SourceId>>,
-    reverse: Vec<Vec<SourceId>>,
-    limits: InvalidationLimits,
+    forward: Adjacency,
+    reverse: Adjacency,
+}
+
+/// UTF-8 identities are appended as complete strings; every offset is
+/// therefore a character boundary, including repeated offsets for empty keys.
+#[derive(Debug)]
+struct Identities {
+    text: String,
+    offsets: Vec<usize>,
+}
+impl Identities {
+    fn new(files: usize, bytes: usize) -> Result<Self, InvalidationError> {
+        let mut result = Self {
+            text: String::new(),
+            offsets: reserve(offset_count(files)?)?,
+        };
+        result
+            .text
+            .try_reserve_exact(bytes)
+            .map_err(|_| InvalidationError::Allocation)?;
+        result.offsets.push(0);
+        Ok(result)
+    }
+
+    fn append(&mut self, identity: &str) {
+        self.text.push_str(identity);
+        self.offsets.push(self.text.len());
+    }
+
+    fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    fn get(&self, id: SourceId) -> Option<&str> {
+        (id < self.len()).then(|| self.at(id))
+    }
+
+    fn at(&self, id: SourceId) -> &str {
+        &self.text[self.offsets[id]..self.offsets[id + 1]]
+    }
+}
+
+fn offset_count(files: usize) -> Result<usize, InvalidationError> {
+    files.checked_add(1).ok_or(InvalidationError::FileLimit)
+}
+
+/// Dense, SourceId-indexed ranges preserve original ordering and avoid
+/// allocating a separate adjacency list for each nonempty module.
+#[derive(Debug)]
+struct Adjacency {
+    offsets: Vec<usize>,
+    edges: Vec<SourceId>,
+}
+impl Adjacency {
+    fn new(files: usize, edges: usize) -> Result<Self, InvalidationError> {
+        let mut result = Self {
+            offsets: reserve(offset_count(files)?)?,
+            edges: reserve(edges)?,
+        };
+        result.offsets.push(0);
+        Ok(result)
+    }
+
+    fn append(&mut self, sources: impl IntoIterator<Item = SourceId>) {
+        self.edges.extend(sources);
+        self.offsets.push(self.edges.len());
+    }
+
+    fn get(&self, id: SourceId) -> &[SourceId] {
+        &self.edges[self.offsets[id]..self.offsets[id + 1]]
+    }
+}
+
+fn reserve<T>(length: usize) -> Result<Vec<T>, InvalidationError> {
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(length)
+        .map_err(|_| InvalidationError::Allocation)?;
+    Ok(result)
 }
 
 impl InvalidationSnapshot {
@@ -115,25 +198,12 @@ impl InvalidationSnapshot {
         {
             return Err(InvalidationError::InvalidGraph);
         }
-        let mut identities = Vec::new();
-        let mut forward = Vec::new();
-        let mut reverse = Vec::new();
-        identities
-            .try_reserve(files)
-            .map_err(|_| InvalidationError::Allocation)?;
-        forward
-            .try_reserve(files)
-            .map_err(|_| InvalidationError::Allocation)?;
-        reverse
-            .try_reserve(files)
-            .map_err(|_| InvalidationError::Allocation)?;
-
-        let mut identity_order = Vec::new();
-        identity_order
-            .try_reserve_exact(files)
-            .map_err(|_| InvalidationError::Allocation)?;
+        // Validate all graph bounds before allocating any retained metadata.
+        // Keep distinct counts: forward tracks every declaration while
+        // reverse tracks each unique importer once.
         let mut identity_bytes = 0usize;
         let mut total_edges = 0usize;
+        let mut reverse_edges = 0usize;
         for (id, module) in program.modules().iter().enumerate() {
             if module.source != id {
                 return Err(InvalidationError::DuplicateIdentity);
@@ -144,9 +214,6 @@ impl InvalidationSnapshot {
             if identity_bytes > limits.max_identity_bytes {
                 return Err(InvalidationError::IdentityLimit);
             }
-            // Preserve EVERY resolved import occurrence, not only unique
-            // dependencies: aliases can retarget while the distinct target
-            // set stays identical (A,A,B -> A,B,B).
             let imports = program
                 .imports_in(id)
                 .ok_or(InvalidationError::InvalidGraph)?;
@@ -159,49 +226,71 @@ impl InvalidationSnapshot {
             if total_edges > limits.max_edges {
                 return Err(InvalidationError::EdgeLimit);
             }
+            reverse_edges = reverse_edges
+                .checked_add(importers.len())
+                .ok_or(InvalidationError::InvalidGraph)?;
             if imports.iter().any(|import| import.target >= files)
                 || importers.iter().any(|&source| source >= files)
             {
                 return Err(InvalidationError::InvalidGraph);
             }
-            identities.push(module.identity.clone());
-            identity_order.push(id);
-            forward.push(imports.iter().map(|import| import.target).collect());
-            reverse.push(importers.to_vec());
         }
-
-        identity_order.sort_unstable_by(|&a, &b| identities[a].cmp(&identities[b]));
+        if reverse_edges > total_edges {
+            return Err(InvalidationError::InvalidGraph);
+        }
+        let mut identities = Identities::new(files, identity_bytes)?;
+        let mut identity_order = reserve(files)?;
+        let mut forward = Adjacency::new(files, total_edges)?;
+        let mut reverse = Adjacency::new(files, reverse_edges)?;
+        for (id, module) in program.modules().iter().enumerate() {
+            identities.append(&module.identity);
+            identity_order.push(id);
+            // Preserve every occurrence, not just distinct targets:
+            // A,A,B -> A,B,B is a modification even with identical sets.
+            forward.append(
+                program
+                    .imports_in(id)
+                    .unwrap()
+                    .iter()
+                    .map(|edge| edge.target),
+            );
+            reverse.append(program.dependents(id).unwrap().iter().copied());
+        }
+        identity_order.sort_unstable_by(|&a, &b| identities.at(a).cmp(identities.at(b)));
         if identity_order
             .windows(2)
-            .any(|pair| identities[pair[0]] == identities[pair[1]])
+            .any(|pair| identities.at(pair[0]) == identities.at(pair[1]))
         {
             return Err(InvalidationError::DuplicateIdentity);
         }
         Ok(Self {
-            identities,
-            identity_order,
-            sources: program.sources().clone(),
-            diagnostic_qualifiers: program.diagnostic_qualifiers.clone(),
-            forward,
-            reverse,
+            metadata: Arc::new(SnapshotMetadata {
+                identities,
+                identity_order,
+                sources: program.sources().clone(),
+                diagnostic_qualifiers: program.diagnostic_qualifiers.clone(),
+                forward,
+                reverse,
+            }),
             limits,
         })
     }
 
     pub fn file_count(&self) -> usize {
-        self.identities.len()
+        self.metadata.identities.len()
     }
 
     /// Compiler-resolved source identity (not a human-facing display name).
     pub fn identity(&self, source: SourceId) -> Option<&str> {
-        self.identities.get(source).map(String::as_str)
+        self.metadata.identities.get(source)
     }
 
     fn id_for(&self, identity: &str) -> Option<SourceId> {
-        self.identity_order
-            .binary_search_by(|&id| self.identities[id].as_str().cmp(identity))
+        self.metadata
+            .identity_order
+            .binary_search_by(|&id| self.metadata.identities.at(id).cmp(identity))
             .ok()
-            .map(|index| self.identity_order[index])
+            .map(|index| self.metadata.identity_order[index])
     }
 
     /// Preflight edits using the old graph's identity space. Unknown
@@ -256,6 +345,10 @@ impl InvalidationSnapshot {
     /// program: compiler options, source revisions, successful parse/type-check,
     /// SourceId renumbering and diagnostic locations still need their own gate.
     pub fn compare(&self, next: &Self) -> TransitionImpact {
+        // Shared immutable metadata includes all inputs to comparison.
+        if Arc::ptr_eq(&self.metadata, &next.metadata) {
+            return TransitionImpact::default();
+        }
         let mut removed_old = Vec::new();
         let mut added_new = Vec::new();
         let mut modified_old = Vec::new();
@@ -267,20 +360,24 @@ impl InvalidationSnapshot {
                 removed_old.push(old);
                 continue;
             };
-            let changed_text = self.sources.source(old) != next.sources.source(new);
+            let changed_text =
+                self.metadata.sources.source(old) != next.metadata.sources.source(new);
             // A loader may retain its canonical identity while changing the
             // human-facing source label; diagnostics and tooling locations
             // must not silently keep that old display name.
-            let changed_label = self.sources.files()[old].name != next.sources.files()[new].name;
+            let changed_label =
+                self.metadata.sources.files()[old].name != next.metadata.sources.files()[new].name;
             // The display name names a source location, whereas the
             // qualifier also appears inside callable diagnostics. Cache hits
             // already check it; invalidation must not report it as unchanged.
-            let changed_qualifier =
-                self.diagnostic_qualifiers[old] != next.diagnostic_qualifiers[new];
-            let targets_changed = self.forward[old].len() != next.forward[new].len()
-                || self.forward[old]
+            let changed_qualifier = self.metadata.diagnostic_qualifiers[old]
+                != next.metadata.diagnostic_qualifiers[new];
+            let previous_targets = self.metadata.forward.get(old);
+            let next_targets = next.metadata.forward.get(new);
+            let targets_changed = previous_targets.len() != next_targets.len()
+                || previous_targets
                     .iter()
-                    .zip(&next.forward[new])
+                    .zip(next_targets)
                     .any(|(&left, &right)| old_to_new[left] != Some(right));
             if changed_text || changed_label || changed_qualifier || targets_changed {
                 modified_old.push(old);
@@ -313,10 +410,15 @@ impl InvalidationSnapshot {
         let mut old_index = 0;
         let mut new_index = 0;
         while let (Some(&old), Some(&new)) = (
-            self.identity_order.get(old_index),
-            next.identity_order.get(new_index),
+            self.metadata.identity_order.get(old_index),
+            next.metadata.identity_order.get(new_index),
         ) {
-            match self.identities[old].cmp(&next.identities[new]) {
+            match self
+                .metadata
+                .identities
+                .at(old)
+                .cmp(next.metadata.identities.at(new))
+            {
                 Ordering::Less => old_index += 1,
                 Ordering::Greater => new_index += 1,
                 Ordering::Equal => {
@@ -332,6 +434,10 @@ impl InvalidationSnapshot {
 
     /// Sorted, deduplicated transitive importer closure, including roots.
     fn closure<'a>(&self, roots: impl IntoIterator<Item = &'a SourceId>) -> Vec<SourceId> {
+        let mut roots = roots.into_iter();
+        let Some(&first) = roots.next() else {
+            return Vec::new();
+        };
         let mut dirty = vec![false; self.file_count()];
         let mut pending = Vec::new();
         let enqueue = |id, seen: &mut [bool], work: &mut Vec<_>| {
@@ -339,11 +445,12 @@ impl InvalidationSnapshot {
                 work.push(id);
             }
         };
+        enqueue(first, &mut dirty, &mut pending);
         for &id in roots {
             enqueue(id, &mut dirty, &mut pending);
         }
         while let Some(id) = pending.pop() {
-            for &importer in &self.reverse[id] {
+            for &importer in self.metadata.reverse.get(id) {
                 enqueue(importer, &mut dirty, &mut pending);
             }
         }

@@ -256,3 +256,91 @@ fn clone_is_read_only_and_safe_for_separate_host_threads() {
     handle.join().unwrap();
     assert!(editor.ensure_current(&version).is_ok());
 }
+
+#[test]
+fn sparse_utf16_checkpoints_match_strict_conversion_at_every_mixed_boundary() {
+    // Vary prefix lengths so checkpoints can land before or after a
+    // wide scalar and do not accidentally align with the repeated motif.
+    let two_lines = format!(
+        "// {}{}\r\n// {}{}\r// short\n",
+        "a".repeat(251),
+        "λ😀e\u{301}界z".repeat(103),
+        "😀".repeat(81),
+        "क😀π\u{200d}abc".repeat(93),
+    );
+    let main = format!("import \"lib.srp\" as lib;\n{two_lines}print(lib.value);\n");
+    let library = format!("{two_lines}pub bind value=12;\r\n");
+    let compiled = compile(&[("main.srp", &main), ("lib.srp", &library)]);
+    let versions = [39, 63];
+    let index = EditorSnapshot::new(compiled.index(), &versions, EditorLimits::default()).unwrap();
+    for (file, text) in [main.as_str(), library.as_str()].into_iter().enumerate() {
+        for byte in 0..=text.len() + 1 {
+            let expected = byte_to_utf16(text, byte).ok_or(EditorQueryError::InvalidCoordinate);
+            assert_eq!(
+                index.byte_to_utf16(&versions, file, byte),
+                expected,
+                "file {file}, byte {byte}"
+            );
+        }
+        for line in 0..index.line_count(file).unwrap() {
+            for unit in 0..1200 {
+                let p = P::new(line as u32, unit);
+                let expected = utf16_to_byte(text, p).ok_or(EditorQueryError::InvalidCoordinate);
+                assert_eq!(
+                    index.utf16_to_byte(&versions, file, p),
+                    expected,
+                    "file {file}, {p:?}"
+                );
+            }
+        }
+        assert_eq!(
+            index.utf16_to_byte(&versions, file, P::new(1, u32::MAX)),
+            Err(EditorQueryError::InvalidCoordinate)
+        );
+    }
+    let start = main.find("😀").unwrap();
+    let end = main.find("界").unwrap();
+    let range = scarp::modules::SourceLocation {
+        source: 0,
+        span: scarp::diagnostics::Span { start, end },
+        start: scarp::diagnostics::location(&main, start),
+        end: scarp::diagnostics::location(&main, end),
+    };
+    assert_eq!(
+        index.utf16_range(&versions, range).unwrap(),
+        Utf16Range {
+            start: byte_to_utf16(&main, start).unwrap(),
+            end: byte_to_utf16(&main, end).unwrap()
+        }
+    );
+    assert_eq!(
+        index.utf16_range(&[39, 64], range),
+        Err(EditorQueryError::StaleVersion {
+            source: 1,
+            indexed: 63,
+            current: 64
+        })
+    );
+}
+
+#[test]
+fn editor_line_quota_is_unchanged_for_long_and_short_lines() {
+    let source = format!(
+        "// {}\r\n// short\r// {}\nprint(1);",
+        "λ😀".repeat(170),
+        "é😀".repeat(90)
+    );
+    let compiled = compile(&[("main.srp", &source)]);
+    let versions = [1];
+    let snapshots = [EditorLimits { max_lines: 3 }, EditorLimits { max_lines: 4 }]
+        .map(|limits| EditorSnapshot::new(compiled.index(), &versions, limits));
+    let [before, exact] = snapshots;
+    assert!(matches!(before, Err(EditorBuildError::LineLimit)));
+    let index = exact.unwrap();
+    assert_eq!(index.total_lines(), 4);
+    assert_eq!(index.line_count(0), Some(4));
+    assert_eq!(
+        index.byte_to_utf16(&versions, 0, source.len()),
+        byte_to_utf16(&source, source.len()).ok_or(EditorQueryError::InvalidCoordinate)
+    );
+}

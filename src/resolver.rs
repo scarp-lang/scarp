@@ -2640,10 +2640,10 @@ fn resolve_expression(
                 .transpose()?;
                 let mut parameters = Vec::new();
                 let mut supplied = vec![false; function.parameters.len()];
-                let mut named = false;
+                let mut first_named = None;
                 for (position, argument) in arguments.iter().enumerate() {
                     let parameter = if let Some((label, span)) = &argument.label {
-                        named = true;
+                        first_named.get_or_insert(*span);
                         function
                             .parameters
                             .iter()
@@ -2656,25 +2656,45 @@ fn resolve_expression(
                                 )
                             })?
                     } else {
-                        if named || position >= supplied.len() {
-                            return Err(Diagnostic::new(DiagnosticKind::CallArguments,
-                                syntax.nodes()[argument.expression].span,
-                                "positional arguments must precede named arguments and fit the signature"));
+                        let span = syntax.nodes()[argument.expression].span;
+                        if let Some(first) = first_named {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::CallArguments,
+                                span,
+                                "positional arguments must precede named arguments",
+                            )
+                            .with_related(first, "the first named argument is here"));
+                        }
+                        if position >= supplied.len() {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::CallArguments,
+                                span,
+                                format!(
+                                    "too many positional arguments: {name:?} accepts at most {}",
+                                    supplied.len(),
+                                ),
+                            ));
                         }
                         position
                     };
                     if supplied[parameter] {
-                        return Err(Diagnostic::new(
+                        let name = &function.parameters[parameter].name;
+                        let mut error = Diagnostic::new(
                             DiagnosticKind::CallArguments,
-                            argument
-                                .label
-                                .as_ref()
-                                .map_or(syntax.nodes()[argument.expression].span, |a| a.1),
-                            format!(
-                                "parameter {:?} was supplied twice",
-                                function.parameters[parameter].name
-                            ),
-                        ));
+                            source_argument_span(&syntax, argument),
+                            format!("parameter {name:?} was supplied twice"),
+                        );
+                        // Earlier arguments and their parameter slots are
+                        // already retained in source order. Look up the first
+                        // occurrence only on failure; successful calls do
+                        // not need a second map of diagnostic spans.
+                        if let Some(first) = parameters.iter().position(|&slot| slot == parameter) {
+                            error = error.with_related(
+                                source_argument_span(&syntax, &arguments[first]),
+                                "the first argument for this parameter is here",
+                            );
+                        }
+                        return Err(error);
                     }
                     let parameter_info = &function.parameters[parameter];
                     let kind = &types[argument.expression];
@@ -2693,7 +2713,8 @@ fn resolve_expression(
                             DiagnosticKind::CallArguments,
                             *function_span,
                             format!("missing required argument {:?}", parameter.name),
-                        ));
+                        )
+                        .with_related(parameter.span, "the required parameter is declared here"));
                     }
                 }
                 let (id, result) = if let Some(inference) = inference {
@@ -3001,6 +3022,13 @@ pub(crate) fn resolve_closed_expression(
         &mut registry,
     )
     .expression(syntax)
+}
+
+fn source_argument_span(syntax: &Expression, argument: &crate::ast::CallArgument) -> Span {
+    argument
+        .label
+        .as_ref()
+        .map_or(syntax.nodes()[argument.expression].span, |(_, span)| *span)
 }
 
 fn check_argument(

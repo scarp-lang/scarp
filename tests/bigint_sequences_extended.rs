@@ -492,3 +492,134 @@ fn next_prime_word_allocates_only_the_result_and_keeps_atomic_quota_errors() {
         Kind::BigIntLimit,
     );
 }
+
+#[test]
+fn reversed_decimal_groups_match_text_oracle_with_signs_and_sparse_boundaries() {
+    use std::fmt::Write;
+    let mut source = String::new();
+    let mut expected = String::new();
+    let mut state = 25_u64;
+    for width in 1..=52 {
+        let mut prefix = String::new();
+        for i in 0..width {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let digit = ((state >> 32) % 10) as u8;
+            prefix.push(char::from(b'0' + if i == 0 { digit.max(1) } else { digit }));
+        }
+        for zeros in [0, 1, 8, 9, 10, 18, 27] {
+            let digits = format!("{prefix}{}", "0".repeat(zeros));
+            let reversed: String = prefix.chars().rev().collect();
+            let reversed = reversed.trim_start_matches('0');
+            for sign in ["", "-"] {
+                writeln!(source, "print(bigint_reverse(bigint(\"{sign}{digits}\")));").unwrap();
+                writeln!(expected, "{sign}{reversed}").unwrap();
+            }
+        }
+    }
+    assert_eq!(run(&source), expected);
+}
+
+#[test]
+fn reversing_wide_decimal_multiples_reserves_only_significant_output_limbs() {
+    let digits = format!("2081{}", "0".repeat(8991));
+    let source = format!("print(\"pending\"); print(bigint_reverse(bigint(\"-{digits}\")));");
+    let options = ExecutionOptions {
+        max_bigint_bytes: 4 * (digits.len().div_ceil(9) + 1),
+        limits: ExecutionLimits {
+            max_steps: 10_200,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut output = Vec::new();
+    scarp::run_with_options(&source, &mut output, options).unwrap();
+    assert_eq!(output, b"pending\n-1802\n");
+    fails(
+        &source,
+        ExecutionOptions {
+            max_bigint_bytes: options.max_bigint_bytes - 4,
+            ..options
+        },
+        Kind::BigIntLimit,
+    );
+    fails(
+        &source,
+        ExecutionOptions {
+            limits: ExecutionLimits {
+                max_steps: 9_500,
+                ..options.limits
+            },
+            ..options
+        },
+        Kind::ExecutionLimit,
+    );
+}
+
+#[test]
+fn product_tree_word_and_recursive_paths_match_an_independent_u128_oracle() {
+    use std::fmt::Write;
+    let mut source = String::new();
+    let mut expected = String::new();
+    for n in 0..=34 {
+        let answer = (1..=n).product::<u128>();
+        writeln!(source, "print(bigint_factorial({n}));").unwrap();
+        writeln!(expected, "{answer}").unwrap();
+    }
+    for n in [
+        255_i64,
+        256,
+        65535,
+        65536,
+        65537,
+        1 << 30,
+        i64::MAX - 1,
+        i64::MAX,
+    ] {
+        let max_count = if n > 1 << 32 { 2 } else { 4 };
+        for k in 0..=max_count {
+            let answer = (0..k).map(|offset| (n - offset) as u128).product::<u128>();
+            writeln!(source, "print(bigint_permutation({n},{k}));").unwrap();
+            writeln!(expected, "{answer}").unwrap();
+        }
+    }
+    assert_eq!(run(&source), expected);
+}
+
+#[test]
+fn product_tree_single_word_leaf_only_charges_materialized_limbs() {
+    let source = "print(\"pending\"); print(bigint_factorial(12));";
+    let options = ExecutionOptions {
+        max_bigint_bytes: 4,
+        ..Default::default()
+    };
+    let mut output = Vec::new();
+    scarp::run_with_options(source, &mut output, options).unwrap();
+    assert_eq!(output, b"pending\n479001600\n");
+    fails(
+        source,
+        ExecutionOptions {
+            max_bigint_bytes: 3,
+            ..options
+        },
+        Kind::BigIntLimit,
+    );
+    fails(
+        source,
+        ExecutionOptions {
+            limits: ExecutionLimits {
+                max_steps: 10,
+                ..Default::default()
+            },
+            ..options
+        },
+        Kind::ExecutionLimit,
+    );
+    fails(
+        source,
+        ExecutionOptions {
+            max_bigint_digits: 8,
+            ..options
+        },
+        Kind::BigIntLimit,
+    );
+}

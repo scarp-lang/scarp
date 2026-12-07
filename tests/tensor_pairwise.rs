@@ -384,3 +384,108 @@ fn cosine_vjp_matches_exact_weight_over_scale_across_binary64_exponents() {
         }
     }
 }
+
+#[test]
+fn euclidean_vjp_can_weight_unrepresentable_forward_distance() {
+    let metric = PairwiseMetric::Euclidean;
+    let smallest = f64::from_bits(1);
+    let a = t(&[f64::MAX, 3.0 * smallest, 0.0], &[1, 3]);
+    let b = t(&[-f64::MAX, 0.0, 3.0 * smallest], &[1, 3]);
+    let g = t(&[f64::MAX], &[1, 1]);
+    assert_eq!(
+        pairwise(metric, &a, &b, LIMITS).unwrap_err().kind,
+        Kind::NonFiniteNumber,
+    );
+    let (left, right) = pairwise_backward(metric, &a, &b, &g, LIMITS).unwrap();
+    let expected = f64::from_bits(2); // 1.5 least units rounds to even.
+    assert_eq!(left, t(&[f64::MAX, expected, -expected], &[1, 3]));
+    assert_eq!(right, t(&[-f64::MAX, -expected, expected], &[1, 3]));
+    let (swapped_right, swapped_left) = pairwise_backward(metric, &b, &a, &g, LIMITS).unwrap();
+    assert_eq!((swapped_left, swapped_right), (left, right));
+}
+
+#[test]
+fn euclidean_vjp_preserves_weighted_tiny_direction_components() {
+    let metric = PairwiseMetric::Euclidean;
+    for (major_exp, minor_exp) in [(1023, -1074), (1000, -900), (600, -600), (900, -300)] {
+        let major = exact_binary_power(major_exp);
+        let minor = exact_binary_power(minor_exp);
+        assert_eq!(minor / major, 0.0, "exercise intermediate underflow");
+        let a = t(&[major, minor, 0.0], &[1, 3]);
+        let b = t(&[0.0, 0.0, minor], &[1, 3]);
+        let g = t(&[-major], &[1, 1]);
+        let (left, right) = pairwise_backward(metric, &a, &b, &g, LIMITS).unwrap();
+        assert_eq!(left, t(&[-major, -minor, minor], &[1, 3]));
+        assert_eq!(right, t(&[major, minor, -minor], &[1, 3]));
+    }
+}
+
+#[test]
+fn weighted_euclidean_overflow_path_preserves_limits_and_two_component_direction() {
+    let metric = PairwiseMetric::Euclidean;
+    let a = t(&[f64::MAX, -f64::MAX], &[1, 2]);
+    let b = t(&[-f64::MAX, f64::MAX], &[1, 2]);
+    let weight = t(&[2.0], &[1, 1]);
+    let limits = TensorLimits {
+        max_steps: 44,
+        max_vector_bytes: 32,
+    };
+    let (left, right) = pairwise_backward(metric, &a, &b, &weight, limits).unwrap();
+    let expected = 2.0_f64.sqrt();
+    for (tensor, signs) in [(left, [1.0, -1.0]), (right, [-1.0, 1.0])] {
+        for (cell, sign) in tensor.cells().iter().zip(signs) {
+            assert!((cell.get() - sign * expected).abs() < 4.0 * f64::EPSILON);
+        }
+    }
+    for (max_steps, max_vector_bytes, error) in
+        [(43, 32, Kind::ExecutionLimit), (44, 31, Kind::VectorBudget)]
+    {
+        assert_eq!(
+            pairwise_backward(
+                metric,
+                &a,
+                &b,
+                &weight,
+                TensorLimits {
+                    max_steps,
+                    max_vector_bytes,
+                },
+            )
+            .unwrap_err()
+            .kind,
+            error,
+        );
+    }
+
+    let a = t(&[f64::MAX], &[1, 1]);
+    let b = t(&[-f64::MAX, -f64::MAX], &[2, 1]);
+    let weights = t(&[f64::MAX, f64::MAX], &[1, 2]);
+    assert_eq!(
+        pairwise_backward(metric, &a, &b, &weights, LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber,
+    );
+}
+
+#[test]
+fn cosine_vjp_validates_only_pairs_with_nonzero_upstream() {
+    let metric = PairwiseMetric::CosineSimilarity;
+    let a = t(&[0.0, 0.0, 1.0, 0.0], &[2, 2]);
+    let b = t(&[0.0, 1.0, 0.0, 0.0], &[2, 2]);
+    let selected = t(&[0.0, 0.0, 2.0, 0.0], &[2, 2]);
+    let (left, right) = pairwise_backward(metric, &a, &b, &selected, LIMITS).unwrap();
+    assert_eq!(left, t(&[0.0, 0.0, 0.0, 2.0], &[2, 2]));
+    assert_eq!(right, t(&[2.0, 0.0, 0.0, 0.0], &[2, 2]));
+    for touched in [
+        t(&[1.0, 0.0, 2.0, 0.0], &[2, 2]),
+        t(&[0.0, 0.0, 2.0, 1.0], &[2, 2]),
+    ] {
+        assert_eq!(
+            pairwise_backward(metric, &a, &b, &touched, LIMITS)
+                .unwrap_err()
+                .kind,
+            Kind::NumericDomain,
+        );
+    }
+}

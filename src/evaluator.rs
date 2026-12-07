@@ -102,12 +102,60 @@ enum Task {
     UserCall(usize, usize, Span),
     Io(IoBuiltin, Span),
     Visit(usize),
+    VisitSiblings {
+        parent: usize,
+        next: usize,
+        count: usize,
+    },
     Negate(Span),
     Not(Span),
     Boolean(Span),
     Binary(BinaryOperator, Span),
     Logical(LogicalOperator, usize, Span),
     Conditional(usize, usize, Span),
+}
+
+const MAX_EAGER_CHILD_TASKS: usize = 32;
+
+fn schedule_children(
+    tasks: &mut Vec<Task>,
+    parent: usize,
+    count: usize,
+    children: impl DoubleEndedIterator<Item = usize>,
+) {
+    if count > MAX_EAGER_CHILD_TASKS {
+        tasks.push(Task::VisitSiblings {
+            parent,
+            next: 0,
+            count,
+        });
+    } else {
+        for child in children.rev() {
+            tasks.push(Task::Visit(child));
+        }
+    }
+}
+
+fn child_at(parent: &ExpressionKind, index: usize) -> usize {
+    match parent {
+        ExpressionKind::UserCall { arguments, .. } => arguments[index].expression,
+        ExpressionKind::Record { fields, .. } => fields[index].expression,
+        ExpressionKind::Tuple { elements }
+        | ExpressionKind::Tensor { elements, .. }
+        | ExpressionKind::Array { elements, .. }
+        | ExpressionKind::List { elements, .. }
+        | ExpressionKind::Vector { elements }
+        | ExpressionKind::Integers { elements } => elements[index],
+        ExpressionKind::Map { entries, .. } => {
+            let (key, value) = entries[index / 2];
+            if index % 2 == 0 {
+                key
+            } else {
+                value
+            }
+        }
+        _ => unreachable!("only wide ordered expressions have sibling cursors"),
+    }
 }
 
 pub(crate) enum Evaluation {
@@ -276,8 +324,29 @@ impl Workspace {
             tensor_tape,
         } = self;
         while let Some(task) = tasks.pop() {
+            // A continuation represents an old Visit, not a new source step.
+            // Keep only one cursor for the parent's remaining siblings,
+            // including across input and user-call suspension.
+            let task = match task {
+                Task::VisitSiblings {
+                    parent,
+                    next,
+                    count,
+                } => {
+                    if next + 1 < count {
+                        tasks.push(Task::VisitSiblings {
+                            parent,
+                            next: next + 1,
+                            count,
+                        });
+                    }
+                    Task::Visit(child_at(&expression.syntax.nodes()[parent].kind, next))
+                }
+                task => task,
+            };
             let span = match &task {
                 Task::Visit(index) => expression.syntax.nodes()[*index].span,
+                Task::VisitSiblings { .. } => unreachable!("expanded sibling cursor"),
                 Task::UserCall(_, _, span)
                 | Task::Tuple(_, span)
                 | Task::Numeric(_, span)
@@ -306,6 +375,7 @@ impl Workspace {
             };
             budget.charge(1, span)?;
             match task {
+                Task::VisitSiblings { .. } => unreachable!("expanded sibling cursor"),
                 Task::Visit(index) => {
                     let node = &expression.syntax.nodes()[index];
                     match &node.kind {
@@ -375,9 +445,12 @@ impl Workspace {
                                 }
                                 _ => Task::UserCall(index, arguments.len(), node.span),
                             });
-                            for argument in arguments.iter().rev() {
-                                tasks.push(Task::Visit(argument.expression));
-                            }
+                            schedule_children(
+                                tasks,
+                                index,
+                                arguments.len(),
+                                arguments.iter().map(|argument| argument.expression),
+                            );
                         }
                         ExpressionKind::Variant(constructor) => {
                             tasks.push(Task::Variant(
@@ -391,9 +464,12 @@ impl Workspace {
                         }
                         ExpressionKind::Record { fields, .. } => {
                             tasks.push(Task::Record(index, node.span));
-                            for field in fields.iter().rev() {
-                                tasks.push(Task::Visit(field.expression));
-                            }
+                            schedule_children(
+                                tasks,
+                                index,
+                                fields.len(),
+                                fields.iter().map(|field| field.expression),
+                            );
                         }
                         ExpressionKind::Field { receiver, .. } => {
                             tasks.push(Task::Field(index, node.span));
@@ -401,34 +477,48 @@ impl Workspace {
                         }
                         ExpressionKind::Tuple { elements } => {
                             tasks.push(Task::Tuple(elements.len(), node.span));
-                            for &element in elements.iter().rev() {
-                                tasks.push(Task::Visit(element));
-                            }
+                            schedule_children(
+                                tasks,
+                                index,
+                                elements.len(),
+                                elements.iter().copied(),
+                            );
                         }
                         ExpressionKind::Tensor { elements, .. } => {
                             tasks.push(Task::Numeric(NumericTask::Construct(index), node.span));
-                            for &element in elements.iter().rev() {
-                                tasks.push(Task::Visit(element));
-                            }
+                            schedule_children(
+                                tasks,
+                                index,
+                                elements.len(),
+                                elements.iter().copied(),
+                            );
                         }
                         ExpressionKind::Array { elements, .. } => {
                             tasks.push(Task::Array(index, node.span));
-                            for &element in elements.iter().rev() {
-                                tasks.push(Task::Visit(element));
-                            }
+                            schedule_children(
+                                tasks,
+                                index,
+                                elements.len(),
+                                elements.iter().copied(),
+                            );
                         }
                         ExpressionKind::List { elements, .. } => {
                             tasks.push(Task::List(index, node.span));
-                            for &element in elements.iter().rev() {
-                                tasks.push(Task::Visit(element));
-                            }
+                            schedule_children(
+                                tasks,
+                                index,
+                                elements.len(),
+                                elements.iter().copied(),
+                            );
                         }
                         ExpressionKind::Map { entries, .. } => {
                             tasks.push(Task::Map(index, node.span));
-                            for &(key, value) in entries.iter().rev() {
-                                tasks.push(Task::Visit(value));
-                                tasks.push(Task::Visit(key));
-                            }
+                            schedule_children(
+                                tasks,
+                                index,
+                                2 * entries.len(),
+                                entries.iter().flat_map(|&(key, value)| [key, value]),
+                            );
                         }
                         ExpressionKind::Vector { elements }
                         | ExpressionKind::Integers { elements } => {
@@ -437,9 +527,12 @@ impl Workspace {
                                 matches!(&node.kind, ExpressionKind::Integers { .. }),
                                 node.span,
                             ));
-                            for &element in elements.iter().rev() {
-                                tasks.push(Task::Visit(element));
-                            }
+                            schedule_children(
+                                tasks,
+                                index,
+                                elements.len(),
+                                elements.iter().copied(),
+                            );
                         }
                         ExpressionKind::Index {
                             vector,
@@ -623,8 +716,7 @@ impl Workspace {
                         .clone()
                         .unwrap_or_else(|| values[start].kind());
                     let mut elements = reserve_array_elements(&element, count, budget, span)?;
-                    let kind =
-                        SourceType::array(element, count).expect("resolved fixed array shape");
+                    let kind = array_result_kind(expression, node, &element, count);
                     elements.extend(values.drain(start..));
                     values.push(Value::Array(ArrayValue::from_checked(kind, elements)));
                 }
@@ -650,7 +742,7 @@ impl Workspace {
                         )
                     })?;
                     budget.charge_list_allocation(bytes, span)?;
-                    let kind = SourceType::list(element).expect("resolved list element type");
+                    let kind = list_result_kind(expression, node, &element);
                     let mut items = Vec::new();
                     items.try_reserve_exact(count).map_err(|_| {
                         Diagnostic::new(
@@ -675,8 +767,7 @@ impl Workspace {
                     let (key, value) = empty_types
                         .clone()
                         .unwrap_or_else(|| (values[start].kind(), values[start + 1].kind()));
-                    let kind =
-                        SourceType::map(&key, &value).expect("resolved map key and value types");
+                    let kind = map_result_kind(expression, node, &key, &value);
                     budget.charge(
                         (2 * count + key.node_count() + value.node_count() + 1) as u64,
                         span,
@@ -891,8 +982,7 @@ impl Workspace {
                             .expect("resolved array_fill length");
                         let element = values[start].kind();
                         let mut elements = reserve_array_elements(&element, count, budget, span)?;
-                        let kind =
-                            SourceType::array(element, count).expect("resolved array_fill shape");
+                        let kind = array_result_kind(expression, node, &element, count);
                         // Values are immutable; cloning nested values safely
                         // shares their backing but creates a fresh outer array.
                         elements.resize(count, values[start].clone());
@@ -918,8 +1008,12 @@ impl Workspace {
                                     reserve_array_snapshot(array, length, budget, span)?;
                                 elements.extend_from_slice(array.elements());
                                 elements.extend_from_slice(right.elements());
-                                let kind = SourceType::array(array.element_type(), length)
-                                    .expect("resolved concatenated array shape");
+                                let kind = array_result_kind(
+                                    expression,
+                                    node,
+                                    array.element_type(),
+                                    length,
+                                );
                                 Value::Array(ArrayValue::from_checked(kind, elements))
                             }
                         }
@@ -1224,8 +1318,7 @@ impl Workspace {
                                     value.clone()
                                 });
                             }
-                            let kind = SourceType::list(projected)
-                                .expect("resolver checked projected list type");
+                            let kind = list_result_kind(expression, node, projected);
                             Value::List(ListValue::from_checked(kind, items))
                         }
                         MapIntrinsic::Contains => {
@@ -1701,6 +1794,54 @@ pub(crate) fn apply_binary(
     result.map(Value::Integer).ok_or_else(|| overflow(span))
 }
 
+/// Only the expression root has a portable resolved result shape. Match it
+/// against the actual input type: a runtime-refined child must keep its own
+/// precise shape, and nested expressions must not reuse a parent hint.
+fn root_collection_kind(
+    expression: &ResolvedExpression,
+    node: usize,
+    matches: impl FnOnce(&SourceType) -> bool,
+) -> Option<SourceType> {
+    (expression.syntax.root() == node && matches(&expression.kind)).then(|| expression.kind.clone())
+}
+
+fn array_result_kind(
+    expression: &ResolvedExpression,
+    node: usize,
+    element: &SourceType,
+    length: usize,
+) -> SourceType {
+    root_collection_kind(expression, node, |kind| {
+        kind.as_array()
+            .is_some_and(|array| array.len() == length && array.element() == element)
+    })
+    .unwrap_or_else(|| SourceType::array(element, length).expect("validated fixed array shape"))
+}
+
+fn list_result_kind(
+    expression: &ResolvedExpression,
+    node: usize,
+    element: &SourceType,
+) -> SourceType {
+    root_collection_kind(expression, node, |kind| {
+        kind.as_list().is_some_and(|list| list.element() == element)
+    })
+    .unwrap_or_else(|| SourceType::list(element).expect("validated dynamic list type"))
+}
+
+fn map_result_kind(
+    expression: &ResolvedExpression,
+    node: usize,
+    key: &SourceType,
+    value: &SourceType,
+) -> SourceType {
+    root_collection_kind(expression, node, |kind| {
+        kind.as_map()
+            .is_some_and(|map| map.key() == key && map.value() == value)
+    })
+    .unwrap_or_else(|| SourceType::map(key, value).expect("validated ordered map type"))
+}
+
 fn reserve_array_elements(
     element: &SourceType,
     count: usize,
@@ -2044,6 +2185,75 @@ mod workspace_retirement_tests {
         assert_eq!(weak.strong_count(), 1);
         environment[2] = Value::Unit;
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn wide_input_literal_suspends_with_only_a_bounded_number_of_tasks() {
+        let rest = std::iter::repeat(r#""later""#)
+            .take(512)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let program =
+            crate::compile(&format!("bind values = [list: read_line(), {rest}];")).unwrap();
+        let resolver::ResolvedStatement::Store { value, .. } = &program.statements[0].kind else {
+            panic!("expected parsed binding");
+        };
+        let mut workspace = Workspace::default();
+        workspace.start(value);
+        assert!(matches!(
+            workspace
+                .resume(value, &[], &mut Budget::new(100), None)
+                .unwrap(),
+            Evaluation::Io { .. }
+        ));
+        assert_eq!(workspace.tasks.len(), 2, "only finish and sibling cursor");
+        assert!(workspace.tasks.capacity() <= 8);
+    }
+
+    #[test]
+    fn collection_root_kinds_share_only_matching_resolved_layouts() {
+        let program = crate::compile(
+            r#"bind a = [array: 1, 2]; bind l = [list: 1]; bind m = [map: 1: "x"];"#,
+        )
+        .unwrap();
+        let expression = |index: usize| match &program.statements[index].kind {
+            resolver::ResolvedStatement::Store { value, .. } => value,
+            _ => panic!("expected a resolved binding"),
+        };
+        let (array, list, map) = (expression(0), expression(1), expression(2));
+        let integer = SourceType::from(ValueType::Integer);
+        let string = SourceType::from(ValueType::String);
+        let replacement = SourceType::from(ValueType::Boolean);
+
+        let shared = array_result_kind(array, array.syntax.root(), &integer, 2);
+        assert!(std::ptr::eq(
+            shared.as_array().unwrap(),
+            array.kind.as_array().unwrap(),
+        ));
+        let resized = array_result_kind(array, array.syntax.root(), &integer, 3);
+        assert_eq!(resized.as_array().unwrap().len(), 3);
+        let rerooted = array_result_kind(array, array.syntax.root() ^ 1, &integer, 2);
+        assert_eq!(rerooted, shared);
+        assert!(!std::ptr::eq(
+            rerooted.as_array().unwrap(),
+            shared.as_array().unwrap(),
+        ));
+
+        let shared = list_result_kind(list, list.syntax.root(), &integer);
+        assert!(std::ptr::eq(
+            shared.as_list().unwrap(),
+            list.kind.as_list().unwrap(),
+        ));
+        let retyped = list_result_kind(list, list.syntax.root(), &replacement);
+        assert_eq!(retyped.as_list().unwrap().element(), &replacement);
+
+        let shared = map_result_kind(map, map.syntax.root(), &integer, &string);
+        assert!(std::ptr::eq(
+            shared.as_map().unwrap(),
+            map.kind.as_map().unwrap(),
+        ));
+        let retyped = map_result_kind(map, map.syntax.root(), &integer, &replacement);
+        assert_eq!(retyped.as_map().unwrap().value(), &replacement);
     }
 
     #[test]

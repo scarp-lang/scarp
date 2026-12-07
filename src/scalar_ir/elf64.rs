@@ -1163,7 +1163,7 @@ pub(super) fn emit_linux_executable(
         ));
     }
     Ok(LinuxExecutable {
-        image: executable::image(&lowered.code.data)?,
+        image: executable::image(lowered.code.data)?,
         max_active_frames: lowered.stack.frames,
         peak_stack_bytes: lowered.stack.bytes,
     })
