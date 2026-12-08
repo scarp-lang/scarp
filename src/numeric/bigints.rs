@@ -36,6 +36,15 @@ pub(super) fn evaluate(
             [argument_span(0), argument_span(1)],
         )
         .map(Value::BigInt),
+        Builtin::BigIntBinomialPrimeValuation => BigInt::binomial_prime_valuation(
+            args[0].as_bigint().expect("typed bigint"),
+            args[1].as_bigint().expect("typed bigint"),
+            args[2].as_integer().expect("typed integer"),
+            budget,
+            span,
+            [argument_span(0), argument_span(1), argument_span(2)],
+        )
+        .map(Value::Integer),
         Builtin::BigIntBinomial | Builtin::BigIntPermutation => {
             let n = args[0].as_integer().expect("typed integer");
             let k = args[1].as_integer().expect("typed integer");

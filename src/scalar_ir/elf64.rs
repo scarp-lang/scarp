@@ -1508,6 +1508,46 @@ mod encoding_tests {
     use super::*;
 
     #[test]
+    fn hosted_narrow_normalization_uses_single_flag_neutral_instructions() {
+        for (bits, signed, expected) in [
+            (8, true, &[0x48, 0x0f, 0xbe, 0xc0][..]),
+            (8, false, &[0x0f, 0xb6, 0xc0][..]),
+            (16, true, &[0x48, 0x0f, 0xbf, 0xc0][..]),
+            (16, false, &[0x0f, 0xb7, 0xc0][..]),
+            (32, true, &[0x48, 0x63, 0xc0][..]),
+            (32, false, &[0x89, 0xc0][..]),
+            (64, true, &[][..]),
+            (64, false, &[][..]),
+        ] {
+            let width = IntegerWidth { bits, signed };
+            let mut hosted = Code::new(1, true).unwrap();
+            hosted.metered = true;
+            hosted.normalize_width(width).unwrap();
+            assert_eq!(hosted.data, expected);
+            for (profile, metered) in [
+                (NativeProfile::Scalar, false),
+                (NativeProfile::Firmware, true),
+                (NativeProfile::Kernel, true),
+            ] {
+                let mut legacy = Code::new(1, true).unwrap();
+                legacy.metered = metered;
+                legacy.profile = profile;
+                legacy.normalize_width(width).unwrap();
+                if bits == 64 {
+                    assert!(legacy.data.is_empty());
+                } else {
+                    let shift = 64 - bits;
+                    let opcode = if signed { 0xf8 } else { 0xe8 };
+                    assert_eq!(
+                        legacy.data,
+                        [0x48, 0xc1, 0xe0, shift, 0x48, 0xc1, opcode, shift]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn comparison_guard_plan_requires_exclusive_use_and_control_flow_entry() {
         use super::super::Instruction;
         use crate::value::ValueType;

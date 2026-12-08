@@ -60,6 +60,34 @@ fn count_error(span: Span, count: i64, length: usize) -> Diagnostic {
     .with_help("choose a nonnegative count no greater than the visible vector length")
 }
 
+/// Reuse a caller-reserved heap without allocating; entries are indices
+/// relative to this score row. Ranking remains stable across tensor rows.
+pub(super) fn rank_into(scores: &[FiniteFloat], count: usize, heap: &mut Vec<i64>) {
+    heap.clear();
+    debug_assert!(heap.capacity() >= count && count <= scores.len());
+    if count > 0 {
+        for index in 0..scores.len() {
+            if heap.len() < count {
+                heap.push(index as i64);
+                sift_up(heap, scores);
+            } else if better(scores, index as i64, heap[0]) {
+                heap[0] = index as i64;
+                sift_down(heap, scores);
+            }
+        }
+    }
+
+    // Always rank greatest score first, and earliest original index first
+    // for equal values. Numerical equality intentionally merges +/-0.0.
+    heap.sort_unstable_by(|&left, &right| {
+        scores[right as usize]
+            .get()
+            .partial_cmp(&scores[left as usize].get())
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| left.cmp(&right))
+    });
+}
+
 /// Both operations share the same stable ranking order, including original
 /// signed-zero payloads. No intermediate full-length ranking array is built.
 pub(super) fn evaluate(
@@ -87,27 +115,7 @@ pub(super) fn evaluate(
     // This is the only auxiliary heap. Each element is the final integer
     // index, so topk does not allocate and copy a second index buffer.
     let mut heap = buffer::<i64>(count, budget, span)?;
-    if count > 0 {
-        for index in 0..scores.len() {
-            if heap.len() < count {
-                heap.push(index as i64);
-                sift_up(&mut heap, scores);
-            } else if better(scores, index as i64, heap[0]) {
-                heap[0] = index as i64;
-                sift_down(&mut heap, scores);
-            }
-        }
-    }
-
-    // Always rank greatest score first, and earliest original index first
-    // for equal values. Numerical equality intentionally merges +/-0.0.
-    heap.sort_unstable_by(|&left, &right| {
-        scores[right as usize]
-            .get()
-            .partial_cmp(&scores[left as usize].get())
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| left.cmp(&right))
-    });
+    rank_into(scores, count, &mut heap);
     match function {
         Builtin::TopK => crate::value::IntegerVector::from_values(heap)
             .map(Value::Integers)

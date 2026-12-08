@@ -233,7 +233,41 @@ pub enum MatchLiteral {
         negative: bool,
         magnitude: u128,
     },
+    IntegerRange(Box<MatchIntegerRange>),
     Text(String),
+}
+
+/// The signed-magnitude endpoints and individual source spans of a closed case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchIntegerRange {
+    pub lower: MatchIntegerEndpoint,
+    pub upper: MatchIntegerEndpoint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchIntegerEndpoint {
+    pub negative: bool,
+    pub magnitude: u128,
+    pub span: Span,
+}
+
+impl MatchIntegerEndpoint {
+    pub(crate) fn parts(&self) -> (bool, u128) {
+        (self.negative, self.magnitude)
+    }
+}
+
+/// Exact signed comparison without narrowing u128 or negating i128::MIN.
+pub(crate) fn compare_match_integers(
+    (left_negative, left): (bool, u128),
+    (right_negative, right): (bool, u128),
+) -> std::cmp::Ordering {
+    match (left_negative, right_negative) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (true, true) => right.cmp(&left),
+        (false, false) => left.cmp(&right),
+    }
 }
 
 impl MatchLiteral {
@@ -246,7 +280,7 @@ impl MatchLiteral {
                 negative,
                 magnitude,
             } => Some((*negative, *magnitude)),
-            Self::Text(_) => None,
+            Self::IntegerRange(_) | Self::Text(_) => None,
         }
     }
 }

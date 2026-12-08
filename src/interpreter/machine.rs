@@ -4,7 +4,7 @@ mod storage_pool;
 
 use super::{OutputEvent, PrintValue};
 use crate::{
-    ast::{BinaryOperator, MatchLiteral, OutputTarget},
+    ast::{compare_match_integers, BinaryOperator, MatchLiteral, OutputTarget},
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     evaluator::{self, Evaluation, Workspace},
     input::{InputState, IoBuiltin},
@@ -722,12 +722,33 @@ fn run_plan<'a>(
                                     let cost = match case {
                                         MatchLiteral::Integer(_)
                                         | MatchLiteral::WideInteger { .. } => 1,
+                                        MatchLiteral::IntegerRange(_) => 2,
                                         MatchLiteral::Text(text) => 1_u64.saturating_add(
                                             (text.len() as u64).saturating_add(63) / 64,
                                         ),
                                     };
                                     budget.charge(cost, span)?;
                                     let matched = match (case, &value) {
+                                        (MatchLiteral::IntegerRange(range), value) => {
+                                            let point = if let Value::Integer(integer) = value {
+                                                (
+                                                    integer.is_negative(),
+                                                    u128::from(integer.unsigned_abs()),
+                                                )
+                                            } else {
+                                                crate::value::fixed_integer::match_integer_parts(
+                                                    value,
+                                                )
+                                                .expect("range subject is a checked fixed integer")
+                                            };
+                                            !compare_match_integers(point, range.lower.parts())
+                                                .is_lt()
+                                                && !compare_match_integers(
+                                                    point,
+                                                    range.upper.parts(),
+                                                )
+                                                .is_gt()
+                                        }
                                         (MatchLiteral::Integer(want), Value::Integer(actual)) => {
                                             want == actual
                                         }

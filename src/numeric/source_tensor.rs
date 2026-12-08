@@ -12,6 +12,8 @@ use crate::{
     value::{NumericTensor, TensorValue, Value, ValueType, MAX_TENSOR_RANK},
 };
 
+use super::tensor::pairwise::PairwiseMetric;
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum TensorCall {
     Binary(TensorBinary),
@@ -22,6 +24,11 @@ pub(crate) enum TensorCall {
     AttentionBackward,
     SoftmaxCrossEntropy,
     SoftmaxCrossEntropyBackward,
+    ClassTopK,
+    EmbeddingLookup,
+    EmbeddingLookupBackward,
+    Pairwise(PairwiseMetric),
+    PairwiseBackward(PairwiseMetric),
     Unary(TensorUnary),
     UnaryBackward(TensorUnary),
     MathUnary(TensorMathUnary),
@@ -127,6 +134,19 @@ impl TensorCall {
             ("tensor_attention", true) => Self::AttentionBackward,
             ("tensor_softmax_cross_entropy", false) => Self::SoftmaxCrossEntropy,
             ("tensor_softmax_cross_entropy", true) => Self::SoftmaxCrossEntropyBackward,
+            ("tensor_class_topk", false) => Self::ClassTopK,
+            ("tensor_embedding_lookup", false) => Self::EmbeddingLookup,
+            ("tensor_embedding_lookup", true) => Self::EmbeddingLookupBackward,
+            ("tensor_pairwise_sq_l2", false) => Self::Pairwise(PairwiseMetric::SquaredEuclidean),
+            ("tensor_pairwise_l2", false) => Self::Pairwise(PairwiseMetric::Euclidean),
+            ("tensor_pairwise_cosine", false) => Self::Pairwise(PairwiseMetric::CosineSimilarity),
+            ("tensor_pairwise_sq_l2", true) => {
+                Self::PairwiseBackward(PairwiseMetric::SquaredEuclidean)
+            }
+            ("tensor_pairwise_l2", true) => Self::PairwiseBackward(PairwiseMetric::Euclidean),
+            ("tensor_pairwise_cosine", true) => {
+                Self::PairwiseBackward(PairwiseMetric::CosineSimilarity)
+            }
             ("tensor_sum_axis", true) => Self::SumAxisBackward,
             ("tensor_mean_axis", true) => Self::MeanAxisBackward,
             ("tensor_variance_axis", true) => Self::VarianceAxisBackward,
@@ -230,6 +250,9 @@ impl TensorCall {
             Self::PermuteAxesBackward => 3..=2 + MAX_TENSOR_RANK,
             Self::Unary(_) | Self::MathUnary(_) | Self::Transpose | Self::Sum | Self::Item => 1..=1,
             Self::Binary(_)
+            | Self::ClassTopK
+            | Self::EmbeddingLookup
+            | Self::Pairwise(_)
             | Self::Matmul
             | Self::UnaryBackward(_)
             | Self::MathUnaryBackward(_)
@@ -244,6 +267,8 @@ impl TensorCall {
             | Self::ReverseAxis
             | Self::CumulativeSumAxis => 2..=2,
             Self::BinaryBackward(_)
+            | Self::EmbeddingLookupBackward
+            | Self::PairwiseBackward(_)
             | Self::MatmulBackward
             | Self::SumAxisBackward
             | Self::MeanAxisBackward
@@ -280,6 +305,56 @@ impl TensorCall {
         let shape = operand(0)?;
         match self {
             Self::Binary(_) | Self::Matmul => self.infer_binary(shape, operand(1)?, span),
+            Self::Pairwise(_) | Self::PairwiseBackward(_) => {
+                let (left_rows, right_rows, _, _) = tensor::pairwise::geometry(shape, operand(1)?)
+                    .map_err(|error| shape_error(span, error.message))?;
+                let result = [left_rows, right_rows];
+                if matches!(self, Self::PairwiseBackward(_)) {
+                    same_shape(&result, operand(2)?, span)?;
+                    Ok(SourceType::tuple(vec![
+                        types[arguments[0].expression].clone(),
+                        types[arguments[1].expression].clone(),
+                    ])
+                    .expect("two bounded pairwise gradients fit the tuple"))
+                } else {
+                    source_shape(&result, span)
+                }
+            }
+            Self::EmbeddingLookup | Self::EmbeddingLookupBackward => {
+                let index = arguments[1].expression;
+                let index_span = syntax.nodes()[index].span;
+                let indices = types[index].as_array().ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagnosticKind::TypeMismatch,
+                        index_span,
+                        "embedding indices require a fixed array of integer",
+                    )
+                })?;
+                crate::resolver::require_type(indices.element(), ValueType::Integer, index_span)?;
+                let dimensions = tensor::embedding::lookup_shape(shape, indices.len())
+                    .map_err(|error| shape_error(span, error.message))?;
+                let result = &dimensions[..shape.len()];
+                if matches!(self, Self::EmbeddingLookupBackward) {
+                    same_shape(result, operand(2)?, span)?;
+                    Ok(types[arguments[0].expression].clone())
+                } else {
+                    source_shape(result, span)
+                }
+            }
+            Self::ClassTopK => {
+                let (batch, classes) = tensor::classification::logits_shape(shape)
+                    .map_err(|error| shape_error(span, error.message))?;
+                let count = static_axis(syntax, arguments[1].expression)?;
+                if count > classes {
+                    return Err(shape_error(
+                        span,
+                        "top class count must not exceed logits classes",
+                    ));
+                }
+                let result = source_shape(&[batch, count], span)?;
+                Ok(SourceType::tuple(vec![ValueType::Integers.into(), result])
+                    .expect("top class pair fits tuple limits"))
+            }
             Self::SoftmaxCrossEntropy | Self::SoftmaxCrossEntropyBackward => {
                 let (batch, _) = tensor::classification::logits_shape(shape)
                     .map_err(|error| shape_error(span, error.message))?;
@@ -816,6 +891,51 @@ impl TensorCall {
             usize::try_from(args[index].as_integer().expect("typed axis")).expect("checked axis")
         };
         let result = match self {
+            Self::Pairwise(metric) => {
+                tensor::pairwise::pairwise_with_budget(metric, input, tensor_arg(1), budget)?
+            }
+            Self::PairwiseBackward(metric) => {
+                let (left, right) = tensor::pairwise::pairwise_backward_with_budget(
+                    metric,
+                    input,
+                    tensor_arg(1),
+                    tensor_arg(2),
+                    budget,
+                )?;
+                return crate::evaluator::make_tuple([wrap(left), wrap(right)], budget, span);
+            }
+            Self::EmbeddingLookup => tensor::embedding::embedding_lookup_with_budget(
+                input,
+                tensor::embedding::LookupIndices::Source(
+                    args[1]
+                        .as_array()
+                        .expect("typed embedding indices")
+                        .elements(),
+                ),
+                budget,
+            )?,
+            Self::EmbeddingLookupBackward => {
+                tensor::embedding::embedding_lookup_backward_with_budget(
+                    input.shape(),
+                    tensor::embedding::LookupIndices::Source(
+                        args[1]
+                            .as_array()
+                            .expect("typed embedding indices")
+                            .elements(),
+                    ),
+                    tensor_arg(2),
+                    budget,
+                )?
+            }
+            Self::ClassTopK => {
+                let (indices, scores) =
+                    tensor::classification::class_topk_with_budget(input, axis_arg(1), budget)?;
+                return crate::evaluator::make_tuple(
+                    [Value::Integers(indices), wrap(scores)],
+                    budget,
+                    span,
+                );
+            }
             Self::SoftmaxCrossEntropy => tensor::classification::softmax_cross_entropy_with_budget(
                 input,
                 tensor::classification::Labels::Source(args[1].require_integers(span)?.as_slice()),

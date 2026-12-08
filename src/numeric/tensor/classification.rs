@@ -8,7 +8,7 @@ use crate::{
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     limits::Budget,
     numeric::{buffer, compensated, domain},
-    value::{finite_number, FiniteFloat, NumericTensor},
+    value::{finite_number, FiniteFloat, IntegerVector, NumericTensor},
 };
 
 use super::{finish, TensorLimits};
@@ -248,4 +248,53 @@ pub(crate) fn softmax_cross_entropy_backward_with_budget(
         }
     }
     finish(output, logits.shape())
+}
+
+/// Return the top classes independently per logits row. The indices are
+/// flattened in row-major order; the scores retain [batch, count] shape.
+/// Lower class indices win a tie, including equal signed zeros.
+pub fn class_topk(
+    logits: &NumericTensor,
+    count: usize,
+    limits: TensorLimits,
+) -> Result<(IntegerVector, NumericTensor), Diagnostic> {
+    class_topk_with_budget(logits, count, &mut limits.budget())
+}
+
+pub(crate) fn class_topk_with_budget(
+    logits: &NumericTensor,
+    count: usize,
+    budget: &mut Budget,
+) -> Result<(IntegerVector, NumericTensor), Diagnostic> {
+    let (batch, classes) = logits_shape(logits.shape())?;
+    if count > classes {
+        return Err(Diagnostic::new(
+            DiagnosticKind::VectorIndex,
+            Span::default(),
+            format!("requested {count} top classes from a row with {classes} classes"),
+        ));
+    }
+    let shape = [batch, count];
+    let total = crate::value::tensor_element_count(&shape)
+        .ok_or_else(|| shape_error("top classification output exceeds tensor bounds"))?;
+    let levels = u64::from(usize::BITS - count.leading_zeros());
+    budget.charge(
+        (logits.len() as u64 + total as u64) * levels,
+        Span::default(),
+    )?;
+    let mut indices = buffer(total, budget, Span::default())?;
+    let mut scores = buffer(total, budget, Span::default())?;
+    // A zero result requires no per-class work or heap, including batch zero.
+    if total != 0 {
+        let mut ranking = buffer(count, budget, Span::default())?;
+        for row in logits.cells().chunks_exact(classes) {
+            crate::numeric::topk::rank_into(row, count, &mut ranking);
+            indices.extend_from_slice(&ranking);
+            scores.extend(ranking.iter().map(|&class| row[class as usize]));
+        }
+    }
+    Ok((
+        IntegerVector::from_values(indices).expect("bounded ranking index vector"),
+        finish(scores, &shape)?,
+    ))
 }

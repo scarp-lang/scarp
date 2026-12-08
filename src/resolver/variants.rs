@@ -1,6 +1,8 @@
 //! Type checking and dispatch planning for source variants.
 use super::*;
-use crate::ast::{MatchArm, MatchLiteral, MatchStatement, VariantConstructor};
+use crate::ast::{
+    compare_match_integers, MatchArm, MatchLiteral, MatchStatement, VariantConstructor,
+};
 use crate::types::MAX_VARIANT_CASES;
 
 pub(super) fn case_error(span: Span, message: impl Into<String>) -> Diagnostic {
@@ -58,36 +60,56 @@ fn literal_match_subject(kind: &SourceType) -> bool {
         .is_some_and(|kind| kind == ValueType::String || kind.is_bitwise())
 }
 
+fn validate_integer_point(
+    kind: ValueType,
+    (negative, magnitude): (bool, u128),
+    span: Span,
+) -> Result<(), Diagnostic> {
+    const ORDINARY_LIMIT: u128 = 1 << 63;
+    let ordinary = kind == ValueType::Integer;
+    let valid = if ordinary {
+        magnitude < ORDINARY_LIMIT || (negative && magnitude == ORDINARY_LIMIT)
+    } else {
+        crate::value::fixed_integer::literal_fits(kind, negative, magnitude)
+    };
+    if valid {
+        return Ok(());
+    }
+    let message = if ordinary {
+        "match literal is outside the signed 64-bit integer range".to_owned()
+    } else {
+        format!("match literal is outside the range of {kind}")
+    };
+    Err(Diagnostic::new(
+        DiagnosticKind::InvalidInteger,
+        span,
+        message,
+    ))
+}
+
 fn validate_literal(
     expected: &SourceType,
     literal: &MatchLiteral,
     span: Span,
 ) -> Result<(), Diagnostic> {
     let kind = expected.as_primitive().expect("scalar literal subject");
-    if let Some((negative, magnitude)) = literal.integer_parts() {
-        if kind == ValueType::Integer {
-            return if matches!(literal, MatchLiteral::Integer(_)) {
-                Ok(())
-            } else {
-                Err(Diagnostic::new(
-                    DiagnosticKind::InvalidInteger,
-                    span,
-                    "match literal is outside the signed 64-bit integer range",
-                ))
-            };
+    if kind.is_bitwise() {
+        if let MatchLiteral::IntegerRange(range) = literal {
+            validate_integer_point(kind, range.lower.parts(), range.lower.span)?;
+            validate_integer_point(kind, range.upper.parts(), range.upper.span)?;
+            if compare_match_integers(range.lower.parts(), range.upper.parts()).is_gt() {
+                return Err(coverage_error(
+                    range.upper.span,
+                    "range upper endpoint must not be below its lower endpoint",
+                )
+                .with_related(range.lower.span, "the lower endpoint is here"));
+            }
+            return Ok(());
         }
-        if kind.fixed_integer_width().is_some() {
-            return if crate::value::fixed_integer::literal_fits(kind, negative, magnitude) {
-                Ok(())
-            } else {
-                Err(Diagnostic::new(
-                    DiagnosticKind::InvalidInteger,
-                    span,
-                    format!("match literal is outside the range of {expected}"),
-                ))
-            };
+        if let Some(point) = literal.integer_parts() {
+            return validate_integer_point(kind, point, span);
         }
-    } else if kind == ValueType::String {
+    } else if matches!(literal, MatchLiteral::Text(_)) && kind == ValueType::String {
         return Ok(());
     }
     Err(Diagnostic::new(
@@ -95,6 +117,20 @@ fn validate_literal(
         span,
         format!("literal case does not match subject type {expected}"),
     ))
+}
+
+fn cases_overlap(left: &MatchLiteral, right: &MatchLiteral) -> bool {
+    let interval = |literal: &MatchLiteral| match literal {
+        MatchLiteral::IntegerRange(range) => Some((range.lower.parts(), range.upper.parts())),
+        literal => literal.integer_parts().map(|point| (point, point)),
+    };
+    match (interval(left), interval(right)) {
+        (Some((low_a, high_a)), Some((low_b, high_b))) => {
+            !compare_match_integers(low_a, high_b).is_gt()
+                && !compare_match_integers(low_b, high_a).is_gt()
+        }
+        _ => left == right,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -365,11 +401,21 @@ impl Resolver<'_> {
                 )
             })?;
             validate_literal(&expected, literal, arm.tag_span)?;
-            if let Some((_, first)) = literals.iter().find(|(existing, _)| *existing == literal) {
-                return Err(
-                    coverage_error(arm.tag_span, "duplicate scalar literal case")
-                        .with_related(*first, "the first literal is here"),
-                );
+            if let Some((existing, first)) = literals
+                .iter()
+                .find(|(existing, _)| cases_overlap(existing, literal))
+            {
+                let (message, related) = if matches!(literal, MatchLiteral::IntegerRange(_))
+                    || matches!(existing, MatchLiteral::IntegerRange(_))
+                {
+                    (
+                        "scalar case overlaps an earlier case",
+                        "the first overlapping case is here",
+                    )
+                } else {
+                    ("duplicate scalar literal case", "the first literal is here")
+                };
+                return Err(coverage_error(arm.tag_span, message).with_related(*first, related));
             }
             tags.push(Some(literals.len()));
             literals.push((literal, arm.tag_span));

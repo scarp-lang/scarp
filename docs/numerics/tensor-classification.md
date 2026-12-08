@@ -23,3 +23,12 @@ them into a second working array.
 For `tensor_value_grad` or `tensor_vjp`, assign the label vector to a named
 binding first. Smoothing in a tape can be a float literal or a named float
 binding. Both are configuration, not differentiated inputs.
+
+## Deterministic top classes
+
+`tensor_class_topk(logits, k)` returns `(indices, scores)` independently
+for each row. The count `k` is an integer literal from zero through the
+number of classes. Scores have shape `[batch, k]`; the integer vector of
+indices uses the same row-major order. Greater scores come first, and a
+lower class index wins a tie. Zero ranks return an empty result without
+scoring the input. One bounded ranking buffer is reused across rows.

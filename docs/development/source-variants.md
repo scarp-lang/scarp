@@ -59,3 +59,23 @@ compile time, even if the subject is a constant. Different spellings of the
 same number are duplicates, including `-0` and `0`. The wildcard is required
 and must be last. The interpreter retains source-order dispatch and a bounded
 work charge per tested literal. This does not add native fixed-width dispatch.
+
+A closed integral interval uses the contextual word `through`. Both endpoints
+are required and included:
+
+```scarp
+match on to_i8(-2) {
+    case -128 through -1 { print("negative"); }
+    case 0 { print("zero"); }
+    case 1 through 127 { print("positive"); }
+    case _ { print("unmatched"); }
+}
+```
+
+Endpoints are checked against the subject type. A reversed interval or an
+overlap with any previous literal or interval is a compile-time error, with
+the earlier selection indicated in the diagnostic. Distinct adjacent
+intervals may appear in any order. `case _` is still required, including if
+the cases span a fixed-width type. No numbers are expanded or allocated to
+test an interval; its two bounds consume two work units in source-order
+dispatch. This is for the interpreter, not native code.

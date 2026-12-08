@@ -33,7 +33,7 @@ Commands:
   inspect tokens <file.srp>        Inspect lexer tokens and source locations
   create <directory>               Create a new scarp.project app (same as init)
   init <directory>                 Initialize a new scarp.project app
-  project info [--json] [directory]  Display validated project metadata
+  project info [--json|--json=v2] [directory]  Display validated project metadata
   launch <directory>               Execute a Scarp project entrypoint
   run [directory|file.srp]          Run a project or legacy source file
   test [--json|--json=v2] [--list] [--require-tests] [--filter SUBSTRING] [directory]  Project tests
@@ -220,7 +220,7 @@ No dependency installation, per-test timeout, or custom budgets are supported.
 ";
 
 const PROJECT_HELP: &str = "Usage:
-  scarp project info [--json] [--] [project-directory]
+  scarp project info [--json|--json=v2] [--] [project-directory]
 
 Display validated local project metadata without executing Scarp source.
 The default directory is the current working directory. The parser checks
@@ -230,6 +230,7 @@ file type, but does not compile the source graph.
 manifest and format. Legacy Scarp.project reports a null version.
 No dependencies, lockfiles or network operations are involved.
 Errors go to stderr and do not emit partial successful JSON output.
+--json=v2 includes the root-relative manifest lookup spelling.
 ";
 
 const LAUNCH_HELP: &str = "Usage: scarp launch [--diagnostic-format=json|text] [budget options] [--] <project-directory>
@@ -571,18 +572,23 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             let _ = writeln!(errors, "error: expected 'project info'\n\n{PROJECT_HELP}");
             return 2;
         }
-        let mut json = false;
+        use project_info::JsonVersion;
+        let mut json = None;
         let mut directory = None;
         let mut separator = false;
         let mut invalid = false;
         for arg in args.iter().skip(2) {
             if !separator && arg == "--" {
                 separator = true;
-            } else if !separator && arg == "--json" {
-                if json {
+            } else if !separator && (arg == "--json" || arg == "--json=v2") {
+                if json.is_some() {
                     invalid = true;
                 }
-                json = true;
+                json = Some(if arg == "--json" {
+                    JsonVersion::V1
+                } else {
+                    JsonVersion::V2
+                });
             } else if (!separator && arg.to_string_lossy().starts_with('-')) || directory.is_some()
             {
                 invalid = true;

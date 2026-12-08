@@ -1,14 +1,36 @@
 //! Checked arithmetic over sign- or zero-extended private stack lanes.
 
-use super::{invalid, BinaryOperator, Code, Condition, Diagnostic, IntegerWidth, Span, Unary};
+use super::{
+    invalid, BinaryOperator, Code, Condition, Diagnostic, IntegerWidth, NativeProfile, Span, Unary,
+};
 use crate::native_object::{
     CHECKED_KERNEL_DIVISION_BY_ZERO, CHECKED_KERNEL_FIXED_INTEGER_CONVERSION,
     CHECKED_KERNEL_INTEGER_OVERFLOW,
 };
 
 impl Code {
+    pub(super) fn compact_fixed_lanes(&self) -> bool {
+        self.metered && self.profile == NativeProfile::Scalar
+    }
+
     /// All signed values are sign-extended and unsigned values zero-extended.
     pub(super) fn normalize_width(&mut self, width: IntegerWidth) -> Result<(), Diagnostic> {
+        if self.compact_fixed_lanes() {
+            // MOVSX/MOVZX and the implicit 32-bit zero extension replace
+            // both shifts. These moves do not clobber arithmetic flags;
+            // checked consumers still perform their original explicit CMP.
+            let mov: &[u8] = match (width.bits, width.signed) {
+                (8, true) => &[0x48, 0x0f, 0xbe, 0xc0],  // movsx rax, al
+                (8, false) => &[0x0f, 0xb6, 0xc0],       // movzx eax, al
+                (16, true) => &[0x48, 0x0f, 0xbf, 0xc0], // movsx rax, ax
+                (16, false) => &[0x0f, 0xb7, 0xc0],      // movzx eax, ax
+                (32, true) => &[0x48, 0x63, 0xc0],       // movsxd rax, eax
+                (32, false) => &[0x89, 0xc0],            // mov eax, eax
+                (64, _) => return Ok(()),
+                _ => return Err(invalid(Span::default())),
+            };
+            return self.push(mov);
+        }
         let shift = 64 - width.bits;
         if shift != 0 {
             self.push(&[0x48, 0xc1, 0xe0, shift])?; // shl rax, shift

@@ -198,6 +198,7 @@ pub enum Builtin {
     BigIntFibonacciMod,
     BigIntNextPrime,
     BigIntBinomial,
+    BigIntBinomialPrimeValuation,
     BigIntPermutation,
     BigIntIsPerfectSquare,
     BigIntIsPowerOfTwo,
@@ -282,6 +283,7 @@ impl Builtin {
             "bigint_fibonacci_mod" => Self::BigIntFibonacciMod,
             "bigint_next_prime" => Self::BigIntNextPrime,
             "bigint_binomial" => Self::BigIntBinomial,
+            "bigint_binomial_prime_valuation" => Self::BigIntBinomialPrimeValuation,
             "bigint_permutation" => Self::BigIntPermutation,
             "bigint_is_perfect_square" => Self::BigIntIsPerfectSquare,
             "bigint_is_power_of_two" => Self::BigIntIsPowerOfTwo,
@@ -470,6 +472,7 @@ impl Builtin {
             Self::BigIntFactorial | Self::BigIntFibonacci => &[Integer],
             Self::BigIntFibonacciMod => &[Integer, ValueType::BigInt],
             Self::BigIntBinomial | Self::BigIntPermutation => &[Integer, Integer],
+            Self::BigIntBinomialPrimeValuation => &[ValueType::BigInt, ValueType::BigInt, Integer],
             Self::BigIntRatioCmp => &[ValueType::BigInt; 4],
             Self::BigIntMin | Self::BigIntMax | Self::BigIntModInverse => {
                 &[ValueType::BigInt, ValueType::BigInt]
@@ -620,6 +623,7 @@ impl Builtin {
             | Self::BigIntShr => ValueType::BigInt,
             Self::BigIntBitLength
             | Self::BigIntJacobi
+            | Self::BigIntBinomialPrimeValuation
             | Self::BigIntKronecker
             | Self::BigIntDigits
             | Self::BigIntDigitSum
@@ -806,6 +810,7 @@ impl Builtin {
                 | Self::BigIntFibonacciMod
                 | Self::BigIntNextPrime
                 | Self::BigIntBinomial
+                | Self::BigIntBinomialPrimeValuation
                 | Self::BigIntPermutation
                 | Self::BigIntIsPerfectSquare
                 | Self::BigIntIsPowerOfTwo
@@ -1606,6 +1611,7 @@ pub(crate) fn evaluate_with_spans(
         | Builtin::BigIntFibonacciMod
         | Builtin::BigIntNextPrime
         | Builtin::BigIntBinomial
+        | Builtin::BigIntBinomialPrimeValuation
         | Builtin::BigIntPermutation
         | Builtin::BigIntIsPerfectSquare
         | Builtin::BigIntIsPowerOfTwo

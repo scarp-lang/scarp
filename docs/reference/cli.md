@@ -67,7 +67,7 @@ and the [binary encoding format](../development/bigint-file-arithmetic.md#stream
 | `scarp create DIRECTORY` | Development branch: same v2 scaffold as `init`; older binaries used `Scarp.project` |
 | `scarp run [DIRECTORY]` | Execute the project entrypoint with the interpreter |
 | `scarp verify [DIRECTORY]` | Type-check the entrypoint and imports without executing runtime statements |
-| `scarp project info [--json] [DIRECTORY]` | Inspect the validated manifest and entrypoint |
+| `scarp project info [--json\|--json=v2] [DIRECTORY]` | Inspect the validated manifest and entrypoint |
 | `scarp test [--list] [--json] [--require-tests] [--filter SUBSTRING] [DIRECTORY]` | Discover or run project tests |
 
 The optional directory defaults to the current project. `run FILE` and

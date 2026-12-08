@@ -16,6 +16,8 @@ use crate::{
     value::{FiniteFloat, NumericTensor, Value, ValueType},
 };
 
+use super::tensor::pairwise::PairwiseMetric;
+
 const MAX_GRAPH_NODES: usize = 1024;
 
 #[derive(Clone, Copy)]
@@ -78,6 +80,8 @@ enum Operation {
     Alias(usize),
     Binary(TensorBinary, usize, usize),
     Matmul(usize, usize),
+    Pairwise(PairwiseMetric, usize, usize),
+    EmbeddingLookup(usize, usize),
     Attention([usize; 3], AttentionMask),
     Classification(usize, ClassifierConfig),
     Unary(TensorUnary, usize),
@@ -220,6 +224,8 @@ impl Operation {
             Self::Alias(a) => Self::Alias(index(a)),
             Self::Binary(op, a, b) => Self::Binary(op, index(a), index(b)),
             Self::Matmul(a, b) => Self::Matmul(index(a), index(b)),
+            Self::Pairwise(metric, a, b) => Self::Pairwise(metric, index(a), index(b)),
+            Self::EmbeddingLookup(table, indices) => Self::EmbeddingLookup(index(table), indices),
             Self::Attention(operands, mask) => Self::Attention(operands.map(index), mask),
             Self::Classification(a, config) => Self::Classification(index(a), config),
             Self::Unary(op, a) => Self::Unary(op, index(a)),
@@ -379,6 +385,17 @@ impl TensorGraph {
                     let first = arguments[0].expression;
                     match operation {
                         TensorCall::Matmul => Operation::Matmul(first, arguments[1].expression),
+                        TensorCall::EmbeddingLookup => {
+                            let at = ungrouped(syntax, arguments[1].expression);
+                            let node = &syntax.nodes()[at];
+                            let index = slots[at]
+                                .filter(|_| matches!(node.kind, ExpressionKind::Name(_)))
+                                .ok_or_else(|| error(node.span, "embedding indices in a tensor gradient must be a named integer array"))?;
+                            Operation::EmbeddingLookup(first, index)
+                        }
+                        TensorCall::Pairwise(metric) => {
+                            Operation::Pairwise(metric, first, arguments[1].expression)
+                        }
                         TensorCall::SoftmaxCrossEntropy => Operation::Classification(
                             first,
                             ClassifierConfig::compile(
@@ -634,6 +651,9 @@ impl TensorGraph {
                     tensor::binary_with_budget(op, input(a), input(b), budget)
                 }
                 Operation::Matmul(a, b) => tensor::matmul_with_budget(input(a), input(b), budget),
+                Operation::EmbeddingLookup(table, indices) =>
+                    tensor::embedding::embedding_lookup_with_budget(input(table), embedding_indices(environment, indices), budget),
+                Operation::Pairwise(metric, a, b) => tensor::pairwise::pairwise_with_budget(metric, input(a), input(b), budget),
                 Operation::Classification(a, config) => {
                     let (labels, smoothing) = config.read(environment);
                     tensor::classification::softmax_cross_entropy_with_budget(input(a), labels, smoothing, budget)
@@ -841,6 +861,15 @@ impl TensorGraph {
         };
         match node.op {
             Operation::Input(_) => Ok(()),
+            Operation::EmbeddingLookup(table, indices) => {
+                let derivative = tensor::embedding::embedding_lookup_backward_with_budget(
+                    input(table).shape(),
+                    embedding_indices(environment, indices),
+                    upstream,
+                    budget,
+                )?;
+                add(gradients, table, derivative, budget)
+            }
             Operation::Classification(a, config) => {
                 let (labels, smoothing) = config.read(environment);
                 let gradient = tensor::classification::softmax_cross_entropy_backward_with_budget(
@@ -874,6 +903,7 @@ impl TensorGraph {
             }
             Operation::Binary(_, a, b)
             | Operation::Matmul(a, b)
+            | Operation::Pairwise(_, a, b)
             | Operation::Concatenate(a, b, _)
             | Operation::Conv1d(a, b, _)
             | Operation::Conv2d(a, b, _)
@@ -886,6 +916,15 @@ impl TensorGraph {
                         upstream,
                         budget,
                     )?,
+                    Operation::Pairwise(metric, _, _) => {
+                        tensor::pairwise::pairwise_backward_with_budget(
+                            metric,
+                            input(a),
+                            input(b),
+                            upstream,
+                            budget,
+                        )?
+                    }
                     Operation::Matmul(_, _) => {
                         tensor::matmul_backward_with_budget(input(a), input(b), upstream, budget)?
                     }
@@ -1150,6 +1189,15 @@ fn fill(
         FiniteFloat::new(value).expect("finite gradient seed"),
     );
     tensor::finish(cells, input.shape()).map_err(|err| at(err, span))
+}
+
+fn embedding_indices(environment: &[Value], slot: usize) -> tensor::embedding::LookupIndices<'_> {
+    tensor::embedding::LookupIndices::Source(
+        environment[slot]
+            .as_array()
+            .expect("typed embedding lookup indices")
+            .elements(),
+    )
 }
 
 fn ungrouped(syntax: &Expression, mut index: usize) -> usize {

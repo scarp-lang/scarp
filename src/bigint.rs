@@ -13,6 +13,7 @@ use crate::{
 };
 
 mod advanced;
+mod binomial_valuation;
 pub(crate) mod bitwise;
 pub mod encoding;
 mod fibonacci_mod;

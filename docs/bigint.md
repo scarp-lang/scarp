@@ -117,6 +117,20 @@ bounded Jacobi algorithm on the odd part. It does not factor the odd part
 and is variable-time. Like Jacobi, a result of `1` for a composite
 denominator is not by itself proof of a quadratic residue.
 
+### Prime factors of a binomial coefficient (development)
+
+`bigint_binomial_prime_valuation(n, k, p) -> integer` returns the exponent
+of prime `p` in the exact binomial coefficient `C(n, k)`. The two
+`bigint` inputs must satisfy `0 <= k <= n`. The `integer` input `p`
+must be prime, checked deterministically. For example, `C(32, 1) = 32`
+has valuation `5` at `p = 2`. The value is `0` for `k = 0` or
+`k = n`, but the radix is still validated.
+
+Kummer's theorem reduces the computation to the number of base-`p` borrows
+in `n - k`. The implementation processes word-sized digit blocks with
+explicit work and scratch charges. Neither a factorial nor the potentially
+enormous binomial coefficient is constructed.
+
 ### Powers with BigInt exponents
 
 ```scarp

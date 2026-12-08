@@ -64,7 +64,11 @@ and output snapshots keep their references when a frame releases its own.
 
 Analysis and retained plan size have per-compilation bounds. A frame that
 exceeds them uses lexical retirement, which is also the schedule used by native
-targets. Path-sensitive retirement preserves the frame's slot count and
+targets. Once all ordinary frame plans are selected, a dense interval of
+retirement edges may use a bounded per-instruction directory to accelerate
+dispatch. Sparse plans and plans without enough leftover budget still use the
+original lookup; the directory itself does not select different values to
+retire. Path-sensitive retirement preserves the frame's slot count and
 all existing execution and payload charges. Regression tests observe storage
 release during a nested call and check output, diagnostics and execution
 charges across budget boundaries.

@@ -105,6 +105,34 @@ impl Code {
             return self.normalize_width(width);
         }
 
+        if self.compact_fixed_lanes()
+            && width.bits < 64
+            && matches!(op, Bits::Reverse | Bits::SwapBytes)
+        {
+            // Reversing bits within each byte never crosses a byte boundary.
+            // Only the low-width bytes are then reordered. Unsigned inputs
+            // and these operations preserve zeros above the selected width.
+            if op == Bits::Reverse {
+                self.reverse_bits_in_bytes()?;
+            }
+            match width.bits {
+                8 => {
+                    // Byte swapping one canonical byte is exactly identity.
+                    if op == Bits::SwapBytes {
+                        return Ok(());
+                    }
+                }
+                16 => self.push(&[0x66, 0xc1, 0xc8, 8])?, // ror ax, 8
+                32 => self.push(&[0x0f, 0xc8])?,          // bswap eax
+                _ => return Err(invalid(span)),
+            }
+            return if width.signed {
+                self.normalize_width(width)
+            } else {
+                Ok(())
+            };
+        }
+
         self.normalize_width(IntegerWidth {
             signed: false,
             ..width

@@ -113,7 +113,10 @@ pub struct ProjectInfo {
     pub entry: String,
     pub kind: String,
     pub format: &'static str,
+    /// Canonical declaration name associated with the parsed format (schema 1).
     pub manifest_filename: &'static str,
+    /// Root-relative lookup spelling used to open this manifest.
+    pub selected_manifest_filename: &'static str,
     pub entry_path: PathBuf,
 }
 
@@ -197,6 +200,11 @@ pub fn info(directory: &Path) -> Result<ProjectInfo, String> {
     // Scarp.project may resolve at both spellings, so the format is selected
     // from the file's actual content instead of filename case alone.
     let (manifest_path, link_meta) = select_manifest(&root, |path| fs::symlink_metadata(path))?;
+    let selected_manifest_filename = if manifest_path.ends_with(MANIFEST_V2) {
+        MANIFEST_V2
+    } else {
+        MANIFEST
+    };
     if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
         return Err("project manifest must be an ordinary file, not a symlink".into());
     }
@@ -274,6 +282,7 @@ pub fn info(directory: &Path) -> Result<ProjectInfo, String> {
         kind,
         format,
         manifest_filename,
+        selected_manifest_filename,
         entry_path: target,
     })
 }
