@@ -202,6 +202,7 @@ pub enum Builtin {
     BigIntStirlingSecond,
     BigIntCatalan,
     BigIntDerangements,
+    BigIntPartitions,
     BigIntFixedPointPermutations,
     BigIntBinomialPrimeValuation,
     BigIntPermutation,
@@ -292,6 +293,7 @@ impl Builtin {
             "bigint_stirling_second" => Self::BigIntStirlingSecond,
             "bigint_catalan" => Self::BigIntCatalan,
             "bigint_derangements" => Self::BigIntDerangements,
+            "bigint_partitions" => Self::BigIntPartitions,
             "bigint_fixed_point_permutations" => Self::BigIntFixedPointPermutations,
             "bigint_binomial_prime_valuation" => Self::BigIntBinomialPrimeValuation,
             "bigint_permutation" => Self::BigIntPermutation,
@@ -482,7 +484,8 @@ impl Builtin {
             Self::BigIntFactorial
             | Self::BigIntFibonacci
             | Self::BigIntCatalan
-            | Self::BigIntDerangements => &[Integer],
+            | Self::BigIntDerangements
+            | Self::BigIntPartitions => &[Integer],
             Self::BigIntFibonacciMod => &[Integer, ValueType::BigInt],
             Self::BigIntBinomial
             | Self::BigIntStirlingSecond
@@ -666,6 +669,7 @@ impl Builtin {
             | Self::BigIntStirlingSecond
             | Self::BigIntCatalan
             | Self::BigIntDerangements
+            | Self::BigIntPartitions
             | Self::BigIntFixedPointPermutations
             | Self::BigIntPermutation
             | Self::BigIntReverse
@@ -837,6 +841,7 @@ impl Builtin {
                 | Self::BigIntStirlingSecond
                 | Self::BigIntCatalan
                 | Self::BigIntDerangements
+                | Self::BigIntPartitions
                 | Self::BigIntFixedPointPermutations
                 | Self::BigIntBinomialPrimeValuation
                 | Self::BigIntPermutation
@@ -1643,6 +1648,7 @@ pub(crate) fn evaluate_with_spans(
         | Builtin::BigIntStirlingSecond
         | Builtin::BigIntCatalan
         | Builtin::BigIntDerangements
+        | Builtin::BigIntPartitions
         | Builtin::BigIntFixedPointPermutations
         | Builtin::BigIntBinomialPrimeValuation
         | Builtin::BigIntPermutation

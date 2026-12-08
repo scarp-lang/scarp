@@ -71,6 +71,11 @@ parameter that neither the body nor ensures can read may be retired sooner:
 after all defaults finish if no needs reads it, or after its last successful
 needs completes. A suspended call keeps the clause's inputs until it returns,
 and other aliases retain their own storage handles.
+Defaults themselves can also retire a dead owned parameter before a later
+default runs. That parameter's own default must have completed (or been
+skipped), and no remaining default, precondition, body operation or
+postcondition may read the binding. A nested default must return before
+any of its inputs can be retired; aliases stored in other bindings survive.
 After evaluating a return value, the interpreter clears frame-owned
 parameters that no postcondition can read, even on the lexical fallback
 path. The result keeps its own handle if it aliases a cleared parameter.
@@ -135,6 +140,11 @@ operations drop the corresponding frame-slot handles. Rust's reference-counted
 payloads are released at their final strong-reference drop. The machine does
 not scan arbitrary object graphs; the supported immutable source values do
 not expose mutable references or user-constructed cycles.
+
+Array and list reversal or swap may reorder an evaluator-owned temporary
+in place only when its immutable backing has no other owners. Shared values
+still produce a copied snapshot. Both paths spend the same logical snapshot
+bytes and work; existing aliases and captured output cannot observe mutation.
 
 **Lifetime alpha.18 source candidate:** an empty numerical window is detached
 from its source buffer and uses a canonical immutable empty allocation.

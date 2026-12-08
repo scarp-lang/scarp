@@ -3114,9 +3114,7 @@ pub(crate) fn require_type(
         Ok(())
     } else {
         let error = type_mismatch(span, &expected, &found);
-        if let (Some(expected), Some(found)) =
-            (expected.nominal_declaration(), found.nominal_declaration())
-        {
+        if let Some((expected, found)) = expected.distinct_nominal_declarations(&found) {
             return Err(error
                 .with_related(expected, "the expected type is declared here")
                 .with_related(found, "the actual type is declared here"));

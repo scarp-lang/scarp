@@ -155,6 +155,22 @@ only the remaining positions; it never enumerates permutations or forms
 `n!`. Both operations obey the normal BigInt digit, allocation, and work
 limits, and support pure functions.
 
+### Unordered integer partitions (development)
+
+`bigint_partitions(n) -> bigint` counts the unordered sums of positive
+integers that equal the nonnegative `integer` argument. For instance
+`bigint_partitions(5)` is `7`: the parts can be `5`, `4+1`, `3+2`,
+`3+1+1`, `2+2+1`, `2+1+1+1` or `1+1+1+1+1`. There is one empty
+partition of zero. This is not the number of subsets, compositions (where
+order matters), or set partitions.
+
+Euler's generalized pentagonal recurrence evaluates about O(sqrt(n)) pairs
+per row, counting finite-width limb operations separately. The kernel does
+not enumerate the partitions. It pairs positive terms with no-larger
+negative terms so intermediate counts stay within the final decimal digit
+limit. History metadata counts against the vector allocation budget;
+its decimal limbs count against the cumulative BigInt allocation budget.
+
 ### Prime factors of a binomial coefficient (development)
 
 `bigint_binomial_prime_valuation(n, k, p) -> integer` returns the exponent

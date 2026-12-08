@@ -456,9 +456,9 @@ impl Lexer<'_> {
         let mut at = opening + 2;
         let mut depth: usize = 1;
         // ASCII marker bytes cannot be part of a UTF-8 multibyte character.
-        // Scan one byte at a time and only resume lexing after an ASCII close.
-        // Depth is bounded by half the source length; there is no recursion
-        // or per-nesting storage. An opening delimiter is never reused.
+        // Advance between complete marker pairs, and resume lexing only
+        // after an ASCII close. Depth is bounded by half the source length,
+        // with no per-nesting storage. Never reuse an opening delimiter.
         while let Some(pair) = bytes.get(at..at + 2) {
             match pair {
                 b"/*" => {
@@ -473,7 +473,7 @@ impl Lexer<'_> {
                         return Ok(());
                     }
                 }
-                _ => at += 1,
+                _ => at = next_comment_pair(bytes, at + 1),
             }
         }
         Err(Diagnostic::new(
@@ -680,4 +680,40 @@ impl Lexer<'_> {
             )
         })
     }
+}
+
+/// Find the next complete comment delimiter. Every complete word overlaps
+/// the next by one byte so even a pair divided by a word boundary is found.
+/// Keep the long-run path out of the immediate-delimiter loop.
+#[cold]
+#[inline(never)]
+fn next_comment_pair(bytes: &[u8], mut at: usize) -> usize {
+    const WORD_BYTES: usize = 8;
+    while let Some(chunk) = bytes.get(at..at + WORD_BYTES) {
+        // In the little-endian word a right shift moves each byte into
+        // its predecessor's position, regardless of the host endianness.
+        let word = u64::from_le_bytes(chunk.try_into().expect("complete eight-byte word"));
+        let slash = equal_byte_mask(word, b'/');
+        let star = equal_byte_mask(word, b'*');
+        let marker = (slash & (star >> 8)) | (star & (slash >> 8));
+        if marker != 0 {
+            return at + marker.trailing_zeros() as usize / 8;
+        }
+        at += WORD_BYTES - 1;
+    }
+    bytes[at..]
+        .windows(2)
+        .position(|pair| matches!(pair, b"/*" | b"*/"))
+        .map_or(bytes.len(), |offset| at + offset)
+}
+
+fn equal_byte_mask(word: u64, target: u8) -> u64 {
+    // XOR turns matching bytes into zero. Adding 127 to each masked
+    // seven-bit lane sets its high bit exactly when its low bits were
+    // nonzero. The sum is at most 254 per lane, so there is no carry
+    // between lanes. Preserve already set high bits before inverting.
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    let zeroes = word ^ (u64::from(target) * ONES);
+    !(((zeroes & LOW) + LOW) | zeroes | LOW)
 }

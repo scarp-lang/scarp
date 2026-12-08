@@ -316,6 +316,14 @@ impl<'a> Frame<'a> {
         }
     }
 
+    fn retire_before_default(&mut self, next: usize) {
+        if let Some(plan) = self.retirement {
+            for slot in plan.before_default(next) {
+                self.environment[slot] = Value::Unit;
+            }
+        }
+    }
+
     fn retire_before_need(&mut self, next: usize) {
         if let Some(plan) = self.retirement {
             for slot in plan.before_need(next) {
@@ -1130,6 +1138,9 @@ fn run_plan<'a>(
             }
             match frame.stage {
                 Stage::Defaults(index) => {
+                    // Expression completion above publishes the prior default
+                    // before reaching this stage, including nested calls.
+                    frame.retire_before_default(index);
                     let function = &program.functions[frame.function.unwrap()];
                     if index == function.defaults.len() {
                         // Defaults can read earlier parameters even when no

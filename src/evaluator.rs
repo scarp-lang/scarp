@@ -17,7 +17,7 @@ use crate::{
     types::{SourceType, MAX_LIST_LENGTH, MAX_MAP_ENTRIES},
     value::{
         finite_number, key_compare, key_work, type_mismatch, ArrayValue, ListValue, MapValue,
-        RecordValue, TupleValue, Value, ValueType, VariantValue,
+        RecordValue, SequencePermutation, TupleValue, Value, ValueType, VariantValue,
     },
 };
 
@@ -939,18 +939,24 @@ impl Workspace {
                             let first = check_index(1)?;
                             if operation == ArrayIntrinsic::Swap {
                                 let second = check_index(2)?;
-                                snapshot_array(array, budget, span, |items| {
-                                    items.swap(first, second);
-                                })?
+                                permute_array(
+                                    &mut values[start],
+                                    SequencePermutation::Swap(first, second),
+                                    budget,
+                                    span,
+                                )?
                             } else {
                                 snapshot_array(array, budget, span, |items| {
                                     items[first] = values[start + 2].clone();
                                 })?
                             }
                         }
-                        ArrayIntrinsic::Reverse => snapshot_array(array, budget, span, |items| {
-                            items.reverse();
-                        })?,
+                        ArrayIntrinsic::Reverse => permute_array(
+                            &mut values[start],
+                            SequencePermutation::Reverse,
+                            budget,
+                            span,
+                        )?,
                     };
                     values.truncate(start);
                     values.push(result);
@@ -1048,6 +1054,26 @@ impl Workspace {
                                 )
                             })?;
                         budget.charge_list_allocation(bytes, span)?;
+                        let permutation = match operation {
+                            ListIntrinsic::Reverse => Some(SequencePermutation::Reverse),
+                            ListIntrinsic::Swap => Some(SequencePermutation::Swap(
+                                index.expect("checked first list index"),
+                                second_index.expect("checked second list index"),
+                            )),
+                            _ => None,
+                        };
+                        if let Some(permutation) = permutation {
+                            let Value::List(owned) = &mut values[start] else {
+                                unreachable!("list permutation has a checked list argument");
+                            };
+                            if owned.try_permute(permutation) {
+                                let result = std::mem::replace(&mut values[start], Value::Unit);
+                                values.truncate(start);
+                                values.push(result);
+                                continue;
+                            }
+                        }
+                        let list = values[start].as_list().expect("checked list argument");
                         let mut items = Vec::new();
                         items.try_reserve_exact(length).map_err(|_| {
                             Diagnostic::new(
@@ -1072,16 +1098,11 @@ impl Workspace {
                                 items.extend_from_slice(&elements[..index]);
                                 items.extend_from_slice(&elements[index + 1..]);
                             }
-                            ListIntrinsic::Reverse => {
+                            ListIntrinsic::Reverse | ListIntrinsic::Swap => {
                                 items.extend_from_slice(elements);
-                                items.reverse();
-                            }
-                            ListIntrinsic::Swap => {
-                                items.extend_from_slice(elements);
-                                items.swap(
-                                    index.expect("checked first list index"),
-                                    second_index.expect("checked second list index"),
-                                );
+                                permutation
+                                    .expect("checked list permutation")
+                                    .apply(&mut items);
                             }
                             ListIntrinsic::Len | ListIntrinsic::Get => {
                                 unreachable!("query needs no list snapshot allocation")
@@ -1680,14 +1701,47 @@ pub(crate) fn snapshot_array(
     )))
 }
 
+fn permute_array(
+    value: &mut Value,
+    permutation: SequencePermutation,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Value, Diagnostic> {
+    let Value::Array(array) = value else {
+        unreachable!("array permutation has a checked array argument");
+    };
+    let length = array.len();
+    charge_array_snapshot(array, length, budget, span)?;
+    if array.try_permute(permutation) {
+        return Ok(std::mem::replace(value, Value::Unit));
+    }
+    let mut elements = allocate_array_snapshot(length, span)?;
+    elements.extend_from_slice(array.elements());
+    permutation.apply(&mut elements);
+    Ok(Value::Array(ArrayValue::from_checked(
+        array.kind().clone(),
+        elements,
+    )))
+}
+
 fn reserve_array_snapshot(
     array: &ArrayValue,
     length: usize,
     budget: &mut Budget,
     span: Span,
 ) -> Result<Vec<Value>, Diagnostic> {
-    // Each snapshot owns a new immutable backing. Charge work and the shared
-    // array/list/map allocation quota before attempting a fallible reservation.
+    charge_array_snapshot(array, length, budget, span)?;
+    allocate_array_snapshot(length, span)
+}
+
+fn charge_array_snapshot(
+    array: &ArrayValue,
+    length: usize,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    // Charge the same logical snapshot whether its physical buffer can be
+    // reused or must be allocated. The user's limits never depend on aliases.
     budget.charge((length + array.kind().node_count() + 1) as u64, span)?;
     let bytes = ArrayValue::allocation_bytes(array.element_type(), length).ok_or_else(|| {
         Diagnostic::new(
@@ -1696,7 +1750,10 @@ fn reserve_array_snapshot(
             "array snapshot allocation size overflow",
         )
     })?;
-    budget.charge_array_allocation(bytes, span)?;
+    budget.charge_array_allocation(bytes, span)
+}
+
+fn allocate_array_snapshot(length: usize, span: Span) -> Result<Vec<Value>, Diagnostic> {
     let mut elements = Vec::new();
     elements.try_reserve_exact(length).map_err(|_| {
         Diagnostic::new(

@@ -3,6 +3,7 @@
 //! The lexical schedule remains authoritative for the native backends and for
 //! interpreter frames exceeding the optional pass's work or retention budget.
 
+mod defaults;
 mod flow;
 
 use self::flow::{for_pattern_slot, Flow, FlowEdge};
@@ -33,6 +34,9 @@ pub(crate) struct RetirementPlan {
     // Sorted (next precondition index, parameter slot) pairs. Index zero
     // is immediately after all supplied arguments and defaults are available.
     before_needs: Box<[(usize, usize)]>,
+    // Sorted (next default index, slot) pairs. The preceding default (if
+    // any) has completed or was skipped before this schedule runs.
+    before_defaults: Box<[(usize, usize)]>,
 }
 
 #[derive(Debug)]
@@ -113,12 +117,12 @@ impl RetirementPlan {
         edge.map_or(&[], |edge| &self.slots[edge.slots.clone()])
     }
 
+    pub(crate) fn before_default(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        slots_at(&self.before_defaults, index)
+    }
+
     pub(crate) fn before_need(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
-        let start = self.before_needs.partition_point(|&(i, _)| i < index);
-        self.before_needs[start..]
-            .iter()
-            .take_while(move |&&(i, _)| i == index)
-            .map(|&(_, slot)| slot)
+        slots_at(&self.before_needs, index)
     }
 
     pub(crate) fn after_ensure(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
@@ -126,6 +130,14 @@ impl RetirementPlan {
         let end = self.after_ensures.partition_point(|&(i, _)| i <= index);
         self.after_ensures[start..end].iter().map(|&(_, slot)| slot)
     }
+}
+
+fn slots_at(schedule: &[(usize, usize)], index: usize) -> impl Iterator<Item = usize> + '_ {
+    let start = schedule.partition_point(|&(i, _)| i < index);
+    schedule[start..]
+        .iter()
+        .take_while(move |&&(i, _)| i == index)
+        .map(|&(_, slot)| slot)
 }
 
 struct AnalysisBudget {
@@ -183,6 +195,20 @@ pub(super) fn plan(program: &mut ResolvedProgram) {
             let plan = Arc::get_mut(plan).expect("new retirement plan has no shared references");
             plan.before_needs = plan_need_retirement(&plan.entry, &function.contracts, &mut budget)
                 .unwrap_or_default();
+        }
+    }
+    // Default schedules cannot displace any already-available body or
+    // contract retirement metadata. Plans remain entirely optional.
+    for function in &mut program.functions {
+        if let Some(plan) = &mut function.retirement {
+            let plan = Arc::get_mut(plan).expect("new retirement plan has no shared references");
+            plan.before_defaults = defaults::plan(
+                &plan.entry,
+                &function.defaults,
+                &function.contracts,
+                &mut budget,
+            )
+            .unwrap_or_default();
         }
     }
 }
@@ -573,6 +599,7 @@ impl PlanBuilder {
             slots: self.slots.into_boxed_slice(),
             after_ensures: after_ensures.into_boxed_slice(),
             before_needs: Box::default(),
+            before_defaults: Box::default(),
         })
     }
 }

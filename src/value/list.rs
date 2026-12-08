@@ -1,10 +1,10 @@
 //! Immutable, homogeneously typed source-level dynamic lists.
 //!
 //! Cloning a ListValue shares the entire immutable snapshot. Functional
-//! update operations are separate bounded allocations (not alias mutations).
+//! update operations produce separate logical snapshots, never alias mutations.
 use super::{
     tuple::{display_nested, value_capture, value_work},
-    Value,
+    SequencePermutation, Value,
 };
 use crate::types::{SourceType, MAX_LIST_LENGTH};
 use std::{fmt, mem::size_of, sync::Arc};
@@ -52,6 +52,16 @@ impl ListValue {
 
     pub fn is_empty(&self) -> bool {
         self.0.elements.is_empty()
+    }
+
+    // Only owned evaluator temporaries may be reused. The permutation keeps
+    // the collection type, length and every cached aggregate unchanged.
+    pub(crate) fn try_permute(&mut self, permutation: SequencePermutation) -> bool {
+        let Some(storage) = Arc::get_mut(&mut self.0) else {
+            return false;
+        };
+        permutation.apply(&mut storage.elements);
+        true
     }
 
     pub(crate) fn from_checked(kind: SourceType, elements: Vec<Value>) -> Self {

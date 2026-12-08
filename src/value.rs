@@ -28,6 +28,73 @@ pub use tensor::{NumericTensor, TensorValue, MAX_TENSOR_RANK};
 pub use tuple::TupleValue;
 pub use variant::VariantValue;
 
+/// Reorders existing sequence values without changing cached aggregate sizes.
+#[derive(Clone, Copy)]
+pub(crate) enum SequencePermutation {
+    Reverse,
+    Swap(usize, usize),
+}
+
+impl SequencePermutation {
+    pub(crate) fn apply(self, items: &mut [Value]) {
+        match self {
+            Self::Reverse => items.reverse(),
+            Self::Swap(first, second) => items.swap(first, second),
+        }
+    }
+}
+
+#[cfg(test)]
+mod sequence_permutation_tests {
+    use super::*;
+
+    macro_rules! assert_unique_permutations {
+        ($name:ident, $collection:ident) => {
+            #[test]
+            fn $name() {
+                let words = vec![Value::from("α"), Value::from("inside"), Value::from("世界")];
+                let mut value = $collection::new(ValueType::String, words.clone()).unwrap();
+                let allocation = value.elements().as_ptr();
+                let measures = (value.work(), value.capture_bytes(), value.host_utf8_bytes());
+
+                let alias = value.clone();
+                assert!(!value.try_permute(SequencePermutation::Reverse));
+                assert_eq!(alias.elements(), words);
+                assert_eq!(value.elements(), words);
+                drop(alias);
+                assert!(value.try_permute(SequencePermutation::Reverse));
+                assert!(value.try_permute(SequencePermutation::Swap(0, 1)));
+                assert!(value.try_permute(SequencePermutation::Swap(1, 1)));
+                let permuted = vec![words[1].clone(), words[2].clone(), words[0].clone()];
+                let expected = $collection::new(ValueType::String, permuted).unwrap();
+                assert_eq!(expected, value);
+                assert_eq!(allocation, value.elements().as_ptr());
+                assert_eq!(
+                    measures,
+                    (
+                        expected.work(),
+                        expected.capture_bytes(),
+                        expected.host_utf8_bytes()
+                    )
+                );
+                assert_eq!(
+                    measures,
+                    (value.work(), value.capture_bytes(), value.host_utf8_bytes())
+                );
+
+                let mut empty = $collection::new(ValueType::String, Vec::new()).unwrap();
+                let declared = empty.kind().clone();
+                assert!(empty.try_permute(SequencePermutation::Reverse));
+                assert_eq!(empty.kind(), &declared);
+                assert!(empty.elements().is_empty());
+            }
+        };
+    }
+
+    assert_unique_permutations!(array_permutation_preserves_the_unique_buffer, ArrayValue);
+    assert_unique_permutations!(list_permutation_preserves_the_unique_buffer, ListValue);
+}
+
 pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
 /// A finite IEEE-754 binary64 scalar. Private storage excludes NaN and infinity.

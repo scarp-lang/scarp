@@ -458,6 +458,40 @@ impl Code {
         }
     }
 
+    fn signed_power_division(
+        &mut self,
+        remainder: bool,
+        shift: u8,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        // Keep even the unreachable dynamic failure span in the table so
+        // later diagnostic IDs and metered source events are unchanged.
+        self.record_failure_span(span)?;
+        if shift == 0 {
+            return if remainder {
+                self.push(&[0x31, 0xc0])
+            } else {
+                Ok(())
+            };
+        }
+        if remainder {
+            self.push(&[0x48, 0x89, 0xc1])?; // mov rcx, rax (save dividend)
+        }
+        // Quotient truncates toward zero, not toward minus infinity:
+        // for a negative dividend add (2^shift - 1) before SAR.
+        // The biased sum is representable on either sign path.
+        self.push(&[0x48, 0x99])?; // cqo: rdx = sign fill
+        self.push(&[0x48, 0xc1, 0xea, 64 - shift])?; // shr rdx, 64 - shift
+        self.push(&[0x48, 0x01, 0xd0])?; // add rax, rdx
+        self.push(&[0x48, 0xc1, 0xf8, shift])?; // sar rax, shift
+        if remainder {
+            self.push(&[0x48, 0xc1, 0xe0, shift])?; // shl rax, shift (quotient * divisor)
+            self.push(&[0x48, 0x29, 0xc1])?; // sub rcx, rax (remainder)
+            self.push(&[0x48, 0x89, 0xc8])?; // mov rax, rcx
+        }
+        Ok(())
+    }
+
     fn emit_signed_divide(&mut self, remainder: bool) -> Result<(), Diagnostic> {
         self.push(&[0x48, 0x99])?; // cqo (sign-extend RAX into RDX:RAX)
         self.push(&[0x48, 0xf7, 0xf9])?; // idiv rcx
@@ -869,6 +903,7 @@ struct ImmediateRhs {
 #[derive(Clone, Copy)]
 enum RhsEncoding {
     Alu(i32),
+    SignedPowerDivision(u8),
     Shift { width: IntegerWidth, count: u8 },
 }
 
@@ -888,6 +923,15 @@ fn immediate_rhs(expr: &ScalarExpressionIr) -> Result<Vec<ImmediateRhs>, Diagnos
                             return None;
                         }
                         RhsEncoding::Shift { width, count }
+                    }
+                    Op::Divide | Op::Remainder
+                        if left_type == crate::value::ValueType::Integer && value > 0 =>
+                    {
+                        let magnitude = value as u64;
+                        if !magnitude.is_power_of_two() {
+                            return None;
+                        }
+                        RhsEncoding::SignedPowerDivision(magnitude.trailing_zeros() as u8)
                     }
                     Op::Add | Op::Subtract | Op::Multiply | Op::BitAnd | Op::BitOr | Op::BitXor
                         if left_type == crate::value::ValueType::Integer =>
@@ -1044,6 +1088,11 @@ fn expression(
                     let rhs = immediates.next().expect("peeked literal RHS");
                     match rhs.encoding {
                         RhsEncoding::Alu(value) => code.binary_immediate(op, value, step.span)?,
+                        RhsEncoding::SignedPowerDivision(shift) => code.signed_power_division(
+                            op == BinaryOperator::Remainder,
+                            shift,
+                            step.span,
+                        )?,
                         RhsEncoding::Shift { width, count } => {
                             code.shift_immediate(op, width, count, step.span)?
                         }

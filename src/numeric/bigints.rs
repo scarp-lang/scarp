@@ -48,6 +48,12 @@ pub(super) fn evaluate(
             argument_span(0),
         )
         .map(Value::BigInt),
+        Builtin::BigIntPartitions => BigInt::partitions(
+            args[0].as_integer().expect("typed integer"),
+            budget,
+            argument_span(0),
+        )
+        .map(Value::BigInt),
         Builtin::BigIntFixedPointPermutations => BigInt::fixed_point_permutations(
             args[0].as_integer().expect("typed integer"),
             args[1].as_integer().expect("typed integer"),

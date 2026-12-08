@@ -111,6 +111,9 @@ impl TypedExpression<'_> {
     }
 }
 
+/// The expression operands shared by typed inspection, type interning,
+/// generic expansion accounting, and call-graph discovery. List expressionless
+/// operations explicitly so a new operation cannot silently skip those passes.
 pub(super) fn operation_expressions(
     operation: &ResolvedOperation,
 ) -> impl Iterator<Item = &ResolvedExpression> {
@@ -119,7 +122,8 @@ pub(super) fn operation_expressions(
             ResolvedStatement::Return { value } => ([value.as_ref(), None], &[]),
             ResolvedStatement::Call { expression } => ([Some(expression), None], &[]),
             ResolvedStatement::RepeatInit { count, .. } => ([Some(count), None], &[]),
-            ResolvedStatement::JumpIfFalse { condition, .. } => ([Some(condition), None], &[]),
+            ResolvedStatement::Assert { condition, .. }
+            | ResolvedStatement::JumpIfFalse { condition, .. } => ([Some(condition), None], &[]),
             ResolvedStatement::Store { value, .. }
             | ResolvedStatement::Propagate { value, .. }
             | ResolvedStatement::Destructure { value, .. }
@@ -131,7 +135,11 @@ pub(super) fn operation_expressions(
                 ([Some(index.as_ref()), Some(value)], &[])
             }
             ResolvedStatement::Output { arguments, .. } => ([None, None], arguments),
-            _ => ([None, None], &[]),
+            ResolvedStatement::RepeatGuard { .. }
+            | ResolvedStatement::RepeatNext { .. }
+            | ResolvedStatement::LoopControl { .. }
+            | ResolvedStatement::Retire { .. }
+            | ResolvedStatement::Jump { .. } => ([None, None], &[]),
         };
     direct
         .into_iter()

@@ -22,6 +22,7 @@ mod fibonacci_mod;
 pub mod file;
 mod modular;
 mod number_theory;
+mod partitions;
 mod radix;
 mod ratios;
 mod sequences;
