@@ -184,15 +184,10 @@ fn no_empty_singleton_mismatch_duplicate_or_reversed_grid() {
 }
 
 #[test]
-fn unrepresentable_coordinate_width_or_output_is_a_numeric_error() {
+fn unrepresentable_output_is_a_numeric_error() {
     for (function, x, y) in [
         (
             Builtin::SampleArea,
-            vec![-f64::MAX, f64::MAX],
-            vec![1.0, 1.0],
-        ),
-        (
-            Builtin::SampleSlopes,
             vec![-f64::MAX, f64::MAX],
             vec![1.0, 1.0],
         ),
@@ -318,4 +313,29 @@ fn argument_type_arity_and_atomic_error_output_are_preserved() {
     };
     assert_eq!(checked, executed);
     assert!(out.is_empty() && err.is_empty());
+}
+
+#[test]
+fn overflowing_coordinate_gap_retains_finite_interval_results() {
+    let x = [-f64::MAX, f64::MAX];
+    let tiny = f64::from_bits(1);
+    for (y, expected) in [
+        ([tiny, tiny], (f64::MAX * tiny) * 2.0),
+        ([-f64::MAX, f64::MAX], 0.0),
+        ([0.0, 1.0], f64::MAX),
+    ] {
+        let actual = call(Builtin::SampleArea, &x, &y).unwrap();
+        assert_eq!(actual.as_float(), Some(expected));
+    }
+    for (y, expected) in [
+        (x, 1.0),
+        ([x[1], x[0]], -1.0),
+        ([0.0, f64::MAX], 0.5),
+        ([tiny, 0.0], 0.0),
+        ([1.0, 1.0], 0.0),
+    ] {
+        let actual = call(Builtin::SampleSlopes, &x, &y).unwrap();
+        assert_eq!(actual.as_vector().unwrap().as_slice()[0].get(), expected);
+    }
+    assert!(call(Builtin::SampleArea, &x, &[1.0, 2.0]).is_err());
 }

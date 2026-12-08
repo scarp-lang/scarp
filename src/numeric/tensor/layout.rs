@@ -7,11 +7,11 @@
 use crate::{
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     limits::Budget,
-    numeric::{buffer, compensated, length_error},
+    numeric::{buffer, length_error},
     value::{finite_number, NumericTensor, MAX_TENSOR_RANK, MAX_VECTOR_LENGTH},
 };
 
-use super::{finish, TensorLimits};
+use super::{exact_sum::sum_with_overflow_fallback, finish, TensorLimits};
 
 fn shape_error(message: &str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::VectorLength, Span::default(), message)
@@ -316,12 +316,9 @@ pub(crate) fn repeat_axis_backward_with_budget(
                 let terms = (0..repeats).map(|repeat| {
                     let source =
                         ((outer_index * repeated + index * repeats + repeat) * inner) + inner_index;
-                    Ok(upstream.cells()[source].get())
+                    upstream.cells()[source].get()
                 });
-                output.push(finite_number(
-                    compensated(terms, Span::default())?,
-                    Span::default(),
-                )?);
+                output.push(sum_with_overflow_fallback(terms, budget, Span::default())?);
             }
         }
     }
@@ -465,12 +462,9 @@ pub(crate) fn trace_with_budget(
     for batch in 0..output_count {
         let base = batch * matrix;
         let terms = (0..length).map(|index| {
-            Ok(input.cells()[base + (row_start + index) * columns + column_start + index].get())
+            input.cells()[base + (row_start + index) * columns + column_start + index].get()
         });
-        output.push(finite_number(
-            compensated(terms, Span::default())?,
-            Span::default(),
-        )?);
+        output.push(sum_with_overflow_fallback(terms, budget, Span::default())?);
     }
     finish(output, output_shape)
 }

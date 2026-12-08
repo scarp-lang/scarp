@@ -24,7 +24,9 @@ output path, registry or network action is created here.
 ## Accepted source subset
 
 - Scalar i64 integers and booleans, with checked arithmetic, bit operations,
-  comparison and short-circuit boolean logic.
+  comparison and short-circuit boolean logic. In current development, scalar `if` / `elif` /
+  `else` expressions evaluate only the selected result and charge only
+  reached guards and expressions. Binding-only ELF64 acceptance is unchanged.
 - `bind` / `var` slots, compound assignments, blocks, `if` / `while`, and
   `repeat COUNT as index` counted loops (one-time count snapshot, zero-based
   immutable index, bounded advancement). `break` / `continue` follow the

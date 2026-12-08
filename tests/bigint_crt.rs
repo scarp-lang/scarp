@@ -199,3 +199,36 @@ fn redundant_periods_keep_order_signs_inconsistency_and_unit_semantics() {
         }
     }
 }
+
+#[test]
+fn adjacent_u64_maximum_moduli_need_only_the_canonical_output_allocation() {
+    let expression = r#"bigint_crt(bigint("-1"), bigint("18446744073709551615"), bigint("-1"), bigint("18446744073709551614"))"#;
+    let source = format!("print({expression});");
+    let options = ExecutionOptions {
+        max_bigint_digits: 39,
+        max_bigint_bytes: 72,
+        ..ExecutionOptions::default()
+    };
+    let mut output = Vec::new();
+    scarp::run_with_options(&source, &mut output, options).unwrap();
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        "(340282366920938463408034375210639556609, 340282366920938463408034375210639556610)\n"
+    );
+    reject(
+        expression,
+        ExecutionOptions {
+            max_bigint_bytes: 71,
+            ..options
+        },
+        Kind::BigIntLimit,
+    );
+    reject(
+        expression,
+        ExecutionOptions {
+            max_bigint_digits: 38,
+            ..options
+        },
+        Kind::BigIntLimit,
+    );
+}

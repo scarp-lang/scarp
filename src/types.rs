@@ -352,6 +352,8 @@ impl TypeKind {
             Self::Tuple(v) | Self::Record { fields: v, .. } => v.len(),
             Self::Variant { cases, .. } => cases.len(),
             Self::Applied { arguments, .. } => arguments.len(),
+            Self::Sequence { .. } => 1,
+            Self::Mapping { .. } => 2,
             Self::Function { parameters, .. } => parameters.len(),
             Self::Tensor { dimensions, .. } => dimensions.len(),
             _ => 0,
@@ -380,6 +382,9 @@ pub struct TypeLimits {
     /// Retained child references and tensor axis descriptors, not process bytes.
     pub max_components: usize,
     pub max_depth: usize,
+    /// Slots in one type shape: members, cases, type arguments, collection
+    /// element/key/value positions, function parameters, or tensor axes.
+    /// This does not limit runtime collection length or count function results.
     pub max_arity: usize,
 }
 impl Default for TypeLimits {

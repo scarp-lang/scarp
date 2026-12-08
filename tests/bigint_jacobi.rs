@@ -211,3 +211,95 @@ fn jacobi_strips_wide_two_power_within_bounded_work() {
     );
     reject(&source, limits(8_000), Kind::ExecutionLimit);
 }
+
+fn euler_symbol(a: u128, prime: u128) -> i64 {
+    let mut base = a % prime;
+    if base == 0 {
+        return 0;
+    }
+    let mut exponent = (prime - 1) / 2;
+    let mut power = 1;
+    while exponent != 0 {
+        if exponent & 1 == 1 {
+            power = power * base % prime;
+        }
+        base = base * base % prime;
+        exponent >>= 1;
+    }
+    if power == 1 {
+        1
+    } else {
+        assert_eq!(power, prime - 1);
+        -1
+    }
+}
+
+#[test]
+fn jacobi_matches_euler_criterion_across_word_boundary() {
+    // Exact factorizations of a semiprime, 2^64-1 and 2^64+1.
+    // The last denominator exercises the arbitrary-width fallback.
+    for factors in [
+        &[4_294_967_291, 4_294_967_279][..],
+        &[3, 5, 17, 257, 65_537, 641, 6_700_417],
+        &[274_177, 67_280_421_310_721],
+    ] {
+        let n: u128 = factors.iter().product();
+        let mut source = String::new();
+        let mut expected = String::new();
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for residue in [0, 1, 2, 3, n - 1, 1_u128 << 63]
+            .into_iter()
+            .chain(factors.iter().copied())
+            .chain((0..64).map(|_| {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                u128::from(seed) % n
+            }))
+        {
+            // Concatenation constructs n*10^80 + residue without a BigInt
+            // dependency; the signed checks exercise reduction before Jacobi.
+            for negative in [false, true] {
+                let sign = if negative { "-" } else { "" };
+                writeln!(
+                    source,
+                    "print(bigint_jacobi(bigint(\"{sign}{n}{residue:080}\"), bigint(\"{n}\")));"
+                )
+                .unwrap();
+                let r = if negative && residue != 0 {
+                    n - residue
+                } else {
+                    residue
+                };
+                let symbol: i64 = factors.iter().map(|&p| euler_symbol(r, p)).product();
+                writeln!(expected, "{symbol}").unwrap();
+            }
+        }
+        assert_eq!(run(&source, ExecutionOptions::default()), expected);
+    }
+}
+
+#[test]
+fn jacobi_word_needs_no_extra_limbs_after_parsing_and_still_meters_work() {
+    let n = u64::MAX;
+    let source = format!(
+        "print(\"pending\"); print(bigint_jacobi(bigint(\"-{n}{:080}\"), bigint(\"{n}\")));",
+        2
+    );
+    // Only the two input buffers: 100 and 20 decimal digits respectively.
+    let options = ExecutionOptions {
+        max_bigint_bytes: (100_usize.div_ceil(9) + 20_usize.div_ceil(9)) * 4,
+        max_bigint_digits: 100,
+        ..ExecutionOptions::default()
+    };
+    assert_eq!(run(&source, options), "pending\n-1\n");
+    reject(
+        &source,
+        ExecutionOptions {
+            limits: ExecutionLimits {
+                max_steps: 140,
+                ..options.limits
+            },
+            ..options
+        },
+        Kind::ExecutionLimit,
+    );
+}

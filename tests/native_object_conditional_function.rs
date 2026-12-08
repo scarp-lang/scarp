@@ -44,8 +44,13 @@ fn conditional_aggregate_projections_require_the_bounded_function_api() {
     assert!(emit_elf64_bounded_integer_function(source, 100).is_ok());
 
     let kernel = "bind number = if true { 1 } else { 2 };";
+    assert!(scarp::c_backend::emit_c(kernel).is_ok());
+    let aggregate = "print(if true { 1 } else { (2, 3)[0] });";
+    assert_eq!(
+        scarp::c_backend::emit_c(aggregate).unwrap_err().kind,
+        DiagnosticKind::NativeUnsupported
+    );
     for error in [
-        scarp::c_backend::emit_c(kernel).unwrap_err(),
         scarp::native_object::emit_elf64_integer_kernel(kernel).unwrap_err(),
         scarp::native_object::emit_elf64_checked_integer_kernel(kernel).unwrap_err(),
     ] {

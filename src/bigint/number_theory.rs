@@ -131,6 +131,29 @@ impl BigInt {
         if self.is_zero() || other.is_zero() {
             return Self::from_integer(0, budget, span);
         }
+        // Divide the word operand by gcd before multiplying. Dividing the
+        // arbitrary-width operand would materialize a large intermediate
+        // even when the surviving multiplier is exactly one.
+        if let Some((wide, small, modulus)) = other
+            .magnitude_u64()
+            .map(|word| (self, other, word))
+            .or_else(|| self.magnitude_u64().map(|word| (other, self, word)))
+        {
+            if modulus == 1 {
+                return Ok(wide.absolute());
+            }
+            let residue = remainder_by_word(&wide.limbs, modulus, budget, span)?;
+            if residue == 0 {
+                return Ok(wide.absolute());
+            }
+            let divisor = word_gcd(modulus, residue, budget, span)?;
+            let factor = if divisor == 1 {
+                small.absolute()
+            } else {
+                Self::from_word_magnitude(modulus / divisor, false, budget, span)?
+            };
+            return multiply(&wide.absolute(), &factor, budget, span);
+        }
         let a = self.absolute();
         let b = other.absolute();
         let divisor = a.gcd(&b, budget, span)?;
@@ -168,6 +191,13 @@ impl BigInt {
             return Self::from_integer(root, budget, span);
         }
 
+        if self.limbs.len() <= 5 {
+            if let Some(word) = self.magnitude_as_u128() {
+                let root = square_root_word(word, budget, span)?;
+                return Self::from_word_magnitude(root, false, budget, span);
+            }
+        }
+
         let half = self.decimal_digits().div_ceil(2);
         let shift = half / 9;
         let capacity = shift.checked_add(1).ok_or_else(|| allocation(span))?;
@@ -192,7 +222,7 @@ impl BigInt {
 
 /// An exact remainder scan without materializing a quotient or remainder
 /// magnitude. Each base-10^9 column is below BASE * divisor.
-fn remainder_by_word(
+pub(super) fn remainder_by_word(
     limbs: &[u32],
     divisor: u64,
     budget: &mut Budget,
@@ -223,4 +253,40 @@ fn quotient_is_one(a: &[u32], b: &[u32]) -> bool {
         })
     };
     prefix(a) < 2 * prefix(b)
+}
+
+/// Floor sqrt of a nonzero u128, seeded by its exact bit width.
+pub(super) fn square_root_word(
+    n: u128,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<u64, Diagnostic> {
+    debug_assert_ne!(n, 0);
+    let width = u128::BITS - n.leading_zeros();
+    let mut guess = 1_u128 << width.div_ceil(2);
+    loop {
+        budget.charge(4, span)?;
+        // This descending sequence stays at or above floor(sqrt(n)).
+        // Until the stopping step, n/guess <= guess; the first guess is
+        // at most 2^64 so their sum always fits u128.
+        let next = (guess + n / guess) / 2;
+        if next >= guess {
+            return Ok(guess as u64);
+        }
+        guess = next;
+    }
+}
+
+/// Meter each word remainder in Euclid's algorithm.
+pub(super) fn word_gcd(
+    mut a: u64,
+    mut b: u64,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<u64, Diagnostic> {
+    while b != 0 {
+        budget.charge(1, span)?;
+        (a, b) = (b, a % b);
+    }
+    Ok(a)
 }

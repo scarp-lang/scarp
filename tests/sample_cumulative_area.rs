@@ -167,3 +167,17 @@ fn scarp_syntax_types_purity_and_atomic_error_output_work() {
     assert_eq!(actual, checked);
     assert!(out.is_empty() && err.is_empty());
 }
+
+#[test]
+fn prefix_accepts_a_wide_finite_trapezoid() {
+    let x = [-f64::MAX, f64::MAX];
+    let tiny = f64::from_bits(1);
+    assert_eq!(
+        prefix(&x, &[tiny, tiny]).unwrap(),
+        vector(&[0.0, (f64::MAX * tiny) * 2.0])
+    );
+    assert_eq!(
+        prefix(&x, &[-f64::MAX, f64::MAX]).unwrap(),
+        vector(&[0.0, 0.0])
+    );
+}

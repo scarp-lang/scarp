@@ -191,7 +191,7 @@ fn normal_power_of_two(exponent: i32) -> f64 {
     f64::from_bits(((exponent + 1023) as u64) << 52)
 }
 
-fn l2_gradient_cell(x: f64, upstream: f64, scale: f64, normalized: f64) -> f64 {
+pub(super) fn l2_gradient_cell(x: f64, upstream: f64, scale: f64, normalized: f64) -> f64 {
     let direction = (x / scale) / normalized;
     if direction.is_normal() || x == 0.0 {
         return upstream * direction;

@@ -54,6 +54,12 @@ pub(super) fn declare(
                 )
                 .with_related(previous, "the first declaration is here"));
             }
+            if crate::parser::reserved_type_parameter_name(&parameter.name) {
+                return Err(definition(
+                    parameter.span,
+                    format!("{:?} is reserved as a type name", parameter.name),
+                ));
+            }
             let id = registry
                 .intern(TypeKind::Parameter {
                     binder,

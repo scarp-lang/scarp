@@ -9,6 +9,7 @@ pub mod classification;
 mod concatenate;
 mod convolution;
 pub mod embedding;
+mod exact_sum;
 pub mod layout;
 pub mod linear;
 mod loss;

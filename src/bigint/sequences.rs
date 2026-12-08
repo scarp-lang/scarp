@@ -175,6 +175,15 @@ impl BigInt {
             return Ok(false);
         }
 
+        if let Some(magnitude) = self.bounded_binary_magnitude(budget, span)? {
+            let root = u128::from(super::number_theory::square_root_word(
+                magnitude, budget, span,
+            )?);
+            // The floor root of any u128 is at most u64::MAX. Neither the
+            // predicate's root nor its check square needs a BigInt payload.
+            budget.charge(1, span)?;
+            return Ok(root * root == magnitude);
+        }
         let root = self.integer_sqrt(budget, span)?;
         let square = multiply(&root, &root, budget, span)?;
         budget.charge(self.limbs.len() as u64 + 1, span)?;
@@ -191,11 +200,8 @@ impl BigInt {
         if self.is_negative() || self.is_zero() || !self.is_even() {
             return Ok(!self.is_negative() && self.limbs.as_slice() == [1]);
         }
-        if self.limbs.len() <= 3 {
-            budget.charge(self.limbs.len() as u64, span)?;
-            if let Some(word) = self.magnitude_u64() {
-                return Ok(word.is_power_of_two());
-            }
+        if let Some(magnitude) = self.bounded_binary_magnitude(budget, span)? {
+            return Ok(magnitude.is_power_of_two());
         }
         // Modulo 2^31 - 1, every 2^k reduces to 2^(k % 31), so
         // a different residue proves this is not a power of two.
@@ -375,20 +381,32 @@ impl BigInt {
         } else {
             residue
         };
-        let (mut old_r, mut r) = (m, canonical);
-        let (mut old_t, mut t) = (0, 1);
-        while r != 0 {
-            budget.charge(1, span)?;
-            // old_r <= m and t < m fit a double-width product.
-            let correction = (old_r / r) * t % m;
-            (old_r, r) = (r, old_r % r);
-            (old_t, t) = (t, (old_t + m - correction) % m);
-        }
-        if old_r != 1 {
-            return Err(domain(span, "bigint_mod_inverse requires coprime operands"));
-        }
-        Self::from_word_magnitude(old_t as u64, false, budget, span)
+        let inverse = inverse_word(canonical as u64, modulus, budget, span)?;
+        Self::from_word_magnitude(inverse, false, budget, span)
     }
+}
+
+/// Reuse the bounded word Euclid core without materializing an intermediate.
+pub(super) fn inverse_word(
+    residue: u64,
+    modulus: u64,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<u64, Diagnostic> {
+    let m = u128::from(modulus);
+    let (mut old_r, mut r) = (m, u128::from(residue));
+    let (mut old_t, mut t) = (0, 1);
+    while r != 0 {
+        budget.charge(1, span)?;
+        // old_r <= m and t < m fit a double-width product.
+        let correction = (old_r / r) * t % m;
+        (old_r, r) = (r, old_r % r);
+        (old_t, t) = (t, (old_t + m - correction) % m);
+    }
+    if old_r != 1 {
+        return Err(domain(span, "bigint_mod_inverse requires coprime operands"));
+    }
+    Ok(old_t as u64)
 }
 
 /// Exhaust exactly the remaining native-width candidates. The digit

@@ -246,24 +246,16 @@ fn bag_mean<I: ExactSizeIterator<Item = f64>>(
         return Ok(sum / divisor);
     }
 
-    // Preserve the established low-work retry for same-sign bags. Only
-    // mixed signs can hide a small residual when each member is divided
-    // before it has had a chance to cancel with the others.
+    // A constant bag's exact mean is its member value, even when its
+    // unscaled sum overflows. Keep that common retry allocation-free and
+    // retain the previous retry charge. All other overflowing means must
+    // divide after exact accumulation: independently rounded quotients
+    // can shift the final answer by one ULP even for one sign.
     budget.charge(members as u64 * 4, span)?;
-    let mut positive = false;
-    let mut negative = false;
-    let reduced = compensated(
-        values().map(|value| {
-            positive |= value > 0.0;
-            negative |= value < 0.0;
-            Ok(value / divisor)
-        }),
-        span,
-    );
-    if let Ok(mean) = reduced {
-        if !(positive && negative) {
-            return Ok(mean);
-        }
+    let mut terms = values();
+    let first = terms.next().expect("nonempty bag has at least one term");
+    if terms.all(|term| term == first) {
+        return Ok(first);
     }
     exact_products::mean_terms(values(), budget)
 }

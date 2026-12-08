@@ -32,6 +32,28 @@ pub const MAX_DESTRUCTURE_BINDINGS: usize = 128;
 
 pub(crate) const MAX_TYPE_PARAMETERS: usize = 64;
 
+pub(crate) fn reserved_type_parameter_name(name: &str) -> bool {
+    ValueType::from_name(name).is_some()
+        || matches!(
+            name,
+            "tuple"
+                | "array"
+                | "tensor"
+                | "list"
+                | "map"
+                | "option"
+                | "result"
+                | "record"
+                | "variant"
+                | "funcra"
+                | "pure"
+        )
+}
+
+// No source call can accept more: user signatures and variadic integer
+// intrinsics cap at 1024. Output forms have their own grammar and limits.
+const MAX_CALL_ARGUMENTS: usize = 1024;
+
 /// Parse a token stream. An omitted EOF token is treated as the end of input.
 pub fn parse(tokens: &[Token]) -> Result<Program, Diagnostic> {
     Parser {
@@ -159,14 +181,17 @@ impl Parser<'_> {
         let (found, span) = self.current().map_or_else(
             || {
                 let end = self.tokens.last().map_or(0, |token| token.span.end);
-                ("<eof>".to_string(), Span::new(end, end))
+                (None, Span::new(end, end))
             },
-            |token| (token.kind.to_string(), token.span),
+            |token| (Some(&token.kind), token.span),
         );
         ParseError::new(
             DiagnosticKind::UnexpectedToken,
             span,
-            format!("expected {expected}, found {found}"),
+            format!(
+                "expected {expected}, found {}",
+                UnexpectedTokenPreview(found)
+            ),
         )
         .with_help("use print(\"text\"); or print(1 + 2);")
     }
@@ -1610,22 +1635,7 @@ impl Parser<'_> {
                     format!("duplicate type parameter {name:?}"),
                 ));
             }
-            if ValueType::from_name(&name).is_some()
-                || matches!(
-                    name.as_str(),
-                    "tuple"
-                        | "array"
-                        | "tensor"
-                        | "list"
-                        | "map"
-                        | "option"
-                        | "result"
-                        | "record"
-                        | "variant"
-                        | "funcra"
-                        | "pure"
-                )
-            {
+            if reserved_type_parameter_name(&name) {
                 return Err(ParseError::new(
                     DiagnosticKind::GenericDefinition,
                     span,
@@ -2276,15 +2286,18 @@ impl Parser<'_> {
         }
         let mut elements = Vec::new();
         while !self.at(&TokenKind::RightBracket) {
-            let element = self.logical_or(nodes, depth + 1)?;
             if elements.len() == MAX_VECTOR_LENGTH {
-                return Err(ParseError::new(
-                    DiagnosticKind::VectorLength,
-                    nodes[element].span,
-                    "vector literal exceeds 65536 elements",
-                ));
+                // An absent element is missing syntax, not excess capacity.
+                // Otherwise report the first extra token without parsing it.
+                if let Some(token) = self.current().filter(|token| token.kind != TokenKind::Eof) {
+                    return Err(ParseError::new(
+                        DiagnosticKind::VectorLength,
+                        token.span,
+                        format!("vector literal exceeds {MAX_VECTOR_LENGTH} elements"),
+                    ));
+                }
             }
-            elements.push(element);
+            elements.push(self.logical_or(nodes, depth + 1)?);
             if !self.at(&TokenKind::Comma) {
                 break;
             }
@@ -2618,6 +2631,20 @@ impl Parser<'_> {
         self.expression_depth(depth, opening)?;
         let mut arguments = Vec::new();
         while !self.at(&TokenKind::RightParen) {
+            if arguments.len() == MAX_CALL_ARGUMENTS {
+                let Some(token) = self.current() else {
+                    return Err(self.expected("')' after the call arguments"));
+                };
+                if token.kind == TokenKind::Eof {
+                    return Err(self.expected("')' after the call arguments"));
+                }
+                return Err(ParseError::new(
+                    DiagnosticKind::CallArguments,
+                    token.span,
+                    format!("a call supports at most {MAX_CALL_ARGUMENTS} arguments"),
+                )
+                .with_help("remove arguments or pass a collection instead"));
+            }
             let label = if self
                 .tokens
                 .get(self.cursor + 1)
@@ -3126,6 +3153,41 @@ fn is_type_close(kind: &TokenKind) -> bool {
             | TokenKind::RightEqual
             | TokenKind::UnsignedEqual
     )
+}
+
+// Keep diagnostic messages small even when the unexpected token owns a long
+// decoded string or source spelling. Retain the full token range for editors.
+const MAX_DIAGNOSTIC_TOKEN_BYTES: usize = 64;
+
+struct UnexpectedTokenPreview<'a>(Option<&'a TokenKind>);
+
+impl std::fmt::Display for UnexpectedTokenPreview<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Some(kind) = self.0 else {
+            return formatter.write_str("<eof>");
+        };
+        let (label, payload, quoted) = match kind {
+            TokenKind::Identifier(name) => ("identifier", name, false),
+            TokenKind::String(text) => ("string", text, true),
+            TokenKind::Integer(digits) => ("integer", digits, false),
+            TokenKind::Float(digits) => ("float", digits, false),
+            TokenKind::Decimal(digits) => ("decimal", digits, false),
+            _ => return kind.fmt(formatter),
+        };
+        if payload.len() <= MAX_DIAGNOSTIC_TOKEN_BYTES {
+            return kind.fmt(formatter);
+        }
+        let mut end = MAX_DIAGNOSTIC_TOKEN_BYTES;
+        while !payload.is_char_boundary(end) {
+            end -= 1;
+        }
+        let preview = &payload[..end];
+        if quoted {
+            write!(formatter, "{label}({preview:?}…)")
+        } else {
+            write!(formatter, "{label}({preview}…)")
+        }
+    }
 }
 
 fn assignment_operator(kind: &TokenKind) -> Option<AssignmentOperator> {

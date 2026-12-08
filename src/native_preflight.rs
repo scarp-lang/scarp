@@ -88,9 +88,16 @@ fn operand_type(types: &[ValueType], child: usize, span: Span) -> Result<ValueTy
     types.get(child).copied().ok_or_else(|| unsupported(span))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScalarBackend {
+    BindingElf64,
+    C11,
+}
+
 fn verify_expression_shape(
     expression: &crate::resolver::ResolvedExpression,
     binding_types: &[crate::types::SourceType],
+    backend: ScalarBackend,
 ) -> Result<(), Diagnostic> {
     let nodes = expression.syntax.nodes();
     if nodes.len() > MAX_EXPRESSION_NODES
@@ -111,12 +118,29 @@ fn verify_expression_shape(
             return Err(unsupported(node.span));
         }
         let kind = match &node.kind {
-            ExpressionKind::Conditional { .. } => {
-                return Err(Diagnostic::new(
-                    DiagnosticKind::NativeUnsupported,
-                    node.span,
-                    "conditional expressions are not supported by the C11 or binding-only ELF64 emitters",
-                ))
+            ExpressionKind::Conditional {
+                branches,
+                otherwise,
+            } => {
+                if backend == ScalarBackend::BindingElf64 {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::NativeUnsupported,
+                        node.span,
+                        "conditional expressions are not supported by the binding-only ELF64 emitter",
+                    ));
+                }
+                let result = operand_type(&inferred, *otherwise, node.span)?;
+                if branches.is_empty() {
+                    return Err(unsupported(node.span));
+                }
+                for branch in branches {
+                    if operand_type(&inferred, branch.condition, node.span)? != ValueType::Boolean
+                        || operand_type(&inferred, branch.result, node.span)? != result
+                    {
+                        return Err(unsupported(node.span));
+                    }
+                }
+                result
             }
             ExpressionKind::Integer(_) => ValueType::Integer,
             ExpressionKind::Boolean(_) => ValueType::Boolean,
@@ -272,6 +296,17 @@ fn verify_operation_types(program: &ResolvedProgram) -> Result<(), Diagnostic> {
 /// generating any code. This consumes only the current typed resolver plan:
 /// no separate lexer, parser, type checker, loader or runtime evaluation.
 pub(crate) fn inspect(program: &ResolvedProgram) -> Result<ScalarRequirements, Diagnostic> {
+    inspect_for(program, ScalarBackend::BindingElf64)
+}
+
+pub(crate) fn inspect_c11(program: &ResolvedProgram) -> Result<ScalarRequirements, Diagnostic> {
+    inspect_for(program, ScalarBackend::C11)
+}
+
+fn inspect_for(
+    program: &ResolvedProgram,
+    backend: ScalarBackend,
+) -> Result<ScalarRequirements, Diagnostic> {
     if !program.functions.is_empty()
         || program.binding_count() > MAX_SCALAR_SLOTS
         || program.statements.len() > MAX_OPERATIONS
@@ -318,7 +353,7 @@ pub(crate) fn inspect(program: &ResolvedProgram) -> Result<ScalarRequirements, D
             _ => return Err(unsupported(operation.span)),
         };
         if let Some(expression) = expression {
-            verify_expression_shape(expression, program.binding_types())?;
+            verify_expression_shape(expression, program.binding_types(), backend)?;
             if !matches!(
                 expression.kind.as_primitive(),
                 Some(ValueType::Integer | ValueType::Boolean)
@@ -337,6 +372,7 @@ pub(crate) fn inspect(program: &ResolvedProgram) -> Result<ScalarRequirements, D
                         | ExpressionKind::Binary { .. }
                         | ExpressionKind::Logical { .. }
                         | ExpressionKind::Group { .. }
+                        | ExpressionKind::Conditional { .. }
                 ) {
                     return Err(unsupported(node.span));
                 }
@@ -518,6 +554,43 @@ mod tests {
             crate::c_backend::emit_program(&program).unwrap_err().kind,
             DiagnosticKind::NativeUnsupported
         );
+    }
+
+    #[test]
+    fn corrupt_conditional_arms_are_rejected_before_c_emission() {
+        use crate::{
+            ast::ExpressionKind,
+            resolver::{ResolvedArgument, ResolvedStatement},
+        };
+
+        for corruption in 0..4 {
+            let mut program = compile("print(if true { 1 } else { 2 });").unwrap();
+            let ResolvedStatement::Output { arguments, .. } = &mut program.statements[0].kind
+            else {
+                unreachable!("test requires an output statement")
+            };
+            let ResolvedArgument::Expression(expression) = &mut arguments[0] else {
+                unreachable!("test requires an expression argument")
+            };
+            let root = expression.syntax.root();
+            let span = expression.syntax.nodes()[root].span;
+            let ExpressionKind::Conditional {
+                branches,
+                otherwise,
+            } = &mut expression.syntax.nodes[root].kind
+            else {
+                unreachable!("test requires a conditional root")
+            };
+            match corruption {
+                0 => branches[0].condition = branches[0].result,
+                1 => branches[0].result = branches[0].condition,
+                2 => *otherwise = root,
+                _ => branches.clear(),
+            }
+            let error = crate::c_backend::emit_program(&program).unwrap_err();
+            assert_eq!(error.kind, DiagnosticKind::NativeUnsupported);
+            assert_eq!(error.span, span);
+        }
     }
 
     #[test]

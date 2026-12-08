@@ -1,5 +1,6 @@
 use scarp::{c_backend, diagnostics::DiagnosticKind, ExecutionLimits, RunError};
 use std::{
+    collections::HashMap,
     ffi::OsString,
     fs,
     path::PathBuf,
@@ -145,7 +146,18 @@ fn native_batch(
 ) -> Vec<String> {
     let directory = Directory::new();
     let mut source = String::from("#include <stdio.h>\n");
-    for (index, (program, _)) in cases.iter().enumerate() {
+    let mut implementations = HashMap::new();
+    let mut case_ids = Vec::with_capacity(cases.len());
+    for &(program, _) in cases {
+        // Budget sweeps can reuse one compiled function for the same source.
+        let index = implementations.len();
+        let entry = implementations.entry(program);
+        if let std::collections::hash_map::Entry::Occupied(entry) = entry {
+            case_ids.push(*entry.get());
+            continue;
+        }
+        entry.or_insert(index);
+        case_ids.push(index);
         source.push_str(
             &c_backend::emit_c(program)
                 .unwrap()
@@ -156,7 +168,7 @@ fn native_batch(
         );
     }
     source.push_str("static uint8_t bytes[65536]; static size_t used;\nstatic int capture(void *context,const uint8_t *data,size_t count) {size_t i; (void)context; if(count>sizeof bytes-used) {return 1;} for(i=0;i<count;++i) {bytes[used++]=data[i];} return 0;}\nint main(void) {\n");
-    for (index, (_, limits)) in cases.iter().enumerate() {
+    for (index, (_, limits)) in case_ids.into_iter().zip(cases) {
         source.push_str(&format!("{{static struct scarp_case{index}_workspace w; struct scarp_case{index}_host host; uint32_t code,checked; uint64_t start,end; size_t i; host.context=0;host.write=capture;used=0;checked=scarp_case{index}_validate(&w,UINT64_C({}),{});start=w.error_start;end=w.error_end;code=scarp_case{index}_run(&w,&host,UINT64_C({}),{});if(code!=checked||start!=w.error_start||end!=w.error_end) return 2;printf(\"%u:%llu:%llu:\",(unsigned)code,(unsigned long long)w.error_start,(unsigned long long)w.error_end);for(i=0;i<used;++i)printf(\"%02x\",(unsigned)bytes[i]);printf(\"\\n\");}}\n",limits.max_steps,limits.max_prints,limits.max_steps,limits.max_prints));
     }
     source.push_str("return 0;}\n");
@@ -463,4 +475,65 @@ fn freestanding_scalar_object_has_no_undefined_symbols_when_requested() {
         let bytes = fs::read(object).unwrap();
         assert_eq!(&bytes[..4], b"\x7fELF");
     }
+}
+
+#[test]
+fn scalar_conditional_expressions_preserve_selected_results_and_guard_budgets() {
+    let Some(cc) = compiler() else { return };
+    let fixtures = [
+        "print(if true { 42 } elif 1 / 0 == 0 { 7 } else { 1 / 0 });",
+        "print(if false { 1 / 0 } elif false { 1 / 0 } else { 9 });",
+        "print(if false { 3 } elif true { if false { 1 / 0 } else { 11 } } else { 1 / 0 });",
+        "print(if false { 1 / 0 } elif 1 / 0 == 0 { 0 } else { 9 });",
+        "print(\"café🌍\"); print(if true { 1 / 0 } else { 5 });",
+        "print(false and if true { 1 / 0 == 0 } else { true });",
+        "print(true and if false { 1 / 0 == 0 } else { false });",
+        "print(\"café🌍\"); bind a = if false { true } elif 2 > 1 { false } else { true }; print(not a);",
+        "var x = 3; x += if x > 2 { 2 } else { 1 / 0 }; print(x);",
+        "repeat if true { 2 } else { -1 } as index { print(index); }",
+    ];
+    let cases: Vec<_> = fixtures
+        .into_iter()
+        .flat_map(|source| {
+            (0..=24).map(move |max_steps| {
+                (
+                    source,
+                    ExecutionLimits {
+                        max_steps,
+                        max_prints: 2,
+                    },
+                )
+            })
+        })
+        .collect();
+    for optimization in ["-O0", "-O2"] {
+        let outputs = native_batch(&cc, &cases, optimization);
+        assert_eq!(outputs.len(), cases.len());
+        for ((source, limits), actual) in cases.iter().zip(outputs) {
+            assert_eq!(
+                actual,
+                reference(source, *limits, 1),
+                "{optimization} at {} steps: {source}",
+                limits.max_steps
+            );
+        }
+    }
+}
+
+#[test]
+fn scalar_conditional_expression_support_does_not_expand_binding_only_elf64() {
+    let source = "bind value = if true { 5 } else { 6 };";
+    assert!(c_backend::emit_c(source).is_ok());
+    assert_eq!(
+        scarp::native_object::emit_elf64_integer_kernel(source)
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::NativeUnsupported
+    );
+    assert_eq!(
+        c_backend::emit_c("print(if true { 1.5 } else { 2.5 });")
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::NativeUnsupported
+    );
 }

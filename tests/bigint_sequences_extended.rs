@@ -623,3 +623,38 @@ fn product_tree_single_word_leaf_only_charges_materialized_limbs() {
         Kind::BigIntLimit,
     );
 }
+
+#[test]
+fn fixed_width_perfect_square_predicate_needs_no_output_limb_allocation() {
+    let src =
+        r#"print(bigint_is_perfect_square(bigint("340282366920938463426481119284349108225")));"#;
+    let options = ExecutionOptions {
+        max_bigint_digits: 39,
+        max_bigint_bytes: 20,
+        ..ExecutionOptions::default()
+    };
+    let mut output = Vec::new();
+    scarp::run_with_options(src, &mut output, options).unwrap();
+    assert_eq!(output, b"true\n");
+
+    // Adding lcm(64,4095) preserves both sieve residues but not squareness.
+    let survivor =
+        r#"print(bigint_is_perfect_square(bigint("340282366920938463426481119284349370305")));"#;
+    output.clear();
+    scarp::run_with_options(survivor, &mut output, options).unwrap();
+    assert_eq!(output, b"false\n");
+    let outside =
+        r#"print(bigint_is_perfect_square(bigint("340282366920938463463374607431768211456")));"#;
+    assert_eq!(run(outside), "true\n");
+
+    let capped = ExecutionOptions {
+        max_bigint_bytes: 19,
+        ..options
+    };
+    output.clear();
+    assert!(matches!(
+        scarp::run_with_options(src, &mut output, capped),
+        Err(RunError::Diagnostic(error)) if error.kind == Kind::BigIntLimit
+    ));
+    assert!(output.is_empty());
+}

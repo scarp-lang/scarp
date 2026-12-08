@@ -1009,6 +1009,18 @@ pub fn avg_pool1d(
     )
 }
 
+// Skip out-of-bounds samples without dropping their implicit zero
+// contribution to the divisor. The area also bounds exact replay work.
+fn padded_mean_with_overflow_fallback(
+    terms: impl Iterator<Item = f64> + Clone,
+    window: usize,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<FiniteFloat, Diagnostic> {
+    let mean = exact_products::grouped_sum_or_mean(|| terms.clone(), window, true, span, budget)?;
+    finite_number(mean, span)
+}
+
 pub(crate) fn avg_pool1d_with_budget(
     input: &NumericTensor,
     window: usize,
@@ -1027,17 +1039,15 @@ pub(crate) fn avg_pool1d_with_budget(
         4 + plan.rank as u64,
     )?;
     let mut output = buffer(plan.output_count(), budget, span)?;
-    let denominator = window as f64;
     for batch in 0..plan.batches {
         let input_base = batch * plan.input_len;
         for out in 0..plan.output_len {
             let terms = (0..window).filter_map(|k| {
                 let source = plan.source_position(out, k)?;
-                Some(Ok(input.cells()[input_base + source].get()))
+                Some(input.cells()[input_base + source].get())
             });
-            output.push(finite_number(
-                compensated(terms, span)? / denominator,
-                span,
+            output.push(padded_mean_with_overflow_fallback(
+                terms, window, budget, span,
             )?);
         }
     }
@@ -1084,16 +1094,18 @@ pub(crate) fn avg_pool1d_backward_with_budget(
     let span = Span::default();
     let count = checked_shape(original_shape)?;
     charge_product(budget, &[count, window], 4 + plan.rank as u64)?;
-    let denominator = window as f64;
     let mut output = buffer(count, budget, span)?;
     for batch in 0..plan.batches {
         let upstream_base = batch * plan.output_len;
         for input_index in 0..plan.input_len {
             let terms = (0..window).filter_map(|k| {
                 let out = plan.output_for_input_kernel(input_index, k)?;
-                Some(Ok(upstream.cells()[upstream_base + out].get() / denominator))
+                Some(upstream.cells()[upstream_base + out].get())
             });
-            output.push(finite_number(compensated(terms, span)?, span)?);
+            output.push(finite_number(
+                exact_products::pooling_adjoint_mean(terms, window, budget, span)?,
+                span,
+            )?);
         }
     }
     finish(output, original_shape)
@@ -1260,7 +1272,7 @@ pub(crate) fn avg_pool2d_with_budget(
         &[plan.output_count(), window_height, window_width],
         5 + plan.rank as u64,
     )?;
-    let denominator = (window_height * window_width) as f64;
+    let window = window_height * window_width;
     let mut output = buffer(plan.output_count(), budget, span)?;
     for batch in 0..plan.batches {
         let input_base = batch * plan.input_plane();
@@ -1270,14 +1282,11 @@ pub(crate) fn avg_pool2d_with_budget(
                     (0..window_width).filter_map(move |kx| {
                         let iy = plan.source_y(oy, ky)?;
                         let ix = plan.source_x(ox, kx)?;
-                        Some(Ok(
-                            input.cells()[input_base + iy * plan.input_width + ix].get()
-                        ))
+                        Some(input.cells()[input_base + iy * plan.input_width + ix].get())
                     })
                 });
-                output.push(finite_number(
-                    compensated(terms, span)? / denominator,
-                    span,
+                output.push(padded_mean_with_overflow_fallback(
+                    terms, window, budget, span,
                 )?);
             }
         }
@@ -1354,7 +1363,7 @@ pub(crate) fn avg_pool2d_backward_with_budget(
         &[count, window_height, window_width],
         5 + plan.rank as u64,
     )?;
-    let denominator = (window_height * window_width) as f64;
+    let window = window_height * window_width;
     let mut output = buffer(count, budget, span)?;
     for batch in 0..plan.batches {
         let upstream_base = batch * plan.output_plane();
@@ -1364,13 +1373,13 @@ pub(crate) fn avg_pool2d_backward_with_budget(
                     (0..window_width).filter_map(move |kx| {
                         let oy = plan.output_y_for_input_kernel(iy, ky)?;
                         let ox = plan.output_x_for_input_kernel(ix, kx)?;
-                        Some(Ok(upstream.cells()
-                            [upstream_base + oy * plan.output_width + ox]
-                            .get()
-                            / denominator))
+                        Some(upstream.cells()[upstream_base + oy * plan.output_width + ox].get())
                     })
                 });
-                output.push(finite_number(compensated(terms, span)?, span)?);
+                output.push(finite_number(
+                    exact_products::pooling_adjoint_mean(terms, window, budget, span)?,
+                    span,
+                )?);
             }
         }
     }

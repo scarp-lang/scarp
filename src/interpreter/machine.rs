@@ -7,7 +7,7 @@ mod storage_pool;
 
 use super::{OutputEvent, PrintValue};
 use crate::{
-    ast::{BinaryOperator, MatchLiteral, OutputTarget},
+    ast::{BinaryOperator, MatchLiteral, OutputTarget, MAX_FUNCTION_PARAMETERS},
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     evaluator::{self, Evaluation, LiteralCache, Workspace},
     input::{InputState, IoBuiltin},
@@ -299,23 +299,26 @@ struct PendingOutput<'a> {
     values: OutputValues<'a>,
 }
 
-/// Return-time release is optional: keep the conservative behavior when
-/// contracts have too many references for a small allocation-free scan.
+const SLOTS_PER_MASK_WORD: usize = u64::BITS as usize;
+const POSTCONDITION_MASK_WORDS: usize = MAX_FUNCTION_PARAMETERS.div_ceil(SLOTS_PER_MASK_WORD);
+
+/// Return-time release uses an allocation-free mask covering every legal
+/// signature. Keep the conservative behavior when the contract scan is large.
 fn preserved_postcondition_slots(
     contracts: &[crate::resolver::ResolvedContract],
     parameters: usize,
-) -> Option<u64> {
+) -> Option<[u64; POSTCONDITION_MASK_WORDS]> {
     const MAX_SCAN_ITEMS: usize = 256;
-    if parameters > u64::BITS as usize || contracts.len() > MAX_SCAN_ITEMS {
+    if parameters > MAX_FUNCTION_PARAMETERS || contracts.len() > MAX_SCAN_ITEMS {
         return None;
     }
     let mut remaining = MAX_SCAN_ITEMS - contracts.len();
-    let mut live = 0;
+    let mut live = [0; POSTCONDITION_MASK_WORDS];
     for contract in contracts.iter().filter(|contract| contract.postcondition) {
         remaining = remaining.checked_sub(contract.expression.slots.len())?;
         for &slot in contract.expression.slots.iter().flatten() {
             if slot < parameters {
-                live |= 1u64 << slot;
+                live[slot / SLOTS_PER_MASK_WORD] |= 1u64 << (slot % SLOTS_PER_MASK_WORD);
             }
         }
     }
@@ -450,7 +453,9 @@ impl<'a> Frame<'a> {
                     .iter_mut()
                     .enumerate()
                 {
-                    if live & (1u64 << slot) == 0 {
+                    if live[slot / SLOTS_PER_MASK_WORD] & (1u64 << (slot % SLOTS_PER_MASK_WORD))
+                        == 0
+                    {
                         *value = Value::Unit;
                     }
                 }
@@ -1411,6 +1416,8 @@ fn charge_capture(
         PrintValue::String(text) => text.len(),
         PrintValue::Value(Value::Tuple(tuple)) => tuple.capture_bytes(),
         PrintValue::Value(Value::Array(array)) => array.capture_bytes(),
+        PrintValue::Value(Value::List(list)) => list.capture_bytes(),
+        PrintValue::Value(Value::Map(map)) => map.capture_bytes(),
         PrintValue::Value(Value::Record(record)) => record.capture_bytes(),
         PrintValue::Value(Value::Variant(variant)) => variant.capture_bytes(),
         PrintValue::Value(Value::BigInt(number)) => number
@@ -1674,7 +1681,67 @@ mod retirement_runtime_tests {
     }
 
     #[test]
-    fn wide_or_expensive_postconditions_use_conservative_parameter_retention() {
+    fn wide_signatures_release_unread_arguments_at_the_ensure_boundary() {
+        // The first high slot and the final legal slot exercise two separate
+        // word boundaries; a read in a needs clause is no longer live here.
+        let count = crate::ast::MAX_FUNCTION_PARAMETERS;
+        let declarations = (0..count)
+            .map(|slot| format!("p{slot}: string"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let last = count - 1;
+        let source = format!(
+            "pure funcra f({declarations}) -> string
+             needs text_len(p0) > 0;
+             ensures text_len(p63) > 0;
+             ensures text_len(p64) > 0;
+             ensures text_len(p{last}) > 0;
+             ensures text_len(result) > 0;
+             {{ return text_concat(p0, \" suffix\"); }}"
+        );
+        let program = crate::compile(&source).unwrap();
+        let function = &program.functions[0];
+        let mut environment = vec![Value::Unit; function.slots];
+        let arguments: Vec<_> = environment[..count]
+            .iter_mut()
+            .enumerate()
+            .map(|(slot, destination)| {
+                let text: Arc<str> = Arc::from(format!("argument {slot}"));
+                let weak = Arc::downgrade(&text);
+                *destination = Value::String(text);
+                weak
+            })
+            .collect();
+        let mut frame = Frame {
+            function: Some(0),
+            call_span: Span::default(),
+            tail_sites: Default::default(),
+            operations: &function.statements,
+            retirement: function.retirement.as_deref(),
+            previous_operation: Some(0),
+            environment,
+            supplied: vec![true; count],
+            pc: 1,
+            stage: Stage::Body,
+            expression: None,
+            completion: Completion::Discard,
+            workspace: Workspace::default(),
+            output: None,
+            result: Value::Unit,
+        };
+
+        frame.finish(&program, Value::from("argument 0 suffix"));
+        assert!(matches!(frame.stage, Stage::Ensures(0)));
+        for (slot, weak) in arguments.iter().enumerate() {
+            let kept = [63, 64, last].contains(&slot);
+            assert_eq!(weak.upgrade().is_some(), kept, "argument slot {slot}");
+            assert_eq!(frame.environment[slot] != Value::Unit, kept);
+        }
+        assert_eq!(frame.environment[count].as_str(), Some("argument 0 suffix"));
+    }
+
+    #[test]
+    fn out_of_bounds_or_expensive_postconditions_use_conservative_retention() {
         use super::preserved_postcondition_slots;
 
         let expression = std::iter::repeat("text_len(parameter) > 0")
@@ -1687,7 +1754,10 @@ mod retirement_runtime_tests {
         let program = crate::compile(&source).unwrap();
         let contracts = &program.functions[0].contracts;
         assert_eq!(preserved_postcondition_slots(contracts, 1), None);
-        assert_eq!(preserved_postcondition_slots(&[], 65), None);
+        assert_eq!(
+            preserved_postcondition_slots(&[], crate::ast::MAX_FUNCTION_PARAMETERS + 1),
+            None
+        );
     }
 
     #[test]

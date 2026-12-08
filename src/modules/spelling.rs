@@ -32,6 +32,27 @@ fn bounded_distance(left: &[u8], right: &[u8], limit: usize) -> Option<usize> {
     if left.len().abs_diff(right.len()) > limit {
         return None;
     }
+    if limit == 0 {
+        return (left == right).then_some(0);
+    }
+
+    // Equal boundary bytes can be matched at no cost in an optimal edit
+    // script. Remove only the common prefix first so the suffix cannot
+    // overlap it. Matching still counts bytes, even for host-supplied UTF-8.
+    let prefix = left.iter().zip(right).take_while(|(a, b)| a == b).count();
+    let (left, right) = (&left[prefix..], &right[prefix..]);
+    let suffix = left
+        .iter()
+        .rev()
+        .zip(right.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (left, right) = (&left[..left.len() - suffix], &right[..right.len() - suffix]);
+    if left.is_empty() || right.is_empty() {
+        // Trimming cannot change the length difference checked above.
+        return Some(left.len().abs_diff(right.len()));
+    }
+
     let rejected = (limit + 1) as u8;
     let mut previous = [rejected; 65];
     let mut next = [rejected; 65];
@@ -136,6 +157,47 @@ mod tests {
         }
         compare_limits(&[b'm'; 64], &[b'n'; 64]);
         compare_limits("préfix".as_bytes(), "préfas".as_bytes());
+    }
+
+    #[test]
+    fn shared_boundaries_preserve_edits_and_ties() {
+        let prefix = b"very_long_standard_library_identifier_";
+        let suffix = b"_with_metadata";
+        let cores: &[&[u8]] = &[
+            b"",
+            b"a",
+            b"b",
+            b"m0",
+            b"m00",
+            "é".as_bytes(),
+            "ê".as_bytes(),
+        ];
+        let candidates: Vec<Vec<u8>> = cores
+            .iter()
+            .map(|core| [prefix.as_slice(), core, suffix].concat())
+            .collect();
+        for left in &candidates {
+            for right in &candidates {
+                compare_limits(left, right);
+                compare_limits(&left[..prefix.len()], right);
+            }
+        }
+
+        let query = "very_long_name_part_cist";
+        assert_eq!(
+            spelling_hint(
+                query,
+                ["very_long_name_part_cost", "very_long_name_part_cast"].into_iter()
+            ),
+            Some("very_long_name_part_cast")
+        );
+        assert_eq!(
+            spelling_hint(
+                query,
+                [query, "very_long_name_part_cast", query].into_iter()
+            ),
+            Some(query)
+        );
     }
 
     #[test]

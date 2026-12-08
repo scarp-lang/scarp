@@ -113,6 +113,22 @@ impl BigInt {
         Ok(power.expect("nonzero exponent has a set bit"))
     }
 
+    /// Inspect up to five base-10^9 limbs as a fixed-width number.
+    /// The fifth limb can exceed the range; keep the checked conversion
+    /// and let the caller use its exact arbitrary-width implementation.
+    pub(super) fn bounded_binary_magnitude(
+        &self,
+        budget: &mut Budget,
+        span: Span,
+    ) -> Result<Option<u128>, Diagnostic> {
+        let n = self.limbs.len();
+        if n > 5 {
+            return Ok(None);
+        }
+        budget.charge(n as u64 + 1, span)?;
+        Ok(self.magnitude_as_u128())
+    }
+
     /// Magnitude bit width, including negative values; zero has width zero.
     /// Remove a fixed-width binary word per division pass. Wide 64-bit
     /// targets use double-width intermediates for large magnitudes, with an
@@ -120,13 +136,8 @@ impl BigInt {
     pub(crate) fn bit_length(&self, budget: &mut Budget, span: Span) -> Result<i64, Diagnostic> {
         budget.check_bigint_digits(self.decimal_digits(), span)?;
         let n = self.limbs.len();
-        if n <= 2 {
-            budget.charge(n as u64 + 1, span)?;
-            let mut magnitude = 0_u64;
-            for &limb in self.limbs.iter().rev() {
-                magnitude = magnitude * BASE + u64::from(limb);
-            }
-            return Ok(i64::from(64 - magnitude.leading_zeros()));
+        if let Some(magnitude) = self.bounded_binary_magnitude(budget, span)? {
+            return Ok(i64::from(128 - magnitude.leading_zeros()));
         }
 
         if cfg!(target_pointer_width = "64") && n >= 16 {

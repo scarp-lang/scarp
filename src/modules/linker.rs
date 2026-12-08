@@ -61,12 +61,50 @@ fn consume(remaining: &mut usize, count: usize, span: Span) -> Result<(), Diagno
     *remaining -= count;
     Ok(())
 }
+fn qualifier(module: &ParsedModule) -> &str {
+    module
+        .diagnostic_qualifier
+        .as_deref()
+        .unwrap_or(&module.identity)
+}
+
+fn origin(graph: &ModuleGraph, source: SourceId) -> Span {
+    graph
+        .modules
+        .iter()
+        .flat_map(|module| &module.dependencies)
+        .find_map(|(import, target)| (*target == source).then_some(import.span))
+        .unwrap_or_else(|| {
+            let start = graph.sources.files[source].range().start;
+            Span::new(start, start)
+        })
+}
+
+fn validate_qualifiers(graph: &ModuleGraph) -> Result<(), Diagnostic> {
+    let mut seen = HashMap::new();
+    for (id, module) in graph.modules.iter().enumerate() {
+        if let Some(first) = seen.insert(qualifier(module), id) {
+            // The host's qualifiers and canonical identities may not be
+            // suitable for display. Use the source locations instead.
+            return Err(Diagnostic::new(
+                Kind::ModuleLoad,
+                origin(graph, id),
+                "distinct module sources have the same qualified-name prefix",
+            )
+            .with_related(origin(graph, first), "the other module originates here")
+            .with_help("the source loader must provide distinct prefixes, including identities used as fallbacks"));
+        }
+    }
+    Ok(())
+}
+
 fn collect(
     graph: &ModuleGraph,
     remaining: &mut usize,
     limits: ConstantLimits,
     mut cache: Option<&mut cache::ConstantCache>,
 ) -> Result<(Vec<Table>, Vec<ConstantDependency>), Diagnostic> {
+    validate_qualifiers(graph)?;
     let mut tables: Vec<Option<Table>> = (0..graph.modules.len()).map(|_| None).collect();
     let mut dependencies = vec![Vec::new(); graph.modules.len()];
     let mut work = constants::Work::new(limits);
@@ -144,10 +182,7 @@ fn collect(
                         ));
                     }
                     let unqualified = graph.modules.len() == 1;
-                    let qualifier = module
-                        .diagnostic_qualifier
-                        .as_deref()
-                        .unwrap_or(&module.identity);
+                    let qualifier = qualifier(module);
                     let size = if unqualified {
                         function.name.len()
                     } else {

@@ -37,6 +37,16 @@ impl BigInt {
         } else {
             (a, m, b, n)
         };
+        if let (Some(m_word), Some(n_word)) = (m.magnitude_u64(), n.magnitude_u64()) {
+            let (solution, period) =
+                merge_word_congruences([a, b], [m_word, n_word], budget, span)?;
+            let period = if period == u128::from(m_word) {
+                m.clone()
+            } else {
+                from_crt_magnitude(period, budget, span)?
+            };
+            return Ok((from_crt_magnitude(solution, budget, span)?, period));
+        }
         let a = Self::modular_remainder(a, m, budget, span)?;
         if n.limbs.as_slice() == [1] {
             // Every integer meets the unit congruence.
@@ -114,10 +124,21 @@ impl BigInt {
         budget.check_bigint_digits(self.decimal_digits(), span)?;
         budget.check_bigint_digits(denominator.decimal_digits(), denominator_span)?;
         budget.charge(1, span)?;
-        let mut n = denominator.clone();
-        if n.limbs.as_slice() == [1] {
-            return Ok(1);
+        if let Some(modulus) = denominator.magnitude_u64() {
+            if modulus == 1 {
+                return Ok(1);
+            }
+            let magnitude = number_theory::remainder_by_word(&self.limbs, modulus, budget, span)?;
+            // Reduce the sign without negating an unsigned residue or
+            // constructing the arbitrary-width positive remainder.
+            let residue = if self.is_negative() && magnitude != 0 {
+                modulus - magnitude
+            } else {
+                magnitude
+            };
+            return jacobi_word(residue, modulus, budget, span);
         }
+        let mut n = denominator.clone();
         let mut a = Self::modular_remainder(self, &n, budget, span)?;
         let mut sign = 1;
         while !a.is_zero() {
@@ -217,79 +238,43 @@ impl BigInt {
             return Self::from_integer(1, budget, exponent_span);
         }
         let factor = Self::modular_remainder(self, modulus, budget, modulus_span)?;
-        if factor.is_zero() || factor.limbs.as_slice() == [1] {
+        if factor.is_zero()
+            || factor.limbs.as_slice() == [1]
+            || matches!(exponent, ModularExponent::Small(1))
+        {
             return Ok(factor);
         }
-        match exponent {
-            ModularExponent::Small(exponent) => {
-                Self::pow_mod_reduced(factor, exponent, modulus, budget, exponent_span)
-            }
-            ModularExponent::Limbs(limbs) => {
-                // For each exponent digit, update the power from e to
-                // e*BASE + digit, without converting the exponent to binary.
-                budget.charge(limbs.len() as u64, exponent_span)?;
-                let (top, lower) = limbs.split_last().expect("wide exponent has limbs");
-                let mut result = Self::pow_mod_reduced(
-                    factor.clone(),
-                    u128::from(*top),
-                    modulus,
-                    budget,
-                    exponent_span,
-                )?;
-                for &limb in lower.iter().rev() {
-                    result = Self::pow_mod_reduced(
-                        result,
-                        u128::from(BASE),
-                        modulus,
-                        budget,
-                        exponent_span,
-                    )?;
-                    if limb != 0 {
-                        let digit_power = Self::pow_mod_reduced(
-                            factor.clone(),
-                            u128::from(limb),
-                            modulus,
-                            budget,
-                            exponent_span,
-                        )?;
-                        result = Self::modular_product(
-                            &result,
-                            &digit_power,
-                            modulus,
-                            budget,
-                            exponent_span,
-                        )?;
-                    }
-                }
-                Ok(result)
+        // Two reduced u64 residues always multiply exactly in u128. Use
+        // the word path only when every such product fits the configured
+        // digit cap; the ordinary path preserves product-specific failures
+        // when that guarantee cannot be made.
+        let word = (modulus.limbs.len() <= 3)
+            .then(|| modulus.magnitude_as_u128().expect("three limbs fit u128"))
+            .and_then(|m| u64::try_from(m).ok());
+        if let Some(word) = word {
+            let max_residue = u128::from(word - 1);
+            let product_digits = (max_residue * max_residue).ilog10() as usize + 1;
+            if budget
+                .check_bigint_digits(product_digits, exponent_span)
+                .is_ok()
+            {
+                let base = factor
+                    .magnitude_as_u128()
+                    .expect("reduced residue fits a word");
+                let modulus = u128::from(word);
+                let value =
+                    modular_power(base, exponent, budget, exponent_span, |a, b, budget| {
+                        // Bounded word multiplication and remainder; no limb
+                        // buffers are created for intermediate residues.
+                        budget.charge(4, exponent_span)?;
+                        Ok(a * b % modulus)
+                    })?;
+                return Self::from_word_magnitude(value as u64, false, budget, exponent_span);
             }
         }
-    }
-
-    fn pow_mod_reduced(
-        mut factor: Self,
-        mut exponent: u128,
-        modulus: &Self,
-        budget: &mut Budget,
-        span: Span,
-    ) -> Result<Self, Diagnostic> {
-        debug_assert_ne!(exponent, 0);
-        let mut result = None;
-        while exponent != 0 {
-            if exponent & 1 != 0 {
-                result = Some(match result {
-                    Some(previous) => {
-                        Self::modular_product(&previous, &factor, modulus, budget, span)?
-                    }
-                    None => factor.clone(),
-                });
-            }
-            exponent >>= 1;
-            if exponent != 0 {
-                factor = Self::modular_product(&factor, &factor, modulus, budget, span)?;
-            }
-        }
-        Ok(result.expect("nonzero exponent has a set bit"))
+        modular_power(factor, exponent, budget, exponent_span, |a, b, budget| {
+            Self::modular_product(a, b, modulus, budget, exponent_span)
+        })
     }
 
     pub(super) fn modular_product(
@@ -325,6 +310,154 @@ fn check_crt_residues(
     } else {
         Err(inconsistent_crt(span))
     }
+}
+
+/// With word moduli the canonical period and residue both fit in a u128,
+/// even for coprime moduli immediately below 2^64.
+fn merge_word_congruences(
+    [a, b]: [&BigInt; 2],
+    [m, n]: [u64; 2],
+    budget: &mut Budget,
+    span: Span,
+) -> Result<(u128, u128), Diagnostic> {
+    // Fixed arithmetic, with residue scans and variable Euclid iterations
+    // charged separately by their respective word kernels.
+    budget.charge(10, span)?;
+    let canonical = |value: &BigInt, modulus, budget: &mut Budget| {
+        if modulus == 1 {
+            return Ok(0);
+        }
+        let magnitude = number_theory::remainder_by_word(&value.limbs, modulus, budget, span)?;
+        Ok(if value.is_negative() && magnitude != 0 {
+            modulus - magnitude
+        } else {
+            magnitude
+        })
+    };
+    let a = canonical(a, m, budget)?;
+    let b = canonical(b, n, budget)?;
+    let gcd = number_theory::word_gcd(m, n, budget, span)?;
+    // Subtract in i128: each residue may exceed i64::MAX.
+    let delta = i128::from(b) - i128::from(a);
+    if delta % i128::from(gcd) != 0 {
+        return Err(Diagnostic::new(
+            DiagnosticKind::NumericDomain,
+            span,
+            "bigint_crt congruences are inconsistent",
+        )
+        .with_help("the residue difference must be divisible by the moduli's gcd"));
+    }
+    let factor = n / gcd;
+    let period = u128::from(m) * u128::from(factor);
+    if factor == 1 {
+        return Ok((u128::from(a), period));
+    }
+    let inverse = sequences::inverse_word((m / gcd) % factor, factor, budget, span)?;
+    let rhs = (delta / i128::from(gcd)).rem_euclid(i128::from(factor)) as u64;
+    let step = u128::from(rhs) * u128::from(inverse) % u128::from(factor);
+    // a < m and step < factor, so no final reduction or overflow is needed.
+    Ok((u128::from(a) + u128::from(m) * step, period))
+}
+
+fn from_crt_magnitude(
+    mut magnitude: u128,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<BigInt, Diagnostic> {
+    if let Ok(word) = u64::try_from(magnitude) {
+        return BigInt::from_word_magnitude(word, false, budget, span);
+    }
+    // A u128 requires at most five base-10^9 limbs. Use stack scratch and
+    // charge allocation only for the exact canonical output limb count.
+    budget.charge(5, span)?;
+    let mut stack = [0_u32; 5];
+    let mut count = 0;
+    while magnitude != 0 {
+        stack[count] = (magnitude % u128::from(BASE)) as u32;
+        magnitude /= u128::from(BASE);
+        count += 1;
+    }
+    let digits = &stack[..count];
+    budget.check_bigint_digits(super::digits(digits), span)?;
+    let mut limbs = buffer(count, budget, span)?;
+    limbs.extend_from_slice(digits);
+    finish(limbs, false, budget, span)
+}
+
+/// Binary Jacobi after signed reduction, with no temporary BigInt limbs.
+fn jacobi_word(mut a: u64, mut n: u64, budget: &mut Budget, span: Span) -> Result<i64, Diagnostic> {
+    debug_assert!(n > 1 && n & 1 == 1 && a < n);
+    let mut sign = 1;
+    while a != 0 {
+        // Each iteration uses bounded word operations and at most one
+        // remainder, but multiple iterations must still spend work.
+        budget.charge(4, span)?;
+        let shift = a.trailing_zeros();
+        a >>= shift;
+        if shift & 1 == 1 && matches!(n & 7, 3 | 5) {
+            sign = -sign;
+        }
+        if a == 1 {
+            return Ok(sign);
+        }
+        if a & n & 3 == 3 {
+            sign = -sign;
+        }
+        (a, n) = (n % a, a);
+    }
+    // Reaching zero without first reducing to 1 means gcd(a_original, n) > 1.
+    Ok(0)
+}
+
+/// For each exponent limb extend the processed prefix from e to
+/// e*BASE + digit. Both representations share the same operation schedule.
+fn modular_power<T: Clone>(
+    factor: T,
+    exponent: ModularExponent<'_>,
+    budget: &mut Budget,
+    span: Span,
+    mut product: impl FnMut(&T, &T, &mut Budget) -> Result<T, Diagnostic>,
+) -> Result<T, Diagnostic> {
+    match exponent {
+        ModularExponent::Small(exponent) => reduced_power(factor, exponent, budget, &mut product),
+        ModularExponent::Limbs(limbs) => {
+            budget.charge(limbs.len() as u64, span)?;
+            let (top, lower) = limbs.split_last().expect("wide exponent has limbs");
+            let mut result = reduced_power(factor.clone(), u128::from(*top), budget, &mut product)?;
+            for &limb in lower.iter().rev() {
+                result = reduced_power(result, u128::from(BASE), budget, &mut product)?;
+                if limb != 0 {
+                    let digit =
+                        reduced_power(factor.clone(), u128::from(limb), budget, &mut product)?;
+                    result = product(&result, &digit, budget)?;
+                }
+            }
+            Ok(result)
+        }
+    }
+}
+
+fn reduced_power<T: Clone>(
+    mut factor: T,
+    mut exponent: u128,
+    budget: &mut Budget,
+    product: &mut impl FnMut(&T, &T, &mut Budget) -> Result<T, Diagnostic>,
+) -> Result<T, Diagnostic> {
+    debug_assert_ne!(exponent, 0);
+    let mut result = None;
+    while exponent != 0 {
+        if exponent & 1 != 0 {
+            result = Some(match result {
+                Some(previous) => product(&previous, &factor, budget)?,
+                None => factor.clone(),
+            });
+        }
+        exponent >>= 1;
+        if exponent != 0 {
+            factor = product(&factor, &factor, budget)?;
+        }
+    }
+    Ok(result.expect("nonzero exponent has a set bit"))
 }
 
 fn modular_exponent_error(span: Span) -> Diagnostic {

@@ -511,14 +511,7 @@ fn dispatch(
             };
         }
         [command, group, topic] if command == "guide" && group == "inspect" => {
-            let page = match topic.to_str() {
-                Some("tokens") => Some(INSPECT_TOKENS_HELP),
-                Some("ast") => Some(INSPECT_AST_HELP),
-                Some("modules") => Some(INSPECT_MODULES_HELP),
-                Some("symbols") => Some(SYMBOLS_HELP),
-                Some("references") => Some(REFERENCES_HELP),
-                _ => None,
-            };
+            let page = inspect_topic_help(topic);
             return match page {
                 Some(page) => write_output(output.write_all(page.as_bytes()), errors),
                 None => {
@@ -574,14 +567,7 @@ fn dispatch(
             return write_output(output.write_all(INSPECT_HELP.as_bytes()), errors);
         }
         [command, topic, flag] if command == "inspect" && (flag == "--help" || flag == "-h") => {
-            let page = match topic.to_str() {
-                Some("tokens") => Some(INSPECT_TOKENS_HELP),
-                Some("ast") => Some(INSPECT_AST_HELP),
-                Some("modules") => Some(INSPECT_MODULES_HELP),
-                Some("symbols") => Some(SYMBOLS_HELP),
-                Some("references") => Some(REFERENCES_HELP),
-                _ => None,
-            };
+            let page = inspect_topic_help(topic);
             return match page {
                 Some(page) => write_output(output.write_all(page.as_bytes()), errors),
                 None => {
@@ -792,37 +778,35 @@ fn dispatch(
             }
         };
     }
-    let navigation = if args.first().is_some_and(|command| command == "inspect") {
-        match args.get(1).and_then(|s| s.to_str()) {
+    // Keep the user-facing topic while sharing the existing file parser.
+    // In particular, AST is not a top-level command and navigation uses the
+    // modules parser, but usage messages must still name the original topic.
+    let mut inspect_help = None;
+    let mut navigation = None;
+    let mut inspect_ast = false;
+    if args[0] == "inspect" {
+        let Some((topic, help)) = args
+            .get(1)
+            .and_then(|topic| inspect_topic_help(topic).map(|help| (topic, help)))
+        else {
+            let _ = writeln!(
+                errors,
+                "error: expected inspect tokens, inspect ast, inspect modules, inspect symbols or inspect references\n\n{INSPECT_HELP}"
+            );
+            return 2;
+        };
+        inspect_help = Some(help);
+        navigation = match topic.to_str() {
             Some("symbols") => Some(false),
             Some("references") => Some(true),
             _ => None,
-        }
-    } else {
-        None
-    };
-    let inspect_ast = args.first().is_some_and(|command| command == "inspect")
-        && args.get(1).is_some_and(|topic| topic == "ast");
-    if args.first().is_some_and(|command| command == "inspect") {
-        match args.get(1).and_then(|topic| topic.to_str()) {
-            Some("tokens" | "ast" | "modules" | "symbols" | "references") => {
-                args.remove(0);
-                if navigation.is_some() {
-                    args[0] = OsString::from("modules");
-                }
-                if inspect_ast {
-                    // Route through the existing file option parser without
-                    // adding an unintended top-level 'ast' alias.
-                    args[0] = OsString::from("tokens");
-                }
-            }
-            _ => {
-                let _ = writeln!(
-                    errors,
-                    "error: expected inspect tokens, inspect ast, inspect modules, inspect symbols or inspect references\n\n{INSPECT_HELP}"
-                );
-                return 2;
-            }
+        };
+        inspect_ast = topic == "ast";
+        args.remove(0);
+        if navigation.is_some() {
+            args[0] = OsString::from("modules");
+        } else if inspect_ast {
+            args[0] = OsString::from("tokens");
         }
     }
     let format_hint = diagnostic_format_hint(&args);
@@ -879,6 +863,7 @@ fn dispatch(
         }
         _ => {}
     }
+    let usage_help = inspect_help.unwrap_or_else(|| file_help(&args[0]));
     let Invocation {
         command,
         filename,
@@ -891,7 +876,7 @@ fn dispatch(
         json_diagnostics,
     } = match invocation(&args) {
         Ok(invocation) => invocation,
-        Err(message) => return file_usage_error(message, file_help(&args[0]), errors, format_hint),
+        Err(message) => return file_usage_error(message, usage_help, errors, format_hint),
     };
     *output_json_diagnostics = json_diagnostics;
     let filename = match filename {
@@ -919,7 +904,7 @@ fn dispatch(
             && project::has_manifest_candidate(Path::new(".")) => OsStr::new("."),
         None => return file_usage_error(
             "expected a command and a file path",
-            file_help(command),
+            usage_help,
             errors,
             json_diagnostics,
         ),
@@ -1217,6 +1202,17 @@ fn file_command(command: &OsStr) -> bool {
 
 fn execution_command(command: &OsStr) -> bool {
     matches!(command.to_str(), Some("run" | "exec" | "launch"))
+}
+
+fn inspect_topic_help(topic: &OsStr) -> Option<&'static str> {
+    match topic.to_str()? {
+        "tokens" => Some(INSPECT_TOKENS_HELP),
+        "ast" => Some(INSPECT_AST_HELP),
+        "modules" => Some(INSPECT_MODULES_HELP),
+        "symbols" => Some(SYMBOLS_HELP),
+        "references" => Some(REFERENCES_HELP),
+        _ => None,
+    }
 }
 
 fn file_help(command: &OsStr) -> &'static str {

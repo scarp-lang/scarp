@@ -40,8 +40,9 @@ impl Parser<'_> {
             }
             let payload = if self.at(&TokenKind::LeftParen) {
                 let opening = self.punctuation(TokenKind::LeftParen, "'('")?;
+                let start = self.current().map_or(opening.end, |token| token.span.start);
                 let kind = self.value_type(false)?;
-                let span = Span::new(opening.end, self.type_end);
+                let span = Span::new(start, self.type_end);
                 self.punctuation(TokenKind::RightParen, "')' after the payload type")?;
                 Some(TypeAnnotation { kind, span })
             } else {

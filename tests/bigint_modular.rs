@@ -115,3 +115,79 @@ fn modular_arithmetic_remains_exact_under_functions_and_signs() {
         "2\n",
     );
 }
+
+#[test]
+fn word_residues_agree_with_left_to_right_power_at_radix_boundaries() {
+    // Independent left-to-right binary algorithm (the runtime's core walks
+    // right-to-left). Cover signed input reduction separately from products.
+    fn oracle(mut base: i128, exponent: u64, modulus: u64) -> u64 {
+        base = base.rem_euclid(i128::from(modulus));
+        let (base, m) = (base as u128, u128::from(modulus));
+        let mut value = 1_u128 % m;
+        for shift in (0..64).rev() {
+            value = (value * value) % m;
+            if (exponent >> shift) & 1 == 1 {
+                value = (value * base) % m;
+            }
+        }
+        value as u64
+    }
+
+    let moduli = [
+        2,
+        3,
+        999_999_999,
+        1_000_000_000,
+        1_000_000_001,
+        999_999_999_999_999_999,
+        1_000_000_000_000_000_000,
+        i64::MAX as u64,
+        i64::MAX as u64 + 1,
+        u64::MAX - 58,
+        u64::MAX,
+    ];
+    let mut source = String::new();
+    let mut expected = String::new();
+    for m in moduli {
+        for a in [0, -9, i128::from(m) - 2, 2 * i128::from(m) + 5, i128::MIN] {
+            for e in [0, 1, 2, 1_007, i64::MAX as u64] {
+                source.push_str(&format!(
+                    "print(bigint_pow_mod(bigint(\"{a}\"),{e},bigint(\"{m}\")));\n"
+                ));
+                expected.push_str(&format!("{}\n", oracle(a, e, m)));
+            }
+        }
+    }
+    assert_eq!(run(&source), expected);
+}
+
+#[test]
+fn wide_exponents_keep_exact_word_and_multiword_modular_results() {
+    // Independent Python pow(base, exponent, modulus) values; exponent spans
+    // multiple base-10^9 limbs (including zero limbs), far beyond u128.
+    let exponent = "1000000000000000001000000000000000000000000000000000009";
+    let expr = |a: &str, m: &str| {
+        format!(
+            "print(bigint_pow_mod_big(bigint(\"{a}\"),bigint(\"{exponent}\"),bigint(\"{m}\")));\n"
+        )
+    };
+    let source = expr("-89012345678901234567890123456789", "18446744073709551615")
+        + &expr("-89012345678901234567890123456789", "18446744073709551616")
+        + &expr("18446744073709551613", "18446744073709551557");
+    assert_eq!(
+        run(&source),
+        "1686951117349963441\n13899452961991649035\n4938108392459507530\n"
+    );
+}
+
+#[test]
+fn tight_digit_cap_falls_back_and_still_accepts_small_actual_products() {
+    let src = "print(bigint_pow_mod(bigint(\"2\"),4,bigint(\"999\")));";
+    let options = ExecutionOptions {
+        max_bigint_digits: 3,
+        ..ExecutionOptions::default()
+    };
+    let mut output = Vec::new();
+    scarp::run_with_io_and_options(src, &mut output, &mut Vec::new(), options).unwrap();
+    assert_eq!(output, b"16\n");
+}

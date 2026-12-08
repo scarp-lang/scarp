@@ -15,7 +15,11 @@ fn interval_area(x: &[FiniteFloat], y: &[FiniteFloat], span: Span) -> Result<f64
     // bits. If both candidates are that small, the area rounds to zero
     // regardless. Otherwise the old route keeps narrow widths intact.
     let sum = first + second;
-    let area = if !sum.is_finite() {
+    let area = if width.is_infinite() {
+        // An overflowing gap has opposite-sign endpoints. Compute its
+        // finite half directly, before applying even a tiny ordinate sum.
+        half_difference(x) * sum
+    } else if !sum.is_finite() {
         width * (first * 0.5 + second * 0.5)
     } else if width >= 1.0 || sum.abs() < 2.0 * f64::MIN_POSITIVE {
         (width * 0.5) * sum
@@ -23,6 +27,10 @@ fn interval_area(x: &[FiniteFloat], y: &[FiniteFloat], span: Span) -> Result<f64
         width * (sum * 0.5)
     };
     finite_number(area, span).map(FiniteFloat::get)
+}
+
+fn half_difference(pair: &[FiniteFloat]) -> f64 {
+    pair[1].get() * 0.5 - pair[0].get() * 0.5
 }
 
 /// A midpoint-free trapezoidal rule and interval (secant) derivatives.
@@ -58,8 +66,8 @@ pub(super) fn evaluate(
 
     let xs = coordinates.as_slice();
     let ys = readings.as_slice();
-    // Check coordinates before any output allocation. Difference overflow is
-    // not silently converted to an infinite step width.
+    // Check ordering before any output allocation. The input type already
+    // guarantees finite coordinates; overflowing gaps are scaled in use.
     for pair in xs.windows(2) {
         if pair[1].get() <= pair[0].get() {
             return Err(domain(
@@ -67,7 +75,6 @@ pub(super) fn evaluate(
                 "sample coordinates must be strictly increasing",
             ));
         }
-        finite_number(pair[1].get() - pair[0].get(), at(0))?;
     }
 
     match function {
@@ -111,7 +118,12 @@ pub(super) fn evaluate(
                 // An extreme ordinate difference can overflow even though its
                 // quotient by a large width is finite. Divide each ordinate
                 // first in that case; final outputs must still be finite.
-                let slope = if difference.is_finite() {
+                let slope = if width.is_infinite() {
+                    // Scale both differences by one half. For an overflowing
+                    // width, any underflow of a halved ordinate is far smaller
+                    // than one subnormal unit in the final quotient.
+                    half_difference(y) / half_difference(x)
+                } else if difference.is_finite() {
                     difference / width
                 } else {
                     y[1].get() / width - y[0].get() / width

@@ -403,3 +403,54 @@ fn bag_adjoint_replays_duplicate_rows_and_skips_empty_bags() {
         Kind::NonFiniteNumber,
     );
 }
+
+#[test]
+fn nonuniform_same_sign_overflowing_embedding_means_round_only_once() {
+    // The exact mean rounds up one ULP from the predivided compensated sum.
+    let coordinates = [
+        1.2578392262895026e308,
+        1.3977561212680818e308,
+        1.5734239636908197e308,
+    ];
+    let expected = f64::from_bits(0x7fe9_17cf_c6f2_a361);
+    for sign in [1.0, -1.0] {
+        let table = t(&coordinates.map(|cell| sign * cell), &[3, 1]);
+        for indices in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let result =
+                embedding_bag(&table, &indices, &[0, 3], EmbeddingBagMode::Mean, LIMITS).unwrap();
+            assert_eq!(
+                result.cells()[0].get().to_bits(),
+                (sign * expected).to_bits()
+            );
+        }
+    }
+}
+
+#[test]
+fn exact_same_sign_bag_retry_charges_before_replay_without_extra_tensor_storage() {
+    let max = f64::MAX;
+    let table = t(&[max, max / 2.0, max / 2.0], &[3, 1]);
+    let limits = |max_steps| TensorLimits {
+        max_steps,
+        max_vector_bytes: 8,
+    };
+    let evaluate = |steps| {
+        embedding_bag(
+            &table,
+            &[0, 1, 2],
+            &[0, 3],
+            EmbeddingBagMode::Mean,
+            limits(steps),
+        )
+    };
+    // Three terms: 13 base + 12 equality scan + 6 * (3*66+20) exact bins.
+    assert_eq!(evaluate(1_332).unwrap_err().kind, Kind::ExecutionLimit);
+    assert_eq!(evaluate(1_333).unwrap(), t(&[2.0 * (max / 3.0)], &[1, 1]));
+}

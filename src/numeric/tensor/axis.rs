@@ -14,6 +14,7 @@ use crate::{
 use super::{
     checked_shape, finish,
     linear::exact_products,
+    reduction_ext::l2_gradient_cell,
     shape_error,
     variance::{weighted_exponential_tail, VarianceGroup, MIN_WEIGHTED_SHIFT},
     TensorLimits,
@@ -431,29 +432,40 @@ pub(crate) fn rms_axis_backward_with_budget(
     let span = Span::default();
     charge_work(budget, plan.groups, (4 + plan.rank) as u64)?;
     charge_work(budget, input.len(), 12)?;
-    let mut rms = buffer(plan.groups, budget, span)?;
+    let denominator = plan.extent as f64;
+    let count_root = denominator.sqrt();
+    let mut output = buffer(input.len(), budget, span)?;
+    output.resize(input.len(), finite_number(0.0, span)?);
     for group in 0..plan.groups {
         let (scale, normalized_norm) = stable_l2_group(input.cells(), plan, group, span)?;
-        let value = if scale == 0.0 {
-            0.0
-        } else {
-            let normalized_rms = normalized_norm / (plan.extent as f64).sqrt();
-            scale * normalized_rms
-        };
-        rms.push(finite_number(value, span)?);
-    }
-    let denominator = plan.extent as f64;
-    let mut output = buffer(input.len(), budget, span)?;
-    for flat in 0..input.len() {
-        let reduced = plan.reduced_offset_from_input(flat);
-        let root = rms[reduced].get();
-        let value = if root == 0.0 {
-            0.0
-        } else {
-            let normalized = input.cells()[flat].get() / root;
-            upstream.cells()[reduced].get() * (normalized / denominator)
-        };
-        output.push(finite_number(value, span)?);
+        if scale == 0.0 {
+            continue;
+        }
+        let root = scale * (normalized_norm / count_root);
+        let g = upstream.cells()[group].get();
+        for offset in 0..plan.extent {
+            let index = plan.input_index(group, offset);
+            let x = input.cells()[index].get();
+            let value = if x == 0.0 || g == 0.0 {
+                g * x
+            } else {
+                let direction = if root.is_normal() {
+                    (x / root) / denominator
+                } else {
+                    0.0
+                };
+                if direction.is_normal() {
+                    g * direction
+                } else {
+                    // Instead of dividing by the rounded physical RMS,
+                    // g*x / (scale * normalized_norm * sqrt(n)) keeps
+                    // both the unrounded norm and the weighted direction.
+                    budget.charge(25, span)?;
+                    l2_gradient_cell(x, g, scale, normalized_norm * count_root)
+                }
+            };
+            output[index] = finite_number(value, span)?;
+        }
     }
     finish(output, input.shape())
 }

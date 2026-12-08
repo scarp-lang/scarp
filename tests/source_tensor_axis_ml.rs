@@ -564,3 +564,16 @@ fn autodiff_variance_retains_an_adjacent_large_float_spread() {
         [2.0_f64.powi(-26), -2.0_f64.powi(-13), 2.0_f64.powi(-13)]
     );
 }
+
+#[test]
+fn explicit_rms_backward_preserves_a_direction_below_the_forward_rounding_floor() {
+    let source = r#"
+        bind x: tensor<float, 1, 4> = [[5.0e-324, 0.0, 0.0, 0.0]];
+        bind g: tensor<float, 1> = [1.0];
+        bind dx = tensor_rms_axis_backward(x, 1, g);
+        print(tensor_rms_axis(x, 1)[0]);
+        print(dx[0][0]);
+        print(dx[0][1]);
+    "#;
+    assert_eq!(numbers(source), [0.0, 0.5, 0.0]);
+}

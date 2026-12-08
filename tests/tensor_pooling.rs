@@ -550,3 +550,129 @@ fn generated_average_pool2d_matches_independent_reference_without_padding() {
         }
     }
 }
+
+#[test]
+fn average_pool_recovers_finite_means_when_unscaled_sums_overflow() {
+    let max = f64::MAX;
+    for sign in [1.0, -1.0] {
+        let a = t(&[sign * max, sign * max], &[2]);
+        assert_eq!(
+            avg_pool1d(&a, 2, 1, 0, 0, LIMITS).unwrap(),
+            t(&[sign * max], &[1])
+        );
+        let b = t(&[sign * max, sign * max], &[1, 2]);
+        assert_eq!(
+            avg_pool2d(&b, 1, 2, 1, 1, 0, 0, 1, 1, LIMITS).unwrap(),
+            t(
+                &[sign * (max / 2.0), sign * max, sign * (max / 2.0)],
+                &[1, 3]
+            )
+        );
+    }
+}
+
+#[test]
+fn average_pool_overflow_replay_preserves_subnormal_ties_to_even() {
+    let max = f64::MAX;
+    let least = f64::from_bits(1);
+    for (units, rounded) in [(3, 0.0), (9, 2.0 * least)] {
+        let cells = [max, max, -max, -max, units as f64 * least, 0.0];
+        assert_eq!(
+            avg_pool1d(&t(&cells, &[6]), 6, 1, 0, 0, LIMITS).unwrap(),
+            t(&[rounded], &[1])
+        );
+        assert_eq!(
+            avg_pool2d(&t(&cells, &[2, 3]), 2, 3, 1, 1, 0, 0, 0, 0, LIMITS).unwrap(),
+            t(&[rounded], &[1, 1])
+        );
+    }
+}
+
+#[test]
+fn average_pool_exact_replay_is_metered_without_a_second_buffer() {
+    let a = t(&[f64::MAX; 2], &[2]);
+    let limits = |max_steps| TensorLimits {
+        max_steps,
+        max_vector_bytes: 8,
+    };
+    let ordinary = t(&[2.0; 2], &[2]);
+    assert_eq!(
+        avg_pool1d(&ordinary, 2, 1, 0, 0, limits(10)).unwrap(),
+        t(&[2.0], &[1])
+    );
+    assert_eq!(
+        avg_pool1d(&a, 2, 1, 0, 0, limits(1_099)).unwrap_err().kind,
+        Kind::ExecutionLimit
+    );
+    assert_eq!(
+        avg_pool1d(&a, 2, 1, 0, 0, limits(1_100)).unwrap(),
+        t(&[f64::MAX], &[1])
+    );
+}
+
+#[test]
+fn average_pool_adjoint_accumulates_subnormals_before_dividing() {
+    let least = f64::from_bits(1);
+    for sign in [1.0, -1.0] {
+        let line = t(&[sign * least; 2], &[2]);
+        assert_eq!(
+            avg_pool1d_backward(&[3], 2, 1, 0, 0, &line, LIMITS).unwrap(),
+            t(&[0.0, sign * least, 0.0], &[3])
+        );
+        let grid = t(&[sign * least; 4], &[2, 2]);
+        assert_eq!(
+            avg_pool2d_backward(&[3, 3], 2, 2, 1, 1, 0, 0, 0, 0, &grid, LIMITS).unwrap(),
+            t(
+                &[0.0, 0.0, 0.0, 0.0, sign * least, 0.0, 0.0, 0.0, 0.0],
+                &[3, 3]
+            )
+        );
+    }
+}
+
+#[test]
+fn average_pool_adjoint_rescue_retains_work_and_output_quota_boundaries() {
+    let limits = |max_steps| TensorLimits {
+        max_steps,
+        max_vector_bytes: 24,
+    };
+    let ordinary = t(&[2.0, 2.0], &[2]);
+    assert_eq!(
+        avg_pool1d_backward(&[3], 2, 1, 0, 0, &ordinary, limits(30)).unwrap(),
+        t(&[1.0, 2.0, 1.0], &[3])
+    );
+    let least = f64::from_bits(1);
+    let tiny = t(&[least; 2], &[2]);
+    assert_eq!(
+        avg_pool1d_backward(&[3], 2, 1, 0, 0, &tiny, limits(1_119))
+            .unwrap_err()
+            .kind,
+        Kind::ExecutionLimit
+    );
+    assert_eq!(
+        avg_pool1d_backward(&[3], 2, 1, 0, 0, &tiny, limits(1_120)).unwrap(),
+        t(&[0.0, least, 0.0], &[3])
+    );
+
+    // Division by one must not trigger the exact retry.
+    assert_eq!(
+        avg_pool1d_backward(&[2], 1, 1, 0, 0, &tiny, limits(10)).unwrap(),
+        tiny
+    );
+}
+
+#[test]
+fn average_pool_adjoint_recovers_finite_results_after_divide_first_overflow() {
+    let max = f64::MAX;
+    let edge = 2.0 * (max / 3.0);
+    let g = t(&[max; 3], &[3]);
+    assert_eq!(
+        avg_pool1d_backward(&[3], 3, 1, 1, 1, &g, LIMITS).unwrap(),
+        t(&[edge, max, edge], &[3])
+    );
+    let opposite = t(&[max, -max, max], &[3]);
+    assert_eq!(
+        avg_pool1d_backward(&[3], 3, 1, 1, 1, &opposite, LIMITS).unwrap(),
+        t(&[0.0, max / 3.0, 0.0], &[3])
+    );
+}

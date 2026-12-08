@@ -53,6 +53,8 @@ sum would enter the subnormal range. Otherwise it halves the ordinate sum
 first, preserving narrow widths. This prevents prematurely rounding the
 half-sum when only the final product needs subnormal rounding. If the
 ordinate sum overflows, it halves both finite ordinates before adding.
+If only the coordinate width overflows, it computes a finite half-width
+from the separately halved endpoints before scaling the ordinate sum.
 Contributions are combined with ordered Neumaier compensation. This
 is **not** exact integration and does not guarantee correct rounding.
 Cancellation can amplify the relative error of rounded individual
@@ -62,16 +64,18 @@ for their absolute magnitudes, not only the final answer's ULP.
 The slope on each interval is `(y[i+1] - y[i]) / (x[i+1] - x[i])`.
 If the ordinate subtraction overflows, the kernel tries dividing each
 ordinate by the width first, which can recover a finite quotient.
-It rejects a slope that cannot be represented as a finite float.
+For an unrepresentable coordinate width, it computes a finite half-width
+and scales the ordinate difference consistently. It rejects a slope that
+cannot be represented as a finite float.
 
 The kernels reject:
 
 - Incompatible vector lengths: **E0032**, not silent truncation.
 - Fewer than two samples or duplicate/descending coordinates: **E0034**.
-- Non-finite coordinate widths, contributions, slopes, or running sum:
+- Non-finite contributions, slopes, or running sum:
   **E0031**. All input elements themselves must already be finite.
 
-Numerical operations reject intermediate overflow even when some
+Other intermediate overflow can still be rejected even when some
 real-number regrouping might produce a finite answer. Integration has
 the usual trapezoidal discretization error. Secant slopes are interval
 averages, not exact point derivatives.

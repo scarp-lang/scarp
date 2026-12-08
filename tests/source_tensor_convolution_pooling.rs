@@ -435,3 +435,36 @@ fn two_dimensional_pooling_can_preserve_empty_spatial_axes() {
     "#;
     assert_eq!(output(source), "tensor<float, 0, 2> []\n");
 }
+
+#[test]
+fn average_pool_overflow_fallback_keeps_the_full_padding_denominator() {
+    let source = r#"
+        bind line: tensor<float, 2> = [1.7976931348623157e308, 1.7976931348623157e308];
+        bind grid: tensor<float, 1, 2> = [[1.7976931348623157e308, 1.7976931348623157e308]];
+        print(tensor_avg_pool1d(line, 3, 1, 1, 1)[0]);
+        print(tensor_avg_pool2d(grid, 2, 2, 1, 1, 1, 0, 0, 0)[0][0]);
+    "#;
+    let result = output(source);
+    let actual: Vec<_> = result
+        .lines()
+        .map(|line| line.parse::<f64>().unwrap())
+        .collect();
+    assert_eq!(actual, [2.0 * (f64::MAX / 3.0), f64::MAX / 2.0]);
+}
+
+#[test]
+fn average_pool_backward_preserves_subnormal_cotangents_in_overlapping_windows() {
+    let source = r#"
+        bind x:tensor<float, 2> = [0.0, 0.0];
+        bind g:tensor<float, 3> = [5.0e-324, 5.0e-324, 5.0e-324];
+        bind dx = tensor_avg_pool1d_backward(x, 2, 1, 1, 1, g);
+        print(dx[0]);
+        print(dx[1]);
+    "#;
+    let result = output(source);
+    let cells: Vec<_> = result
+        .lines()
+        .map(|line| line.parse::<f64>().unwrap())
+        .collect();
+    assert_eq!(cells, [f64::from_bits(1); 2]);
+}

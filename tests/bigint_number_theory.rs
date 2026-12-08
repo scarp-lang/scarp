@@ -354,3 +354,86 @@ fn wide_native_gcd_allocates_only_materialized_result_limbs() {
         Kind::ExecutionLimit,
     );
 }
+
+#[test]
+fn integer_sqrt_handles_unsigned_word_ceiling_and_wide_neighbor() {
+    let source = r#"
+        print(bigint_sqrt(bigint("18446744073709551615")));
+        print(bigint_sqrt(bigint("18446744073709551616")));
+        print(bigint_sqrt(bigint("340282366920938463426481119284349108224")));
+        print(bigint_sqrt(bigint("340282366920938463426481119284349108225")));
+        print(bigint_sqrt(bigint("340282366920938463463374607431768211455")));
+        print(bigint_sqrt(bigint("340282366920938463463374607431768211456")));
+    "#;
+    assert_eq!(
+        run(source),
+        concat!(
+            "4294967295\n",
+            "4294967296\n",
+            "18446744073709551614\n",
+            "18446744073709551615\n",
+            "18446744073709551615\n",
+            "18446744073709551616\n"
+        )
+    );
+}
+
+#[test]
+fn integer_sqrt_floors_neighbors_across_all_word_bits() {
+    let mut src = String::new();
+    let mut expected = String::new();
+    for shift in 1..64 {
+        let root = (1_u128 << shift) + 1;
+        let square = root * root;
+        for (n, result) in [(square - 1, root - 1), (square, root), (square + 1, root)] {
+            src.push_str(&format!("print(bigint_sqrt(bigint(\"{n}\")));\n"));
+            expected.push_str(&format!("{result}\n"));
+        }
+    }
+    assert_eq!(run(&src), expected);
+}
+
+#[test]
+fn mixed_width_lcm_reuses_divisible_magnitude_under_input_only_budget() {
+    let wide = "18446744073709551615".repeat(4);
+    let options = ExecutionOptions {
+        max_bigint_bytes: 48,
+        ..ExecutionOptions::default()
+    };
+    for (left, right) in [
+        (format!("-{wide}"), "18446744073709551615".into()),
+        ("-18446744073709551615".into(), wide.clone()),
+    ] {
+        let source =
+            format!(r#"print("pending"); print(bigint_lcm(bigint("{left}"),bigint("{right}")));"#);
+        let mut stdout = Vec::new();
+        scarp::run_with_options(&source, &mut stdout, options).unwrap();
+        assert_eq!(
+            String::from_utf8(stdout).unwrap(),
+            format!("pending\n{wide}\n")
+        );
+        assert!(scarp::check_with_options(&source, options).is_ok());
+        failure(
+            &source,
+            ExecutionOptions {
+                max_bigint_bytes: 47,
+                ..options
+            },
+            Kind::BigIntLimit,
+        );
+    }
+}
+
+#[test]
+fn mixed_width_lcm_reduces_a_partial_factor_and_preserves_output_digit_limit() {
+    let source = r#"print("pending"); print(bigint_lcm(bigint("-123456789012345678901234567892"),bigint("-14")));"#;
+    let options = ExecutionOptions {
+        max_bigint_digits: 30,
+        ..ExecutionOptions::default()
+    };
+    let mut stdout = Vec::new();
+    scarp::run_with_options(source, &mut stdout, options).unwrap();
+    assert_eq!(stdout, b"pending\n864197523086419752308641975244\n");
+    let too_large = r#"print("pending"); print(bigint_lcm(bigint("923456789012345678901234567890"),bigint("14")));"#;
+    failure(too_large, options, Kind::BigIntLimit);
+}

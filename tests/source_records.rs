@@ -303,3 +303,76 @@ fn record_resolution_rejects_mixed_deep_types_on_small_stack() {
         .join()
         .unwrap();
 }
+
+const MIXED_LAYOUT_CYCLE: &str = "record Outer { begin: record A }
+record A { next: variant B }
+variant B { Wrap(record C) }
+record C { back: array<record A, 0> }
+";
+
+#[test]
+fn recursive_layout_reports_only_the_cycle_with_each_dependency_span() {
+    let err = error(MIXED_LAYOUT_CYCLE, DiagnosticKind::RecordDefinition);
+    let spelling = |span: scarp::diagnostics::Span| &MIXED_LAYOUT_CYCLE[span.start..span.end];
+    assert_eq!(spelling(err.span), "array<record A, 0>");
+    assert!(err.message.ends_with("A -> B -> C -> A"), "{err:?}");
+    assert!(!err.message.contains("Outer"));
+    assert_eq!(
+        err.related
+            .iter()
+            .map(|related| (spelling(related.span), related.message.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("A", "the cycle revisits this declaration"),
+            ("variant B", "\"A\" depends on \"B\" here"),
+            ("record C", "\"B\" depends on \"C\" here"),
+        ],
+    );
+    assert!(err.help.unwrap().contains("remove at least one"));
+
+    // A shared dependency in a DAG is not a back-edge. Check both orders
+    // with different sources to guard against a sticky recursion-frame stack.
+    for source in [
+        "record Root { x: record Left, y: record Right } record Left { v: record Leaf } record Right { v: record Leaf } record Leaf {}",
+        "record Leaf {} record Right { v: record Leaf } record Left { v: record Leaf } record Root { x: record Left, y: record Right }",
+    ] {
+        scarp::compile(source).unwrap();
+    }
+}
+
+#[test]
+fn cycle_notes_in_linked_sources_refer_to_the_owning_module() {
+    let loader = with_library(
+        "import \"panel.srp\" as panel; print(1);",
+        MIXED_LAYOUT_CYCLE,
+    );
+    let err = modules::compile_with_loader("main.srp", &loader, Default::default()).unwrap_err();
+    let rendered = err.render();
+    assert!(
+        err.diagnostic.message.ends_with("A -> B -> C -> A"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("$nominal:"));
+    for location in [
+        "panel.srp:2:8",
+        "panel.srp:2:18",
+        "panel.srp:3:18",
+        "panel.srp:4:18",
+    ] {
+        assert!(
+            rendered.contains(location),
+            "missing {location}: {rendered}"
+        );
+    }
+    assert!(!rendered.contains("main.srp:"));
+}
+
+#[test]
+fn self_recursive_variant_keeps_its_original_definition_diagnostic() {
+    let source = "variant Loop { Next(variant Loop) }";
+    let err = error(source, DiagnosticKind::VariantDefinition);
+    assert!(err.message.ends_with("Loop -> Loop"), "{err:?}");
+    assert_eq!(&source[err.span.start..err.span.end], "variant Loop");
+    // Direct recursion needs no repeated dependency note.
+    assert_eq!(err.related.len(), 1);
+}

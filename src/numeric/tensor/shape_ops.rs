@@ -8,11 +8,11 @@
 use crate::{
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     limits::Budget,
-    numeric::{buffer, compensated, length_error},
+    numeric::{buffer, length_error},
     value::{finite_number, NumericTensor, MAX_TENSOR_RANK, MAX_VECTOR_LENGTH},
 };
 
-use super::{finish, TensorLimits};
+use super::{exact_sum::sum_with_overflow_fallback, finish, TensorLimits};
 
 fn shape_error(message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::VectorLength, Span::default(), message)
@@ -333,9 +333,9 @@ pub(crate) fn repeat_axis_backward_with_budget(
                 let terms = (0..repeats).map(|copy| {
                     let repeated = index * repeats + copy;
                     let offset = group_start + repeated * inner + inner_index;
-                    Ok(upstream.cells()[offset].get())
+                    upstream.cells()[offset].get()
                 });
-                output.push(finite_number(compensated(terms, span)?, span)?);
+                output.push(sum_with_overflow_fallback(terms, budget, span)?);
             }
         }
     }

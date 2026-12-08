@@ -1327,3 +1327,60 @@ fn exact_mean_replay_charges_work_without_allocating_additional_vectors() {
         Kind::VectorBudget,
     );
 }
+
+#[test]
+fn rms_backward_uses_the_unrounded_norm_of_subnormal_groups() {
+    let tiny = f64::from_bits(1);
+    let a = t(&[tiny, 0.0, 0.0, 0.0], &[4]);
+    let up = t(&[1.0], &[]);
+    assert_eq!(rms_axis(&a, 0, false, LIMITS).unwrap(), t(&[0.0], &[]));
+    assert_eq!(
+        rms_axis_backward(&a, 0, false, &up, LIMITS).unwrap(),
+        t(&[0.5, 0.0, 0.0, 0.0], &[4])
+    );
+    let strided = t(&[tiny, -tiny, 0.0, -tiny, 0.0, 0.0, 0.0, 0.0], &[4, 2]);
+    let upstream = t(&[1.0, -2.0], &[1, 2]);
+    let got = values(&rms_axis_backward(&strided, 0, true, &upstream, LIMITS).unwrap());
+    let expected = [0.5, 0.5_f64.sqrt(), 0.0, 0.5_f64.sqrt(), 0.0, 0.0, 0.0, 0.0];
+    for (got, expected) in got.into_iter().zip(expected) {
+        assert!(
+            got == expected || got.to_bits().abs_diff(expected.to_bits()) <= 2,
+            "{got} != {expected}"
+        );
+    }
+}
+
+#[test]
+fn rms_backward_keeps_weighted_cells_of_extremely_different_magnitudes() {
+    let tiny = f64::from_bits(1);
+    let x = t(&[f64::MAX, tiny], &[2]);
+    let upstream = t(&[f64::MAX], &[]);
+    let result = rms_axis_backward(&x, 0, false, &upstream, LIMITS).unwrap();
+    assert_eq!(result.cells()[1].get().to_bits(), tiny.to_bits());
+}
+
+#[test]
+fn rms_backward_meters_range_rescue_without_an_intermediate_tensor() {
+    let limits = |max_steps, max_vector_bytes| TensorLimits {
+        max_steps,
+        max_vector_bytes,
+    };
+    let tiny = f64::from_bits(1);
+    let input = t(&[tiny, 0.0, 0.0, 0.0], &[4]);
+    let upstream = t(&[1.0], &[]);
+    let ordinary = t(&[1.0, 0.0, 0.0, 0.0], &[4]);
+    assert!(rms_axis_backward(&ordinary, 0, false, &upstream, limits(53, 32)).is_ok());
+    assert_eq!(
+        rms_axis_backward(&input, 0, false, &upstream, limits(77, 32))
+            .unwrap_err()
+            .kind,
+        Kind::ExecutionLimit
+    );
+    assert!(rms_axis_backward(&input, 0, false, &upstream, limits(78, 32)).is_ok());
+    assert_eq!(
+        rms_axis_backward(&input, 0, false, &upstream, limits(78, 31))
+            .unwrap_err()
+            .kind,
+        Kind::VectorBudget
+    );
+}

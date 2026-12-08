@@ -196,6 +196,42 @@ pub(in crate::numeric::tensor) fn grouped_sum_or_mean<I: Iterator<Item = f64>>(
     )
 }
 
+/// A pooling adjoint can have at most one term for each window tap. Keep
+/// ordinary divide-first arithmetic, but retry if dividing before combining
+/// overlapping nonzero terms can lose subnormal information.
+pub(in crate::numeric::tensor) fn pooling_adjoint_mean(
+    terms: impl Iterator<Item = f64> + Clone,
+    window: usize,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<f64, Diagnostic> {
+    debug_assert!((1..=MAX_VECTOR_LENGTH).contains(&window));
+    let mut nonzero_terms = 0;
+    let mut subnormal = false;
+    let ordinary = compensated(
+        terms.clone().map(|value| {
+            let scaled = value / window as f64;
+            if window > 1 && value != 0.0 {
+                nonzero_terms += 1;
+                subnormal |= !scaled.is_normal();
+            }
+            Ok(scaled)
+        }),
+        span,
+    );
+    if let Ok(sum) = ordinary {
+        if !subnormal || nonzero_terms < 2 {
+            return Ok(sum);
+        }
+    }
+    exact_dot(
+        terms.map(|x| (x, 1.0)),
+        window,
+        PostScale::IntegerDivisor(window),
+        budget,
+    )
+}
+
 fn exact_dot(
     terms: impl Iterator<Item = (f64, f64)>,
     upper_bound: usize,

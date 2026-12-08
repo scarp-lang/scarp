@@ -175,22 +175,68 @@ fn bigint_p0_limits_guard_digits_work_scratch_and_strings() {
         Kind::TextConstruction,
     );
     fails_atomically(
-        "print(\"uncommitted\"); print(bigint_bit_length(bigint(\"100000000000000000000\")));",
+        "print(\"uncommitted\"); print(bigint_bit_length(bigint(\"340282366920938463463374607431768211456\")));",
         ExecutionOptions {
-            max_bigint_bytes: 16,
+            max_bigint_bytes: 20,
             ..ExecutionOptions::default()
         },
         Kind::BigIntLimit,
     );
     fails_atomically(
-        "print(\"uncommitted\"); print(bigint_bit_length(bigint(\"100000000000000000000\")));",
+        "print(\"uncommitted\"); print(bigint_bit_length(bigint(\"340282366920938463463374607431768211456\")));",
         ExecutionOptions {
             limits: scarp::ExecutionLimits {
-                max_steps: 30,
+                max_steps: 60,
                 ..scarp::ExecutionLimits::default()
             },
             ..ExecutionOptions::default()
         },
         Kind::ExecutionLimit,
+    );
+}
+
+#[test]
+fn bounded_binary_inspection_needs_only_input_limbs() {
+    for (source, expected) in [
+        (
+            r#"bind x=bigint("170141183460469231731687303715884105728"); print(bigint_bit_length(x), bigint_log2(-x), bigint_is_power_of_two(x), bigint_is_power_of_two(-x));"#,
+            "128 127 true false\n",
+        ),
+        (
+            r#"bind x=bigint("340282366920938463463374607431768211455"); print(bigint_bit_length(-x), bigint_log2(x), bigint_is_power_of_two(x));"#,
+            "128 127 false\n",
+        ),
+    ] {
+        let opts = ExecutionOptions {
+            max_bigint_bytes: 20,
+            ..ExecutionOptions::default()
+        };
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        scarp::run_with_io_and_options(source, &mut stdout, &mut stderr, opts).unwrap();
+        assert_eq!(stdout, expected.as_bytes());
+        assert!(stderr.is_empty());
+    }
+}
+
+#[test]
+fn binary_inspection_agrees_with_fixed_width_oracle_around_powers() {
+    for shift in 1..128 {
+        let power = 1_u128 << shift;
+        for value in [power - 1, power, power + 1] {
+            let source = format!(
+                r#"bind x=bigint("{value}"); print(bigint_bit_length(-x), bigint_log2(x), bigint_is_power_of_two(x));"#
+            );
+            let width = 128 - value.leading_zeros();
+            assert_eq!(
+                execute(&source),
+                format!("{width} {} {}\n", width - 1, value.is_power_of_two()),
+            );
+        }
+    }
+    assert_eq!(
+        execute(
+            r#"bind x=bigint("340282366920938463463374607431768211456"); print(bigint_bit_length(x), bigint_log2(-x), bigint_is_power_of_two(x));"#
+        ),
+        "129 128 true\n"
     );
 }

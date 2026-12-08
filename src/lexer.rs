@@ -164,7 +164,14 @@ impl Lexer<'_> {
         while let Some(character) = self.peek() {
             let start = self.cursor;
             if character.is_whitespace() {
-                self.bump();
+                self.cursor += character.len_utf8();
+                // Continue across ASCII whitespace by bytes, then return to
+                // Unicode scalar classification at the next boundary. Include
+                // vertical tab: char::is_whitespace accepts it.
+                self.cursor += self.source.as_bytes()[self.cursor..]
+                    .iter()
+                    .take_while(|&&byte| matches!(byte, b'\t'..=b'\r' | b' '))
+                    .count();
                 continue;
             }
             if self.source[self.cursor..].starts_with("//") {

@@ -160,9 +160,15 @@ pub(super) fn collect(
 struct Builder<'a> {
     declarations: HashMap<&'a str, (Declaration<'a>, u32)>,
     layouts: Layouts,
-    active: Vec<&'a str>,
+    active: Vec<ActiveLayout<'a>>,
     registry: &'a mut TypeRegistryBuilder,
 }
+struct ActiveLayout<'a> {
+    name: &'a str,
+    /// The type annotation in the previous active layout that reached this one.
+    incoming: Span,
+}
+
 impl Builder<'_> {
     fn resolve(
         &mut self,
@@ -185,19 +191,48 @@ impl Builder<'_> {
         if actual != kind {
             return Err(unknown(kind, name, span));
         }
-        if self.active.contains(&declared_name) {
-            return Err(definition_error(
+        if let Some(start) = self
+            .active
+            .iter()
+            .position(|frame| frame.name == declared_name)
+        {
+            let cycle = &self.active[start..];
+            let labels: Vec<_> = cycle
+                .iter()
+                .map(|frame| display_name(frame.name))
+                .chain(std::iter::once(display_name(declared_name)))
+                .collect();
+            let mut diagnostic = definition_error(
                 kind,
                 span,
                 format!(
-                    "recursive {} layout for {:?}",
+                    "recursive {} layout for {:?}: {}",
                     kind.name(),
-                    display_name(name)
+                    display_name(declared_name),
+                    labels.join(" -> ")
                 ),
             )
-            .with_related(declaration_span, "the cycle revisits this declaration"));
+            .with_related(declaration_span, "the cycle revisits this declaration");
+            // The incoming span of the first cycle frame belongs to the
+            // acyclic prefix (or declaration); the final edge is the primary.
+            for (frame, dependency) in cycle.iter().zip(cycle.iter().skip(1)) {
+                diagnostic = diagnostic.with_related(
+                    dependency.incoming,
+                    format!(
+                        "{:?} depends on {:?} here",
+                        display_name(frame.name),
+                        display_name(dependency.name)
+                    ),
+                );
+            }
+            return Err(diagnostic.with_help(
+                "remove at least one embedded type dependency from this cycle; wrapping it in a collection does not break the cycle",
+            ));
         }
-        self.active.push(declared_name);
+        self.active.push(ActiveLayout {
+            name: declared_name,
+            incoming: span,
+        });
         let mut seen = HashMap::new();
         let mut members = Vec::new();
         let mut type_ids = Vec::new();

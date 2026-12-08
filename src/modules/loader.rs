@@ -67,7 +67,9 @@ pub trait SourceLoader {
     }
     /// Optional qualified-name prefix for diagnostics. Canonical identities
     /// still resolve imports and set a lower bound on expansion charges.
-    /// Distinct modules must use distinct qualified-name prefixes.
+    /// Distinct modules must use distinct effective prefixes, including
+    /// canonical identities for modules returning `None`. A collision is
+    /// rejected before linking.
     fn diagnostic_qualifier(&self, _identity: &str) -> Option<String> {
         None
     }

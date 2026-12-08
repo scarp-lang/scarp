@@ -1293,10 +1293,21 @@ impl<'a> Resolver<'a> {
         }
         let integer_count = matches!(operator, AssignmentOperator::Compound(op)
             if uses_integer_count(&expected_type, op));
+        let text_rhs = if expected_type == ValueType::String {
+            match operator {
+                AssignmentOperator::Compound(BinaryOperator::Add) => Some(ValueType::String),
+                AssignmentOperator::Compound(BinaryOperator::Multiply) => Some(ValueType::Integer),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        // Contextual inference and the final operand check must use the same
+        // type: text repetition takes an integer, not the target's string.
         let rhs = if integer_count {
             ValueType::Integer.into()
         } else {
-            expected_type.clone()
+            text_rhs.map_or_else(|| expected_type.clone(), SourceType::from)
         };
         let value = self.expression_with_expected(value, Some(&rhs))?;
         match operator {
@@ -1318,16 +1329,8 @@ impl<'a> Resolver<'a> {
                 let result = operation.infer_binary(left, right, operator_span)?;
                 require_type(&result, &expected_type, operator_span)?;
             }
-            AssignmentOperator::Compound(operator)
-                if expected_type == ValueType::String
-                    && matches!(operator, BinaryOperator::Add | BinaryOperator::Multiply) =>
-            {
-                let right_type = if operator == BinaryOperator::Add {
-                    ValueType::String
-                } else {
-                    ValueType::Integer
-                };
-                require_type(&value.kind, right_type, operator_span).map_err(|error| {
+            AssignmentOperator::Compound(_) if text_rhs.is_some() => {
+                require_type(&value.kind, &rhs, operator_span).map_err(|error| {
                     error.with_related(declaration, "the target binding is declared here")
                 })?;
             }
