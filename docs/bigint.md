@@ -81,6 +81,7 @@ runtime binding, not a folded library constant.
 | `bigint_pow_mod(x, exponent, modulus)` | Nonnegative residue for a nonnegative integer exponent and strictly positive BigInt modulus. Uses variable-time arithmetic. |
 | `bigint_pow_mod_big(x, exponent, modulus)` | Nonnegative residue for a nonnegative BigInt exponent and strictly positive BigInt modulus. Uses variable-time arithmetic. |
 | `bigint_divmod(a,b)` | `tuple<bigint,bigint>` with truncating quotient and dividend-signed remainder. Divisor must be nonzero. |
+| `bigint_floor_divmod(a,b)` | `tuple<bigint,bigint>` with floor quotient and divisor-signed nonzero remainder. Divisor must be nonzero. |
 | `bigint_extended_gcd(a,b)` | `tuple<bigint,bigint,bigint>` holding `(g,x,y)` with `g >= 0` and `a*x+b*y == g`. Both zero returns `(0,0,0)`. |
 | `bigint_crt(a,m,b,n)` | `tuple<bigint,bigint>` holding the least nonnegative value congruent to `a` modulo `m` and to `b` modulo `n`, and the positive period `lcm(m,n)`. Moduli must be positive, and inconsistent pairs report a numeric domain diagnostic. |
 
@@ -89,6 +90,17 @@ digit count against `--max-bigint-digits`. Radix formatting pays text allocation
 and work quotas. Modular multiplication intermediates pay the ordinary BigInt
 limits. Run [`examples/bigint_exact.srp`](../examples/bigint_exact.srp) with the
 development compiler.
+
+### Floor division (development)
+
+`bigint_floor_divmod(a,b)` returns the exact pair `(q,r)` with
+`a = q*b + r`, where `q = floor(a/b)`, `abs(r) < abs(b)`, and a
+nonzero `r` has the divisor's sign. For example, `-15` divided by
+`4` returns `(-4,1)`, while `15` divided by `-4` returns `(-4,-1)`.
+
+The ordinary `bigint_divmod`, `/`, and `%` still truncate toward
+zero with a dividend-signed remainder. A zero divisor is an error for
+both forms.
 
 ### Jacobi symbol (development)
 
@@ -141,6 +153,18 @@ Kummer's theorem reduces the computation to the number of base-`p` borrows
 in `n - k`. The implementation processes word-sized digit blocks with
 explicit work and scratch charges. Neither a factorial nor the potentially
 enormous binomial coefficient is constructed.
+
+### Prime factors of a factorial (development)
+
+`bigint_factorial_prime_valuation(n, p) -> bigint` gives the exponent
+of the prime `p` in `n!`. The index is a nonnegative `bigint`, and
+`p` is a prime `integer`, checked deterministically. For example,
+`bigint_factorial_prime_valuation(bigint("10"), 2)` returns the BigInt
+`8`. A prime greater than the index gives zero.
+
+The calculation uses Legendre's formula without expanding the factorial.
+Its output can exceed the `integer` range, and large calculations use a
+single metered limb buffer for base conversion and the final result.
 
 ### Powers with BigInt exponents
 

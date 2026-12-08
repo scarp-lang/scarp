@@ -39,6 +39,18 @@ const REGISTER_ARGUMENTS: usize = INTEGER_ARGUMENT_REGISTERS.len();
 const STACK_PROBE_INTERVAL: u32 = 4096; // Linux x86-64 base page size
 const TEMPORARY_REGISTER: u8 = 11; // R11, caller-saved by x86-64 SysV
 
+// Keep the small per-site representation private to a function. Calls and
+// public returns still use the low 32-bit status and high 32-bit span ABI.
+const EXPAND_FAILURE_PAYLOAD: &[u8] = &[
+    0x0f, 0xb6, 0xc2, // movzx eax, dl
+    0xc1, 0xea, 8, // shr edx, 8
+    0x48, 0xc1, 0xe2, 32, // shl rdx, 32
+    0x48, 0x09, 0xc2, // or rdx, rax
+];
+// MOV EDX saves five bytes per site. Require enough guaranteed emitted
+// metered guards to pay for the local decoder even before other checks.
+const COMPACT_FAILURE_MIN_SITES: usize = EXPAND_FAILURE_PAYLOAD.len() / 5 + 1;
+
 fn failure() -> Diagnostic {
     invalid(Span::default())
 }
@@ -46,6 +58,8 @@ fn failure() -> Diagnostic {
 struct Code {
     data: Vec<u8>,
     branches_to_failure: Vec<usize>,
+    packed_branches_to_failure: Vec<usize>,
+    pack_local_failures: bool,
     failure_spans: Vec<Span>,
     call_fixups: Vec<(usize, usize)>,
     // Keep the two existing kernel encodings byte-for-byte compatible.
@@ -85,6 +99,8 @@ impl Code {
         Ok(Self {
             data,
             branches_to_failure: Vec::new(),
+            packed_branches_to_failure: Vec::new(),
+            pack_local_failures: false,
             failure_spans: Vec::new(),
             call_fixups: Vec::new(),
             compact_function,
@@ -207,9 +223,28 @@ impl Code {
         self.push(&value.to_le_bytes())
     }
 
+    fn compact_frame(&self) -> bool {
+        self.metered && self.profile == NativeProfile::Scalar
+    }
+
+    fn adjust_stack(&mut self, bytes: u32, restore: bool) -> Result<(), Diagnostic> {
+        let mod_rm = if restore { 0xc4 } else { 0xec };
+        if self.compact_frame() {
+            // Group-one imm8 is sign-extended. In particular 0x80 would
+            // *reverse* a 128-byte adjustment, so it must use imm32.
+            if bytes == 0 {
+                return Ok(());
+            }
+            if let Ok(short) = i8::try_from(bytes) {
+                return self.push(&[0x48, 0x83, mod_rm, short as u8]);
+            }
+        }
+        self.push(&[0x48, 0x81, mod_rm])?;
+        self.push(&bytes.to_le_bytes())
+    }
+
     fn restore_stack_and_return(&mut self, bytes: u32) -> Result<(), Diagnostic> {
-        self.push(&[0x48, 0x81, 0xc4])?; // add rsp, imm32
-        self.push(&bytes.to_le_bytes())?;
+        self.adjust_stack(bytes, true)?;
         self.push(&[0xc3])
     }
 
@@ -248,8 +283,7 @@ impl Code {
             bytes -= STACK_PROBE_INTERVAL;
         }
         if bytes != 0 {
-            self.push(&[0x48, 0x81, 0xec])?;
-            self.push(&bytes.to_le_bytes())?;
+            self.adjust_stack(bytes, false)?;
         }
         Ok(())
     }
@@ -317,6 +351,19 @@ impl Code {
         status: u32,
         span_id: u32,
     ) -> Result<(), Diagnostic> {
+        if self.pack_local_failures {
+            if let Some(payload) = packed_failure_payload(status, span_id) {
+                self.packed_branches_to_failure
+                    .try_reserve(1)
+                    .map_err(|_| failure())?;
+                // MOV EDX writes the compact tag without clobbering flags.
+                self.push(&[0xba])?;
+                self.push(&payload.to_le_bytes())?;
+                let displacement = self.near_branch(condition)?;
+                self.packed_branches_to_failure.push(displacement);
+                return Ok(());
+            }
+        }
         self.branches_to_failure
             .try_reserve(1)
             .map_err(|_| failure())?;
@@ -469,11 +516,26 @@ impl Code {
 
     fn finish_checked_return(&mut self) -> Result<(), Diagnostic> {
         self.push(&[0x31, 0xd2])?; // success: xor edx, edx
-        if self.branches_to_failure.is_empty() {
+        let has_packed = !self.packed_branches_to_failure.is_empty();
+        if !has_packed && self.branches_to_failure.is_empty() {
             return Ok(());
         }
         let clear_failed_value = [0x31, 0xc0]; // failure: xor eax, eax
-        self.push(&[0xeb, clear_failed_value.len() as u8])?; // success skips failure
+        let packed_bytes = if has_packed {
+            EXPAND_FAILURE_PAYLOAD.len()
+        } else {
+            0
+        };
+        self.push(&[0xeb, (packed_bytes + clear_failed_value.len()) as u8])?;
+        if has_packed {
+            let packed_target = self.data.len();
+            self.push(EXPAND_FAILURE_PAYLOAD)?;
+            for displacement in self.packed_branches_to_failure.drain(..) {
+                patch_forward_branch(&mut self.data, displacement, packed_target)?;
+            }
+        }
+        // Callees already returned the full ABI payload. Never decode their
+        // propagated failures a second time.
         let failure_target = self.data.len();
         self.push(&clear_failed_value)?;
         for displacement in self.branches_to_failure.drain(..) {
@@ -481,6 +543,11 @@ impl Code {
         }
         Ok(())
     }
+}
+
+fn packed_failure_payload(status: u32, span_id: u32) -> Option<u32> {
+    let status = u8::try_from(status).ok()?;
+    (span_id <= 0x00ff_ffff).then(|| (span_id << 8) | u32::from(status))
 }
 
 fn comparison_condition(op: BinaryOperator, signed: bool, when_true: bool) -> Option<Condition> {
@@ -1016,6 +1083,20 @@ fn append_function(
     if program.is_bounded() != code.metered {
         return Err(failure());
     }
+    let statement_work = program.operations().iter().filter(|step| step.charge_work);
+    let expression_work = layout
+        .expressions
+        .iter()
+        .flatten()
+        .flat_map(|(expression, _)| &expression.steps)
+        .filter(|step| matches!(step.kind, Operation::Work));
+    code.pack_local_failures = code.compact_fixed_lanes()
+        && statement_work
+            .map(|_| ())
+            .chain(expression_work.map(|_| ()))
+            .take(COMPACT_FAILURE_MIN_SITES)
+            .count()
+            == COMPACT_FAILURE_MIN_SITES;
     let parameters = program.parameters();
     let register_count = parameters.min(REGISTER_ARGUMENTS);
     let registers = &INTEGER_ARGUMENT_REGISTERS[..register_count];
@@ -1041,7 +1122,28 @@ fn append_function(
     let mut offsets = Vec::with_capacity(program.operations().len() + 1);
     let mut branches = Vec::new();
     let mut returns = Vec::new();
-    for (step, planned) in program.operations().iter().zip(&layout.expressions) {
+    // A terminal Return may fall into the same success epilogue. Only
+    // proven emission-free retirement bookkeeping may follow it; never
+    // skip any other branch, value calculation or work charge.
+    let last_emitted_step = if code.compact_frame() {
+        program
+            .operations()
+            .iter()
+            .zip(&layout.expressions)
+            .rposition(|(step, expression)| {
+                step.charge_work
+                    || expression.is_some()
+                    || !matches!(step.kind, ProgramOp::Retire { .. })
+            })
+    } else {
+        None
+    };
+    for (pc, (step, planned)) in program
+        .operations()
+        .iter()
+        .zip(&layout.expressions)
+        .enumerate()
+    {
         offsets.push(code.data.len());
         if step.charge_work {
             code.charge_work(step.span)?;
@@ -1075,7 +1177,9 @@ fn append_function(
                 code.store_rax(home)?;
             }
             ProgramOp::Return { .. } => {
-                returns.push(code.jump()?);
+                if last_emitted_step != Some(pc) {
+                    returns.push(code.jump()?);
+                }
             }
             ProgramOp::JumpIfFalse { target, .. } => {
                 code.push(&[0x48, 0x85, 0xc0])?; // test rax, rax
@@ -1582,6 +1686,49 @@ mod encoding_tests {
     use super::*;
 
     #[test]
+    fn compact_failure_representation_rejects_truncation() {
+        for status in [0, 1, 14, 255] {
+            for span in [0, 1, 255, 256, 65535, 0x00ff_ffff] {
+                let local = packed_failure_payload(status, span).unwrap();
+                let restored = (u64::from(local >> 8) << 32) | u64::from(local & 0xff);
+                assert_eq!(restored, (u64::from(span) << 32) | u64::from(status));
+            }
+        }
+        assert!(packed_failure_payload(256, 0).is_none());
+        assert!(packed_failure_payload(7, 0x0100_0000).is_none());
+        assert!(packed_failure_payload(14, u32::MAX).is_none());
+    }
+
+    #[test]
+    fn compact_failure_and_full_call_fixups_land_on_different_entries() {
+        let mut code = Code::new(1, true).unwrap();
+        code.pack_local_failures = true;
+        code.branch_to_failure(Condition::Below, 4, 700).unwrap();
+        code.branch_to_failure(Condition::Equal, 2, 0x0100_0000)
+            .unwrap();
+        code.call(0).unwrap();
+        let local = code.packed_branches_to_failure[0];
+        let full = code.branches_to_failure.clone();
+        let start = code.data.len();
+        code.finish_checked_return().unwrap();
+        let destination = |displacement| {
+            let after = displacement + 4;
+            let offset = i32::from_le_bytes(code.data[displacement..after].try_into().unwrap());
+            after + usize::try_from(offset).unwrap()
+        };
+        assert_eq!(destination(local), start + 4);
+        assert_eq!(
+            &code.data[start + 4..start + 4 + EXPAND_FAILURE_PAYLOAD.len()],
+            EXPAND_FAILURE_PAYLOAD
+        );
+        assert!(full
+            .into_iter()
+            .all(|site| destination(site) == start + 4 + EXPAND_FAILURE_PAYLOAD.len()));
+        assert!(code.packed_branches_to_failure.is_empty());
+        assert!(code.branches_to_failure.is_empty());
+    }
+
+    #[test]
     fn local_division_branches_never_wrap_displacements() {
         let mut code = [0_u8; 130];
         patch_short_forward_branch(&mut code, 0, 128).unwrap();
@@ -1730,6 +1877,45 @@ mod encoding_tests {
             external_edge.steps[0].kind = Operation::Jump { target };
             assert!(comparison_guards(&external_edge).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn hosted_stack_adjustments_respect_signed_immediate_boundaries_and_full_pages() {
+        for (size, sub, add) in [
+            (0, &[][..], &[][..]),
+            (1, &[0x48, 0x83, 0xec, 1][..], &[0x48, 0x83, 0xc4, 1][..]),
+            (
+                127,
+                &[0x48, 0x83, 0xec, 127][..],
+                &[0x48, 0x83, 0xc4, 127][..],
+            ),
+            (
+                128,
+                &[0x48, 0x81, 0xec, 128, 0, 0, 0][..],
+                &[0x48, 0x81, 0xc4, 128, 0, 0, 0][..],
+            ),
+        ] {
+            let mut code = Code::new(0, true).unwrap();
+            code.metered = true;
+            code.allocate_stack(size).unwrap();
+            assert_eq!(code.data, sub);
+            code.restore_stack_and_return(size).unwrap();
+            assert_eq!(&code.data[sub.len()..code.data.len() - 1], add);
+            assert_eq!(code.data.last(), Some(&0xc3));
+        }
+
+        let mut code = Code::new(0, true).unwrap();
+        code.metered = true;
+        let size = 2 * STACK_PROBE_INTERVAL + 127;
+        code.allocate_stack(size).unwrap();
+        code.restore_stack_and_return(size).unwrap();
+        let probe = [0x48, 0x81, 0xec, 0, 0x10, 0, 0, 0xc6, 0x04, 0x24, 0];
+        assert_eq!(&code.data[..11], &probe);
+        assert_eq!(&code.data[11..22], &probe);
+        assert_eq!(&code.data[22..26], &[0x48, 0x83, 0xec, 127]);
+        assert_eq!(&code.data[26..29], &[0x48, 0x81, 0xc4]);
+        assert_eq!(&code.data[29..33], &size.to_le_bytes());
+        assert_eq!(&code.data[33..], &[0xc3]);
     }
 
     #[test]

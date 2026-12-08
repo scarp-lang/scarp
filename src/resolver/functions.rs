@@ -196,6 +196,10 @@ pub(super) fn build_call_graph(program: &mut ResolvedProgram, instance_origins: 
                 | ResolvedStatement::Update { value, .. }
                 | ResolvedStatement::TupleSet { value, .. }
                 | ResolvedStatement::Return { value: Some(value) } => expressions.push(value),
+                ResolvedStatement::ArraySet { index, value, .. } => {
+                    expressions.push(index);
+                    expressions.push(value);
+                }
                 ResolvedStatement::Call { expression } => expressions.push(expression),
                 ResolvedStatement::Assert { condition, .. }
                 | ResolvedStatement::JumpIfFalse { condition, .. } => expressions.push(condition),

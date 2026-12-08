@@ -25,6 +25,11 @@ run in order and may read earlier parameters. Recursive invocations have isolate
 frames. Eligible terminal self-calls replace their invocation state only after
 outgoing arguments have been evaluated; defaults, preconditions and budgets
 apply again to the next invocation. Postconditions prevent this optimization.
+After the call passes its resource checks, the evaluator moves its completed
+argument suffix directly into the callee's parameter slots. It needs no
+separate argument buffer and leaves any earlier expression values in the
+caller. During a terminal transfer outgoing values keep their ownership
+while the old bindings are cleared, including when the values share storage.
 
 The interpreter can also reuse one completed ordinary function frame's
 buffers within an execution. It removes values, supplied-argument flags and
@@ -111,7 +116,10 @@ visible ranges; tuples, arrays, lists, maps, records, and variants share
 immutable composite allocations. Returning a value or placing it in an
 immutable composite can extend its storage lifetime beyond its original
 binding's lexical scope. Destructuring produces independent value handles
-where the currently implemented type rules allow it.
+where the currently implemented type rules allow it. When visiting a nested
+pattern, the interpreter borrows the source with a small local cursor stack.
+Common shallow patterns need no cursor heap allocation; deeper patterns can
+spill the excess without changing binding order or payload/work charges.
 
 On normal scope exits, returns, breaks and continues, resolved retirement
 operations drop the corresponding frame-slot handles. Rust's reference-counted

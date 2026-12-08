@@ -287,5 +287,8 @@ control. Each fixture is limited to 1 MiB and must be a regular file within
 the project root. List mode and filters keep their existing behavior.
 
 An output mismatch reports the stream, zero-based byte offset, expected
-length and actual length. Expected and actual bytes are omitted from
-both JSON report versions. Project tests run without interactive prompts.
+length and actual length. If both streams differ, the same failed test
+reports both mismatches, stdout first, in the text and either JSON format.
+A compiler, fixture-load or runtime error still takes precedence over
+output comparison. Expected and actual bytes are omitted from reports.
+Project tests run without interactive prompts.

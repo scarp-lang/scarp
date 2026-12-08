@@ -25,6 +25,8 @@ pub(crate) enum TensorCall {
     SoftmaxCrossEntropy,
     SoftmaxCrossEntropyBackward,
     ClassTopK,
+    MaskedSoftmax,
+    MaskedSoftmaxBackward,
     EmbeddingLookup,
     EmbeddingLookupBackward,
     EmbeddingBag(EmbeddingBagMode),
@@ -41,6 +43,8 @@ pub(crate) enum TensorCall {
     Broadcast,
     Transpose,
     Concatenate,
+    StackPair,
+    StackPairBackward,
     ConcatenateBackward,
     Sum,
     SumAxis,
@@ -142,6 +146,8 @@ impl TensorCall {
             ("tensor_softmax_cross_entropy", false) => Self::SoftmaxCrossEntropy,
             ("tensor_softmax_cross_entropy", true) => Self::SoftmaxCrossEntropyBackward,
             ("tensor_class_topk", false) => Self::ClassTopK,
+            ("tensor_masked_softmax", false) => Self::MaskedSoftmax,
+            ("tensor_masked_softmax", true) => Self::MaskedSoftmaxBackward,
             ("tensor_embedding_lookup", false) => Self::EmbeddingLookup,
             ("tensor_embedding_lookup", true) => Self::EmbeddingLookupBackward,
             ("tensor_embedding_bag_sum", false) => Self::EmbeddingBag(EmbeddingBagMode::Sum),
@@ -182,6 +188,8 @@ impl TensorCall {
             ("tensor_avg_pool2d", true) => Self::AveragePool2dBackward,
             ("tensor_max_pool2d", true) => Self::MaxPool2dBackward,
             ("tensor_concat", true) => Self::ConcatenateBackward,
+            ("tensor_stack", false) => Self::StackPair,
+            ("tensor_stack", true) => Self::StackPairBackward,
             ("tensor_reshape", false) => Self::Reshape,
             ("tensor_broadcast", false) => Self::Broadcast,
             ("tensor_transpose", false) => Self::Transpose,
@@ -275,6 +283,7 @@ impl TensorCall {
             Self::Unary(_) | Self::MathUnary(_) | Self::Transpose | Self::Sum | Self::Item => 1..=1,
             Self::Binary(_)
             | Self::ClassTopK
+            | Self::MaskedSoftmax
             | Self::EmbeddingLookup
             | Self::Pairwise(_)
             | Self::Matmul
@@ -291,6 +300,7 @@ impl TensorCall {
             | Self::ReverseAxis
             | Self::CumulativeSumAxis => 2..=2,
             Self::BinaryBackward(_)
+            | Self::MaskedSoftmaxBackward
             | Self::EmbeddingLookupBackward
             | Self::PairwiseBackward(_)
             | Self::MatmulBackward
@@ -304,8 +314,9 @@ impl TensorCall {
             | Self::NormalizeAxisBackward
             | Self::ReverseAxisBackward
             | Self::CumulativeSumAxisBackward
-            | Self::Concatenate => 3..=3,
-            Self::ConcatenateBackward | Self::SliceAxis => 4..=4,
+            | Self::Concatenate
+            | Self::StackPair => 3..=3,
+            Self::ConcatenateBackward | Self::SliceAxis | Self::StackPairBackward => 4..=4,
             Self::SliceAxisBackward => 5..=5,
         };
         if !exact.contains(&arguments.len()) || arguments.iter().any(|arg| arg.label.is_some()) {
@@ -392,6 +403,24 @@ impl TensorCall {
                 } else {
                     source_shape(result, span)
                 }
+            }
+            Self::MaskedSoftmax | Self::MaskedSoftmaxBackward => {
+                let mask = arguments[1].expression;
+                let mask_span = syntax.nodes()[mask].span;
+                let array = types[mask].as_array().ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagnosticKind::TypeMismatch,
+                        mask_span,
+                        "masked softmax requires a fixed Boolean array",
+                    )
+                })?;
+                crate::resolver::require_type(array.element(), ValueType::Boolean, mask_span)?;
+                tensor::masked_softmax::width_for_mask(shape, array.len())
+                    .map_err(|error| shape_error(span, error.message))?;
+                if matches!(self, Self::MaskedSoftmaxBackward) {
+                    same_shape(shape, operand(2)?, span)?;
+                }
+                Ok(types[arguments[0].expression].clone())
             }
             Self::ClassTopK => {
                 let (batch, classes) = tensor::classification::logits_shape(shape)
@@ -499,6 +528,20 @@ impl TensorCall {
                     target[axis] = shape[from];
                 }
                 source_shape(&target[..shape.len()], span)
+            }
+            Self::StackPair | Self::StackPairBackward => {
+                let axis = static_axis(syntax, arguments[2].expression)?;
+                let mut result = [0; MAX_TENSOR_RANK];
+                let rank = tensor::stack_shape(shape, operand(1)?, axis, &mut result)
+                    .map_err(|error| shape_error(span, error.message))?;
+                if matches!(self, Self::StackPairBackward) {
+                    same_shape(&result[..rank], operand(3)?, span)?;
+                    let kind = types[arguments[0].expression].clone();
+                    Ok(SourceType::tuple(vec![kind.clone(), kind])
+                        .expect("two stack gradients fit the tuple"))
+                } else {
+                    source_shape(&result[..rank], span)
+                }
             }
             Self::Concatenate | Self::ConcatenateBackward => {
                 let other = operand(1)?;
@@ -1044,6 +1087,23 @@ impl TensorCall {
                     budget,
                 )?
             }
+            Self::MaskedSoftmax => tensor::masked_softmax::masked_softmax_with_budget(
+                input,
+                tensor::masked_softmax::Mask::Source(
+                    args[1].as_array().expect("typed Boolean mask").elements(),
+                ),
+                budget,
+            )?,
+            Self::MaskedSoftmaxBackward => {
+                tensor::masked_softmax::masked_softmax_backward_with_budget(
+                    input,
+                    tensor::masked_softmax::Mask::Source(
+                        args[1].as_array().expect("typed Boolean mask").elements(),
+                    ),
+                    tensor_arg(2),
+                    budget,
+                )?
+            }
             Self::ClassTopK => {
                 let (indices, scores) =
                     tensor::classification::class_topk_with_budget(input, axis_arg(1), budget)?;
@@ -1123,6 +1183,18 @@ impl TensorCall {
                 }
             }
             Self::Transpose => tensor::transpose_with_budget(input, budget, span)?,
+            Self::StackPair => {
+                tensor::stack_pair_with_budget(input, tensor_arg(1), axis_arg(2), budget)?
+            }
+            Self::StackPairBackward => {
+                let (left, right) = tensor::stack_pair_backward_with_budget(
+                    input.shape(),
+                    axis_arg(2),
+                    tensor_arg(3),
+                    budget,
+                )?;
+                return crate::evaluator::make_tuple([wrap(left), wrap(right)], budget, span);
+            }
             Self::Concatenate => {
                 tensor::concatenate_with_budget(input, tensor_arg(1), axis_arg(2), budget)?
             }

@@ -185,7 +185,8 @@ fn straight_line_entry_uses_r11_and_a_smaller_frame() {
     let start = read(header + 24);
     let code = &bytes[start..start + read(header + 32)];
     assert_eq!(&code[..6], &[0x41, 0xba, 100, 0, 0, 0]); // mov r10d, 100
-    assert_eq!(&code[6..13], &[0x48, 0x81, 0xec, 24, 0, 0, 0]); // sub rsp, 24
+    assert_eq!(&code[6..10], &[0x48, 0x83, 0xec, 24]); // sub rsp, 24
+    assert_eq!(&code[code.len() - 5..], &[0x48, 0x83, 0xc4, 24, 0xc3]);
     assert!(code.windows(3).any(|bytes| bytes == [0x49, 0x89, 0xc3])); // mov r11, rax
     assert!(code.windows(3).any(|bytes| bytes == [0x4c, 0x89, 0xd8])); // mov rax, r11
 }

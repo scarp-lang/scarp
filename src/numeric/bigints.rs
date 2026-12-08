@@ -95,6 +95,17 @@ pub(super) fn evaluate(
             .expect("typed bigint")
             .mod_inverse(args[1].as_bigint().expect("typed bigint"), budget, span)
             .map(Value::BigInt),
+        Builtin::BigIntFactorialPrimeValuation => args[0]
+            .as_bigint()
+            .expect("typed bigint")
+            .factorial_prime_valuation(
+                args[1].as_integer().expect("typed integer"),
+                budget,
+                span,
+                argument_span(0),
+                argument_span(1),
+            )
+            .map(Value::BigInt),
         Builtin::BigIntFactorial => BigInt::factorial(
             args[0].as_integer().expect("typed integer"),
             budget,

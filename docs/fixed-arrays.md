@@ -169,3 +169,14 @@ Two nonempty operands require one new backing buffer and work proportional to
 M + N. The runtime charges the array quota before reserving that buffer.
 The [runnable example](../examples/array_concat.srp) joins measurements while
 preserving the original two-element array.
+
+## Indexed assignment to a mutable binding
+
+A fixed array held in a `var` can use `items[index] = replacement`. The index
+is a zero-based `integer` expression. It is evaluated once and checked against
+the array length before evaluating the replacement. An out-of-range index
+fails without evaluating the replacement. Unchanged aliases keep their old
+array, and a successful operation uses the same cumulative array snapshot
+budget as `array_set`. No compound indexed operators are supported;
+write `items[index] = ...`. Tuples still require a source integer literal
+index. The fixed-array assignment form runs only in the interpreter.

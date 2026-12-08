@@ -85,6 +85,7 @@ enum Operation {
     EmbeddingBag(usize, usize, usize, EmbeddingBagMode),
     Attention([usize; 3], BooleanConfig),
     Classification(usize, ClassifierConfig),
+    MaskedSoftmax(usize, usize),
     Unary(TensorUnary, usize),
     MathUnary(TensorMathUnary, usize),
     Loss(TensorLoss, usize, usize),
@@ -92,6 +93,7 @@ enum Operation {
     Broadcast(usize),
     Transpose(usize),
     Concatenate(usize, usize, usize),
+    StackPair(usize, usize, usize),
     SumAxis(usize, usize),
     MeanAxis(usize, usize),
     VarianceAxis(usize, usize),
@@ -241,6 +243,7 @@ impl Operation {
             }
             Self::Attention(operands, mask) => Self::Attention(operands.map(index), mask),
             Self::Classification(a, config) => Self::Classification(index(a), config),
+            Self::MaskedSoftmax(a, mask) => Self::MaskedSoftmax(index(a), mask),
             Self::Unary(op, a) => Self::Unary(op, index(a)),
             Self::MathUnary(op, a) => Self::MathUnary(op, index(a)),
             Self::Loss(op, a, b) => Self::Loss(op, index(a), index(b)),
@@ -248,6 +251,7 @@ impl Operation {
             Self::Broadcast(a) => Self::Broadcast(index(a)),
             Self::Transpose(a) => Self::Transpose(index(a)),
             Self::Concatenate(a, b, axis) => Self::Concatenate(index(a), index(b), axis),
+            Self::StackPair(a, b, axis) => Self::StackPair(index(a), index(b), axis),
             Self::SumAxis(a, axis) => Self::SumAxis(index(a), axis),
             Self::MeanAxis(a, axis) => Self::MeanAxis(index(a), axis),
             Self::VarianceAxis(a, axis) => Self::VarianceAxis(index(a), axis),
@@ -415,6 +419,13 @@ impl TensorGraph {
                         TensorCall::Pairwise(metric) => {
                             Operation::Pairwise(metric, first, arguments[1].expression)
                         }
+                        TensorCall::MaskedSoftmax => {
+                            let at = ungrouped(syntax, arguments[1].expression);
+                            let node = &syntax.nodes()[at];
+                            let mask=slots[at].filter(|_|matches!(node.kind,ExpressionKind::Name(_)))
+                                .ok_or_else(||error(node.span,"softmax mask in a tensor gradient must be a named Boolean array"))?;
+                            Operation::MaskedSoftmax(first, mask)
+                        }
                         TensorCall::SoftmaxCrossEntropy => Operation::Classification(
                             first,
                             ClassifierConfig::compile(
@@ -439,6 +450,11 @@ impl TensorGraph {
                         TensorCall::Reshape => Operation::Reshape(first),
                         TensorCall::Broadcast => Operation::Broadcast(first),
                         TensorCall::Transpose => Operation::Transpose(first),
+                        TensorCall::StackPair => Operation::StackPair(
+                            first,
+                            arguments[1].expression,
+                            source_tensor::static_axis(syntax, arguments[2].expression)?,
+                        ),
                         TensorCall::Concatenate => Operation::Concatenate(
                             first,
                             arguments[1].expression,
@@ -711,6 +727,12 @@ impl TensorGraph {
                     input(table), embedding_indices(environment, indices), embedding_indices(environment, offsets), mode, budget,
                 ),
                 Operation::Pairwise(metric, a, b) => tensor::pairwise::pairwise_with_budget(metric, input(a), input(b), budget),
+                Operation::MaskedSoftmax(a, mask) => {
+                    let enabled = environment[mask].as_array().expect("typed Boolean mask").elements();
+                    tensor::masked_softmax::masked_softmax_with_budget(
+                        input(a),tensor::masked_softmax::Mask::Source(enabled),budget,
+                    )
+                }
                 Operation::Classification(a, config) => {
                     let (labels, smoothing) = config.read(environment);
                     tensor::classification::softmax_cross_entropy_with_budget(input(a), labels, smoothing, budget)
@@ -730,6 +752,8 @@ impl TensorGraph {
                 Operation::Transpose(a) => {
                     tensor::transpose_with_budget(input(a), budget, node.span)
                 }
+                Operation::StackPair(a,b,axis) =>
+                    tensor::stack_pair_with_budget(input(a),input(b),axis,budget),
                 Operation::Concatenate(a, b, axis) => {
                     tensor::concatenate_with_budget(input(a), input(b), axis, budget)
                 }
@@ -861,7 +885,7 @@ impl TensorGraph {
             .rev()
         {
             if let Some(upstream) = gradients[id].take() {
-                self.backward(node, &upstream, values, gradients, budget, environment)
+                self.backward(id, &upstream, values, gradients, budget, environment)
                     .map_err(|err| at(err, node.span))?;
             }
             // All consumers are later in the topological order and have run.
@@ -900,7 +924,7 @@ impl TensorGraph {
 
     fn backward(
         &self,
-        node: &Node,
+        id: usize,
         upstream: &NumericTensor,
         values: &[Option<NumericTensor>],
         gradients: &mut [Option<NumericTensor>],
@@ -925,6 +949,7 @@ impl TensorGraph {
             }
             Ok::<(), Diagnostic>(())
         };
+        let node = &self.nodes[id];
         match node.op {
             Operation::Input(_) => Ok(()),
             Operation::Resize(a, geometry, align) => {
@@ -964,6 +989,14 @@ impl TensorGraph {
                 )?;
                 add(gradients, table, derivative, budget)
             }
+            Operation::MaskedSoftmax(a, _) => {
+                let gradient = tensor::masked_softmax::masked_softmax_from_primal(
+                    input(id),
+                    upstream,
+                    budget,
+                )?;
+                add(gradients, a, gradient, budget)
+            }
             Operation::Classification(a, config) => {
                 let (labels, smoothing) = config.read(environment);
                 let gradient = tensor::classification::softmax_cross_entropy_backward_with_budget(
@@ -999,6 +1032,7 @@ impl TensorGraph {
             | Operation::Matmul(a, b)
             | Operation::Pairwise(_, a, b)
             | Operation::Concatenate(a, b, _)
+            | Operation::StackPair(a, b, _)
             | Operation::Conv1d(a, b, _)
             | Operation::ConvTranspose1d(a, b, _)
             | Operation::Conv2d(a, b, _)
@@ -1023,6 +1057,12 @@ impl TensorGraph {
                     Operation::Matmul(_, _) => {
                         tensor::matmul_backward_with_budget(input(a), input(b), upstream, budget)?
                     }
+                    Operation::StackPair(_, _, axis) => tensor::stack_pair_backward_with_budget(
+                        input(a).shape(),
+                        axis,
+                        upstream,
+                        budget,
+                    )?,
                     Operation::Concatenate(_, _, axis) => tensor::concatenate_backward_with_budget(
                         input(a).shape(),
                         input(b).shape(),

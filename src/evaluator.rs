@@ -85,7 +85,7 @@ pub(crate) enum Evaluation {
     },
     Call {
         node: usize,
-        arguments: Vec<Value>,
+        argument_count: usize,
         span: Span,
     },
 }
@@ -175,11 +175,19 @@ impl Workspace {
             } else {
                 crate::input::unavailable(span)
             }),
-            Evaluation::Call { span, .. } => Err(Diagnostic::new(
-                DiagnosticKind::FunctionUnsupported,
+            Evaluation::Call {
+                argument_count,
                 span,
-                "user calls require a program execution frame",
-            )),
+                ..
+            } => {
+                // This evaluator has no frame to receive the evaluated arguments.
+                drop(self.take_call_arguments(argument_count));
+                Err(Diagnostic::new(
+                    DiagnosticKind::FunctionUnsupported,
+                    span,
+                    "user calls require a program execution frame",
+                ))
+            }
         }
     }
 
@@ -197,6 +205,12 @@ impl Workspace {
     ) -> Result<(), Diagnostic> {
         self.values.extend([Value::Boolean(present), line]);
         finish_tuple(&mut self.values, 2, budget, span)
+    }
+
+    /// Move the evaluated suffix into its destination, without allocating an
+    /// intervening argument buffer or disturbing the caller's earlier values.
+    pub(crate) fn take_call_arguments(&mut self, count: usize) -> impl Iterator<Item = Value> + '_ {
+        self.values.drain(self.values.len() - count..)
     }
 
     pub(crate) fn accept(&mut self, value: Value) {
@@ -328,10 +342,13 @@ impl Workspace {
                                 tasks.push(Task::Visit(payload));
                             }
                         }
-                        ExpressionKind::Record { fields, .. } => {
+                        ExpressionKind::Record { base, fields, .. } => {
                             tasks.push(Task::Record(index, node.span));
                             for field in fields.iter().rev() {
                                 tasks.push(Task::Visit(field.expression));
+                            }
+                            if let Some(base) = base {
+                                tasks.push(Task::Visit(*base));
                             }
                         }
                         ExpressionKind::Field { receiver, .. } => {
@@ -489,29 +506,60 @@ impl Workspace {
                     )));
                 }
                 Task::Record(node, span) => {
-                    let resolver::NodeMetadata::Record { kind, order } =
-                        &expression.node_metadata[&node]
-                    else {
-                        unreachable!("resolved record constructor");
+                    let metadata = &expression.node_metadata[&node];
+                    let count = match metadata {
+                        resolver::NodeMetadata::Record { order, .. } => order.len(),
+                        resolver::NodeMetadata::RecordUpdate { order, .. } => order.len(),
+                        _ => unreachable!("resolved record expression"),
                     };
-                    budget.charge(order.len() as u64, span)?;
+                    budget.charge(count as u64, span)?;
                     budget.charge_nominal_allocation(
-                        RecordValue::allocation_bytes(order.len()),
+                        RecordValue::allocation_bytes(count),
                         span,
                         DiagnosticKind::RecordAllocation,
                     )?;
-                    let start = values.len() - order.len();
                     let mut fields = Vec::new();
-                    fields.try_reserve_exact(order.len()).map_err(|_| {
+                    fields.try_reserve_exact(count).map_err(|_| {
                         Diagnostic::new(
                             DiagnosticKind::RecordAllocation,
                             span,
                             "could not reserve record storage",
                         )
                     })?;
-                    for &input in order.iter() {
-                        fields.push(std::mem::replace(&mut values[start + input], Value::Unit));
-                    }
+                    let (kind, start) = match metadata {
+                        resolver::NodeMetadata::Record { kind, order } => {
+                            let start = values.len() - order.len();
+                            for &input in order.iter() {
+                                fields.push(std::mem::replace(
+                                    &mut values[start + input],
+                                    Value::Unit,
+                                ));
+                            }
+                            (kind, start)
+                        }
+                        resolver::NodeMetadata::RecordUpdate {
+                            kind,
+                            order,
+                            inputs,
+                        } => {
+                            let start = values.len() - inputs - 1;
+                            let Value::Record(base) =
+                                std::mem::replace(&mut values[start], Value::Unit)
+                            else {
+                                unreachable!("resolved nominal update source");
+                            };
+                            for (index, input) in order.iter().enumerate() {
+                                let value = if let Some(input) = input {
+                                    std::mem::replace(&mut values[start + 1 + input], Value::Unit)
+                                } else {
+                                    base.fields()[index].clone()
+                                };
+                                fields.push(value);
+                            }
+                            (kind, start)
+                        }
+                        _ => unreachable!("resolved record expression"),
+                    };
                     values.truncate(start);
                     values.push(Value::Record(RecordValue::from_checked(
                         kind.clone(),
@@ -1230,10 +1278,9 @@ impl Workspace {
                     });
                 }
                 Task::UserCall(node, count, span) => {
-                    let arguments = values.split_off(values.len() - count);
                     return Ok(Evaluation::Call {
                         node,
-                        arguments,
+                        argument_count: count,
                         span,
                     });
                 }
@@ -1618,7 +1665,7 @@ fn reserve_array_elements(
     Ok(elements)
 }
 
-fn snapshot_array(
+pub(crate) fn snapshot_array(
     array: &ArrayValue,
     budget: &mut Budget,
     span: Span,
@@ -1674,8 +1721,12 @@ fn evaluate_bigint_tuple(
     let a = values[start].as_bigint().expect("typed bigint");
     let b = values[start + 1].as_bigint().expect("typed bigint");
     match op {
-        BigIntTupleIntrinsic::DivMod => {
-            let (q, r) = crate::bigint::divmod(a, b, budget, divisor_span)?;
+        BigIntTupleIntrinsic::DivMod | BigIntTupleIntrinsic::FloorDivMod => {
+            let (q, r) = if op == BigIntTupleIntrinsic::FloorDivMod {
+                crate::bigint::floor_divmod(a, b, budget, divisor_span)?
+            } else {
+                crate::bigint::divmod(a, b, budget, divisor_span)?
+            };
             values.truncate(start);
             values.extend([Value::BigInt(q), Value::BigInt(r)]);
             finish_tuple(values, 2, budget, span)

@@ -24,3 +24,17 @@ The scalar C11 and ELF emitters diagnose record operations as unsupported.
 Run the task-panel model with `scarp exec examples/app_state.srp`. Its pure transition checks
 a title, returns a state and message tuple, and uses destructuring to read the result. The model
 changes the first entry of a fixed array and preserves a previously captured state.
+
+## Immutable field updates
+
+Use `new Task(previous) { done: true }` to build a new snapshot from an existing
+`Task`, replacing only the named fields. The source after `Task(` can be any
+expression of that exact nominal type. Scarp evaluates it once, then evaluates
+the replacement values in written order. All other fields are carried over
+unchanged; earlier copies still refer to their original value.
+
+Provide at least one field. Unknown fields, duplicate replacements, and a base
+of a different record type are errors, even if the record layouts match.
+The whole new value uses the normal cumulative record budget. When a record
+type is imported, qualify it as in ordinary construction:
+`new tasks.Task(previous) { done: true }`. This form is currently interpreter-only.

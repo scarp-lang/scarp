@@ -111,6 +111,11 @@ in-memory loader. There are no network imports, package downloads or search path
 | `max_imports` | 1,024 | Import declarations, including repeated aliases |
 | `max_expansion_bytes` | 8,388,608 | New symbol names and substituted string text |
 
+A depth failure points to an import edge that crosses the limit on a real
+entry-to-source path, including when an already-discovered dependency makes
+a later path deeper. The diagnostic includes up to eight preceding imports
+from that path in traversal order.
+
 Filesystem reads are bounded; custom loaders receive a byte allowance and their
 returned source lengths are checked again. Cached diamond dependencies still
 count toward the longest path. Zero limits are valid and enforced.

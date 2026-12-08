@@ -529,7 +529,10 @@ impl ModuleGraph {
                 child
             } else {
                 if stack.len() > self.limits.max_depth {
-                    return Err(limit(import.span, "import depth"));
+                    let path = stack[..stack.len() - 1]
+                        .iter()
+                        .map(|&(node, next)| self.modules[node].imports[next - 1].span);
+                    return Err(import_depth_error(import.span, path));
                 }
                 let child = self.load_one(
                     loader,
@@ -554,15 +557,56 @@ impl ModuleGraph {
                 let height = heights[*child]
                     .checked_add(1)
                     .ok_or_else(|| limit(import.span, "import depth"))?;
-                if height > self.limits.max_depth {
-                    return Err(limit(import.span, "import depth"));
-                }
                 heights[id] = heights[id].max(height);
             }
+        }
+        if heights[0] > self.limits.max_depth {
+            return Err(self.explain_depth_path(&heights));
         }
         self.completion_order = ordered;
         Ok(())
     }
+
+    /// Discovery checked only newly loaded edges. Reconstruct a real
+    /// violating path through reused subgraphs before reporting the edge
+    /// that first exceeds the limit, not the head that exposed the height.
+    fn explain_depth_path(&self, heights: &[usize]) -> Diagnostic {
+        let mut node = 0;
+        let mut remaining = self.limits.max_depth;
+        let mut trace = std::collections::VecDeque::with_capacity(MAX_IMPORT_DEPTH_NOTES);
+        loop {
+            let (import, child) = self.modules[node]
+                .dependencies
+                .iter()
+                .find(|(_, child)| heights[*child] >= remaining)
+                .expect("a source with an excessive height has a violating successor");
+            if remaining == 0 {
+                return import_depth_error(import.span, trace.into_iter());
+            }
+            if trace.len() == MAX_IMPORT_DEPTH_NOTES {
+                trace.pop_front();
+            }
+            trace.push_back(import.span);
+            remaining -= 1;
+            node = *child;
+        }
+    }
+}
+
+const MAX_IMPORT_DEPTH_NOTES: usize = 8;
+
+fn import_depth_error(
+    primary: Span,
+    earlier_edges: impl DoubleEndedIterator<Item = Span>,
+) -> Diagnostic {
+    let mut error = limit(primary, "import depth");
+    // Attach at most the last eight real edges before the failing import,
+    // in traversal order, even with large host-supplied depth limits.
+    let mut tail: Vec<_> = earlier_edges.rev().take(MAX_IMPORT_DEPTH_NOTES).collect();
+    while let Some(ancestor) = tail.pop() {
+        error = error.with_related(ancestor, "this import leads to the depth limit");
+    }
+    error
 }
 
 fn duplicate(name: &str, span: Span, previous: Span) -> Diagnostic {

@@ -193,6 +193,7 @@ pub enum Builtin {
     BigIntIsPrime,
     BigIntIsProbablePrime,
     BigIntFactorial,
+    BigIntFactorialPrimeValuation,
     BigIntRoot,
     BigIntFibonacci,
     BigIntFibonacciMod,
@@ -279,6 +280,7 @@ impl Builtin {
             "bigint_is_prime" => Self::BigIntIsPrime,
             "bigint_is_probable_prime" => Self::BigIntIsProbablePrime,
             "bigint_factorial" => Self::BigIntFactorial,
+            "bigint_factorial_prime_valuation" => Self::BigIntFactorialPrimeValuation,
             "bigint_root" => Self::BigIntRoot,
             "bigint_fibonacci" => Self::BigIntFibonacci,
             "bigint_fibonacci_mod" => Self::BigIntFibonacciMod,
@@ -484,7 +486,9 @@ impl Builtin {
             | Self::BigIntIsPowerOfTwo
             | Self::BigIntReverse
             | Self::BigIntIsPalindrome => &[ValueType::BigInt],
-            Self::BigIntPow | Self::BigIntRoot => &[ValueType::BigInt, Integer],
+            Self::BigIntPow | Self::BigIntRoot | Self::BigIntFactorialPrimeValuation => {
+                &[ValueType::BigInt, Integer]
+            }
             Self::BigIntPowMod => &[ValueType::BigInt, Integer, ValueType::BigInt],
             Self::BigIntPowBig => &[ValueType::BigInt, ValueType::BigInt],
             Self::BigIntPowModBig => &[ValueType::BigInt, ValueType::BigInt, ValueType::BigInt],
@@ -641,6 +645,7 @@ impl Builtin {
             | Self::BigIntIsPrime
             | Self::BigIntIsProbablePrime => ValueType::Boolean,
             Self::BigIntFactorial
+            | Self::BigIntFactorialPrimeValuation
             | Self::BigIntRoot
             | Self::BigIntFibonacci
             | Self::BigIntFibonacciMod
@@ -808,6 +813,7 @@ impl Builtin {
                 | Self::BigIntIsPrime
                 | Self::BigIntIsProbablePrime
                 | Self::BigIntFactorial
+                | Self::BigIntFactorialPrimeValuation
                 | Self::BigIntRoot
                 | Self::BigIntFibonacci
                 | Self::BigIntFibonacciMod
@@ -1610,6 +1616,7 @@ pub(crate) fn evaluate_with_spans(
         | Builtin::BigIntIsPrime
         | Builtin::BigIntIsProbablePrime
         | Builtin::BigIntFactorial
+        | Builtin::BigIntFactorialPrimeValuation
         | Builtin::BigIntRoot
         | Builtin::BigIntFibonacci
         | Builtin::BigIntFibonacciMod

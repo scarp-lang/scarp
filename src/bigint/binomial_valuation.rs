@@ -71,7 +71,11 @@ fn domain(span: Span, message: &str) -> Diagnostic {
 
 /// Use the largest word-sized power of p to inspect several digits per
 /// decimal-limb pass. For example, division by 2^63 extracts 63 bits at once.
-fn radix_chunk(prime: u64, budget: &mut Budget, span: Span) -> Result<(u64, u32), Diagnostic> {
+pub(super) fn radix_chunk(
+    prime: u64,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<(u64, u32), Diagnostic> {
     let mut radix = prime;
     let mut width = 1;
     loop {
@@ -109,27 +113,37 @@ impl RadixDigits {
     }
 
     fn take(&mut self, radix: u64, budget: &mut Budget, span: Span) -> Result<u64, Diagnostic> {
-        let radix = u128::from(radix);
         match self {
             Self::Word(value) => {
                 budget.charge(1, span)?;
+                let radix = u128::from(radix);
                 let out = (*value % radix) as u64;
                 *value /= radix;
                 Ok(out)
             }
-            Self::Limbs(limbs) => {
-                budget.charge(limbs.len() as u64 + 1, span)?;
-                let mut carry = 0;
-                for limb in limbs.iter_mut().rev() {
-                    // carry < radix <= u64::MAX, BASE < 2^30. The
-                    // quotient digit remains strictly below BASE.
-                    let wide = carry * u128::from(BASE) + u128::from(*limb);
-                    *limb = (wide / radix) as u32;
-                    carry = wide % radix;
-                }
-                normalize(limbs);
-                Ok(carry as u64)
-            }
+            Self::Limbs(limbs) => take_limb_chunk(limbs, radix, budget, span),
         }
     }
+}
+
+/// Divide a mutable decimal-limb magnitude by a nonzero word, returning
+/// the remainder and retaining the same normalized quotient buffer.
+pub(super) fn take_limb_chunk(
+    limbs: &mut Vec<u32>,
+    radix: u64,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<u64, Diagnostic> {
+    let radix = u128::from(radix);
+    budget.charge(limbs.len() as u64 + 1, span)?;
+    let mut carry = 0;
+    for limb in limbs.iter_mut().rev() {
+        // carry < radix <= u64::MAX, BASE < 2^30. The
+        // quotient digit remains strictly below BASE.
+        let wide = carry * u128::from(BASE) + u128::from(*limb);
+        *limb = (wide / radix) as u32;
+        carry = wide % radix;
+    }
+    normalize(limbs);
+    Ok(carry as u64)
 }

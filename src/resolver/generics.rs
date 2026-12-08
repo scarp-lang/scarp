@@ -561,11 +561,18 @@ pub(super) fn call_expectations(
     let mut pending = Vec::new();
     for (index, node) in syntax.nodes().iter().enumerate() {
         match &node.kind {
-            ExpressionKind::Record { name, fields, .. } => {
-                let Some(record) = resolver.layouts.get(name).and_then(SourceType::as_record)
-                else {
+            ExpressionKind::Record {
+                name, base, fields, ..
+            } => {
+                let Some(kind) = resolver.layouts.get(name) else {
                     continue;
                 };
+                let Some(record) = kind.as_record() else {
+                    continue;
+                };
+                if let Some(base) = base {
+                    pending.push((*base, kind.clone()));
+                }
                 for field in fields {
                     let (name, _) = field.label.as_ref().expect("record fields have names");
                     if let Some((_, kind)) = record.fields().iter().find(|(field, _)| field == name)

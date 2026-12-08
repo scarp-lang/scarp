@@ -245,3 +245,69 @@ fn symlinked_test_directory_or_file_is_rejected() {
     assert_eq!(result.status.code(), Some(1), "{result:?}");
     assert!(result.stdout.is_empty());
 }
+
+#[test]
+fn golden_test_reports_both_stream_mismatches_without_exposing_either_stream() {
+    let ws = Workspace::new();
+    let root = project(&ws, "paired output");
+    fs::write(
+        root.join("tests/paired.srp"),
+        "print(\"λ internal actual\"); eprint(\"one\");",
+    )
+    .unwrap();
+    fs::write(root.join("tests/paired.stdout"), "λ internal wanted\n").unwrap();
+    fs::write(root.join("tests/paired.stderr"), "one\nmore secret\n").unwrap();
+    for flags in [&["test"][..], &["test", "--json"], &["test", "--json=v2"]] {
+        let result = command(flags, &root);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        let out = String::from_utf8(result.stdout).unwrap();
+        let err = String::from_utf8(result.stderr).unwrap();
+        let diagnostic = if flags.len() == 1 {
+            assert_eq!(out, "FAIL tests/paired.srp\n0 passed, 1 failed\n");
+            &err
+        } else {
+            assert!(err.is_empty(), "{err}");
+            assert!(out.contains("\"discovered\":1,\"passed\":0,\"failed\":1"));
+            &out
+        };
+        let stdout = "stdout differs from .stdout at byte 12 (expected 19 bytes, received 19)";
+        let stderr = "stderr differs from .stderr at byte 4 (expected 16 bytes, received 4)";
+        assert!(
+            diagnostic.contains(&format!("{stdout}; {stderr}")),
+            "{diagnostic}"
+        );
+        assert!(!diagnostic.contains("internal actual"), "{diagnostic}");
+        assert!(!diagnostic.contains("internal wanted"), "{diagnostic}");
+        assert!(!diagnostic.contains("more secret"), "{diagnostic}");
+        if flags.last() == Some(&"--json=v2") {
+            assert!(diagnostic.contains("\"phase\":\"runtime\""), "{diagnostic}");
+            assert!(diagnostic.contains("\"primary\":null"), "{diagnostic}");
+        }
+    }
+}
+
+#[test]
+fn golden_test_preserves_single_stream_failure_and_real_runtime_error_precedence() {
+    let ws = Workspace::new();
+    let root = project(&ws, "runtime priority");
+    fs::write(root.join("tests/paired.stdout"), "anything\n").unwrap();
+    fs::write(root.join("tests/paired.stderr"), "same\n").unwrap();
+    let file = root.join("tests/paired.srp");
+    fs::write(&file, "print(\"different\"); eprint(\"same\");").unwrap();
+    let result = command(&["test"], &root);
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(result.stderr).unwrap(),
+        "tests/paired.srp: stdout differs from .stdout at byte 0 (expected 9 bytes, received 10)\n"
+    );
+    fs::write(
+        &file,
+        "print(\"different\"); eprint(\"not same\"); assert(false);",
+    )
+    .unwrap();
+    let result = command(&["test", "--json=v2"], &root);
+    assert_eq!(result.status.code(), Some(1));
+    let diagnostic = String::from_utf8(result.stdout).unwrap();
+    assert!(diagnostic.contains("\"code\":\"E0065\""), "{diagnostic}");
+    assert!(!diagnostic.contains("differs from"), "{diagnostic}");
+}

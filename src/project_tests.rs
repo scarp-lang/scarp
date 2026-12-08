@@ -193,22 +193,47 @@ impl ExpectedOutput {
         })
     }
 
-    fn verify(&self, stream: &str) -> Result<(), Failure> {
-        let Some(expected) = &self.bytes else {
-            return Ok(());
-        };
-        if let Some(offset) = self
+    fn mismatch(&self) -> Option<StreamDifference> {
+        let expected = self.bytes.as_ref()?.len();
+        let offset = self
             .difference
-            .or_else(|| (self.seen < expected.len()).then_some(self.seen))
-        {
-            return Err(Failure::OutputMismatch(format!(
-                "{stream} differs from .{stream} at byte {offset} (expected {} bytes, received {})",
-                expected.len(),
-                self.seen,
-            )));
-        }
-        Ok(())
+            .or_else(|| (self.seen < expected).then_some(self.seen))?;
+        Some(StreamDifference {
+            offset,
+            expected,
+            received: self.seen,
+        })
     }
+}
+
+struct StreamDifference {
+    offset: usize,
+    expected: usize,
+    received: usize,
+}
+
+impl StreamDifference {
+    fn describe(self, stream: &str) -> String {
+        let Self {
+            offset,
+            expected,
+            received,
+        } = self;
+        format!(
+            "{stream} differs from .{stream} at byte {offset} (expected {expected} bytes, received {received})"
+        )
+    }
+}
+
+fn compare_fixtures(stdout: &ExpectedOutput, stderr: &ExpectedOutput) -> Result<(), Failure> {
+    let message = match (stdout.mismatch(), stderr.mismatch()) {
+        (None, None) => return Ok(()),
+        (Some(out), None) => out.describe("stdout"),
+        (None, Some(err)) => err.describe("stderr"),
+        (Some(out), Some(err)) => format!("{}; {}", out.describe("stdout"), err.describe("stderr")),
+    };
+    // One failed case, with complete bounded evidence from both writers.
+    Err(Failure::OutputMismatch(message))
 }
 
 impl Write for ExpectedOutput {
@@ -477,8 +502,7 @@ pub fn run(
                     None => program.execute(&mut stdout, &mut stderr, options),
                 }
                 .map_err(Failure::Runtime)?;
-                stdout.verify("stdout")?;
-                stderr.verify("stderr")
+                compare_fixtures(&stdout, &stderr)
             });
         match result {
             Ok(()) => {

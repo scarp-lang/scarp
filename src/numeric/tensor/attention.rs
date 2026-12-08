@@ -190,7 +190,11 @@ impl<'a> Scores<'a> {
 /// Preserve the fast path's existing roundings. If two finite opposite-sign
 /// derivatives overflow on subtraction, scale first. Multiplication by a
 /// probability cannot overflow, and FMA avoids a second rounded product.
-fn score_adjoint(probability: f64, derivative: f64, mean: f64) -> Result<f64, Diagnostic> {
+pub(super) fn score_adjoint(
+    probability: f64,
+    derivative: f64,
+    mean: f64,
+) -> Result<f64, Diagnostic> {
     let gap = derivative - mean;
     let value = if gap.is_finite() {
         probability * gap

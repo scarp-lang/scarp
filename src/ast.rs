@@ -108,9 +108,10 @@ pub enum Statement {
     Assign {
         name: String,
         name_span: Span,
-        /// A source index expression for persistent tuple element replacement.
-        /// Only compile-time nonnegative integer literals are currently accepted.
+        /// A source index expression for persistent tuple or fixed-array writes.
         index: Option<Expression>,
+        /// Preserve literal provenance before module constants can be folded.
+        index_is_literal: bool,
         operator: AssignmentOperator,
         operator_span: Span,
         value: Expression,
@@ -429,6 +430,8 @@ pub enum ExpressionKind {
     Record {
         name: String,
         name_span: Span,
+        /// Optional same-nominal source, evaluated before explicitly supplied fields.
+        base: Option<usize>,
         fields: Vec<CallArgument>,
     },
     Field {

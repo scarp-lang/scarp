@@ -28,6 +28,13 @@ enum Stage {
 enum Completion<'a> {
     Store(usize),
     TupleSet(usize, usize, Span),
+    ArraySetIndex {
+        slot: usize,
+        replacement: &'a ResolvedExpression,
+        index_span: Span,
+        assignment_span: Span,
+    },
+    ArraySetValue(usize, usize, Span),
     Propagate(usize, &'a PropagationPlan),
     Destructure(&'a [DestructureStep], Span),
     Match(&'a [MatchTarget]),
@@ -56,6 +63,45 @@ impl<'a> PatternChildren<'a> {
     }
 }
 
+// Most structured patterns only pause one or two parents. Keep these
+// borrowed cursors local and spill only the excess depth of a deep pattern.
+// Neither the inline storage nor the spill owns any source value.
+const INLINE_PATTERN_PARENTS: usize = 4;
+
+struct PatternParents<'a> {
+    depth: usize,
+    inline: [Option<PatternChildren<'a>>; INLINE_PATTERN_PARENTS],
+    spill: Vec<PatternChildren<'a>>,
+}
+
+impl<'a> PatternParents<'a> {
+    fn new() -> Self {
+        Self {
+            depth: 0,
+            inline: std::array::from_fn(|_| None),
+            spill: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, cursor: PatternChildren<'a>) {
+        if let Some(slot) = self.inline.get_mut(self.depth) {
+            *slot = Some(cursor);
+        } else {
+            self.spill.push(cursor);
+        }
+        self.depth += 1;
+    }
+
+    fn pop(&mut self) -> Option<PatternChildren<'a>> {
+        self.depth = self.depth.checked_sub(1)?;
+        if let Some(slot) = self.inline.get_mut(self.depth) {
+            slot.take()
+        } else {
+            self.spill.pop()
+        }
+    }
+}
+
 fn destructure(
     value: &Value,
     steps: &[DestructureStep],
@@ -75,7 +121,7 @@ fn destructure(
         DestructureStep::Discard => return Ok(()),
         _ => destructure_children(value, root, span)?,
     };
-    let mut parents = Vec::new();
+    let mut parents = PatternParents::new();
     for step in members {
         let element = loop {
             if let Some(element) = elements.next() {
@@ -176,12 +222,20 @@ struct Frame<'a> {
 
 type FrameStorage = (Vec<Value>, Vec<bool>, Workspace);
 
+fn transfer_arguments(
+    environment: &mut [Value],
+    supplied: &mut [bool],
+    parameters: &[usize],
+    arguments: impl Iterator<Item = Value>,
+) {
+    for (&parameter, value) in parameters.iter().zip(arguments) {
+        environment[parameter] = value;
+        supplied[parameter] = true;
+    }
+}
+
 impl<'a> Frame<'a> {
     fn take_storage(&mut self) -> FrameStorage {
-        // Outgoing arguments already own their values. Release every old
-        // binding/temporary before starting the next invocation's defaults.
-        self.environment.fill(Value::Unit);
-        self.supplied.fill(false);
         (
             std::mem::take(&mut self.environment),
             std::mem::take(&mut self.supplied),
@@ -189,9 +243,22 @@ impl<'a> Frame<'a> {
         )
     }
 
-    fn recycle_storage(&mut self) -> FrameStorage {
-        // A terminal transfer reuses the active evaluator buffers for the
-        // same function. Clear their values before moving the storage.
+    fn reset_bindings(&mut self) {
+        self.environment.fill(Value::Unit);
+        self.supplied.fill(false);
+    }
+
+    fn recycle_storage(&mut self, parameters: &[usize], argument_count: usize) -> FrameStorage {
+        // A terminal transfer reuses the frame. The outgoing values are still
+        // owned by the evaluator, so retiring the old bindings cannot drop a
+        // live outgoing alias. Transfer arguments before clearing the workspace.
+        self.reset_bindings();
+        transfer_arguments(
+            &mut self.environment,
+            &mut self.supplied,
+            parameters,
+            self.workspace.take_call_arguments(argument_count),
+        );
         self.workspace.clear();
         self.take_storage()
     }
@@ -201,6 +268,7 @@ impl<'a> Frame<'a> {
             return None;
         }
         self.workspace.retire_for_reuse(MAX_SPARE_BUFFER_ITEMS);
+        self.reset_bindings();
         Some(self.take_storage())
     }
     fn start(&mut self, expression: &'a ResolvedExpression, completion: Completion<'a>) {
@@ -545,7 +613,7 @@ fn run_plan<'a>(
                     }
                     Evaluation::Call {
                         node,
-                        arguments,
+                        argument_count,
                         span,
                     } => {
                         let call = expression.calls[node]
@@ -599,25 +667,32 @@ fn run_plan<'a>(
                         if !terminal {
                             live_slots += function.slots;
                         }
-                        let (mut environment, mut supplied, workspace) = if terminal {
-                            frame.recycle_storage()
-                        } else if let Some((mut environment, mut supplied, workspace)) =
-                            spares.take(function.slots, function.defaults.len())
-                        {
-                            environment.resize(function.slots, Value::Unit);
-                            supplied.resize(function.defaults.len(), false);
-                            (environment, supplied, workspace)
+                        debug_assert_eq!(parameters.len(), argument_count);
+                        let (environment, supplied, workspace) = if terminal {
+                            frame.recycle_storage(parameters, argument_count)
                         } else {
-                            (
-                                vec![Value::Unit; function.slots],
-                                vec![false; function.defaults.len()],
-                                Workspace::default(),
-                            )
+                            let (mut environment, mut supplied, workspace) =
+                                if let Some((mut environment, mut supplied, workspace)) =
+                                    spares.take(function.slots, function.defaults.len())
+                                {
+                                    environment.resize(function.slots, Value::Unit);
+                                    supplied.resize(function.defaults.len(), false);
+                                    (environment, supplied, workspace)
+                                } else {
+                                    (
+                                        vec![Value::Unit; function.slots],
+                                        vec![false; function.defaults.len()],
+                                        Workspace::default(),
+                                    )
+                                };
+                            transfer_arguments(
+                                &mut environment,
+                                &mut supplied,
+                                parameters,
+                                frame.workspace.take_call_arguments(argument_count),
+                            );
+                            (environment, supplied, workspace)
                         };
-                        for (parameter, value) in parameters.iter().zip(arguments) {
-                            environment[*parameter] = value;
-                            supplied[*parameter] = true;
-                        }
                         let mut tail_sites = Vec::new();
                         if terminal {
                             // Keep a bounded source trace of the logical
@@ -696,6 +771,49 @@ fn run_plan<'a>(
                                     )
                                 })?;
                                 frame.environment[slot] = Value::Tuple(updated);
+                            }
+                            Completion::ArraySetIndex {
+                                slot,
+                                replacement,
+                                index_span,
+                                assignment_span,
+                            } => {
+                                let original = frame.environment[slot]
+                                    .as_array()
+                                    .expect("array assignment was type checked");
+                                let position = value.require_integer(index_span)?;
+                                let index = usize::try_from(position)
+                                    .ok()
+                                    .filter(|&index| index < original.len())
+                                    .ok_or_else(|| {
+                                        Diagnostic::new(
+                                            DiagnosticKind::ArrayIndex,
+                                            index_span,
+                                            format!(
+                                                "index {position} is outside fixed array length {}",
+                                                original.len()
+                                            ),
+                                        )
+                                    })?;
+                                // A bad index must not evaluate a potentially effectful RHS.
+                                frame.start(
+                                    replacement,
+                                    Completion::ArraySetValue(slot, index, assignment_span),
+                                );
+                            }
+                            Completion::ArraySetValue(slot, index, span) => {
+                                let original = frame.environment[slot]
+                                    .as_array()
+                                    .expect("array assignment was type checked");
+                                let updated = crate::evaluator::snapshot_array(
+                                    original,
+                                    &mut budget,
+                                    span,
+                                    |elements| {
+                                        elements[index] = value;
+                                    },
+                                )?;
+                                frame.environment[slot] = updated;
                             }
                             Completion::Propagate(slot, plan) => {
                                 let Value::Variant(value) = value else {
@@ -1097,6 +1215,22 @@ fn run_plan<'a>(
                             value,
                             index_span,
                         } => frame.start(value, Completion::TupleSet(*slot, *index, *index_span)),
+                        ResolvedStatement::ArraySet {
+                            slot,
+                            index,
+                            value,
+                            index_span,
+                        } => {
+                            frame.start(
+                                index,
+                                Completion::ArraySetIndex {
+                                    slot: *slot,
+                                    replacement: value,
+                                    index_span: *index_span,
+                                    assignment_span: operation.span,
+                                },
+                            );
+                        }
                         ResolvedStatement::Propagate { slot, value, plan } => {
                             frame.start(value, Completion::Propagate(*slot, plan))
                         }
@@ -1298,6 +1432,38 @@ fn charge_capture_bytes(
 }
 
 #[cfg(test)]
+mod pattern_parent_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_parent_stack_switches_storage_and_unwinds_in_order() {
+        let values: Vec<_> = (0..12).map(Value::Integer).collect();
+        let mut stack = PatternParents::new();
+        assert!(stack.pop().is_none());
+        for (index, value) in values.iter().enumerate() {
+            stack.push(PatternChildren::Sequence(
+                std::slice::from_ref(value).iter(),
+            ));
+            if index < INLINE_PATTERN_PARENTS {
+                assert_eq!(stack.spill.capacity(), 0);
+            }
+        }
+        assert_eq!(stack.spill.len(), values.len() - INLINE_PATTERN_PARENTS);
+        for value in values.iter().rev() {
+            let mut cursor = stack.pop().unwrap();
+            assert_eq!(cursor.next(), Some(value));
+            assert!(cursor.next().is_none());
+        }
+        assert!(stack.pop().is_none());
+        assert!(stack.inline.iter().all(Option::is_none));
+        assert!(stack.spill.is_empty());
+        // A popped inline slot remains reusable even after spilling.
+        stack.push(PatternChildren::Sequence(values.iter()));
+        assert_eq!(stack.pop().unwrap().next(), Some(&values[0]));
+    }
+}
+
+#[cfg(test)]
 mod retirement_runtime_tests {
     use super::{Completion, Frame, Stage, Workspace};
     use crate::{diagnostics::Span, value::Value};
@@ -1383,7 +1549,7 @@ mod retirement_runtime_tests {
         assert_eq!(Arc::strong_count(&returned), 2);
         let slots_pointer = frame.environment.as_ptr();
         let supplied_pointer = frame.supplied.as_ptr();
-        let (environment, supplied, _) = frame.recycle_storage();
+        let (environment, supplied, _) = frame.recycle_storage(&[], 0);
         assert_eq!(environment.as_ptr(), slots_pointer);
         assert_eq!(supplied.as_ptr(), supplied_pointer);
         assert!(environment.iter().all(|value| *value == Value::Unit));

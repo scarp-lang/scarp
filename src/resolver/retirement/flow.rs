@@ -97,6 +97,14 @@ impl<'a> Flow<'a> {
                 flow.reads.push(*slot);
                 flow.definitions.push(*slot);
             }
+            ArraySet {
+                slot, index, value, ..
+            } => {
+                flow.expression(index, budget)?;
+                flow.expression(value, budget)?;
+                flow.reads.push(*slot);
+                flow.definitions.push(*slot);
+            }
             Destructure { steps, value } => {
                 flow.expression(value, budget)?;
                 budget.consume(steps.len())?;

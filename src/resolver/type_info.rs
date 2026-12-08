@@ -114,24 +114,28 @@ impl TypedExpression<'_> {
 pub(super) fn operation_expressions(
     operation: &ResolvedOperation,
 ) -> impl Iterator<Item = &ResolvedExpression> {
-    let (single, arguments): (Option<&ResolvedExpression>, &[ResolvedArgument]) =
+    let (direct, arguments): ([Option<&ResolvedExpression>; 2], &[ResolvedArgument]) =
         match &operation.kind {
-            ResolvedStatement::Return { value } => (value.as_ref(), &[]),
-            ResolvedStatement::Call { expression } => (Some(expression), &[]),
-            ResolvedStatement::RepeatInit { count, .. } => (Some(count), &[]),
-            ResolvedStatement::JumpIfFalse { condition, .. } => (Some(condition), &[]),
+            ResolvedStatement::Return { value } => ([value.as_ref(), None], &[]),
+            ResolvedStatement::Call { expression } => ([Some(expression), None], &[]),
+            ResolvedStatement::RepeatInit { count, .. } => ([Some(count), None], &[]),
+            ResolvedStatement::JumpIfFalse { condition, .. } => ([Some(condition), None], &[]),
             ResolvedStatement::Store { value, .. }
             | ResolvedStatement::Propagate { value, .. }
             | ResolvedStatement::Destructure { value, .. }
             | ResolvedStatement::Match { value, .. }
             | ResolvedStatement::MatchLiteral { value, .. }
             | ResolvedStatement::Update { value, .. }
-            | ResolvedStatement::TupleSet { value, .. } => (Some(value), &[]),
-            ResolvedStatement::Output { arguments, .. } => (None, arguments),
-            _ => (None, &[]),
+            | ResolvedStatement::TupleSet { value, .. } => ([Some(value), None], &[]),
+            ResolvedStatement::ArraySet { index, value, .. } => {
+                ([Some(index.as_ref()), Some(value)], &[])
+            }
+            ResolvedStatement::Output { arguments, .. } => ([None, None], arguments),
+            _ => ([None, None], &[]),
         };
-    single
+    direct
         .into_iter()
+        .flatten()
         .chain(arguments.iter().filter_map(|argument| match argument {
             ResolvedArgument::Expression(expression) => Some(expression),
             _ => None,
