@@ -13,6 +13,7 @@ pub struct SyntaxCacheLimits {
     pub max_entries: usize,
     pub max_source_bytes: usize,
     pub max_identity_bytes: usize,
+    /// Logical AST nodes, including the shapes of retained source types.
     pub max_ast_nodes: usize,
 }
 impl SyntaxCacheLimits {

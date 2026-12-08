@@ -196,3 +196,43 @@ int main(int argc, char **argv) {
         }
     }
 }
+
+#[test]
+fn bounded_signed_literal_guards_use_exact_immediate_flags() {
+    let checks = [
+        ("==", 0x85),
+        ("!=", 0x84),
+        ("<", 0x8d),
+        ("<=", 0x8f),
+        (">", 0x8e),
+        (">=", 0x8c),
+    ];
+    for (op, condition) in checks {
+        for (literal, instruction) in [
+            ("0", &[0x48, 0x85, 0xc0][..]),
+            ("127", &[0x48, 0x83, 0xf8, 127]),
+            ("128", &[0x48, 0x3d, 128, 0, 0, 0]),
+            ("2147483647", &[0x48, 0x3d, 255, 255, 255, 127]),
+        ] {
+            let source = format!(
+                "pure funcra f(x: integer)->integer {{ return if x {op} {literal} {{ 101 }} else {{ 102 }}; }}"
+            );
+            let bounded = emit_elf64_bounded_integer_function(&source, 32).unwrap();
+            let pattern = [instruction, &[0x0f, condition]].concat();
+            assert!(
+                text(&bounded.object)
+                    .windows(pattern.len())
+                    .any(|window| window == pattern),
+                "missing direct flag branch for {source}"
+            );
+        }
+    }
+
+    for (expression, condition) in [("x < 2147483648", 0x8d), ("7 < x", 0x8d), ("x >= y", 0x8c)] {
+        let source = format!(
+            "pure funcra f(x: integer,y:integer)->integer {{ return if {expression} {{ 101 }} else {{ 102 }}; }}"
+        );
+        let bounded = emit_elf64_bounded_integer_function(&source, 32).unwrap();
+        assert!(contains_compare_branch(text(&bounded.object), condition));
+    }
+}

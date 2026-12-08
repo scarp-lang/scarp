@@ -1,7 +1,7 @@
 //! Shared, immutable fixed-array values.
 
 use super::{
-    tuple::{display_nested, value_capture, value_work},
+    tuple::{display_nested, replacement_metrics, value_capture, value_work},
     SequencePermutation, Value,
 };
 use crate::types::SourceType;
@@ -63,6 +63,24 @@ impl ArrayValue {
         };
         permutation.apply(&mut storage.elements);
         true
+    }
+
+    /// Replace one item when the evaluator owns the only snapshot and its
+    /// aggregate metadata can be updated without scanning the other items.
+    pub(crate) fn try_replace(&mut self, index: usize, replacement: Value) -> Result<(), Value> {
+        let Some(storage) = Arc::get_mut(&mut self.0) else {
+            return Err(replacement);
+        };
+        let Some((work, capture, utf8)) = replacement_metrics(
+            (storage.work, storage.capture, storage.utf8_bytes),
+            &storage.elements[index],
+            &replacement,
+        ) else {
+            return Err(replacement);
+        };
+        storage.elements[index] = replacement;
+        (storage.work, storage.capture, storage.utf8_bytes) = (work, capture, utf8);
+        Ok(())
     }
 
     pub(crate) fn from_checked(kind: SourceType, elements: Vec<Value>) -> Self {

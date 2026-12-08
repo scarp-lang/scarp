@@ -620,6 +620,18 @@ impl Code {
         self.branch_to_failure(Condition::Above, CHECKED_KERNEL_INVALID_SHIFT, span_id)
     }
 
+    fn compare_i64_immediate(&mut self, immediate: i32) -> Result<(), Diagnostic> {
+        if immediate == 0 {
+            // TEST and CMP zero agree on the flags read by every comparison.
+            self.push(&[0x48, 0x85, 0xc0]) // test rax, rax
+        } else if let Ok(short) = i8::try_from(immediate) {
+            self.push(&[0x48, 0x83, 0xf8, short as u8]) // cmp rax, sign-extended imm8
+        } else {
+            self.push(&[0x48, 0x3d])?; // cmp rax, sign-extended imm32
+            self.push(&immediate.to_le_bytes())
+        }
+    }
+
     fn compare(&mut self, op: BinaryOperator, signed: bool, span: Span) -> Result<(), Diagnostic> {
         let opcode = comparison_condition(op, signed, true).ok_or_else(|| invalid(span))? as u8;
         self.compare_operands()?;
@@ -816,6 +828,7 @@ struct ComparisonGuard {
     left: usize,
     right: usize,
     op: BinaryOperator,
+    rhs_immediate: Option<i32>,
 }
 
 /// A conditional-expression guard uses the comparison result after exactly
@@ -850,11 +863,31 @@ fn comparison_guards(expr: &ScalarExpressionIr) -> Result<Vec<ComparisonGuard>, 
         if let Some((dst, left, right, op)) = candidate(steps) {
             if reads[dst] == 1 && !targeted[pc + 1] && !targeted[pc + 2] {
                 guards.try_reserve(1).map_err(|_| failure())?;
+                let rhs_immediate = if reads[right] == 1
+                    && expr.registers[left] == crate::value::ValueType::Integer
+                    && !targeted[pc]
+                {
+                    // Preserve the preceding Work event and never move an
+                    // immediate across an alternate entry or a shared use.
+                    pc.checked_sub(2).and_then(|start| {
+                        match (&expr.steps[start].kind, &expr.steps[start + 1].kind) {
+                            (Operation::Integer { dst, value }, Operation::Work)
+                                if *dst == right && !targeted[start + 1] =>
+                            {
+                                i32::try_from(*value).ok()
+                            }
+                            _ => None,
+                        }
+                    })
+                } else {
+                    None
+                };
                 guards.push(ComparisonGuard {
                     pc,
                     left,
                     right,
                     op,
+                    rhs_immediate,
                 });
             }
         }
@@ -1003,8 +1036,11 @@ fn expression(
         if control_flow {
             offsets.push(code.data.len());
         }
-        if guards.peek().is_some_and(|guard| guard.pc == pc) {
-            // The Boolean definition is consumed by the upcoming flag branch.
+        if guards.peek().is_some_and(|guard| {
+            guard.pc == pc || (guard.rhs_immediate.is_some() && guard.pc == pc + 2)
+        }) {
+            // The upcoming flag branch consumes the comparison directly
+            // and, when planned, encodes its exclusive literal operand.
             continue;
         }
         if immediates.peek().is_some_and(|rhs| rhs.pc == pc) {
@@ -1137,8 +1173,12 @@ fn expression(
                     let signed = IntegerWidth::fixed(expr.registers[guard.left])
                         .map_or(true, |width| width.signed);
                     code.load_temporary(home(guard.left)?, 0)?;
-                    code.load_temporary(home(guard.right)?, 1)?;
-                    code.compare_operands()?;
+                    if let Some(immediate) = guard.rhs_immediate {
+                        code.compare_i64_immediate(immediate)?;
+                    } else {
+                        code.load_temporary(home(guard.right)?, 1)?;
+                        code.compare_operands()?;
+                    }
                     comparison_condition(guard.op, signed, when_true)
                         .ok_or_else(|| invalid(step.span))?
                 } else {
@@ -2157,6 +2197,70 @@ mod encoding_tests {
             let mut external_edge = guard.clone();
             external_edge.steps[0].kind = Operation::Jump { target };
             assert!(comparison_guards(&external_edge).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn comparison_immediate_requires_fit_and_exclusive_reaching_definition() {
+        use super::super::Instruction;
+        use crate::value::ValueType;
+
+        let wrap = |kind| Instruction {
+            kind,
+            span: Span::default(),
+        };
+        let expression = ScalarExpressionIr {
+            registers: vec![ValueType::Integer, ValueType::Integer, ValueType::Boolean],
+            slots: Vec::new(),
+            root: 0,
+            result_width: 1,
+            steps: [
+                Operation::Integer { dst: 0, value: 2 },
+                Operation::Integer {
+                    dst: 1,
+                    value: -128,
+                },
+                Operation::Work,
+                Operation::Binary {
+                    dst: 2,
+                    left: 0,
+                    right: 1,
+                    op: BinaryOperator::Less,
+                },
+                Operation::Work,
+                Operation::Branch {
+                    condition: 2,
+                    when_true: false,
+                    target: 6,
+                },
+            ]
+            .into_iter()
+            .map(wrap)
+            .collect(),
+        };
+
+        let plan = comparison_guards(&expression).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].rhs_immediate, Some(-128));
+
+        let mut too_wide = expression.clone();
+        too_wide.steps[1].kind = Operation::Integer {
+            dst: 1,
+            value: 1_i64 << 31,
+        };
+        assert_eq!(comparison_guards(&too_wide).unwrap()[0].rhs_immediate, None);
+
+        let mut retained = expression.clone();
+        retained.root = 1;
+        assert_eq!(comparison_guards(&retained).unwrap()[0].rhs_immediate, None);
+
+        for target in [2, 3] {
+            let mut alternate = expression.clone();
+            alternate.steps[0].kind = Operation::Jump { target };
+            assert_eq!(
+                comparison_guards(&alternate).unwrap()[0].rhs_immediate,
+                None
+            );
         }
     }
 

@@ -2,7 +2,7 @@ use super::*;
 use crate::types::{
     FunctionEffect, TypeKind, TypeRegistry, TypeRegistryBuilder, TypeRegistryError,
 };
-use std::collections::BTreeMap;
+use std::collections::{hash_map::Entry as HashEntry, BTreeMap, HashMap};
 
 #[derive(Debug, Default, Clone)]
 pub(super) struct ProgramTypes {
@@ -10,8 +10,46 @@ pub(super) struct ProgramTypes {
     bindings: Vec<TypeId>,
     functions: Vec<TypeId>,
     builtins: BTreeMap<(Builtin, usize), TypeId>,
+    fixed_inline: HashMap<FixedInlineSignature, TypeId>,
     bigint_tuples: BTreeMap<BigIntTupleIntrinsic, TypeId>,
     input: BTreeMap<crate::input::IoBuiltin, TypeId>,
+}
+
+/// Casts and fixed-width intrinsics are overloaded. The resolved argument
+/// and result IDs, not the spelling of an operator, identify its pure callable
+/// signature. The fixed key avoids allocating a vector on every inspected call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FixedInlineSignature {
+    first: TypeId,
+    second: Option<TypeId>,
+    result: TypeId,
+}
+
+impl FixedInlineSignature {
+    fn resolved(expression: &ResolvedExpression, index: usize) -> Self {
+        let ExpressionKind::UserCall { arguments, .. } = &expression.syntax.nodes()[index].kind
+        else {
+            unreachable!("resolved fixed operation must be a call");
+        };
+        let (first, second) = match arguments.as_slice() {
+            [first] => (first, None),
+            [first, second] => (first, Some(second)),
+            _ => unreachable!("fixed operations have one or two validated arguments"),
+        };
+        Self {
+            first: expression.types[first.expression],
+            second: second.map(|arg| expression.types[arg.expression]),
+            result: expression.types[index],
+        }
+    }
+
+    fn into_kind(self) -> TypeKind {
+        TypeKind::Function {
+            parameters: std::iter::once(self.first).chain(self.second).collect(),
+            result: self.result,
+            effect: FunctionEffect::Pure,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,14 +123,17 @@ impl TypedExpression<'_> {
                     Some(ResolvedCall::BigIntTuple(op)) => {
                         self.types.bigint_tuples.get(&op).copied()
                     }
+                    Some(ResolvedCall::FixedCast(_) | ResolvedCall::FixedIntrinsic(_)) => self
+                        .types
+                        .fixed_inline
+                        .get(&FixedInlineSignature::resolved(self.expression, index))
+                        .copied(),
                     Some(
                         ResolvedCall::Array(_)
                         | ResolvedCall::List(_)
                         | ResolvedCall::Map(_)
                         | ResolvedCall::Tensor(_)
                         | ResolvedCall::TensorOptimizer(_)
-                        | ResolvedCall::FixedCast(_)
-                        | ResolvedCall::FixedIntrinsic(_)
                         | ResolvedCall::ScalarUnary(_)
                         | ResolvedCall::ScalarGraph(_)
                         | ResolvedCall::TensorGraph(_)
@@ -287,6 +328,7 @@ pub(super) fn build(
         functions.push(id);
     }
     let mut builtins = BTreeMap::new();
+    let mut fixed_inline = HashMap::new();
     let mut bigint_tuples = BTreeMap::new();
     let mut input = BTreeMap::new();
     for (_, expression) in expressions(program, program.functions.len()) {
@@ -336,6 +378,15 @@ pub(super) fn build(
                         entry.insert(id);
                     }
                 }
+                Some(ResolvedCall::FixedCast(_) | ResolvedCall::FixedIntrinsic(_)) => {
+                    let signature = FixedInlineSignature::resolved(expression, index);
+                    if let HashEntry::Vacant(entry) = fixed_inline.entry(signature) {
+                        let id = registry
+                            .intern(signature.into_kind())
+                            .map_err(|error| failure(error, span))?;
+                        entry.insert(id);
+                    }
+                }
                 _ => {}
             }
         }
@@ -353,6 +404,7 @@ pub(super) fn build(
         bindings,
         functions,
         builtins,
+        fixed_inline,
         bigint_tuples,
         input,
     })

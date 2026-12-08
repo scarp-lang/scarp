@@ -203,6 +203,8 @@ pub enum Builtin {
     BigIntCatalan,
     BigIntDerangements,
     BigIntPartitions,
+    BigIntBell,
+    BigIntMultinomial,
     BigIntFixedPointPermutations,
     BigIntBinomialPrimeValuation,
     BigIntPermutation,
@@ -294,6 +296,8 @@ impl Builtin {
             "bigint_catalan" => Self::BigIntCatalan,
             "bigint_derangements" => Self::BigIntDerangements,
             "bigint_partitions" => Self::BigIntPartitions,
+            "bigint_bell" => Self::BigIntBell,
+            "bigint_multinomial" => Self::BigIntMultinomial,
             "bigint_fixed_point_permutations" => Self::BigIntFixedPointPermutations,
             "bigint_binomial_prime_valuation" => Self::BigIntBinomialPrimeValuation,
             "bigint_permutation" => Self::BigIntPermutation,
@@ -485,7 +489,9 @@ impl Builtin {
             | Self::BigIntFibonacci
             | Self::BigIntCatalan
             | Self::BigIntDerangements
-            | Self::BigIntPartitions => &[Integer],
+            | Self::BigIntPartitions
+            | Self::BigIntBell => &[Integer],
+            Self::BigIntMultinomial => &[ValueType::Integers],
             Self::BigIntFibonacciMod => &[Integer, ValueType::BigInt],
             Self::BigIntBinomial
             | Self::BigIntStirlingSecond
@@ -670,6 +676,8 @@ impl Builtin {
             | Self::BigIntCatalan
             | Self::BigIntDerangements
             | Self::BigIntPartitions
+            | Self::BigIntBell
+            | Self::BigIntMultinomial
             | Self::BigIntFixedPointPermutations
             | Self::BigIntPermutation
             | Self::BigIntReverse
@@ -842,6 +850,8 @@ impl Builtin {
                 | Self::BigIntCatalan
                 | Self::BigIntDerangements
                 | Self::BigIntPartitions
+                | Self::BigIntBell
+                | Self::BigIntMultinomial
                 | Self::BigIntFixedPointPermutations
                 | Self::BigIntBinomialPrimeValuation
                 | Self::BigIntPermutation
@@ -1649,6 +1659,8 @@ pub(crate) fn evaluate_with_spans(
         | Builtin::BigIntCatalan
         | Builtin::BigIntDerangements
         | Builtin::BigIntPartitions
+        | Builtin::BigIntBell
+        | Builtin::BigIntMultinomial
         | Builtin::BigIntFixedPointPermutations
         | Builtin::BigIntBinomialPrimeValuation
         | Builtin::BigIntPermutation

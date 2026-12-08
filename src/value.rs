@@ -95,6 +95,70 @@ mod sequence_permutation_tests {
     assert_unique_permutations!(list_permutation_preserves_the_unique_buffer, ListValue);
 }
 
+#[cfg(test)]
+mod sequence_replacement_tests {
+    use super::*;
+
+    macro_rules! assert_unique_replacement {
+        ($name:ident, $collection:ident) => {
+            #[test]
+            fn $name() {
+                let nested = |a: &str, b: Option<&str>| {
+                    Value::List(
+                        ListValue::new(
+                            ValueType::String,
+                            std::iter::once(a).chain(b).map(Value::from).collect(),
+                        )
+                        .unwrap(),
+                    )
+                };
+                let elements = vec![nested("Α", None), nested("old 世界", Some("Ω"))];
+                let ty = elements[0].kind();
+                let mut sequence = $collection::new(ty.clone(), elements.clone()).unwrap();
+                let backing = sequence.elements().as_ptr();
+                let alias = sequence.clone();
+                let large = nested("Καλημέρα", Some("東京🎼"));
+                assert_eq!(sequence.try_replace(1, large.clone()), Err(large.clone()));
+                assert_eq!(alias.elements(), elements);
+                assert_eq!(sequence.elements(), elements);
+                drop(alias);
+
+                for (index, replacement) in
+                    [(0, large), (1, nested("", None)), (0, nested("é", None))]
+                {
+                    let mut expected_elements = sequence.elements().to_vec();
+                    expected_elements[index] = replacement.clone();
+                    let expected = $collection::new(ty.clone(), expected_elements).unwrap();
+                    sequence.try_replace(index, replacement).unwrap();
+                    assert_eq!(sequence, expected);
+                    assert_eq!(backing, sequence.elements().as_ptr());
+                    assert_eq!(sequence.work(), expected.work());
+                    assert_eq!(sequence.capture_bytes(), expected.capture_bytes());
+                    assert_eq!(sequence.host_utf8_bytes(), expected.host_utf8_bytes());
+                }
+            }
+        };
+    }
+
+    assert_unique_replacement!(
+        unique_array_replacement_reports_exact_nested_metrics,
+        ArrayValue
+    );
+    assert_unique_replacement!(
+        unique_list_replacement_reports_exact_nested_metrics,
+        ListValue
+    );
+
+    #[test]
+    fn ambiguous_saturated_metrics_require_reconstruction() {
+        let former = Value::from("large");
+        let new = Value::from("");
+        assert!(tuple::replacement_metrics((u64::MAX, 99, 6), &former, &new).is_none());
+        assert!(tuple::replacement_metrics((99, usize::MAX, 6), &former, &new).is_none());
+        assert!(tuple::replacement_metrics((99, 99, usize::MAX), &former, &new).is_none());
+    }
+}
+
 pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
 /// A finite IEEE-754 binary64 scalar. Private storage excludes NaN and infinity.

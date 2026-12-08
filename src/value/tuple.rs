@@ -96,6 +96,27 @@ impl TupleValue {
             .checked_add(std::mem::size_of::<TupleStorage>())
     }
 }
+// A saturated aggregate cannot be reversed by subtraction: its
+// unobserved excess might still exceed the limit after the edit.
+pub(super) fn replacement_metrics(
+    (work, capture, utf8): (u64, usize, usize),
+    old: &Value,
+    replacement: &Value,
+) -> Option<(u64, usize, usize)> {
+    if work == u64::MAX || capture == usize::MAX || utf8 == usize::MAX {
+        return None;
+    }
+    Some((
+        work.checked_sub(value_work(old))?
+            .saturating_add(value_work(replacement)),
+        capture
+            .checked_sub(value_capture(old))?
+            .saturating_add(value_capture(replacement)),
+        utf8.checked_sub(old.host_utf8_bytes())?
+            .saturating_add(replacement.host_utf8_bytes()),
+    ))
+}
+
 pub(super) fn value_work(value: &Value) -> u64 {
     match value {
         Value::Tuple(t) => t.work(),

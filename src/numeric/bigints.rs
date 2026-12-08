@@ -54,6 +54,21 @@ pub(super) fn evaluate(
             argument_span(0),
         )
         .map(Value::BigInt),
+        Builtin::BigIntBell => BigInt::bell(
+            args[0].as_integer().expect("typed integer"),
+            budget,
+            argument_span(0),
+        )
+        .map(Value::BigInt),
+        Builtin::BigIntMultinomial => BigInt::multinomial(
+            args[0]
+                .as_integers()
+                .expect("typed integer vector")
+                .as_slice(),
+            budget,
+            argument_span(0),
+        )
+        .map(Value::BigInt),
         Builtin::BigIntFixedPointPermutations => BigInt::fixed_point_permutations(
             args[0].as_integer().expect("typed integer"),
             args[1].as_integer().expect("typed integer"),

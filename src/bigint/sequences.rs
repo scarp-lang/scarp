@@ -59,26 +59,58 @@ impl BigInt {
     ) -> Result<Self, Diagnostic> {
         validate_selection(n, k, span)?;
         let k = k.min(n - k) as u64;
-        // C(n,k) >= C(2k,k) >= 2^k after symmetry. A conservative
-        // decimal bound cheaply rejects unrepresentably large selections.
-        let lower_digits = k * 3 / 10 + 1;
-        budget.check_bigint_digits(usize::try_from(lower_digits).unwrap_or(usize::MAX), span)?;
+        selection_digit_bound(k, budget, span)?;
         let mut result = buffer(1, budget, span)?;
         result.push(1);
-        let base = n as u64 - k;
-        for i in 1..=k {
-            budget.charge(1, span)?;
-            let numerator = base + i;
-            let common = bounded_word_gcd(numerator, i, budget, span)?;
-            let divisor = i / common;
-            // C(base+i,i) is integral. After reducing numerator and
-            // denominator to coprime words, divisor divides the old
-            // C(base+i-1,i-1) exactly, before any multiplication.
-            if divisor != 1 {
-                divide_selection_limb_buffer(&mut result, divisor, budget, span)?;
+        multiply_by_binomial(&mut result, n as u64, k, budget, span)?;
+        finish(result, false, budget, span)
+    }
+
+    /// Count words with prescribed nonnegative multiplicities.
+    pub(crate) fn multinomial(
+        groups: &[i64],
+        budget: &mut Budget,
+        span: Span,
+    ) -> Result<Self, Diagnostic> {
+        // Validate the whole input before forming any potentially large
+        // exact count. Charge for both linear passes, including empty groups.
+        budget.charge((groups.len() as u64) * 2, span)?;
+        let mut total = 0_i64;
+        let mut largest = (0_i64, None);
+        for (index, &count) in groups.iter().enumerate() {
+            if count < 0 {
+                return Err(domain(
+                    span,
+                    "bigint_multinomial requires nonnegative counts",
+                ));
             }
-            multiply_selection_limb_buffer(&mut result, numerator / common, budget, span)?;
-            budget.check_bigint_digits(digits(&result), span)?;
+            total = total.checked_add(count).ok_or_else(|| {
+                domain(
+                    span,
+                    "bigint_multinomial total must fit a nonnegative integer",
+                )
+            })?;
+            if count > largest.0 {
+                largest = (count, Some(index));
+            }
+        }
+        if largest.0 == total {
+            return Self::from_integer(1, budget, span);
+        }
+        // Put the largest group first: thereafter the growing prefix
+        // dominates each inserted group so the sum of the symmetric
+        // binomial loop lengths is exactly total - largest.
+        selection_digit_bound((total - largest.0) as u64, budget, span)?;
+        let mut prefix = largest.0 as u64;
+        let mut result = buffer(1, budget, span)?;
+        result.push(1);
+        for (index, &count) in groups.iter().enumerate() {
+            if count == 0 || largest.1 == Some(index) {
+                continue;
+            }
+            let k = count as u64;
+            prefix += k; // bounded by the validated total.
+            multiply_by_binomial(&mut result, prefix, k, budget, span)?;
         }
         finish(result, false, budget, span)
     }
@@ -415,6 +447,38 @@ fn bounded_word_gcd(
         (a, b) = (b, a % b);
     }
     Ok(a)
+}
+
+fn selection_digit_bound(k: u64, budget: &mut Budget, span: Span) -> Result<(), Diagnostic> {
+    // C(n,k) >= C(2k,k) >= 2^k after symmetry. For a product,
+    // the factors' exponents add before applying the decimal bound.
+    let lower_digits = u128::from(k) * 3 / 10 + 1;
+    budget.check_bigint_digits(usize::try_from(lower_digits).unwrap_or(usize::MAX), span)
+}
+
+/// Multiply an exact existing product by C(n,k), with k <= n-k.
+fn multiply_by_binomial(
+    result: &mut Vec<u32>,
+    n: u64,
+    k: u64,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    let base = n - k;
+    for i in 1..=k {
+        budget.charge(1, span)?;
+        let numerator = base + i;
+        let common = bounded_word_gcd(numerator, i, budget, span)?;
+        let divisor = i / common;
+        // After canceling coprime words, the divisor divides the
+        // previous C(base+i-1,i-1), hence also the running product.
+        if divisor != 1 {
+            divide_selection_limb_buffer(result, divisor, budget, span)?;
+        }
+        multiply_selection_limb_buffer(result, numerator / common, budget, span)?;
+        budget.check_bigint_digits(digits(result), span)?;
+    }
+    Ok(())
 }
 
 fn divide_selection_limb_buffer(

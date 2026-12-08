@@ -4,7 +4,7 @@ This is the fourth incremental-compiler milestone for [issue #117](https://githu
 
 ## What is cached?
 
-The new caller-owned `modules::cache::SyntaxCache` stores successfully parsed Scarp `Program` trees keyed by **trusted loader identity + exact original UTF-8 source text**. It can skip both lexing and parsing of an unchanged individual file. Cached syntax spans are **source-relative**, including nested statements, import paths/aliases, parameter defaults, function contracts, type annotations, labeled call arguments, operator sites, and flat expression nodes.
+The new caller-owned `modules::cache::SyntaxCache` stores successfully parsed Scarp `Program` trees keyed by **trusted loader identity + exact original UTF-8 source text**. It can skip both lexing and parsing of an unchanged individual file. Cached syntax spans are **source-relative**, including nested statements, import paths/aliases, parameter defaults, function contracts, type annotations, labeled call arguments, operator sites, flat expression nodes, and both endpoints of integer and decimal match ranges.
 
 Every request still **reads each source file** through its trusted loader and performs current import resolution, file/import/depth/size checks, module graph cycle checking, import visibility, and semantic linking/type/constant checks. A syntax hit is not proof that the current module graph or program is valid. Error diagnostics and linked source IDs are derived from current compilation, not cached failures.
 
@@ -51,7 +51,7 @@ assert_eq!(syntax.stats().hits, 2);
 | Entries | 128 |
 | Original UTF-8 source bytes | 8 MiB |
 | Loader identity bytes | 1 MiB |
-| Retained AST nodes (statements + expression nodes) | 1,000,000 |
+| Retained AST nodes (including source type shapes) | 1,000,000 |
 
 An oversized entry, zero-capacity cache, or failed cache reservation still allows ordinary compilation; it is simply not retained. Only successful **parses** are stored: lexer or parser failures never produce cache entries. A successfully parsed module that later fails import validation or semantic checking may have its AST retained, but every subsequent request reruns those checks and must still fail when appropriate.
 
@@ -62,6 +62,8 @@ one exact resolved loader identity, leaving unrelated syntax entries intact
 and preserving FIFO order. The [three-tier source purge](cache-eviction.md)
 also evicts matching token entries and whole-graph semantic entries that
 depend on this source. Eviction never revokes already returned programs.
+
+Retained source type shapes are counted at each AST site that stores them: binding annotations, function signatures, record fields, variant payloads and applications, explicit callable type arguments, tensors, and typed empty collections. This uses each shape’s logical node count, not the number of values it could describe.
 
 **These are logical quotas, not a heap-memory bound.** AST allocations, decoded strings, container overhead, temporary clones, and other compiler structures are not precisely charged. Benchmarking and actual memory accounting remain separate work.
 

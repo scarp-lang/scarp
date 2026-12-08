@@ -2,12 +2,12 @@
 //! Keep the exhaustive variant matches updated when the AST expands.
 
 use super::{
-    ConditionalBranch, Expression, ExpressionKind, FunctionDeclaration, PrintArgument, Program,
-    Statement,
+    ConditionalBranch, Expression, ExpressionKind, FunctionDeclaration, MatchLiteral,
+    PrintArgument, Program, Statement,
 };
-use crate::diagnostics::Span;
+use crate::{diagnostics::Span, types::SourceType};
 
-/// Relocate every span and return the number of statement, expression and pattern nodes.
+/// Relocate every span and return the logical size of syntax and retained types.
 /// Parser depth limits bound the recursive statement walk; expressions are flat.
 pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> usize {
     fn span(value: &mut Span, base: usize, to_local: bool) {
@@ -23,6 +23,18 @@ pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> us
         value.start = move_one(value.start);
         value.end = move_one(value.end);
     }
+    fn add_type(kind: &SourceType, nodes: &mut usize) {
+        *nodes = nodes.saturating_add(kind.node_count());
+    }
+    fn annotation(
+        value: &mut super::TypeAnnotation,
+        base: usize,
+        to_local: bool,
+        nodes: &mut usize,
+    ) {
+        span(&mut value.span, base, to_local);
+        add_type(&value.kind, nodes);
+    }
     fn expr(value: &mut Expression, base: usize, to_local: bool, nodes: &mut usize) {
         *nodes = nodes.saturating_add(value.nodes.len());
         for node in &mut value.nodes {
@@ -31,6 +43,9 @@ pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> us
                 ExpressionKind::Variant(constructor) => {
                     span(&mut constructor.name_span, base, to_local);
                     span(&mut constructor.tag_span, base, to_local);
+                    if let Some(application) = &constructor.application {
+                        add_type(application, nodes);
+                    }
                 }
                 ExpressionKind::Record {
                     name_span, fields, ..
@@ -61,8 +76,7 @@ pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> us
                     span(function_span, base, to_local);
                     if let Some(type_arguments) = type_arguments {
                         for argument in std::sync::Arc::make_mut(type_arguments) {
-                            span(&mut argument.span, base, to_local);
-                            *nodes = nodes.saturating_add(argument.kind.node_count());
+                            annotation(argument, base, to_local, nodes);
                         }
                     }
                     for argument in arguments {
@@ -71,14 +85,25 @@ pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> us
                         }
                     }
                 }
-                ExpressionKind::Tensor { kind, .. } => {
-                    *nodes = nodes.saturating_add(kind.node_count());
+                ExpressionKind::Tensor { kind, .. } => add_type(kind, nodes),
+                ExpressionKind::Array {
+                    empty_element_type, ..
+                }
+                | ExpressionKind::List {
+                    empty_element_type, ..
+                } => {
+                    if let Some(kind) = empty_element_type {
+                        add_type(kind, nodes);
+                    }
+                }
+                ExpressionKind::Map { empty_types, .. } => {
+                    if let Some((key, value)) = empty_types {
+                        add_type(key, nodes);
+                        add_type(value, nodes);
+                    }
                 }
                 ExpressionKind::Conditional { .. }
                 | ExpressionKind::Tuple { .. }
-                | ExpressionKind::Array { .. }
-                | ExpressionKind::List { .. }
-                | ExpressionKind::Map { .. }
                 | ExpressionKind::Integers { .. }
                 | ExpressionKind::Vector { .. }
                 | ExpressionKind::Integer(_)
@@ -144,7 +169,7 @@ pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> us
                     for case in &mut variant.cases {
                         span(&mut case.span, base, to_local);
                         if let Some(ty) = &mut case.payload {
-                            span(&mut ty.span, base, to_local);
+                            annotation(ty, base, to_local, nodes);
                         }
                     }
                 }
@@ -155,6 +180,22 @@ pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> us
                     for arm in &mut statement.arms {
                         span(&mut arm.span, base, to_local);
                         span(&mut arm.tag_span, base, to_local);
+                        if let Some(literal) = &mut arm.literal {
+                            match literal {
+                                MatchLiteral::IntegerRange(range) => {
+                                    span(&mut range.lower.span, base, to_local);
+                                    span(&mut range.upper.span, base, to_local);
+                                }
+                                MatchLiteral::DecimalRange(range) => {
+                                    span(&mut range.lower.1, base, to_local);
+                                    span(&mut range.upper.1, base, to_local);
+                                }
+                                MatchLiteral::Integer(_)
+                                | MatchLiteral::WideInteger { .. }
+                                | MatchLiteral::Decimal(_)
+                                | MatchLiteral::Text(_) => {}
+                            }
+                        }
                         if let Some(payload) = &mut arm.payload {
                             pattern(payload, base, to_local, nodes);
                         }
@@ -167,7 +208,7 @@ pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> us
                     *nodes = nodes.saturating_add(record.fields.len());
                     for (_, name_span, ty) in &mut record.fields {
                         span(name_span, base, to_local);
-                        span(&mut ty.span, base, to_local);
+                        annotation(ty, base, to_local, nodes);
                     }
                 }
                 Statement::Function(function) => {
@@ -175,6 +216,7 @@ pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> us
                         name_span,
                         parameters,
                         type_parameters,
+                        result,
                         contracts,
                         statements: body,
                         span: whole,
@@ -182,12 +224,14 @@ pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> us
                     } = function.as_mut();
                     span(name_span, base, to_local);
                     span(whole, base, to_local);
+                    add_type(result, nodes);
                     *nodes = nodes.saturating_add(type_parameters.len());
                     for parameter in type_parameters {
                         span(&mut parameter.span, base, to_local);
                     }
                     for parameter in parameters {
                         span(&mut parameter.span, base, to_local);
+                        add_type(&parameter.kind, nodes);
                         if let Some(default) = &mut parameter.default {
                             expr(default, base, to_local, nodes);
                         }
@@ -282,7 +326,7 @@ pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> us
                 }
                 Statement::Declaration {
                     name_span,
-                    annotation,
+                    annotation: binding_type,
                     initializer,
                     propagate,
                     span: whole,
@@ -293,8 +337,8 @@ pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> us
                     if let Some(marker) = propagate {
                         span(marker, base, to_local);
                     }
-                    if let Some(annotation) = annotation {
-                        span(&mut annotation.span, base, to_local);
+                    if let Some(ty) = binding_type {
+                        annotation(ty, base, to_local, nodes);
                     }
                     expr(initializer, base, to_local, nodes);
                 }

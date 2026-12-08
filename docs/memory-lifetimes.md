@@ -145,6 +145,10 @@ Array and list reversal or swap may reorder an evaluator-owned temporary
 in place only when its immutable backing has no other owners. Shared values
 still produce a copied snapshot. Both paths spend the same logical snapshot
 bytes and work; existing aliases and captured output cannot observe mutation.
+A single-element array or list replacement can likewise reuse a unique
+backing. Its cached display work, capture size and UTF-8 count are adjusted
+for the replaced value; if a saturated total cannot be adjusted exactly,
+the interpreter reconstructs a snapshot instead.
 
 **Lifetime alpha.18 source candidate:** an empty numerical window is detached
 from its source buffer and uses a canonical immutable empty allocation.

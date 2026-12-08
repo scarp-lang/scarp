@@ -155,6 +155,20 @@ only the remaining positions; it never enumerates permutations or forms
 `n!`. Both operations obey the normal BigInt digit, allocation, and work
 limits, and support pure functions.
 
+### Multinomial counts (development)
+
+`bigint_multinomial(counts: integers) -> bigint` counts distinct
+orders of symbols with the listed multiplicities. For example,
+`bigint_multinomial([integer: 2, 1, 1])` returns `12`. Empty and
+all-zero counts return `1`. Counts must be nonnegative and their
+sum must fit a signed `integer`.
+
+The implementation multiplies successive binomial factors in one
+bounded decimal-limb buffer, cancelling each exact divisor before
+multiplication. It never constructs factorials or materializes any
+ordering. The largest group is taken first to minimize the number
+of binomial recurrence steps.
+
 ### Unordered integer partitions (development)
 
 `bigint_partitions(n) -> bigint` counts the unordered sums of positive
@@ -170,6 +184,18 @@ not enumerate the partitions. It pairs positive terms with no-larger
 negative terms so intermediate counts stay within the final decimal digit
 limit. History metadata counts against the vector allocation budget;
 its decimal limbs count against the cumulative BigInt allocation budget.
+
+### Set partitions (development)
+
+`bigint_bell(n) -> bigint` counts the ways to partition `n` distinct
+elements into any number of nonempty, unlabeled blocks. For example, its
+values for `n = 0, 1, 2, 3, 4` are `1, 1, 2, 5, 15`. Unlike
+`bigint_partitions`, which partitions an integer into unordered parts,
+`bigint_bell` partitions a labeled set. Its argument must be a nonnegative
+`integer`. A rolling Bell triangle recycles the decimal buffers already
+present in the preceding row. The algorithm does not enumerate set
+partitions; work, row metadata, and decimal-limb buffers are limited
+by the execution budgets.
 
 ### Prime factors of a binomial coefficient (development)
 

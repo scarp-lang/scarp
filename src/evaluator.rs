@@ -946,9 +946,14 @@ impl Workspace {
                                     span,
                                 )?
                             } else {
-                                snapshot_array(array, budget, span, |items| {
-                                    items[first] = values[start + 2].clone();
-                                })?
+                                let replacement = values[start + 2].clone();
+                                replace_array_item(
+                                    &mut values[start],
+                                    first,
+                                    replacement,
+                                    budget,
+                                    span,
+                                )?
                             }
                         }
                         ArrayIntrinsic::Reverse => permute_array(
@@ -1073,6 +1078,24 @@ impl Workspace {
                                 continue;
                             }
                         }
+                        let replacement = if operation == ListIntrinsic::Set {
+                            let replacement = values[start + 2].clone();
+                            let Value::List(owned) = &mut values[start] else {
+                                unreachable!("checked list argument");
+                            };
+                            match owned.try_replace(index.expect("checked list index"), replacement)
+                            {
+                                Ok(()) => {
+                                    let result = std::mem::replace(&mut values[start], Value::Unit);
+                                    values.truncate(start);
+                                    values.push(result);
+                                    continue;
+                                }
+                                Err(replacement) => Some(replacement),
+                            }
+                        } else {
+                            None
+                        };
                         let list = values[start].as_list().expect("checked list argument");
                         let mut items = Vec::new();
                         items.try_reserve_exact(length).map_err(|_| {
@@ -1091,7 +1114,7 @@ impl Workspace {
                             ListIntrinsic::Set => {
                                 items.extend_from_slice(elements);
                                 items[index.expect("checked list index")] =
-                                    values[start + 2].clone();
+                                    replacement.expect("checked list replacement");
                             }
                             ListIntrinsic::Remove => {
                                 let index = index.expect("checked list index");
@@ -1250,6 +1273,22 @@ impl Workspace {
                                 )
                             })?;
                             budget.charge_map_allocation(bytes, span)?;
+                            if let Some(index) = found {
+                                let (leading, arguments) = values.split_at_mut(start + 1);
+                                let Value::Map(owned) = &mut leading[start] else {
+                                    unreachable!("checked map operand");
+                                };
+                                let replacement = (operation == MapIntrinsic::Set)
+                                    .then(|| (&arguments[0], &arguments[1]));
+                                if owned.try_edit_existing(index, replacement) {
+                                    let result =
+                                        std::mem::replace(&mut leading[start], Value::Unit);
+                                    values.truncate(start);
+                                    values.push(result);
+                                    continue;
+                                }
+                            }
+                            let map = values[start].as_map().expect("checked map operand");
                             let mut entries = Vec::new();
                             entries.try_reserve_exact(next_len).map_err(|_| {
                                 Diagnostic::new(
@@ -1699,6 +1738,32 @@ pub(crate) fn snapshot_array(
         array.kind().clone(),
         elements,
     )))
+}
+
+fn replace_array_item(
+    value: &mut Value,
+    index: usize,
+    replacement: Value,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Value, Diagnostic> {
+    let Value::Array(array) = value else {
+        unreachable!("checked array argument");
+    };
+    let length = array.len();
+    charge_array_snapshot(array, length, budget, span)?;
+    match array.try_replace(index, replacement) {
+        Ok(()) => Ok(std::mem::replace(value, Value::Unit)),
+        Err(replacement) => {
+            let mut elements = allocate_array_snapshot(length, span)?;
+            elements.extend_from_slice(array.elements());
+            elements[index] = replacement;
+            Ok(Value::Array(ArrayValue::from_checked(
+                array.kind().clone(),
+                elements,
+            )))
+        }
+    }
 }
 
 fn permute_array(
