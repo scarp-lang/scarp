@@ -30,6 +30,7 @@ use crate::{
         CHECKED_KERNEL_WORK_LIMIT,
     },
     native_platform::{NativeIntrinsic, NativeProfile, NativeStatement},
+    value::fixed_integer::intrinsics::{Bits, Intrinsic},
 };
 use std::borrow::Cow;
 
@@ -454,7 +455,16 @@ impl Code {
             self.branch_to_failure(Condition::Equal, CHECKED_KERNEL_INTEGER_OVERFLOW, span_id)?;
             let divide = self.data.len();
             patch_short_forward_branch(&mut self.data, ordinary, divide)?;
-            self.emit_signed_divide(remainder)
+            // The verified operands fit signed 32 bits, and the preceding
+            // guards already excluded division by zero and MIN / -1. A
+            // remainder fits the source lane; sign-extend EDX into RAX in
+            // one instruction. Keep the quotient on the shorter 64-bit
+            // sequence so it needs no additional extension.
+            if remainder {
+                self.push(&[0x99, 0xf7, 0xf9, 0x48, 0x63, 0xc2])
+            } else {
+                self.emit_signed_divide(false)
+            }
         }
     }
 
@@ -937,7 +947,15 @@ struct ImmediateRhs {
 enum RhsEncoding {
     Alu(i32),
     SignedPowerDivision(u8),
-    Shift { width: IntegerWidth, count: u8 },
+    Shift {
+        width: IntegerWidth,
+        count: u8,
+    },
+    Rotate {
+        width: IntegerWidth,
+        count: u8,
+        left: bool,
+    },
 }
 
 fn immediate_rhs(expr: &ScalarExpressionIr) -> Result<Vec<ImmediateRhs>, Diagnostic> {
@@ -974,6 +992,26 @@ fn immediate_rhs(expr: &ScalarExpressionIr) -> Result<Vec<ImmediateRhs>, Diagnos
                     _ => return None,
                 };
                 Some((dst, encoding))
+            }
+            [&Operation::Integer { dst, value }, &Operation::Work, &Operation::FixedIntrinsic {
+                left,
+                right: Some(right),
+                op: Intrinsic::Bits(op),
+                ..
+            }] if dst == right && matches!(op, Bits::RotateLeft | Bits::RotateRight) => {
+                let width = IntegerWidth::fixed(expr.registers[left])?;
+                let count = u8::try_from(value).ok()?;
+                if count >= width.bits {
+                    return None;
+                }
+                Some((
+                    dst,
+                    RhsEncoding::Rotate {
+                        width,
+                        count,
+                        left: op == Bits::RotateLeft,
+                    },
+                ))
             }
             _ => None,
         };
@@ -1084,10 +1122,18 @@ fn expression(
                 let width =
                     IntegerWidth::fixed(expr.registers[left]).ok_or_else(|| invalid(step.span))?;
                 code.load_temporary(home(left)?, 0)?;
-                if let Some(right) = right {
-                    code.load_temporary(home(right)?, 1)?;
+                if immediates.peek().is_some_and(|rhs| rhs.pc + 2 == pc) {
+                    let rhs = immediates.next().expect("peeked literal rotation count");
+                    let RhsEncoding::Rotate { width, count, left } = rhs.encoding else {
+                        return Err(invalid(step.span));
+                    };
+                    code.rotate_immediate(width, count, left, step.span)?;
+                } else {
+                    if let Some(right) = right {
+                        code.load_temporary(home(right)?, 1)?;
+                    }
+                    code.fixed_intrinsic(op, width, step.span)?;
                 }
-                code.fixed_intrinsic(op, width, step.span)?;
                 code.store_temporary(home(dst)?)?;
                 if let Some(overflow) = overflow {
                     code.move_register(0, 2)?;
@@ -1132,6 +1178,7 @@ fn expression(
                         RhsEncoding::Shift { width, count } => {
                             code.shift_immediate(op, width, count, step.span)?
                         }
+                        RhsEncoding::Rotate { .. } => return Err(invalid(step.span)),
                     }
                 } else {
                     code.load_temporary(home(right)?, 1)?;

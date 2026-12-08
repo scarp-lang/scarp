@@ -246,6 +246,43 @@ impl BigInt {
         }
     }
 
+    /// Count partitions of a labeled set into unordered nonempty lists.
+    pub(crate) fn lah(
+        n: i64,
+        k: i64,
+        budget: &mut Budget,
+        span: Span,
+        [n_span, k_span]: [Span; 2],
+    ) -> Result<Self, Diagnostic> {
+        if n < 0 {
+            return Err(domain(n_span, "Lah numbers require nonnegative n"));
+        }
+        if k < 0 || k > n {
+            return Err(domain(k_span, "Lah numbers require 0 <= k <= n"));
+        }
+        if n == k {
+            return Self::from_integer(1, budget, span);
+        }
+        if k == 0 {
+            return Self::from_integer(0, budget, span);
+        }
+        let (n, k) = (n as u64, k as u64);
+        // Permute all elements, cut into k lists, then divide by the
+        // k! orders of those lists. Cancel k! before touching the limbs.
+        // Each of the n-k remaining factors is >=2, so this shared
+        // lower bound applies even when the binomial factor equals one.
+        budget.charge(n - k, span)?;
+        selection_digit_bound(n - k, budget, span)?;
+        let mut limbs = buffer(1, budget, span)?;
+        limbs.push(1);
+        multiply_by_binomial(&mut limbs, n - 1, (k - 1).min(n - k), budget, span)?;
+        for factor in k + 1..=n {
+            multiply_selection_limb_buffer(&mut limbs, factor, budget, span)?;
+            budget.check_bigint_digits(digits(&limbs), span)?;
+        }
+        finish(limbs, false, budget, span)
+    }
+
     pub(crate) fn permutation(
         n: i64,
         k: i64,

@@ -13,7 +13,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 use crate::{
-    ast::{Program, Statement},
+    ast::{self, Program, Statement},
     diagnostics::{self, Diagnostic, DiagnosticKind as Kind, Span},
     interpreter, lexer, parser,
     resolver::ResolvedProgram,
@@ -456,14 +456,28 @@ impl ModuleGraph {
                 shift(&mut error.span, base);
                 source_error(error)
             })?;
-            for token in &mut tokens {
-                shift(&mut token.span, base);
-            }
-            let program = parser::parse(&tokens).map_err(source_error)?;
             if let Some(cache) = syntax_cache {
-                cache.store(&identity, &source, base, &program);
+                // On a syntax-cache miss, size the local parser result
+                // before deciding whether to retain a copy. Only the graph
+                // result needs to acquire the current source-map offset.
+                let mut program = parser::parse(&tokens).map_err(|mut error| {
+                    shift(&mut error.span, base);
+                    for related in &mut error.related {
+                        shift(&mut related.span, base);
+                    }
+                    source_error(error)
+                })?;
+                cache.store_local(&identity, &source, &mut program);
+                if base != 0 {
+                    ast::relocate(&mut program, base, false);
+                }
+                program
+            } else {
+                for token in &mut tokens {
+                    shift(&mut token.span, base);
+                }
+                parser::parse(&tokens).map_err(source_error)?
             }
-            program
         };
         let imports = validate_imports(
             &program,

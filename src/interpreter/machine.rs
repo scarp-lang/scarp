@@ -783,6 +783,14 @@ fn run_plan<'a>(
                                         )
                                     })?;
                                 budget.charge_tuple_allocation(bytes, span)?;
+                                let Value::Tuple(owned) = &mut frame.environment[slot] else {
+                                    unreachable!("tuple assignment was type checked");
+                                };
+                                let value = match owned.try_replace_primitive(index, value) {
+                                    Ok(()) => continue,
+                                    Err(value) => value,
+                                };
+                                let members = owned.elements();
                                 let mut replacement = Vec::new();
                                 replacement.try_reserve_exact(members.len()).map_err(|_| {
                                     Diagnostic::new(
@@ -839,16 +847,12 @@ fn run_plan<'a>(
                                 );
                             }
                             Completion::ArraySetValue(slot, index, span) => {
-                                let original = frame.environment[slot]
-                                    .as_array()
-                                    .expect("array assignment was type checked");
-                                let updated = crate::evaluator::snapshot_array(
-                                    original,
+                                let updated = crate::evaluator::replace_array_item(
+                                    &mut frame.environment[slot],
+                                    index,
+                                    value,
                                     &mut budget,
                                     span,
-                                    |elements| {
-                                        elements[index] = value;
-                                    },
                                 )?;
                                 frame.environment[slot] = updated;
                             }

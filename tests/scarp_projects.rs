@@ -381,3 +381,70 @@ fn symlinked_entry_outside_project_is_rejected() {
     assert!(inspected.stdout.is_empty());
     assert!(String::from_utf8_lossy(&inspected.stderr).contains("outside"));
 }
+
+fn project_cli(project: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_scarp"))
+        .current_dir(project)
+        .args(args)
+        .output()
+        .expect("Scarp binary must start")
+}
+
+#[test]
+fn omitted_project_path_still_works_with_options_and_separator() {
+    let workspace = Workspace::new();
+    let project = workspace.child("options");
+    assert!(with_path(&["init"], &project).status.success());
+
+    for args in [
+        &["verify", "--diagnostic-format=json"][..],
+        &["verify", "--diagnostic-format=text", "--"],
+        &["run", "--max-steps", "100"],
+        &["run", "--diagnostic-format=json", "--max-steps", "0"],
+    ] {
+        let implicit = project_cli(&project, args);
+        let mut explicit_args = args.to_vec();
+        explicit_args.push(".");
+        let explicit = project_cli(&project, &explicit_args);
+        assert_eq!(implicit.status, explicit.status, "{args:?}: {implicit:?}");
+        assert_eq!(implicit.stdout, explicit.stdout, "{args:?}");
+        assert_eq!(implicit.stderr, explicit.stderr, "{args:?}");
+        let expected = i32::from(args.contains(&"0"));
+        assert_eq!(implicit.status.code(), Some(expected), "{args:?}");
+    }
+}
+
+#[test]
+fn project_default_preserves_manifest_errors_and_does_not_pick_a_source_fallback() {
+    let workspace = Workspace::new();
+    let project = workspace.child("guarded-options");
+    assert!(with_path(&["create"], &project).status.success());
+    fs::write(
+        project.join("main.srp"),
+        "print(867);
+",
+    )
+    .unwrap();
+    let info = ["verify", "--diagnostic-format=json"];
+    let manifest = project.join("scarp.project");
+    fs::write(
+        &manifest,
+        "scarp-project: unknown
+",
+    )
+    .unwrap();
+    let implicit = project_cli(&project, &info);
+    let explicit = project_cli(&project, &["verify", "--diagnostic-format=json", "."]);
+    assert_eq!(implicit.status.code(), Some(1));
+    assert_eq!(implicit.stderr, explicit.stderr);
+    assert!(implicit.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&implicit.stderr).contains("first manifest line"));
+
+    fs::remove_file(manifest).unwrap();
+    let no_project = project_cli(&project, &info);
+    assert_eq!(no_project.status.code(), Some(2));
+    assert!(no_project.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&no_project.stderr).contains("expected a command and a file path")
+    );
+}

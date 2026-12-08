@@ -371,3 +371,107 @@ fn generated_dense_cases_remain_finite_and_centered() {
         }
     }
 }
+
+#[test]
+fn input_adjoints_do_not_require_a_representable_centered_numerator() {
+    let seeds = [f64::MAX, -f64::MAX];
+    let expected = [f64::MAX / 2.0, -f64::MAX / 2.0];
+    let (batch, dscale, dbias) = batch_norm_backward(
+        &t(&[0.0, 0.0], &[2, 1]),
+        &t(&[1.0], &[1]),
+        &t(&[0.0], &[1]),
+        4.0,
+        &t(&seeds, &[2, 1]),
+        LIMITS,
+    )
+    .unwrap();
+    assert_eq!(batch, t(&expected, &[2, 1]));
+    assert_eq!(dscale, t(&[0.0], &[1]));
+    assert_eq!(dbias, t(&[0.0], &[1]));
+
+    let (layer, dscale, dbias) = layer_norm_backward(
+        &t(&[0.0, 0.0], &[1, 2]),
+        &t(&[1.0, 1.0], &[2]),
+        &t(&[0.0, 0.0], &[2]),
+        4.0,
+        &t(&seeds, &[1, 2]),
+        LIMITS,
+    )
+    .unwrap();
+    assert_eq!(layer, t(&expected, &[1, 2]));
+    assert_eq!(dscale, t(&[0.0, 0.0], &[2]));
+    assert_eq!(dbias, t(&seeds, &[2]));
+}
+
+#[test]
+fn wide_centering_defers_both_small_scales_until_the_last_product() {
+    let (dx, dscale, dbias) = batch_norm_backward(
+        &t(&[0.0, 0.0], &[2, 1]),
+        &t(&[1e-300], &[1]),
+        &t(&[0.0], &[1]),
+        1e300,
+        &t(&[1e308, -1e308], &[2, 1]),
+        LIMITS,
+    )
+    .unwrap();
+    assert!(dx.cells()[0].get().to_bits().abs_diff(1e-142_f64.to_bits()) <= 3);
+    assert!(
+        dx.cells()[1]
+            .get()
+            .to_bits()
+            .abs_diff((-1e-142_f64).to_bits())
+            <= 3
+    );
+    assert_eq!(dscale, t(&[0.0], &[1]));
+    assert_eq!(dbias, t(&[0.0], &[1]));
+}
+
+#[test]
+fn true_overflow_still_fails_and_extra_wide_work_is_metered() {
+    let input = t(&[0.0, 0.0], &[2, 1]);
+    let bias = t(&[0.0], &[1]);
+    let seed = t(&[f64::MAX, -f64::MAX], &[2, 1]);
+    assert_eq!(
+        batch_norm_backward(&input, &t(&[4.0], &[1]), &bias, 1.0, &seed, LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber
+    );
+    let tight = TensorLimits {
+        max_steps: 72,
+        ..LIMITS
+    };
+    assert_eq!(
+        batch_norm_backward(&input, &t(&[1.0], &[1]), &bias, 4.0, &seed, tight)
+            .unwrap_err()
+            .kind,
+        Kind::ExecutionLimit
+    );
+    let ordinary = t(&[1.0, -1.0], &[2, 1]);
+    assert!(batch_norm_backward(&input, &t(&[1.0], &[1]), &bias, 4.0, &ordinary, tight).is_ok());
+}
+
+#[test]
+fn nonconstant_three_cell_groups_recover_wide_seed_with_a_projection_term() {
+    // x = [-3, 0, 3], variance 6, epsilon 3, so xhat = [-1, 0, 1].
+    // The independent closed result is MAX*[2, -3, 1]/9 for gamma=1.
+    let input = t(&[-3.0, 0.0, 3.0], &[3, 1]);
+    let seed = t(&[f64::MAX, -f64::MAX, 0.0], &[3, 1]);
+    let (dx, dscale, dbias) = batch_norm_backward(
+        &input,
+        &t(&[1.0], &[1]),
+        &t(&[0.0], &[1]),
+        3.0,
+        &seed,
+        LIMITS,
+    )
+    .unwrap();
+    // Because xhat*g has a nonzero contraction, the middle derivative
+    // cannot be computed by only subtracting the mean of the seeds.
+    for (actual, factor) in dx.cells().iter().zip([2.0 / 9.0, -1.0 / 3.0, 1.0 / 9.0]) {
+        let expected = f64::MAX * factor;
+        assert!(actual.get().to_bits().abs_diff(expected.to_bits()) <= 8);
+    }
+    assert!((dscale.cells()[0].get() / f64::MAX + 1.0).abs() < 1e-15);
+    assert_eq!(dbias, t(&[0.0], &[1]));
+}

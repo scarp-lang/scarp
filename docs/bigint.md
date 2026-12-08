@@ -197,6 +197,16 @@ present in the preceding row. The algorithm does not enumerate set
 partitions; work, row metadata, and decimal-limb buffers are limited
 by the execution budgets.
 
+### Set partitions into internally ordered blocks (development)
+
+`bigint_lah(n, k) -> bigint` counts ways to partition `n` distinct items
+into exactly `k` unlabeled lists. The order within each list matters; the
+order of the lists does not. For example, `bigint_lah(3, 2)` is `6`.
+The empty set has one partition into zero lists, while a nonempty set
+has none. Arguments must satisfy `0 <= k <= n`. The implementation
+cancels the list-order factorial symbolically and updates one bounded
+decimal buffer; it does not enumerate partitions or form `n!`.
+
 ### Prime factors of a binomial coefficient (development)
 
 `bigint_binomial_prime_valuation(n, k, p) -> integer` returns the exponent

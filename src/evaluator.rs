@@ -518,6 +518,32 @@ impl Workspace {
                         span,
                         DiagnosticKind::RecordAllocation,
                     )?;
+                    if let resolver::NodeMetadata::RecordUpdate {
+                        kind,
+                        order,
+                        inputs,
+                    } = metadata
+                    {
+                        let start = values.len() - inputs - 1;
+                        let (prefix, replacements) = values.split_at_mut(start + 1);
+                        let Value::Record(base) = &mut prefix[start] else {
+                            unreachable!("resolved nominal update source");
+                        };
+                        let edits = order.iter().enumerate().filter_map(|(index, input)| {
+                            input.map(|input| {
+                                (
+                                    index,
+                                    std::mem::replace(&mut replacements[input], Value::Unit),
+                                )
+                            })
+                        });
+                        if base.try_update_unique(kind, edits) {
+                            let result = std::mem::replace(&mut values[start], Value::Unit);
+                            values.truncate(start);
+                            values.push(result);
+                            continue;
+                        }
+                    }
                     let mut fields = Vec::new();
                     fields.try_reserve_exact(count).map_err(|_| {
                         Diagnostic::new(
@@ -1078,6 +1104,35 @@ impl Workspace {
                                 continue;
                             }
                         }
+                        let mut pushed = None;
+                        let resized = match operation {
+                            ListIntrinsic::Remove => {
+                                let Value::List(owned) = &mut values[start] else {
+                                    unreachable!("checked list argument");
+                                };
+                                owned.try_remove(index.expect("checked list index"))
+                            }
+                            ListIntrinsic::Push => {
+                                let value = values[start + 1].clone();
+                                let Value::List(owned) = &mut values[start] else {
+                                    unreachable!("checked list argument");
+                                };
+                                match owned.try_push(value) {
+                                    Ok(()) => true,
+                                    Err(value) => {
+                                        pushed = Some(value);
+                                        false
+                                    }
+                                }
+                            }
+                            _ => false,
+                        };
+                        if resized {
+                            let result = std::mem::replace(&mut values[start], Value::Unit);
+                            values.truncate(start);
+                            values.push(result);
+                            continue;
+                        }
                         let replacement = if operation == ListIntrinsic::Set {
                             let replacement = values[start + 2].clone();
                             let Value::List(owned) = &mut values[start] else {
@@ -1109,7 +1164,7 @@ impl Workspace {
                         match operation {
                             ListIntrinsic::Push => {
                                 items.extend_from_slice(elements);
-                                items.push(values[start + 1].clone());
+                                items.push(pushed.expect("checked list push"));
                             }
                             ListIntrinsic::Set => {
                                 items.extend_from_slice(elements);
@@ -1725,22 +1780,7 @@ fn reserve_array_elements(
     Ok(elements)
 }
 
-pub(crate) fn snapshot_array(
-    array: &ArrayValue,
-    budget: &mut Budget,
-    span: Span,
-    edit: impl FnOnce(&mut [Value]),
-) -> Result<Value, Diagnostic> {
-    let mut elements = reserve_array_snapshot(array, array.len(), budget, span)?;
-    elements.extend_from_slice(array.elements());
-    edit(&mut elements);
-    Ok(Value::Array(ArrayValue::from_checked(
-        array.kind().clone(),
-        elements,
-    )))
-}
-
-fn replace_array_item(
+pub(crate) fn replace_array_item(
     value: &mut Value,
     index: usize,
     replacement: Value,

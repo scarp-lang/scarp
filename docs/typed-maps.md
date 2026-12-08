@@ -65,3 +65,12 @@ aggregate lowering is explicitly implemented and verified.
 
 Proof: `examples/typed_maps.srp`, `examples/persistent_maps.srp`, `examples/map_projections.srp`, and
 `tests/source_typed_maps.rs` / `tests/source_map_operations.rs`.
+
+### Typed inspection
+
+In development builds, the embedding API's typed-expression view exposes pure
+callable signatures for explicit array, list, and map intrinsics. Each signature
+uses the exact argument and result types, including an array's fixed length and
+the applied `Option` result of a lookup. Operations sharing the same signature
+reuse a single type entry. `TypeLimits` applies to these entries as it does to other
+callable signatures.

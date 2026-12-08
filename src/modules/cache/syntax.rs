@@ -186,13 +186,7 @@ impl SyntaxCache {
     }
     /// Retain a successful *full parser result*; never called for lexer or
     /// parser failures. Current import validation always runs separately.
-    pub(crate) fn store(
-        &mut self,
-        identity: &str,
-        source: &str,
-        source_base: usize,
-        parsed_absolute: &Program,
-    ) {
+    pub(crate) fn store_local(&mut self, identity: &str, source: &str, parsed_local: &mut Program) {
         if self.limits.retention_disabled()
             || source.len() > self.limits.max_source_bytes
             || identity.len() > self.limits.max_identity_bytes
@@ -200,8 +194,9 @@ impl SyntaxCache {
             self.bypasses = self.bypasses.saturating_add(1);
             return;
         }
-        let mut local = parsed_absolute.clone();
-        let node_count = ast::relocate(&mut local, source_base, true);
+        // Count without relocating or copying the parser result. A file
+        // exceeding quota never allocates a speculative cache snapshot.
+        let node_count = ast::relocate(parsed_local, 0, false);
         if node_count > self.limits.max_ast_nodes {
             self.bypasses = self.bypasses.saturating_add(1);
             return;
@@ -230,7 +225,7 @@ impl SyntaxCache {
         self.entries.push_back(SyntaxEntry {
             identity: identity.to_owned(),
             source: source.to_owned(),
-            program: local,
+            program: parsed_local.clone(),
             nodes: node_count,
         });
     }

@@ -140,3 +140,22 @@ storage. Native code generation currently supports a separate scalar subset.
 
 Run the checked end-to-end example with
 `scarp exec examples/tensor_learning.srp`.
+
+### Affine rank-two normalization (development)
+
+`tensor_batch_norm(x, scale, bias, epsilon)` normalizes each feature down
+the rows of a rank-two `tensor<float,R,F>`. `tensor_layer_norm` normalizes
+across the features of each row. Both use population variance, add the
+finite positive `float` epsilon before the square root, then apply the
+feature-specific affine parameters. `scale` and `bias` must both have
+shape `[F]`; forward results retain shape `[R,F]`.
+
+The explicit `tensor_batch_norm_backward(x, scale, bias, epsilon, seed)`
+and `tensor_layer_norm_backward(...)` operations return a tuple containing
+the input, scale and bias adjoints, in that order. `seed` must be a
+tensor of shape `[R,F]`, and the gradient types are
+`(tensor<float,R,F>, tensor<float,F>, tensor<float,F>)`.
+A zero-row layer batch and a zero-feature batch normalization are allowed;
+a group that would be normalized with no values is rejected. These calls
+are pure and budgeted by the same kernel and tuple limits as other source
+tensors. A nonpositive epsilon is a domain error.

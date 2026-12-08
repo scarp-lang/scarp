@@ -90,6 +90,36 @@ impl Code {
         }
     }
 
+    pub(super) fn rotate_immediate(
+        &mut self,
+        width: IntegerWidth,
+        count: u8,
+        left: bool,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        if count >= width.bits {
+            return Err(invalid(span));
+        }
+        // The source work is unchanged and the original guard keeps its
+        // place in the failure table even when known to be unreachable.
+        self.record_failure_span(span)?;
+        if count == 0 {
+            return Ok(());
+        }
+        let rotation = if left { 0xc0 } else { 0xc8 };
+        match width.bits {
+            8 => self.push(&[0xc0, rotation, count])?,
+            16 => self.push(&[0x66, 0xc1, rotation, count])?,
+            32 => self.push(&[0xc1, rotation, count])?,
+            64 => self.push(&[0x48, 0xc1, rotation, count])?,
+            _ => return Err(invalid(span)),
+        }
+        if width.signed {
+            self.normalize_width(width)?;
+        }
+        Ok(())
+    }
+
     fn fixed_bits(&mut self, op: Bits, width: IntegerWidth, span: Span) -> Result<(), Diagnostic> {
         let padding = 64 - width.bits;
         if matches!(op, Bits::RotateLeft | Bits::RotateRight) {

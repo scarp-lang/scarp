@@ -105,3 +105,58 @@ fn type_heavy_entries_evict_fifo_without_mutating_returned_programs() {
         assert_eq!(&output, expected);
     }
 }
+
+#[test]
+fn rejection_and_later_admission_preserve_rebased_generic_diagnostics() {
+    let mut cache = SyntaxCache::new(SyntaxCacheLimits {
+        max_ast_nodes: 1,
+        ..Default::default()
+    });
+    let source_for = |prefix: &str| {
+        let mut source = MemorySourceLoader::new();
+        source
+            .insert("main.srp", format!("{prefix}import \"lib.srp\" as lib;"))
+            .unwrap();
+        source
+            .insert(
+                "lib.srp",
+                "// नमस्ते\r\npure funcra id<T>(item:T)->T {return item;}\r\n\
+             funcra bad()->integer {return id::<string>(27);}",
+            )
+            .unwrap();
+        source
+    };
+    for (which, prefix) in ["", "// new 🌍 prefix\r\n", "// longer नया prefix\r\n"]
+        .into_iter()
+        .enumerate()
+    {
+        if which == 1 {
+            cache.set_limits(SyntaxCacheLimits::default());
+        }
+        let source = source_for(prefix);
+        let cold =
+            modules::compile_with_loader("main.srp", &source, ModuleLimits::default()).unwrap_err();
+        let before = cache.stats();
+        let graph = modules::load_with_syntax_cache(
+            "main.srp",
+            &source,
+            ModuleLimits::default(),
+            &mut cache,
+        )
+        .unwrap();
+        let warm = modules::resolve(graph).unwrap_err();
+        assert_eq!(warm.diagnostic, cold.diagnostic);
+        assert_eq!(warm.render(), cold.render());
+        assert_eq!(warm.render_compact(), cold.render_compact());
+        let file = &warm.sources.files()[1];
+        assert_eq!(file.name, "lib.srp");
+        let location = warm.sources.locate_span(warm.diagnostic.span).unwrap();
+        assert_eq!((location.source, location.start.line), (1, 3));
+        let after = cache.stats();
+        match which {
+            0 => assert_eq!((after.entries, after.bypasses), (1, 1)),
+            1 => assert_eq!(after.entries, 3),
+            _ => assert_eq!(after.hits, before.hits + 1),
+        }
+    }
+}

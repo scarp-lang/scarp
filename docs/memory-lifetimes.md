@@ -149,6 +149,12 @@ A single-element array or list replacement can likewise reuse a unique
 backing. Its cached display work, capture size and UTF-8 count are adjusted
 for the replaced value; if a saturated total cannot be adjusted exactly,
 the interpreter reconstructs a snapshot instead.
+Indexed mutable array assignments and primitive tuple-slot replacements can
+reuse unique backing under the same snapshot accounting. Tuple members with
+composite type metadata still use full reconstruction.
+Functional record updates can likewise edit unique temporary backing after
+charging the full logical record snapshot. The evaluator still constructs a
+separate snapshot whenever another handle retains the input.
 
 **Lifetime alpha.18 source candidate:** an empty numerical window is detached
 from its source buffer and uses a canonical immutable empty allocation.

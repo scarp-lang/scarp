@@ -60,6 +60,14 @@ pub(super) fn evaluate(
             argument_span(0),
         )
         .map(Value::BigInt),
+        Builtin::BigIntLah => BigInt::lah(
+            args[0].as_integer().expect("typed integer"),
+            args[1].as_integer().expect("typed integer"),
+            budget,
+            span,
+            [argument_span(0), argument_span(1)],
+        )
+        .map(Value::BigInt),
         Builtin::BigIntMultinomial => BigInt::multinomial(
             args[0]
                 .as_integers()

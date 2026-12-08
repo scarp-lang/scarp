@@ -84,12 +84,29 @@ impl Code {
     ) -> Result<(), Diagnostic> {
         match operation {
             Unary::BitNot => {
+                if self.compact_fixed_lanes() {
+                    // Complementing a sign-extended value preserves sign
+                    // extension. Complement an unsigned lane only at its
+                    // width so its canonical upper zero bits are untouched.
+                    let instruction: &[u8] = match (width.signed, width.bits) {
+                        (false, 8) => &[0xf6, 0xd0],
+                        (false, 16) => &[0x66, 0xf7, 0xd0],
+                        (false, 32) => &[0xf7, 0xd0],
+                        _ => &[0x48, 0xf7, 0xd0],
+                    };
+                    return self.push(instruction);
+                }
                 self.push(&[0x48, 0xf7, 0xd0])?;
                 self.normalize_width(width)
             }
             Unary::Negate if width.signed => {
                 self.push(&[0x48, 0xf7, 0xd8])?;
-                self.guard_overflow(span)?;
+                if self.compact_fixed_lanes() && width.bits <= 32 {
+                    // The negated canonical lane cannot reach i64::MIN.
+                    self.record_failure_span(span)?;
+                } else {
+                    self.guard_overflow(span)?;
+                }
                 self.check_width(width, CHECKED_KERNEL_INTEGER_OVERFLOW, span)
             }
             Unary::Negate => {
@@ -138,16 +155,46 @@ impl Code {
             }
             Divide | Remainder => {
                 let span_id = self.record_failure_span(span)?;
-                self.push(&[0x48, 0x85, 0xc9])?; // test rcx, rcx
+                let narrow = self.compact_fixed_lanes() && width.bits <= 32;
+                if narrow {
+                    self.push(&[0x85, 0xc9])?; // test ecx, ecx
+                } else {
+                    self.push(&[0x48, 0x85, 0xc9])?; // test rcx, rcx
+                }
                 self.branch_to_failure(Condition::Equal, CHECKED_KERNEL_DIVISION_BY_ZERO, span_id)?;
-                self.push(&[0x31, 0xd2, 0x48, 0xf7, 0xf1])?; // xor edx, edx; div rcx
-                if op == Remainder {
-                    self.move_register(0, 2)?;
+                if narrow {
+                    // Canonical operands fit u32 and division by a nonzero
+                    // integer cannot grow the quotient. EAX/EDX writes
+                    // zero-extend, so no additional normalization is needed.
+                    self.push(&[0x31, 0xd2, 0xf7, 0xf1])?; // xor edx, edx; div ecx
+                    if op == Remainder {
+                        self.push(&[0x89, 0xd0])?; // mov eax, edx
+                    }
+                } else {
+                    self.push(&[0x31, 0xd2, 0x48, 0xf7, 0xf1])?; // xor edx, edx; div rcx
+                    if op == Remainder {
+                        self.move_register(0, 2)?;
+                    }
                 }
                 Ok(())
             }
             Add | Subtract | Multiply => {
-                if width.signed {
+                let narrow = self.compact_fixed_lanes() && width.bits <= 32;
+                if narrow && (width.signed || op != Subtract) {
+                    // Add/subtract of canonical signed lanes and their
+                    // products fit i64. Unsigned sums and products fit u64;
+                    // IMUL's low word is identical to MUL's regardless of
+                    // signed interpretation. The destination-width check
+                    // remains the only reachable overflow path.
+                    let instruction: &[u8] = match op {
+                        Add => &[0x48, 0x01, 0xc8],
+                        Subtract => &[0x48, 0x29, 0xc8],
+                        Multiply => &[0x48, 0x0f, 0xaf, 0xc1],
+                        _ => unreachable!("checked arithmetic"),
+                    };
+                    self.record_failure_span(span)?;
+                    self.push(instruction)?;
+                } else if width.signed {
                     self.binary(op, true, span)?;
                 } else {
                     let instruction = match op {

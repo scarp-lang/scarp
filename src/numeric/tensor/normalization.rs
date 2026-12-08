@@ -12,7 +12,7 @@ use crate::{
     value::{finite_number, FiniteFloat, NumericTensor},
 };
 
-use super::{finish, TensorLimits};
+use super::{finish, variance::exponent_product, TensorLimits};
 
 fn shape_error(message: &str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::VectorLength, Span::default(), message)
@@ -136,6 +136,40 @@ fn statistics(
     })
 }
 
+// dL/dx = gamma * physical_inverse * (n*g - sum_g - xhat*sum_gx) / n.
+// Layer normalization has already included feature-specific gamma in g.
+// Keep the ordinary arithmetic unchanged. If the centered numerator
+// overflows before applying a small final scale, re-evaluate only that
+// wide numerator in power-of-two coordinates.
+fn input_adjoint(
+    [weight, sum_g, sum_gx]: [f64; 3],
+    xhat: f64,
+    count: f64,
+    gamma: f64,
+    physical_inv: f64,
+    budget: &mut Budget,
+) -> Result<FiniteFloat, Diagnostic> {
+    let span = Span::default();
+    let centered = count * weight - sum_g - xhat * sum_gx;
+    if centered.is_finite() {
+        let factor = finite_number(gamma * physical_inv / count, span)?.get();
+        return finite_number(factor * centered, span);
+    }
+    // Charge the retry's bounded exponent work separately and carry the
+    // physical scale only in the final multiplication. There are no
+    // new allocations or group traversals.
+    budget.charge(64, span)?;
+    let largest = weight.abs().max(sum_g.abs()).max(sum_gx.abs());
+    // Overflow here requires at least one normal nonzero term.
+    let scale = f64::from_bits(largest.to_bits() & (0x7ff << 52));
+    debug_assert!(scale.is_normal());
+    let reduced = count * (weight / scale) - sum_g / scale - xhat * (sum_gx / scale);
+    finite_number(
+        exponent_product([reduced, scale, gamma, physical_inv, count.recip()]),
+        span,
+    )
+}
+
 pub fn batch_norm(
     input: &NumericTensor,
     scale: &NumericTensor,
@@ -248,13 +282,14 @@ pub(crate) fn batch_norm_backward_with_budget(
             let index = row * features + feature;
             let g = upstream.cells()[index].get();
             let xhat = group.normalized(input.cells()[index].get());
-            let centered = finite_number(count * g - sum_g - xhat * sum_gx, Span::default())?.get();
-            let factor = finite_number(
-                gamma_value.get() * group.physical_inv / count,
-                Span::default(),
-            )?
-            .get();
-            dx[index] = finite_number(factor * centered, Span::default())?;
+            dx[index] = input_adjoint(
+                [g, sum_g, sum_gx],
+                xhat,
+                count,
+                gamma_value.get(),
+                group.physical_inv,
+                budget,
+            )?;
         }
     }
     Ok((
@@ -381,10 +416,14 @@ pub(crate) fn layer_norm_backward_with_budget(
             dscale[feature] = finite_number(dscale[feature].get() + g * xhat, Span::default())?;
             dbias[feature] = finite_number(dbias[feature].get() + g, Span::default())?;
             let weighted = finite_number(g * gamma[feature].get(), Span::default())?.get();
-            let centered =
-                finite_number(count * weighted - sum_g - xhat * sum_gx, Span::default())?.get();
-            let factor = group.physical_inv / count;
-            dx[index] = finite_number(factor * centered, Span::default())?;
+            dx[index] = input_adjoint(
+                [weighted, sum_g, sum_gx],
+                xhat,
+                count,
+                1.0,
+                group.physical_inv,
+                budget,
+            )?;
         }
     }
     Ok((

@@ -11,6 +11,9 @@ use crate::{diagnostics::Span, types::SourceType};
 /// Parser depth limits bound the recursive statement walk; expressions are flat.
 pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> usize {
     fn span(value: &mut Span, base: usize, to_local: bool) {
+        if base == 0 {
+            return;
+        }
         let move_one = |point: usize| {
             if to_local {
                 point
@@ -75,8 +78,15 @@ pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> us
                 } => {
                     span(function_span, base, to_local);
                     if let Some(type_arguments) = type_arguments {
-                        for argument in std::sync::Arc::make_mut(type_arguments) {
-                            annotation(argument, base, to_local, nodes);
+                        if base == 0 {
+                            // Sizing an AST must not detach shared type arguments.
+                            for argument in type_arguments.iter() {
+                                add_type(&argument.kind, nodes);
+                            }
+                        } else {
+                            for argument in std::sync::Arc::make_mut(type_arguments) {
+                                annotation(argument, base, to_local, nodes);
+                            }
                         }
                     }
                     for argument in arguments {
@@ -405,5 +415,41 @@ print(values[1] + calculate(3, factor: 4));
         assert_ne!(shifted, original);
         assert_eq!(relocate(&mut shifted, 317, true), nodes);
         assert_eq!(shifted, original);
+    }
+    #[test]
+    fn sizing_shared_type_arguments_does_not_detach_or_edit_them() {
+        use crate::ast::{ExpressionKind, Statement};
+        use std::sync::Arc;
+
+        let stream = lexer::lex("bind value = id::<list<list<integer>>>(3);").unwrap();
+        let original = parser::parse(&stream).unwrap();
+        let mut candidate = original.clone();
+        let argument_pointer = |program: &crate::ast::Program| {
+            let [Statement::Declaration {
+                initializer: expression,
+                ..
+            }] = &program.statements[..]
+            else {
+                panic!("expected a declaration");
+            };
+            let ExpressionKind::UserCall {
+                type_arguments: Some(arguments),
+                ..
+            } = &expression.nodes[expression.root].kind
+            else {
+                panic!("expected an explicitly typed call");
+            };
+            Arc::as_ptr(arguments)
+        };
+
+        let original_args = argument_pointer(&original);
+        assert!(std::ptr::eq(original_args, argument_pointer(&candidate)));
+        let count = relocate(&mut candidate, 0, false);
+        assert!(std::ptr::eq(original_args, argument_pointer(&candidate)));
+        assert_eq!(candidate, original);
+        assert_eq!(relocate(&mut candidate, 157, false), count);
+        assert!(!std::ptr::eq(original_args, argument_pointer(&candidate)));
+        assert_eq!(relocate(&mut candidate, 157, true), count);
+        assert_eq!(candidate, original);
     }
 }

@@ -29,6 +29,7 @@ pub(crate) enum TensorCall {
     ClassTopK,
     MaskedSoftmax,
     MaskedSoftmaxBackward,
+    Normalization { layer: bool, backward: bool },
     EmbeddingLookup,
     EmbeddingLookupBackward,
     EmbeddingBag(EmbeddingBagMode),
@@ -152,6 +153,14 @@ impl TensorCall {
             ("tensor_class_topk", false) => Self::ClassTopK,
             ("tensor_masked_softmax", false) => Self::MaskedSoftmax,
             ("tensor_masked_softmax", true) => Self::MaskedSoftmaxBackward,
+            ("tensor_batch_norm", backward) => Self::Normalization {
+                layer: false,
+                backward,
+            },
+            ("tensor_layer_norm", backward) => Self::Normalization {
+                layer: true,
+                backward,
+            },
             ("tensor_embedding_lookup", false) => Self::EmbeddingLookup,
             ("tensor_embedding_lookup", true) => Self::EmbeddingLookupBackward,
             ("tensor_embedding_bag_sum", false) => Self::EmbeddingBag(EmbeddingBagMode::Sum),
@@ -262,6 +271,10 @@ impl TensorCall {
         span: Span,
     ) -> Result<SourceType, Diagnostic> {
         let exact = match self {
+            Self::Normalization {
+                backward: false, ..
+            } => 4..=4,
+            Self::Normalization { backward: true, .. } => 5..=5,
             Self::PadAxis | Self::PadAxisBackward | Self::AttentionBackward => 5..=5,
             Self::Attention | Self::SoftmaxCrossEntropyBackward | Self::EmbeddingBagBackward(_) => {
                 4..=4
@@ -416,6 +429,47 @@ impl TensorCall {
                     Ok(types[arguments[0].expression].clone())
                 } else {
                     source_shape(result, span)
+                }
+            }
+            Self::Normalization { layer, backward } => {
+                let [rows, features] = shape else {
+                    return Err(shape_error(span, "normalization requires rank two"));
+                };
+                let affine_shape = [*features];
+                for argument in [1, 2] {
+                    let node = arguments[argument].expression;
+                    same_shape(&affine_shape, operand(argument)?, syntax.nodes()[node].span)?;
+                }
+                let epsilon = arguments[3].expression;
+                crate::resolver::require_type(
+                    &types[epsilon],
+                    ValueType::Float,
+                    syntax.nodes()[epsilon].span,
+                )?;
+                if layer && *rows != 0 && *features == 0 {
+                    return Err(shape_error(
+                        span,
+                        "layer normalization requires nonempty rows",
+                    ));
+                }
+                if !layer && *features != 0 && *rows == 0 {
+                    return Err(shape_error(
+                        span,
+                        "batch normalization requires at least one row",
+                    ));
+                }
+                if backward {
+                    let upstream = arguments[4].expression;
+                    same_shape(shape, operand(4)?, syntax.nodes()[upstream].span)?;
+                    let affine = source_shape(&affine_shape, span)?;
+                    Ok(SourceType::tuple(vec![
+                        types[arguments[0].expression].clone(),
+                        affine.clone(),
+                        affine,
+                    ])
+                    .expect("three normalization gradients fit the source tuple limits"))
+                } else {
+                    Ok(types[arguments[0].expression].clone())
                 }
             }
             Self::MaskedSoftmax | Self::MaskedSoftmaxBackward => {
@@ -1127,6 +1181,35 @@ impl TensorCall {
                     tensor_arg(3),
                     budget,
                 )?
+            }
+            Self::Normalization { layer, backward } => {
+                use tensor::normalization::{
+                    batch_norm_backward_with_budget, batch_norm_with_budget,
+                    layer_norm_backward_with_budget, layer_norm_with_budget,
+                };
+                let scale = tensor_arg(1);
+                let bias = tensor_arg(2);
+                let epsilon = args[3].require_float(span)?;
+                if backward {
+                    let run = if layer {
+                        layer_norm_backward_with_budget
+                    } else {
+                        batch_norm_backward_with_budget
+                    };
+                    let (dx, dscale, dbias) =
+                        run(input, scale, bias, epsilon, tensor_arg(4), budget)?;
+                    return crate::evaluator::make_tuple(
+                        [wrap(dx), wrap(dscale), wrap(dbias)],
+                        budget,
+                        span,
+                    );
+                }
+                let run = if layer {
+                    layer_norm_with_budget
+                } else {
+                    batch_norm_with_budget
+                };
+                run(input, scale, bias, epsilon, budget)?
             }
             Self::MaskedSoftmax => tensor::masked_softmax::masked_softmax_with_budget(
                 input,

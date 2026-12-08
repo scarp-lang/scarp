@@ -81,7 +81,7 @@ const VERIFY_HELP: &str =
     "Usage: scarp verify [--diagnostic-format=json|text] [--] [file.srp|project-directory]
 
 Statically validate the selected source file or a Scarp project. With no
-arguments, validate the current directory if it contains a project manifest.
+path, validate the current directory if it contains a project manifest.
 Project mode validates scarp.project or legacy Scarp.project and resolves its
 contained entrypoint using the same safety checks as launch.
 The real compiler loads imports, resolves names/types and checks constants
@@ -822,8 +822,9 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                 json_diagnostics,
             ),
         },
-        None if args.len() == 1
-            && (command == "run" || command == "verify")
+        // Options do not provide a source path. Use the same implicit
+        // project as a bare invocation after valid options have been parsed.
+        None if (command == "run" || command == "verify")
             && project::has_manifest_candidate(Path::new(".")) => OsStr::new("."),
         None => return file_usage_error(
             "expected a command and a file path",

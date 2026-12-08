@@ -140,3 +140,18 @@ fn removing_boundary_items_keeps_order_and_shares_nested_values() {
     "#;
     scarp::run(source, &mut Vec::new()).unwrap();
 }
+
+#[test]
+fn chained_temporary_length_changes_preserve_order_and_utf8_metrics() {
+    let source = r#"
+        bind original = [list: [list: "水"], [list: "🐘", ""], [list: "Γ"], [list: "\n"]];
+        bind shortened = list_remove(original, 1);
+        bind replaced = list_push(list_remove(
+            [list: [list: "水"], [list: "🐘", ""], [list: "Γ"], [list: "\n"]], 1),
+            [list: "新"]);
+        print(original[1][0], shortened[1][0], replaced[3][0]);
+        print(shortened == list_remove(replaced, 3));
+        print(list_remove([list: 7], 0));
+    "#;
+    assert_eq!(run(source), "🐘 Γ 新\ntrue\n[list: <integer>]\n");
+}

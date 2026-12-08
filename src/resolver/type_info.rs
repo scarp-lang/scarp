@@ -10,42 +10,48 @@ pub(super) struct ProgramTypes {
     bindings: Vec<TypeId>,
     functions: Vec<TypeId>,
     builtins: BTreeMap<(Builtin, usize), TypeId>,
-    fixed_inline: HashMap<FixedInlineSignature, TypeId>,
+    inline_calls: HashMap<InlineSignature, TypeId>,
     bigint_tuples: BTreeMap<BigIntTupleIntrinsic, TypeId>,
     input: BTreeMap<crate::input::IoBuiltin, TypeId>,
 }
 
-/// Casts and fixed-width intrinsics are overloaded. The resolved argument
-/// and result IDs, not the spelling of an operator, identify its pure callable
-/// signature. The fixed key avoids allocating a vector on every inspected call.
+/// Overloaded fixed-width and immutable collection calls use the exact
+/// argument and result shapes, not the intrinsic's name, as their signature.
+/// The inline key avoids repeated allocation for the common small arities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct FixedInlineSignature {
+struct InlineSignature {
     first: TypeId,
     second: Option<TypeId>,
+    third: Option<TypeId>,
     result: TypeId,
 }
 
-impl FixedInlineSignature {
+impl InlineSignature {
     fn resolved(expression: &ResolvedExpression, index: usize) -> Self {
         let ExpressionKind::UserCall { arguments, .. } = &expression.syntax.nodes()[index].kind
         else {
-            unreachable!("resolved fixed operation must be a call");
+            unreachable!("resolved inline intrinsic must be a call");
         };
-        let (first, second) = match arguments.as_slice() {
-            [first] => (first, None),
-            [first, second] => (first, Some(second)),
-            _ => unreachable!("fixed operations have one or two validated arguments"),
+        let (first, second, third) = match arguments.as_slice() {
+            [first] => (first, None, None),
+            [first, second] => (first, Some(second), None),
+            [first, second, third] => (first, Some(second), Some(third)),
+            _ => unreachable!("fixed and collection intrinsics have one to three arguments"),
         };
         Self {
             first: expression.types[first.expression],
             second: second.map(|arg| expression.types[arg.expression]),
+            third: third.map(|arg| expression.types[arg.expression]),
             result: expression.types[index],
         }
     }
 
     fn into_kind(self) -> TypeKind {
         TypeKind::Function {
-            parameters: std::iter::once(self.first).chain(self.second).collect(),
+            parameters: std::iter::once(self.first)
+                .chain(self.second)
+                .chain(self.third)
+                .collect(),
             result: self.result,
             effect: FunctionEffect::Pure,
         }
@@ -123,16 +129,19 @@ impl TypedExpression<'_> {
                     Some(ResolvedCall::BigIntTuple(op)) => {
                         self.types.bigint_tuples.get(&op).copied()
                     }
-                    Some(ResolvedCall::FixedCast(_) | ResolvedCall::FixedIntrinsic(_)) => self
+                    Some(
+                        ResolvedCall::FixedCast(_)
+                        | ResolvedCall::FixedIntrinsic(_)
+                        | ResolvedCall::Array(_)
+                        | ResolvedCall::List(_)
+                        | ResolvedCall::Map(_),
+                    ) => self
                         .types
-                        .fixed_inline
-                        .get(&FixedInlineSignature::resolved(self.expression, index))
+                        .inline_calls
+                        .get(&InlineSignature::resolved(self.expression, index))
                         .copied(),
                     Some(
-                        ResolvedCall::Array(_)
-                        | ResolvedCall::List(_)
-                        | ResolvedCall::Map(_)
-                        | ResolvedCall::Tensor(_)
+                        ResolvedCall::Tensor(_)
                         | ResolvedCall::TensorOptimizer(_)
                         | ResolvedCall::ScalarUnary(_)
                         | ResolvedCall::ScalarGraph(_)
@@ -328,7 +337,7 @@ pub(super) fn build(
         functions.push(id);
     }
     let mut builtins = BTreeMap::new();
-    let mut fixed_inline = HashMap::new();
+    let mut inline_calls = HashMap::new();
     let mut bigint_tuples = BTreeMap::new();
     let mut input = BTreeMap::new();
     for (_, expression) in expressions(program, program.functions.len()) {
@@ -378,9 +387,15 @@ pub(super) fn build(
                         entry.insert(id);
                     }
                 }
-                Some(ResolvedCall::FixedCast(_) | ResolvedCall::FixedIntrinsic(_)) => {
-                    let signature = FixedInlineSignature::resolved(expression, index);
-                    if let HashEntry::Vacant(entry) = fixed_inline.entry(signature) {
+                Some(
+                    ResolvedCall::FixedCast(_)
+                    | ResolvedCall::FixedIntrinsic(_)
+                    | ResolvedCall::Array(_)
+                    | ResolvedCall::List(_)
+                    | ResolvedCall::Map(_),
+                ) => {
+                    let signature = InlineSignature::resolved(expression, index);
+                    if let HashEntry::Vacant(entry) = inline_calls.entry(signature) {
                         let id = registry
                             .intern(signature.into_kind())
                             .map_err(|error| failure(error, span))?;
@@ -404,7 +419,7 @@ pub(super) fn build(
         bindings,
         functions,
         builtins,
-        fixed_inline,
+        inline_calls,
         bigint_tuples,
         input,
     })

@@ -672,7 +672,16 @@ fn parameter_expectations(
         return Vec::new();
     };
     let Some(&id) = resolver.names.get(name) else {
-        return Vec::new();
+        return match (expected, type_arguments) {
+            (Some(expected), None) => lookup_expectations(
+                name,
+                arguments,
+                expected,
+                syntax,
+                resolver.scopes.as_slice(),
+            ),
+            _ => Vec::new(),
+        };
     };
     let function = &resolver.functions[id];
     let bindings = if function.type_parameters.is_empty() {
@@ -806,4 +815,52 @@ fn seed_known_arguments(
         }
     }
     true
+}
+
+/// A dynamic list lookup exposes its element in Option, and a map lookup
+/// exposes its value. Only infer a map receiver when the key type is already
+/// static. A fixed array length is never recoverable from a lookup result.
+fn lookup_expectations(
+    name: &str,
+    arguments: &[crate::ast::CallArgument],
+    expected: &SourceType,
+    syntax: &Expression,
+    scopes: &[Scope],
+) -> Vec<(usize, SourceType)> {
+    if arguments.iter().any(|argument| argument.label.is_some()) {
+        return Vec::new();
+    }
+    let option_payload = || {
+        let (family, value, _) = expected.as_variant()?.builtin_arguments()?;
+        (family == BuiltinVariant::Option).then_some(value)
+    };
+    let map_receiver = |key_index: usize, value: &SourceType| {
+        let key = known_argument_type(syntax, key_index, scopes)?;
+        SourceType::map(&key, value)
+    };
+    match (name, arguments) {
+        ("list_get", [list, index]) => match option_payload().and_then(SourceType::list) {
+            Some(receiver) => vec![
+                (list.expression, receiver),
+                (index.expression, ValueType::Integer.into()),
+            ],
+            None => Vec::new(),
+        },
+        ("map_get", [map, key]) => {
+            match option_payload().and_then(|payload| map_receiver(key.expression, payload)) {
+                Some(receiver) => vec![(map.expression, receiver)],
+                None => Vec::new(),
+            }
+        }
+        ("map_get_or", [map, key, fallback]) => {
+            // The explicit fallback itself must have the known result type,
+            // even when the key is not statically known enough for the map.
+            let fallback = (fallback.expression, expected.clone());
+            match map_receiver(key.expression, expected) {
+                Some(receiver) => vec![(map.expression, receiver), fallback],
+                None => vec![fallback],
+            }
+        }
+        _ => Vec::new(),
+    }
 }
