@@ -413,8 +413,10 @@ Imported-file load/path failures use E0038/E0043 at the importing source span.
 | Invalid command-line usage | Empty | Error and usage | `2` |
 
 Output I/O failures can occur after some bytes have been written. The CLI treats
-a broken output pipe as normal termination; library callers receive the output
-error. Source and semantic errors do not produce partial program output.
+a broken output pipe as normal termination for a successful command; it does
+not hide a failure already reported by the command, such as a failing test
+suite. Library callers receive output errors, including broken pipes. Source
+and semantic errors do not produce partial program output.
 An `eprint` message is user-program output, not automatically a failure:
 inspect the exit code to distinguish it from a diagnostic. Successful `check`
 suppresses both stdout and user-program stderr. Budget flags are rejected by

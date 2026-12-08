@@ -1328,20 +1328,28 @@ impl Workspace {
                                 )
                             })?;
                             budget.charge_map_allocation(bytes, span)?;
-                            if let Some(index) = found {
-                                let (leading, arguments) = values.split_at_mut(start + 1);
-                                let Value::Map(owned) = &mut leading[start] else {
-                                    unreachable!("checked map operand");
-                                };
+                            let (leading, arguments) = values.split_at_mut(start + 1);
+                            let Value::Map(owned) = &mut leading[start] else {
+                                unreachable!("checked map operand");
+                            };
+                            let reused = if let Some(index) = found {
                                 let replacement = (operation == MapIntrinsic::Set)
                                     .then(|| (&arguments[0], &arguments[1]));
-                                if owned.try_edit_existing(index, replacement) {
-                                    let result =
-                                        std::mem::replace(&mut leading[start], Value::Unit);
-                                    values.truncate(start);
-                                    values.push(result);
-                                    continue;
-                                }
+                                owned.try_edit_existing(index, replacement)
+                            } else {
+                                debug_assert_eq!(operation, MapIntrinsic::Set);
+                                owned.try_insert(
+                                    insertion,
+                                    &arguments[0],
+                                    &arguments[1],
+                                    |suffix| budget.charge(suffix as u64, span),
+                                )?
+                            };
+                            if reused {
+                                let result = std::mem::replace(&mut leading[start], Value::Unit);
+                                values.truncate(start);
+                                values.push(result);
+                                continue;
                             }
                             let map = values[start].as_map().expect("checked map operand");
                             let mut entries = Vec::new();

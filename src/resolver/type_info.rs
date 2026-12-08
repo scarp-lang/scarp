@@ -11,6 +11,7 @@ pub(super) struct ProgramTypes {
     functions: Vec<TypeId>,
     builtins: BTreeMap<(Builtin, usize), TypeId>,
     inline_calls: HashMap<InlineSignature, TypeId>,
+    numeric_calls: HashMap<Box<[TypeId]>, TypeId>,
     bigint_tuples: BTreeMap<BigIntTupleIntrinsic, TypeId>,
     input: BTreeMap<crate::input::IoBuiltin, TypeId>,
 }
@@ -55,6 +56,54 @@ impl InlineSignature {
             result: self.result,
             effect: FunctionEffect::Pure,
         }
+    }
+}
+
+/// The key starts with the result and retains argument order and arity. All
+/// current numeric calls fit the stack buffer (conv2d backward uses eleven
+/// operands). Admit future wider calls without hard-coding a type-system cap.
+fn with_numeric_signature<R>(
+    expression: &ResolvedExpression,
+    index: usize,
+    arguments: &[crate::ast::CallArgument],
+    use_key: impl FnOnce(&[TypeId]) -> R,
+) -> R {
+    const INLINE_TYPES: usize = 12;
+    let types = || {
+        std::iter::once(expression.types[index]).chain(
+            arguments
+                .iter()
+                .map(|argument| expression.types[argument.expression]),
+        )
+    };
+    if arguments.len() < INLINE_TYPES {
+        let mut key = [ValueType::Unit.id(); INLINE_TYPES];
+        for (slot, kind) in key.iter_mut().zip(types()) {
+            *slot = kind;
+        }
+        use_key(&key[..arguments.len() + 1])
+    } else {
+        use_key(&types().collect::<Vec<_>>())
+    }
+}
+
+/// Tensor operators share the resolved kernel representation but are not
+/// named calls. Graph forms also stay distinct: they capture source
+/// expressions rather than passing ordinary evaluated arguments.
+fn numeric_arguments<'a>(
+    call: Option<&ResolvedCall>,
+    syntax: &'a ExpressionKind,
+) -> Option<&'a [crate::ast::CallArgument]> {
+    match (call, syntax) {
+        (
+            Some(
+                ResolvedCall::Tensor(_)
+                | ResolvedCall::TensorOptimizer(_)
+                | ResolvedCall::ScalarUnary(_),
+            ),
+            ExpressionKind::UserCall { arguments, .. },
+        ) => Some(arguments),
+        _ => None,
     }
 }
 
@@ -143,8 +192,15 @@ impl TypedExpression<'_> {
                     Some(
                         ResolvedCall::Tensor(_)
                         | ResolvedCall::TensorOptimizer(_)
-                        | ResolvedCall::ScalarUnary(_)
-                        | ResolvedCall::ScalarGraph(_)
+                        | ResolvedCall::ScalarUnary(_),
+                    ) => numeric_arguments(self.expression.calls[index].as_ref(), &node.kind)
+                        .and_then(|arguments| {
+                            with_numeric_signature(self.expression, index, arguments, |key| {
+                                self.types.numeric_calls.get(key).copied()
+                            })
+                        }),
+                    Some(
+                        ResolvedCall::ScalarGraph(_)
                         | ResolvedCall::TensorGraph(_)
                         | ResolvedCall::Native(_),
                     ) => None,
@@ -338,11 +394,29 @@ pub(super) fn build(
     }
     let mut builtins = BTreeMap::new();
     let mut inline_calls = HashMap::new();
+    let mut numeric_calls = HashMap::<Box<[TypeId]>, TypeId>::new();
     let mut bigint_tuples = BTreeMap::new();
     let mut input = BTreeMap::new();
     for (_, expression) in expressions(program, program.functions.len()) {
         for (index, call) in expression.calls.iter().enumerate() {
-            let span = expression.syntax.nodes()[index].span;
+            let node = &expression.syntax.nodes()[index];
+            let span = node.span;
+            if let Some(arguments) = numeric_arguments(call.as_ref(), &node.kind) {
+                with_numeric_signature(expression, index, arguments, |key| {
+                    if !numeric_calls.contains_key(key) {
+                        let id = registry
+                            .intern(TypeKind::Function {
+                                parameters: key[1..].into(),
+                                result: key[0],
+                                effect: FunctionEffect::Pure,
+                            })
+                            .map_err(|error| failure(error, span))?;
+                        numeric_calls.insert(key.into(), id);
+                    }
+                    Ok(())
+                })?;
+                continue;
+            }
             match call {
                 Some(ResolvedCall::Io(builtin)) => {
                     if let std::collections::btree_map::Entry::Vacant(entry) = input.entry(*builtin)
@@ -420,6 +494,7 @@ pub(super) fn build(
         functions,
         builtins,
         inline_calls,
+        numeric_calls,
         bigint_tuples,
         input,
     })

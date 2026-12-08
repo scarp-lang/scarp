@@ -335,3 +335,20 @@ fn generated_take_and_repeat_adjoint_identities() {
         }
     }
 }
+
+#[test]
+fn empty_inner_axis_does_not_walk_cartesian_selection_and_work_counts_validation() {
+    let x = t(&[], &[65_536, 1, 0]);
+    let indices = vec![0; 65_536];
+    let y = take_axis(&x, 1, &indices, LIMITS).unwrap();
+    assert_eq!(y.shape(), &[65_536, 65_536, 0]);
+    assert!(y.is_empty());
+    let back = take_axis_backward(x.shape(), 1, &indices, &y, LIMITS).unwrap();
+    assert_eq!(back, x);
+    let one_short = TensorLimits {
+        max_steps: 65_535,
+        ..LIMITS
+    };
+    let err = take_axis_backward(x.shape(), 1, &indices, &y, one_short).unwrap_err();
+    assert_eq!(err.kind, Kind::ExecutionLimit);
+}

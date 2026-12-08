@@ -468,3 +468,104 @@ fn random_access_spans_match_direct_locations_in_long_utf8_modules() {
         assert_eq!(eof.start, location(source, source.len()));
     }
 }
+
+#[test]
+fn compact_dependency_index_matches_import_sequence_oracle() {
+    // Entry paths are deliberately permuted; identity numbers are not
+    // SourceIds, and repeating paths (through distinct aliases) must not
+    // introduce repeated edges in either direction.
+    for scenario in 0..16 {
+        const FILES: usize = 19;
+        let mut state = (scenario + 1) as u32;
+        let mut random = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 16) as usize
+        };
+        let mut source_order = (1..FILES).collect::<Vec<_>>();
+        for index in (1..source_order.len()).rev() {
+            let partner = random() % (index + 1);
+            source_order.swap(index, partner);
+        }
+        let mut graph = vec![source_order.clone(); FILES];
+        graph[0].extend(source_order.iter().rev());
+        for (source, imports) in graph.iter_mut().enumerate().skip(1) {
+            imports.clear();
+            if source < FILES - 1 {
+                imports.extend(
+                    (0..(source % 5)).map(|_| source + 1 + random() % (FILES - source - 1)),
+                );
+                if let Some(&first) = imports.first() {
+                    imports.push(first);
+                }
+            }
+        }
+        let mut loader = MemorySourceLoader::new();
+        for (source, imports) in graph.iter().enumerate() {
+            let input = imports
+                .iter()
+                .enumerate()
+                .map(|(i, target)| format!("import \"m{target}.srp\" as import_{i};\n"))
+                .collect::<String>();
+            loader.insert(format!("m{source}.srp"), input).unwrap();
+        }
+        // Compute discovery and stable forward/reverse deduplication from
+        // the fixture's physical IDs without consuming compiler metadata.
+        fn visit(source: usize, graph: &[Vec<usize>], discovered: &mut Vec<usize>) {
+            if discovered.contains(&source) {
+                return;
+            }
+            discovered.push(source);
+            for &target in &graph[source] {
+                visit(target, graph, discovered);
+            }
+        }
+        let mut order = Vec::new();
+        visit(0, &graph, &mut order);
+        let source_id = |file| order.iter().position(|&seen| seen == file).unwrap();
+        let compiled =
+            modules::compile_with_loader("m0.srp", &loader, ModuleLimits::default()).unwrap();
+        assert_eq!(compiled.modules().len(), FILES);
+        for (source, &physical) in order.iter().enumerate() {
+            assert_eq!(
+                compiled.modules()[source].identity,
+                format!("m{physical}.srp")
+            );
+            let imported = &graph[physical];
+            let mut forward = Vec::new();
+            for &target in imported {
+                let target = source_id(target);
+                if !forward.contains(&target) {
+                    forward.push(target);
+                }
+            }
+            let reverse = order
+                .iter()
+                .enumerate()
+                .filter_map(|(id, &file)| graph[file].contains(&physical).then_some(id))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                compiled.dependencies(source).unwrap(),
+                forward,
+                "scenario {scenario}, file {physical}"
+            );
+            assert_eq!(compiled.dependents(source).unwrap(), reverse);
+            let declarations = compiled.imports_in(source).unwrap();
+            assert_eq!(declarations.len(), imported.len());
+            for (index, (declaration, &target)) in declarations.iter().zip(imported).enumerate() {
+                assert_eq!(declaration.target, source_id(target));
+                assert_eq!(declaration.alias, format!("import_{index}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_dependency_index_supports_a_graph_without_edges() {
+    let program = compile(&[("main.srp", "pub bind answer=42;")]);
+    assert_eq!(program.dependencies(0).unwrap(), &[]);
+    assert_eq!(program.dependents(0).unwrap(), &[]);
+    assert!(program.dependencies(1).is_none());
+    assert!(program.dependents(usize::MAX).is_none());
+    assert!(program.transitive_dependencies(0).unwrap().is_empty());
+    assert!(program.transitive_dependents(0).unwrap().is_empty());
+}

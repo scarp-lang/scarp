@@ -159,3 +159,35 @@ A zero-row layer batch and a zero-feature batch normalization are allowed;
 a group that would be normalized with no values is rejected. These calls
 are pure and budgeted by the same kernel and tuple limits as other source
 tensors. A nonpositive epsilon is a domain error.
+
+### Typed Rust inspection of named kernels
+
+An embedder can inspect an already-checked named tensor kernel, optimizer or
+scalar activation through `ResolvedProgram::typed_expressions()`. The
+`TypedNode::call_signature` identifies a pure function in the same type
+registry, with the exact shapes, argument order and result type established by
+the compiler. Equal signatures are shared even when operation names differ;
+distinct signatures count toward the embedding compiler's semantic type
+limits. Tensor operator syntax and graph capture constructs such as
+`tensor_value_grad` are not ordinary calls and do not acquire call signatures.
+This metadata does not expose native entries or add source-level callable values.
+
+### Axis gather, matrix diagonals and traces
+
+`tensor_take_axis(input, axis, indices)` gathers a fixed integer array's indices
+along the given nonnegative literal axis. Index values may be computed at runtime;
+they must lie in the selected axis's original range. Repeated indices are allowed.
+The result's selected axis length is the array's declared length. Its explicit
+adjoint, `tensor_take_axis_backward(input, axis, indices, upstream)`,
+scatter-adds repeated indices into the original shape in selection order.
+The kernels borrow the typed index array rather than copying it.
+
+`tensor_diagonal(input, offset)` selects the indicated diagonal of the last two
+axes; other axes remain batch axes. A positive signed literal offset starts
+to the right of the main diagonal, and a negative offset starts below it.
+An out-of-range diagonal is empty. `tensor_trace(input, offset)` sums the same
+diagonal for each batch, with an empty sum equal to zero.
+`tensor_diagonal_backward(input, offset, upstream)` and
+`tensor_trace_backward(input, offset, upstream)` require the respective exact
+forward output shapes and scatter their seeds back to the original shape.
+These are explicit Scarp adjoints; automatic tape integration is separate.

@@ -122,6 +122,44 @@ impl Code {
         }
     }
 
+    fn compact_subword_shift(
+        &mut self,
+        op: BinaryOperator,
+        width: IntegerWidth,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        use BinaryOperator::*;
+        let mod_rm = match op {
+            ShiftLeft => 0xe0,
+            ShiftRight if width.signed => 0xf8,
+            ShiftRight | UnsignedRight => 0xe8,
+            _ => return Err(invalid(span)),
+        };
+        self.guard_shift_count(width.bits - 1, span)?;
+        if op == ShiftRight && width.signed {
+            // Arithmetic right shift extends the already canonical sign
+            // all the way through RAX, including a shift of zero.
+            return self.push(&[0x48, 0xd3, mod_rm]);
+        }
+
+        // The actual-width opcode discards shifted-out bits for left
+        // shifts and cannot bring the sign extension into a logical right
+        // shift. Unsigned incoming upper bits are already zero, and EAX
+        // writes themselves zero-extend at width 32.
+        match width.bits {
+            8 => self.push(&[0xd2, mod_rm])?,
+            16 => self.push(&[0x66, 0xd3, mod_rm])?,
+            32 => self.push(&[0xd3, mod_rm])?,
+            _ => return Err(invalid(span)),
+        }
+        if width.signed {
+            // In particular, a zero-count logical right shift must
+            // preserve negative values rather than zero-extend them.
+            self.normalize_width(width)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn fixed_binary(
         &mut self,
         op: BinaryOperator,
@@ -135,6 +173,12 @@ impl Code {
         match op {
             BitAnd | BitOr | BitXor => self.binary(op, true, span),
             ShiftLeft | ShiftRight | UnsignedRight => {
+                if self.compact_fixed_lanes()
+                    && width.bits < 64
+                    && !(width.bits == 16 && width.signed && op == ShiftLeft)
+                {
+                    return self.compact_subword_shift(op, width, span);
+                }
                 if op == UnsignedRight {
                     self.normalize_width(IntegerWidth {
                         signed: false,

@@ -12,7 +12,11 @@ use std::{
 
 use scarp::{
     diagnostics::write_json_message,
-    modules::{self, FileSourceLoader, ModuleDiagnostic, ModuleLimits, ModuleRunError},
+    modules::{
+        self,
+        cache::{SyntaxCache, SyntaxCacheLimits},
+        FileSourceLoader, ModuleDiagnostic, ModuleLimits, ModuleProgram, ModuleRunError,
+    },
     ExecutionOptions, InputLimits,
 };
 
@@ -391,6 +395,29 @@ fn write_report(
     writeln!(stdout, "]}}")
 }
 
+fn suite_syntax_cache() -> SyntaxCache {
+    // Shared imported files commonly occur in several test cases. Keep a
+    // small, suite-local source/AST allowance; eviction or quota bypass is
+    // transparent and no entry can outlive this invocation.
+    SyntaxCache::new(SyntaxCacheLimits {
+        max_entries: 32,
+        max_source_bytes: 1024 * 1024,
+        max_identity_bytes: 64 * 1024,
+        max_ast_nodes: 65_536,
+    })
+}
+
+fn compile_case(
+    label: &str,
+    loader: &dyn modules::SourceLoader,
+    syntax: &mut SyntaxCache,
+) -> Result<ModuleProgram, ModuleDiagnostic> {
+    // Only successful parsing can be reused. The current bytes, imports,
+    // ownership, type/constant budgets, and errors are processed for each case.
+    modules::load_with_syntax_cache(label, loader, ModuleLimits::default(), syntax)
+        .and_then(modules::resolve)
+}
+
 /// Discover direct project tests without compiling or executing anything,
 /// or execute them through the real compiler with the original default
 /// budgets. JSON reports emit one object in the selected schema.
@@ -480,8 +507,9 @@ pub fn run(
             )
         }
     };
+    let mut syntax = suite_syntax_cache();
     for (label, test_path) in files {
-        let result = modules::compile_with_loader(&label, &loader, ModuleLimits::default())
+        let result = compile_case(&label, &loader, &mut syntax)
             .map_err(Failure::Compile)
             .and_then(|program| {
                 let read = |extension| {
@@ -603,5 +631,105 @@ mod tests {
         assert!(listed.contains("\"mode\":\"list\""));
         assert!(listed.contains("\"status\":\"discovered\""));
         assert!(!listed.contains("\"error\""));
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use scarp::modules::MemorySourceLoader;
+
+    #[test]
+    fn suite_cache_reuses_only_unchanged_syntax_using_current_graph_coordinates() {
+        let mut loader = MemorySourceLoader::new();
+        loader
+            .insert(
+                "one.srp",
+                "import \"shared.srp\" as lib; print(lib.answer);",
+            )
+            .unwrap();
+        loader.insert("two.srp", "// Unicode prefix: 世界\r\nimport \"pad.srp\" as pad; import \"shared.srp\" as lib; print(lib.answer);").unwrap();
+        loader
+            .insert(
+                "pad.srp",
+                "// deliberately changes the shared file's source offset",
+            )
+            .unwrap();
+        loader
+            .insert("shared.srp", "pub bind answer = 42;")
+            .unwrap();
+
+        let mut cache = suite_syntax_cache();
+        let first = compile_case("one.srp", &loader, &mut cache).unwrap();
+        let second = compile_case("two.srp", &loader, &mut cache).unwrap();
+        assert_eq!(cache.stats().hits, 1);
+        assert_eq!(cache.stats().entries, 4);
+        let first_shared = first
+            .modules()
+            .iter()
+            .find(|m| m.identity == "shared.srp")
+            .unwrap();
+        let second_shared = second
+            .modules()
+            .iter()
+            .find(|m| m.identity == "shared.srp")
+            .unwrap();
+        assert_ne!(first_shared.source, second_shared.source);
+        let span_for = |program: &ModuleProgram, index: usize| {
+            let symbol = &program.modules()[index].symbols[0];
+            let located = program.sources().locate_span(symbol.span).unwrap();
+            assert_eq!(located.source, index);
+            let source = program.sources().source(index).unwrap();
+            assert_eq!(&source[located.span.start..located.span.end], "answer");
+            located.span
+        };
+        assert_eq!(
+            span_for(&first, first_shared.source),
+            span_for(&second, second_shared.source)
+        );
+
+        // The same identities now expose different source. No old success,
+        // fabricated error, or stale source coordinates can be returned.
+        loader
+            .set_document("shared.srp", "pub bind answer = 1 / 0;", 1)
+            .unwrap();
+        let warm_error = compile_case("two.srp", &loader, &mut cache).unwrap_err();
+        let cold_error =
+            modules::compile_with_loader("two.srp", &loader, ModuleLimits::default()).unwrap_err();
+        assert_eq!(warm_error.render(), cold_error.render());
+        assert_eq!(warm_error.diagnostic, cold_error.diagnostic);
+        assert_eq!(cache.stats().hits, 3); // unchanged case source and pad only
+    }
+
+    #[test]
+    fn successful_syntax_can_bypass_quota_without_affecting_results() {
+        let mut loader = MemorySourceLoader::new();
+        loader
+            .insert(
+                "main.srp",
+                "import \"large.srp\" as lib; print(lib.answer);",
+            )
+            .unwrap();
+        let source = format!("//{}\npub bind answer = 42;", "x".repeat(1024));
+        loader.insert("large.srp", source).unwrap();
+        let mut cache = suite_syntax_cache();
+        cache.set_limits(SyntaxCacheLimits {
+            max_source_bytes: 512,
+            ..cache.limits()
+        });
+        for _ in 0..2 {
+            let program = compile_case("main.srp", &loader, &mut cache).unwrap();
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            program
+                .execute(&mut stdout, &mut stderr, ExecutionOptions::default())
+                .unwrap();
+            assert_eq!(stdout, b"42\n");
+            assert!(stderr.is_empty());
+        }
+        let snapshot = cache.stats();
+        assert_eq!(
+            (snapshot.entries, snapshot.hits, snapshot.bypasses),
+            (1, 1, 2)
+        );
     }
 }

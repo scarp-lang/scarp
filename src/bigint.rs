@@ -21,6 +21,7 @@ mod factorial_valuation;
 mod fibonacci_mod;
 /// Experimental file-backed decimal addition and subtraction for Rust hosts.
 pub mod file;
+mod inversions;
 mod modular;
 mod number_theory;
 mod partitions;

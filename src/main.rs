@@ -379,10 +379,10 @@ fn main() -> ExitCode {
     let mut errors = stderr.lock();
     let status = dispatch(args, &mut output, &mut errors);
     if let Err(error) = output.flush() {
-        return output_error(error, &mut errors, json_diagnostics);
+        return output_error(status, error, &mut errors, json_diagnostics);
     }
     if let Err(error) = errors.flush() {
-        return output_error(error, &mut errors, json_diagnostics);
+        return output_error(status, error, &mut errors, json_diagnostics);
     }
     ExitCode::from(status)
 }
@@ -1357,8 +1357,11 @@ fn write_output(result: io::Result<()>, errors: &mut impl Write) -> u8 {
     write_formatted_output(result, errors, false)
 }
 
-fn output_error(error: io::Error, errors: &mut impl Write, json: bool) -> ExitCode {
-    ExitCode::from(write_formatted_output(Err(error), errors, json))
+fn output_error(status: u8, error: io::Error, errors: &mut impl Write, json: bool) -> ExitCode {
+    let flush_status = write_formatted_output(Err(error), errors, json);
+    // A consumer that stops reading a buffered report has not changed the
+    // command's outcome. Only upgrade a successful status for a real I/O error.
+    ExitCode::from(if status == 0 { flush_status } else { status })
 }
 
 #[cfg(test)]

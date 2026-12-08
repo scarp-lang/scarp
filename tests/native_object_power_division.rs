@@ -21,9 +21,21 @@ fn has_idiv(object: &[u8]) -> bool {
 }
 
 #[test]
-fn only_eligible_positive_literals_lose_hardware_division() {
+fn only_eligible_power_of_two_literals_lose_hardware_division() {
     for operator in ["/", "%"] {
-        for divisor in ["1", "2", "128", "2147483648", "4611686018427387904"] {
+        for divisor in [
+            "1",
+            "2",
+            "128",
+            "2147483648",
+            "4611686018427387904",
+            "-1",
+            "-2",
+            "-128",
+            "-2147483648",
+            "-4611686018427387904",
+            "-9223372036854775808",
+        ] {
             let src =
                 format!("pure funcra f(x:integer)->integer {{return x {operator} {divisor};}}");
             let bounded = emit_elf64_bounded_integer_function(&src, 32).unwrap();
@@ -40,7 +52,7 @@ fn only_eligible_positive_literals_lose_hardware_division() {
                 "retain the work and arithmetic failure IDs for {src}"
             );
         }
-        for divisor in ["0", "3", "-1", "-8", "n"] {
+        for divisor in ["0", "3", "-3", "-7", "n"] {
             let src = format!(
                 "pure funcra f(x:integer,n:integer)->integer {{return x {operator} {divisor};}}"
             );

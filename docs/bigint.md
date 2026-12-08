@@ -513,3 +513,15 @@ profiling remain later optimization work.
 Runnable examples: [arithmetic](../examples/bigint_arithmetic.srp),
 [Fibonacci/factorial](../examples/bigint_sequences.srp), and
 [module functions](../examples/bigint_module.srp), each with exact stdout fixtures.
+
+### Permutations with an exact inversion count
+
+`bigint_inversion_count(n, k) -> bigint` counts permutations of `n` distinct
+items with exactly `k` inverted pairs (a larger item before a smaller one).
+For example, the counts for three items at indices 0 through 3 are 1, 2, 2, 1.
+Both arguments must be nonnegative; indices above the maximum count return
+zero. At size zero, the empty permutation has no inversions.
+
+The bounded algorithm exploits reversal symmetry and computes only reachable
+coefficients in two reusable rows. Inserting the next largest item gives a
+sliding window of inversion counts; it does not enumerate permutations.

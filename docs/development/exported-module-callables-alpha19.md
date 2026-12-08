@@ -38,6 +38,15 @@ original UTF-8/CRLF module file and source-aware error rendering stays
 available after the owning catalog is dropped. Writer failures retain
 ModuleRunError::Output.
 
+The direct exported handle and its optional rebindable slot both offer
+`invoke_with_usage_and_options` and
+`invoke_with_input_and_usage_and_options`. The caller supplies a mutable
+`ExecutionUsage` receipt. Invalid host arguments reset it before execution;
+runtime and writer failures return the charges incurred up to failure.
+The reader-enabled form includes input attempts and raw bytes consumed
+(including CR/LF); an error rolls back captured output, not consumed input.
+These are deterministic interpreter charges, not elapsed time or heap size.
+
 ## Ownership and limitations
 
 ModuleCallableCatalog creates a separate immutable clone of the resolved

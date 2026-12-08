@@ -100,6 +100,8 @@ pub(crate) enum TensorCall {
     AveragePool2dBackward,
     MaxPool2d,
     MaxPool2dBackward,
+    TakeAxis { backward: bool },
+    Diagonal { trace: bool, backward: bool },
     Item,
 }
 
@@ -241,6 +243,15 @@ impl TensorCall {
             ("tensor_max_pool1d", false) => Self::MaxPool1d,
             ("tensor_avg_pool2d", false) => Self::AveragePool2d,
             ("tensor_max_pool2d", false) => Self::MaxPool2d,
+            ("tensor_take_axis", backward) => Self::TakeAxis { backward },
+            ("tensor_diagonal", backward) => Self::Diagonal {
+                trace: false,
+                backward,
+            },
+            ("tensor_trace", backward) => Self::Diagonal {
+                trace: true,
+                backward,
+            },
             ("tensor_item", false) => Self::Item,
             _ => return None,
         })
@@ -282,7 +293,12 @@ impl TensorCall {
             Self::SoftmaxCrossEntropy | Self::EmbeddingBag(_) => 3..=3,
             Self::RepeatAxis | Self::RollAxis => 3..=3,
             Self::RepeatAxisBackward | Self::RollAxisBackward => 4..=4,
-            Self::Loss(_) => 2..=2,
+            Self::Diagonal {
+                backward: false, ..
+            }
+            | Self::Loss(_) => 2..=2,
+            Self::Diagonal { backward: true, .. } | Self::TakeAxis { backward: false } => 3..=3,
+            Self::TakeAxis { backward: true } => 4..=4,
             Self::LossBackward(_) => 3..=3,
             Self::Conv1d => 6..=6,
             Self::Conv1dBackward | Self::ConvTranspose1d => 7..=7,
@@ -832,6 +848,57 @@ impl TensorCall {
                     Ok(result)
                 }
             }
+            Self::TakeAxis { backward } => {
+                let axis_node = arguments[1].expression;
+                let axis = static_axis(syntax, axis_node)?;
+                let node = arguments[2].expression;
+                let index_span = syntax.nodes()[node].span;
+                let indices = types[node].as_array().ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagnosticKind::TypeMismatch,
+                        index_span,
+                        "tensor take indices require a fixed integer array",
+                    )
+                })?;
+                crate::resolver::require_type(indices.element(), ValueType::Integer, index_span)?;
+                let result = tensor::layout::take_shape(shape, axis, indices.len())
+                    .map_err(|error| shape_error(syntax.nodes()[axis_node].span, error.message))?;
+                if backward {
+                    same_shape(
+                        &result[..shape.len()],
+                        operand(3)?,
+                        syntax.nodes()[arguments[3].expression].span,
+                    )?;
+                    Ok(types[arguments[0].expression].clone())
+                } else {
+                    source_shape(&result[..shape.len()], span)
+                }
+            }
+            Self::Diagonal { trace, backward } => {
+                let offset = static_integer(syntax, arguments[1].expression)?;
+                let (_, _, length) =
+                    tensor::layout::diagonal_geometry(shape, offset).map_err(|error| {
+                        shape_error(syntax.nodes()[arguments[0].expression].span, error.message)
+                    })?;
+                let dimensions;
+                let result = if trace {
+                    &shape[..shape.len() - 2]
+                } else {
+                    dimensions = tensor::layout::diagonal_shape(shape, length)
+                        .map_err(|error| shape_error(span, error.message))?;
+                    &dimensions[..shape.len() - 1]
+                };
+                if backward {
+                    same_shape(
+                        result,
+                        operand(2)?,
+                        syntax.nodes()[arguments[2].expression].span,
+                    )?;
+                    Ok(types[arguments[0].expression].clone())
+                } else {
+                    source_shape(result, span)
+                }
+            }
             Self::RepeatAxis | Self::RepeatAxisBackward => {
                 let axis = static_axis(syntax, arguments[1].expression)?;
                 let repeats = static_axis(syntax, arguments[2].expression)?;
@@ -1129,6 +1196,39 @@ impl TensorCall {
         };
         let boolean_arg = |index: usize| args[index].as_boolean().expect("typed Boolean argument");
         let result = match self {
+            Self::TakeAxis { backward } => {
+                let indices = embedding_indices(2);
+                if backward {
+                    tensor::layout::take_axis_backward_with_budget(
+                        input.shape(),
+                        axis_arg(1),
+                        indices,
+                        tensor_arg(3),
+                        budget,
+                    )?
+                } else {
+                    tensor::layout::take_axis_with_budget(input, axis_arg(1), indices, budget)?
+                }
+            }
+            Self::Diagonal { trace, backward } => {
+                let offset = args[1].as_integer().expect("typed diagonal offset");
+                match (trace, backward) {
+                    (false, false) => tensor::layout::diagonal_with_budget(input, offset, budget)?,
+                    (true, false) => tensor::layout::trace_with_budget(input, offset, budget)?,
+                    (false, true) => tensor::layout::diagonal_backward_with_budget(
+                        input.shape(),
+                        offset,
+                        tensor_arg(2),
+                        budget,
+                    )?,
+                    (true, true) => tensor::layout::trace_backward_with_budget(
+                        input.shape(),
+                        offset,
+                        tensor_arg(2),
+                        budget,
+                    )?,
+                }
+            }
             Self::Pairwise(metric) => {
                 tensor::pairwise::pairwise_with_budget(metric, input, tensor_arg(1), budget)?
             }

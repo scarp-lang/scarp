@@ -472,12 +472,23 @@ impl Code {
         &mut self,
         remainder: bool,
         shift: u8,
+        negative: bool,
         span: Span,
     ) -> Result<(), Diagnostic> {
-        // Keep even the unreachable dynamic failure span in the table so
+        // Keep even an unreachable dynamic failure span in the table so
         // later diagnostic IDs and metered source events are unchanged.
-        self.record_failure_span(span)?;
+        let span_id = self.record_failure_span(span)?;
         if shift == 0 {
+            if negative {
+                // The -1 remainder also diagnoses MIN / -1 before it
+                // returns zero, matching the interpreter and dynamic path.
+                self.push(&[0x48, 0xf7, 0xd8])?; // neg rax
+                self.branch_to_failure(
+                    Condition::Overflow,
+                    CHECKED_KERNEL_INTEGER_OVERFLOW,
+                    span_id,
+                )?;
+            }
             return if remainder {
                 self.push(&[0x31, 0xc0])
             } else {
@@ -498,6 +509,10 @@ impl Code {
             self.push(&[0x48, 0xc1, 0xe0, shift])?; // shl rax, shift (quotient * divisor)
             self.push(&[0x48, 0x29, 0xc1])?; // sub rcx, rax (remainder)
             self.push(&[0x48, 0x89, 0xc8])?; // mov rax, rcx
+        } else if negative {
+            // For |divisor| >= 2 the quotient's magnitude cannot reach
+            // 2^63. Remainder never depends on the divisor's sign.
+            self.push(&[0x48, 0xf7, 0xd8])?; // neg rax
         }
         Ok(())
     }
@@ -946,7 +961,10 @@ struct ImmediateRhs {
 #[derive(Clone, Copy)]
 enum RhsEncoding {
     Alu(i32),
-    SignedPowerDivision(u8),
+    SignedPowerDivision {
+        shift: u8,
+        negative: bool,
+    },
     Shift {
         width: IntegerWidth,
         count: u8,
@@ -975,14 +993,15 @@ fn immediate_rhs(expr: &ScalarExpressionIr) -> Result<Vec<ImmediateRhs>, Diagnos
                         }
                         RhsEncoding::Shift { width, count }
                     }
-                    Op::Divide | Op::Remainder
-                        if left_type == crate::value::ValueType::Integer && value > 0 =>
-                    {
-                        let magnitude = value as u64;
+                    Op::Divide | Op::Remainder if left_type == crate::value::ValueType::Integer => {
+                        let magnitude = value.unsigned_abs();
                         if !magnitude.is_power_of_two() {
                             return None;
                         }
-                        RhsEncoding::SignedPowerDivision(magnitude.trailing_zeros() as u8)
+                        RhsEncoding::SignedPowerDivision {
+                            shift: magnitude.trailing_zeros() as u8,
+                            negative: value < 0,
+                        }
                     }
                     Op::Add | Op::Subtract | Op::Multiply | Op::BitAnd | Op::BitOr | Op::BitXor
                         if left_type == crate::value::ValueType::Integer =>
@@ -1170,11 +1189,13 @@ fn expression(
                     let rhs = immediates.next().expect("peeked literal RHS");
                     match rhs.encoding {
                         RhsEncoding::Alu(value) => code.binary_immediate(op, value, step.span)?,
-                        RhsEncoding::SignedPowerDivision(shift) => code.signed_power_division(
-                            op == BinaryOperator::Remainder,
-                            shift,
-                            step.span,
-                        )?,
+                        RhsEncoding::SignedPowerDivision { shift, negative } => code
+                            .signed_power_division(
+                                op == BinaryOperator::Remainder,
+                                shift,
+                                negative,
+                                step.span,
+                            )?,
                         RhsEncoding::Shift { width, count } => {
                             code.shift_immediate(op, width, count, step.span)?
                         }

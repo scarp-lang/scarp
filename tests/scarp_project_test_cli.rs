@@ -311,3 +311,99 @@ fn golden_test_preserves_single_stream_failure_and_real_runtime_error_precedence
     assert!(diagnostic.contains("\"code\":\"E0065\""), "{diagnostic}");
     assert!(!diagnostic.contains("differs from"), "{diagnostic}");
 }
+
+#[cfg(unix)]
+fn command_with_closed_stdout(args: &[&str], dir: &Path) -> Output {
+    use std::{os::fd::OwnedFd, os::unix::net::UnixStream, process::Stdio};
+
+    // No reader exists before spawning. This deterministically raises EPIPE,
+    // unlike depending on the scheduler to close a child's stdout pipe first.
+    let (reader, writer) = UnixStream::pair().unwrap();
+    drop(reader);
+    Command::new(env!("CARGO_BIN_EXE_scarp"))
+        .args(args)
+        .current_dir(dir)
+        .stdout(Stdio::from(OwnedFd::from(writer)))
+        .output()
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn broken_buffered_report_keeps_the_empty_suite_gate_status() {
+    let ws = Workspace::new();
+    let root = project(&ws, "closed-empty-report");
+    for args in [
+        &["test", "--require-tests"][..],
+        &["test", "--require-tests", "--json"][..],
+        &["test", "--list", "--require-tests", "--json=v2"][..],
+    ] {
+        assert_eq!(command(args, &root).status.code(), Some(1), "{args:?}");
+        let closed = command_with_closed_stdout(args, &root);
+        assert_eq!(closed.status.code(), Some(1), "{args:?}: {closed:?}");
+        assert!(closed.stderr.is_empty(), "{closed:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn broken_buffered_report_keeps_failing_and_successful_suite_results() {
+    let ws = Workspace::new();
+    let root = project(&ws, "closed-suite-report");
+    let case = root.join("tests/case.srp");
+    for (source, expected) in [("print(1 / 0);", 1), ("print(9);", 0)] {
+        fs::write(&case, source).unwrap();
+        for args in [
+            &["test"][..],
+            &["test", "--json"][..],
+            &["test", "--json=v2"][..],
+        ] {
+            let intact = command(args, &root);
+            let closed = command_with_closed_stdout(args, &root);
+            assert_eq!(intact.status.code(), Some(expected), "{args:?}");
+            assert_eq!(closed.status.code(), Some(expected), "{args:?}: {closed:?}");
+            assert_eq!(closed.stderr, intact.stderr, "{closed:?}");
+        }
+    }
+}
+
+#[test]
+fn shared_sources_across_test_cases_keep_output_and_diagnostic_owners() {
+    let ws = Workspace::new();
+    let root = project(&ws, "shared-suite");
+    fs::write(
+        root.join("src/shared.srp"),
+        "// प्रदेश 🌍\r\npub pure funcra answer()->integer { return 42; }\npub pure funcra fail()->integer { return 1 / 0; }",
+    )
+    .unwrap();
+    fs::write(root.join("src/pad.srp"), "// reorders the discovered files").unwrap();
+    fs::write(
+        root.join("tests/alpha.srp"),
+        "import \"../src/shared.srp\" as lib; print(lib.answer());",
+    )
+    .unwrap();
+    fs::write(root.join("tests/alpha.stdout"), "42\n").unwrap();
+    fs::write(
+        root.join("tests/beta.srp"),
+        "// a longer entry file\r\nimport \"../src/pad.srp\" as pad; import \"../src/./shared.srp\" as lib; print(lib.fail());",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/gamma.srp"),
+        "import \"../src/shared.srp\" as lib; print(lib.missing());",
+    )
+    .unwrap();
+    let report = command(&["test", "--json=v2"], &root);
+    assert_eq!(report.status.code(), Some(1), "{report:?}");
+    assert!(report.stderr.is_empty());
+    let result = String::from_utf8(report.stdout).unwrap();
+    assert!(result.contains("\"discovered\":3,\"passed\":1,\"failed\":2"));
+    assert!(result.contains("\"path\":\"tests/alpha.srp\",\"status\":\"passed\""));
+    let (_, beta) = result.split_once("\"path\":\"tests/beta.srp\"").unwrap();
+    let (beta, gamma) = beta.split_once("\"path\":\"tests/gamma.srp\"").unwrap();
+    assert!(beta.contains("\"code\":\"E0008\""), "{beta}");
+    assert!(beta.contains("src/shared.srp"), "{beta}");
+    assert!(gamma.contains("\"code\":\"E0042\""), "{gamma}");
+    assert!(gamma.contains("tests/gamma.srp"), "{gamma}");
+    assert!(!result.contains(root.to_string_lossy().as_ref()));
+}

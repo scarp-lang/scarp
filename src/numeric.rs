@@ -205,6 +205,7 @@ pub enum Builtin {
     BigIntPartitions,
     BigIntBell,
     BigIntLah,
+    BigIntInversionCount,
     BigIntMultinomial,
     BigIntFixedPointPermutations,
     BigIntBinomialPrimeValuation,
@@ -299,6 +300,7 @@ impl Builtin {
             "bigint_partitions" => Self::BigIntPartitions,
             "bigint_bell" => Self::BigIntBell,
             "bigint_lah" => Self::BigIntLah,
+            "bigint_inversion_count" => Self::BigIntInversionCount,
             "bigint_multinomial" => Self::BigIntMultinomial,
             "bigint_fixed_point_permutations" => Self::BigIntFixedPointPermutations,
             "bigint_binomial_prime_valuation" => Self::BigIntBinomialPrimeValuation,
@@ -499,7 +501,8 @@ impl Builtin {
             | Self::BigIntStirlingSecond
             | Self::BigIntPermutation
             | Self::BigIntFixedPointPermutations
-            | Self::BigIntLah => &[Integer, Integer],
+            | Self::BigIntLah
+            | Self::BigIntInversionCount => &[Integer, Integer],
             Self::BigIntBinomialPrimeValuation => &[ValueType::BigInt, ValueType::BigInt, Integer],
             Self::BigIntRatioCmp => &[ValueType::BigInt; 4],
             Self::BigIntMin | Self::BigIntMax | Self::BigIntModInverse => {
@@ -681,6 +684,7 @@ impl Builtin {
             | Self::BigIntPartitions
             | Self::BigIntBell
             | Self::BigIntLah
+            | Self::BigIntInversionCount
             | Self::BigIntMultinomial
             | Self::BigIntFixedPointPermutations
             | Self::BigIntPermutation
@@ -856,6 +860,7 @@ impl Builtin {
                 | Self::BigIntPartitions
                 | Self::BigIntBell
                 | Self::BigIntLah
+                | Self::BigIntInversionCount
                 | Self::BigIntMultinomial
                 | Self::BigIntFixedPointPermutations
                 | Self::BigIntBinomialPrimeValuation
@@ -1666,6 +1671,7 @@ pub(crate) fn evaluate_with_spans(
         | Builtin::BigIntPartitions
         | Builtin::BigIntBell
         | Builtin::BigIntLah
+        | Builtin::BigIntInversionCount
         | Builtin::BigIntMultinomial
         | Builtin::BigIntFixedPointPermutations
         | Builtin::BigIntBinomialPrimeValuation

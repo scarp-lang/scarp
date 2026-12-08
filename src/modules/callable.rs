@@ -5,6 +5,7 @@ pub use slot::{ExportedCallableSlot, ExportedSlotBindError, ExportedSlotInvokeEr
 
 use super::{ModuleDiagnostic, ModuleProgram, ModuleRunError, SourceId, SourceMap, SymbolKind};
 use crate::{
+    limits::ExecutionUsage,
     resolver::{CallableBindError, CallableCatalog, HostArguments, NamedCallableRef},
     types::TypeId,
     value::Value,
@@ -184,6 +185,46 @@ impl ExportedNamedCallable {
                 stderr,
                 options,
                 input_limits,
+            )
+            .map_err(|error| self.wrap(error))
+    }
+
+    /// Invoke this export and return the exact interpreter charges in
+    /// `usage`, including on execution or writer failure. Invalid host
+    /// arguments reset the receipt before any evaluation or I/O begins.
+    pub fn invoke_with_usage_and_options(
+        &self,
+        arguments: HostArguments,
+        stdout: &mut impl io::Write,
+        stderr: &mut impl io::Write,
+        options: ExecutionOptions,
+        usage: &mut ExecutionUsage,
+    ) -> Result<Value, ModuleRunError> {
+        self.target
+            .invoke_bound_with_usage_and_options(arguments, stdout, stderr, options, usage)
+            .map_err(|error| self.wrap(error))
+    }
+
+    /// Invoke this export with a reader, retaining input attempts and bytes
+    /// in the receipt along with ordinary runtime charges. Source diagnostics
+    /// remain linked; consumed input is not rolled back on failure.
+    pub fn invoke_with_input_and_usage_and_options(
+        &self,
+        arguments: HostArguments,
+        input: &mut impl io::BufRead,
+        writers: (&mut impl io::Write, &mut impl io::Write),
+        options: ExecutionOptions,
+        input_limits: InputLimits,
+        usage: &mut ExecutionUsage,
+    ) -> Result<Value, ModuleRunError> {
+        self.target
+            .invoke_bound_with_input_and_usage_and_options(
+                arguments,
+                input,
+                writers,
+                options,
+                input_limits,
+                usage,
             )
             .map_err(|error| self.wrap(error))
     }
