@@ -98,7 +98,60 @@ impl BigInt {
         budget.check_bigint_digits(self.decimal_digits(), span)?;
         budget.check_bigint_digits(denominator.decimal_digits(), denominator_span)?;
         budget.charge(1, span)?;
-        let mut n = denominator.clone();
+        self.jacobi_positive_odd(denominator.clone(), budget, span)
+    }
+
+    /// Kronecker's extension of Jacobi to every signed denominator.
+    /// Split n into sign, a power of two, and a positive odd part. The
+    /// first two factors are determined without materializing any powers.
+    pub(crate) fn kronecker(
+        &self,
+        denominator: &Self,
+        budget: &mut Budget,
+        span: Span,
+        numerator_span: Span,
+        denominator_span: Span,
+    ) -> Result<i64, Diagnostic> {
+        budget.check_bigint_digits(self.decimal_digits(), numerator_span)?;
+        budget.check_bigint_digits(denominator.decimal_digits(), denominator_span)?;
+        budget.charge(1, span)?;
+        if denominator.is_zero() {
+            return Ok(i64::from(self.limbs.as_slice() == [1]));
+        }
+
+        let mut sign = if denominator.is_negative() && self.is_negative() {
+            -1
+        } else {
+            1
+        };
+        let mut odd_part = denominator.absolute();
+        if odd_part.limbs[0] & 1 == 0 {
+            // BASE is a multiple of 8, and {3,5} is symmetric under
+            // negation mod 8, so the numerator's magnitude suffices.
+            let low = self.limbs.first().copied().unwrap_or_default();
+            if low & 1 == 0 {
+                return Ok(0);
+            }
+            let flip = matches!(low & 7, 3 | 5);
+            while odd_part.limbs[0] & 1 == 0 {
+                let shift = dyadic_window(&odd_part.limbs, budget, denominator_span)?;
+                shift_even_magnitude(&mut odd_part, shift, budget, denominator_span)?;
+                if flip && shift & 1 == 1 {
+                    sign = -sign;
+                }
+            }
+        }
+        self.jacobi_positive_odd(odd_part, budget, span)
+            .map(|odd_symbol| sign * odd_symbol)
+    }
+
+    fn jacobi_positive_odd(
+        &self,
+        mut n: Self,
+        budget: &mut Budget,
+        span: Span,
+    ) -> Result<i64, Diagnostic> {
+        debug_assert!(!n.is_negative() && n.limbs[0] & 1 == 1);
         if n.limbs.as_slice() == [1] {
             return Ok(1);
         }
@@ -300,6 +353,21 @@ fn modular_exponent_error(span: Span) -> Diagnostic {
     .with_help("provide a nonnegative exponent")
 }
 
+// Three base-10^9 limbs reveal the low 27 binary bits: all omitted
+// terms are multiples of 2^27. Wrapping the decimal fold modulo 2^64
+// preserves those bits. A shift this wide still keeps the long-division
+// carry times BASE inside u64 even in the highest possible limb.
+const MAX_DYADIC_SHIFT: u32 = 3 * BASE.trailing_zeros();
+
+fn dyadic_window(limbs: &[u32], budget: &mut Budget, span: Span) -> Result<u32, Diagnostic> {
+    let low = &limbs[..limbs.len().min(3)];
+    budget.charge(low.len() as u64, span)?;
+    let window = low.iter().rev().fold(0_u64, |value, &limb| {
+        value.wrapping_mul(BASE).wrapping_add(u64::from(limb))
+    });
+    Ok(window.trailing_zeros().min(MAX_DYADIC_SHIFT))
+}
+
 /// Divide a nonzero nonnegative magnitude by an exact power of two. Reuse
 /// uniquely owned reduction scratch. When a remainder aliases an input, make
 /// a charged copy on the first write without changing the input's value.
@@ -309,7 +377,7 @@ fn shift_even_magnitude(
     budget: &mut Budget,
     span: Span,
 ) -> Result<(), Diagnostic> {
-    debug_assert!((1..=BASE.trailing_zeros()).contains(&shift));
+    debug_assert!((1..=MAX_DYADIC_SHIFT).contains(&shift));
     budget.charge(value.limbs.len() as u64, span)?;
     if Arc::get_mut(&mut value.limbs).is_none() {
         let mut copy = buffer(value.limbs.len(), budget, span)?;

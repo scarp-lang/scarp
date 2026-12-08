@@ -63,9 +63,13 @@ enum Condition {
     AboveEqual = 0x83,
     Equal = 0x84,
     NotEqual = 0x85,
+    BelowEqual = 0x86,
     Above = 0x87,
     Sign = 0x88,
+    Less = 0x8c,
     GreaterEqual = 0x8d,
+    LessEqual = 0x8e,
+    Greater = 0x8f,
 }
 
 impl Code {
@@ -397,22 +401,14 @@ impl Code {
     }
 
     fn compare(&mut self, op: BinaryOperator, signed: bool, span: Span) -> Result<(), Diagnostic> {
-        let opcode = match (op, signed) {
-            (BinaryOperator::Equal, _) => 0x94,
-            (BinaryOperator::NotEqual, _) => 0x95,
-            (BinaryOperator::Less, true) => 0x9c,
-            (BinaryOperator::LessEqual, true) => 0x9e,
-            (BinaryOperator::Greater, true) => 0x9f,
-            (BinaryOperator::GreaterEqual, true) => 0x9d,
-            (BinaryOperator::Less, false) => 0x92,
-            (BinaryOperator::LessEqual, false) => 0x96,
-            (BinaryOperator::Greater, false) => 0x97,
-            (BinaryOperator::GreaterEqual, false) => 0x93,
-            _ => return Err(invalid(span)),
-        };
-        self.push(&[0x48, 0x39, 0xc8])?; // cmp rax, rcx
-        self.push(&[0x0f, opcode, 0xc0])?; // setcc al
+        let opcode = comparison_condition(op, signed, true).ok_or_else(|| invalid(span))? as u8;
+        self.compare_operands()?;
+        self.push(&[0x0f, opcode + 0x10, 0xc0])?; // setcc al
         self.push(&[0x0f, 0xb6, 0xc0]) // movzx eax, al
+    }
+
+    fn compare_operands(&mut self) -> Result<(), Diagnostic> {
+        self.push(&[0x48, 0x39, 0xc8]) // cmp rax, rcx
     }
 
     fn finish_checked_return(&mut self) -> Result<(), Diagnostic> {
@@ -429,6 +425,36 @@ impl Code {
         }
         Ok(())
     }
+}
+
+fn comparison_condition(op: BinaryOperator, signed: bool, when_true: bool) -> Option<Condition> {
+    use BinaryOperator as Op;
+    let op = if when_true {
+        op
+    } else {
+        match op {
+            Op::Equal => Op::NotEqual,
+            Op::NotEqual => Op::Equal,
+            Op::Less => Op::GreaterEqual,
+            Op::LessEqual => Op::Greater,
+            Op::Greater => Op::LessEqual,
+            Op::GreaterEqual => Op::Less,
+            _ => return None,
+        }
+    };
+    Some(match (op, signed) {
+        (Op::Equal, _) => Condition::Equal,
+        (Op::NotEqual, _) => Condition::NotEqual,
+        (Op::Less, true) => Condition::Less,
+        (Op::LessEqual, true) => Condition::LessEqual,
+        (Op::Greater, true) => Condition::Greater,
+        (Op::GreaterEqual, true) => Condition::GreaterEqual,
+        (Op::Less, false) => Condition::Below,
+        (Op::LessEqual, false) => Condition::BelowEqual,
+        (Op::Greater, false) => Condition::Above,
+        (Op::GreaterEqual, false) => Condition::AboveEqual,
+        _ => return None,
+    })
 }
 
 fn patch_forward_branch(
@@ -526,6 +552,83 @@ fn text(program: &ScalarProgramIr, checked_arithmetic: bool) -> Result<Code, Dia
     Ok(code)
 }
 
+#[derive(Clone, Copy)]
+struct ComparisonGuard {
+    pc: usize,
+    left: usize,
+    right: usize,
+    op: BinaryOperator,
+}
+
+/// A conditional-expression guard uses the comparison result after exactly
+/// one source work event. Move only the infallible comparison after that
+/// event; evaluating the operands and charging their work are unchanged.
+/// Reject later reads of the Boolean and alternate entries into the pair.
+fn comparison_guards(expr: &ScalarExpressionIr) -> Result<Vec<ComparisonGuard>, Diagnostic> {
+    let candidate =
+        |steps: &[super::Instruction]| match [&steps[0].kind, &steps[1].kind, &steps[2].kind] {
+            [&Operation::Binary {
+                dst,
+                left,
+                right,
+                op,
+            }, &Operation::Work, &Operation::Branch { condition, .. }]
+                if dst == condition && op.is_comparison() =>
+            {
+                Some((dst, left, right, op))
+            }
+            _ => None,
+        };
+    let mut guards = Vec::new();
+    if !expr
+        .steps
+        .windows(3)
+        .any(|steps| candidate(steps).is_some())
+    {
+        return Ok(guards);
+    }
+    let mut reads = Vec::<u8>::new();
+    reads
+        .try_reserve_exact(expr.registers.len())
+        .map_err(|_| failure())?;
+    reads.resize(expr.registers.len(), 0);
+    let mut targeted = Vec::new();
+    targeted
+        .try_reserve_exact(expr.steps.len() + 1)
+        .map_err(|_| failure())?;
+    targeted.resize(expr.steps.len() + 1, false);
+    for step in &expr.steps {
+        let (_, operands, arguments) = step.kind.register_accesses();
+        for input in operands
+            .into_iter()
+            .flatten()
+            .chain(arguments.iter().copied())
+        {
+            reads[input] = reads[input].saturating_add(1);
+        }
+        if let Operation::Jump { target } | Operation::Branch { target, .. } = step.kind {
+            targeted[target] = true;
+        }
+    }
+    for result in expr.results() {
+        reads[result] = reads[result].saturating_add(1);
+    }
+    for (pc, steps) in expr.steps.windows(3).enumerate() {
+        if let Some((dst, left, right, op)) = candidate(steps) {
+            if reads[dst] == 1 && !targeted[pc + 1] && !targeted[pc + 2] {
+                guards.try_reserve(1).map_err(|_| failure())?;
+                guards.push(ComparisonGuard {
+                    pc,
+                    left,
+                    right,
+                    op,
+                });
+            }
+        }
+    }
+    Ok(guards)
+}
+
 fn expression(
     code: &mut Code,
     expr: &ScalarExpressionIr,
@@ -549,9 +652,19 @@ fn expression(
             TemporaryHome::R11 => Ok(TemporaryHome::R11),
         }
     };
-    for step in &expr.steps {
+    let guards = if control_flow && code.metered && code.profile == NativeProfile::Scalar {
+        comparison_guards(expr)?
+    } else {
+        Vec::new()
+    };
+    let mut guards = guards.into_iter().peekable();
+    for (pc, step) in expr.steps.iter().enumerate() {
         if control_flow {
             offsets.push(code.data.len());
+        }
+        if guards.peek().is_some_and(|guard| guard.pc == pc) {
+            // The Boolean definition is consumed by the upcoming flag branch.
+            continue;
         }
         match step.kind {
             Operation::Work => code.charge_work(step.span)?,
@@ -658,12 +771,23 @@ fn expression(
                 when_true,
                 target,
             } if control_flow => {
-                code.load_temporary(home(condition)?, 0)?;
-                code.push(&[0x48, 0x85, 0xc0])?; // test rax, rax
-                let condition = if when_true {
-                    Condition::NotEqual
+                let condition = if guards.peek().is_some_and(|guard| guard.pc + 2 == pc) {
+                    let guard = guards.next().expect("peeked comparison guard");
+                    let signed = IntegerWidth::fixed(expr.registers[guard.left])
+                        .map_or(true, |width| width.signed);
+                    code.load_temporary(home(guard.left)?, 0)?;
+                    code.load_temporary(home(guard.right)?, 1)?;
+                    code.compare_operands()?;
+                    comparison_condition(guard.op, signed, when_true)
+                        .ok_or_else(|| invalid(step.span))?
                 } else {
-                    Condition::Equal
+                    code.load_temporary(home(condition)?, 0)?;
+                    code.push(&[0x48, 0x85, 0xc0])?; // test rax, rax
+                    if when_true {
+                        Condition::NotEqual
+                    } else {
+                        Condition::Equal
+                    }
                 };
                 branches.push((code.near_branch(condition)?, target));
             }
@@ -1382,6 +1506,64 @@ fn object_with_entry(
 #[cfg(test)]
 mod encoding_tests {
     use super::*;
+
+    #[test]
+    fn comparison_guard_plan_requires_exclusive_use_and_control_flow_entry() {
+        use super::super::Instruction;
+        use crate::value::ValueType;
+
+        let wrap = |kind| Instruction {
+            kind,
+            span: Span::default(),
+        };
+        let guard = ScalarExpressionIr {
+            registers: vec![ValueType::Integer, ValueType::Integer, ValueType::Boolean],
+            slots: Vec::new(),
+            root: 0,
+            result_width: 1,
+            steps: [
+                Operation::Integer { dst: 0, value: 2 },
+                Operation::Integer { dst: 1, value: 3 },
+                Operation::Binary {
+                    dst: 2,
+                    left: 0,
+                    right: 1,
+                    op: BinaryOperator::Less,
+                },
+                Operation::Work,
+                Operation::Branch {
+                    condition: 2,
+                    when_true: true,
+                    target: 5,
+                },
+            ]
+            .into_iter()
+            .map(wrap)
+            .collect(),
+        };
+        assert_eq!(comparison_guards(&guard).unwrap()[0].pc, 2);
+
+        let mut read_again = guard.clone();
+        read_again.steps.push(wrap(Operation::Branch {
+            condition: 2,
+            when_true: false,
+            target: 6,
+        }));
+        assert!(comparison_guards(&read_again).unwrap().is_empty());
+
+        let mut observable_result = guard.clone();
+        observable_result.root = 2;
+        assert!(comparison_guards(&observable_result).unwrap().is_empty());
+
+        // The verified guard planner must never move a compare over a PC
+        // with another explicit incoming edge, even if the taken path is
+        // unreachable when running this particular fixture.
+        for target in [3, 4] {
+            let mut external_edge = guard.clone();
+            external_edge.steps[0].kind = Operation::Jump { target };
+            assert!(comparison_guards(&external_edge).unwrap().is_empty());
+        }
+    }
 
     #[test]
     fn compact_prologue_probes_all_full_pages_and_restores_the_entire_frame() {

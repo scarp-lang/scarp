@@ -227,7 +227,28 @@ pub struct MatchStatement {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MatchLiteral {
     Integer(i64),
+    /// A signed magnitude outside the ordinary integer range. Only a fixed
+    /// integer subject may select this case.
+    WideInteger {
+        negative: bool,
+        magnitude: u128,
+    },
     Text(String),
+}
+
+impl MatchLiteral {
+    pub(crate) fn integer_parts(&self) -> Option<(bool, u128)> {
+        match self {
+            Self::Integer(number) => {
+                Some((number.is_negative(), u128::from(number.unsigned_abs())))
+            }
+            Self::WideInteger {
+                negative,
+                magnitude,
+            } => Some((*negative, *magnitude)),
+            Self::Text(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

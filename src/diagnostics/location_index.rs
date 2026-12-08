@@ -39,7 +39,7 @@ impl LocationIndex {
         let (start, position) = next
             .checked_sub(1)
             .map_or((0, ORIGIN), |index| self.checkpoints[index]);
-        super::advance(position, &source[start..offset])
+        super::advance(position, source, start, offset)
     }
 }
 
@@ -47,6 +47,28 @@ impl LocationIndex {
 mod tests {
     use super::*;
     use crate::diagnostics::location;
+
+    #[test]
+    fn a_checkpoint_between_crlf_bytes_preserves_the_boundary_convention() {
+        // The first checkpoint is between the CR and LF; the next follows
+        // a bare CR as the final byte of its preceding stride.
+        let source = format!(
+            "{}\r\n{}\r🌅",
+            "x".repeat(STRIDE - 1),
+            "y".repeat(STRIDE - 2)
+        );
+        let index = LocationIndex::new(&source).unwrap();
+        for (offset, line, column) in [
+            (STRIDE - 1, 1, STRIDE),
+            (STRIDE, 1, STRIDE + 1),
+            (STRIDE + 1, 2, 1),
+            (STRIDE * 2 - 1, 2, STRIDE - 1),
+            (STRIDE * 2, 3, 1),
+            (STRIDE * 2 + 4, 3, 2),
+        ] {
+            assert_eq!(index.at(&source, offset), Location { line, column });
+        }
+    }
 
     #[test]
     fn checkpoints_round_forward_from_utf8_continuations_and_cover_eof() {

@@ -35,12 +35,16 @@ fn boundary(source: &str, offset: usize) -> usize {
 }
 
 /// Resolve a byte offset to a one-based line and column, including at EOF.
+/// LF, CRLF and bare CR are physical line endings. The boundary between
+/// CR and LF stays on the preceding line, preserving CRLF coordinates.
 /// Out-of-range and non-boundary offsets are clamped for diagnostic rendering.
 pub fn location(source: &str, offset: usize) -> Location {
-    let prefix = &source[..boundary(source, offset)];
-    let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
-    let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
-    Location { line, column }
+    advance(
+        Location { line: 1, column: 1 },
+        source,
+        0,
+        boundary(source, offset),
+    )
 }
 
 /// Incremental locations for nondecreasing byte offsets, such as token spans.
@@ -67,22 +71,46 @@ impl<'a> LocationTracker<'a> {
             self.offset = 0;
             self.position = Location { line: 1, column: 1 };
         }
-        self.position = advance(self.position, &self.source[self.offset..offset]);
+        self.position = advance(self.position, self.source, self.offset, offset);
         self.offset = offset;
         self.position
     }
 }
 
-fn advance(mut position: Location, fragment: &str) -> Location {
-    for character in fragment.chars() {
-        if character == '\n' {
+fn advance(mut position: Location, source: &str, start: usize, end: usize) -> Location {
+    let bytes = source.as_bytes();
+    for (relative, &byte) in bytes[start..end].iter().enumerate() {
+        // Consult the original source, not just the fragment: incremental
+        // callers and index checkpoints can stop between CR and LF.
+        if byte == b'\n' || (byte == b'\r' && bytes.get(start + relative + 1) != Some(&b'\n')) {
             position.line += 1;
             position.column = 1;
-        } else {
+        } else if byte & 0xc0 != 0x80 {
+            // The source is valid UTF-8 and both offsets are scalar
+            // boundaries. Each non-continuation byte begins one scalar.
             position.column += 1;
         }
     }
     position
+}
+
+// The interior of CRLF belongs to the preceding physical line. Otherwise a
+// terminator immediately before the offset starts the next line. Keep byte
+// offsets untouched and omit either terminator from the rendered excerpt.
+fn physical_line(source: &str, offset: usize) -> (usize, usize) {
+    let bytes = source.as_bytes();
+    let anchor = if bytes.get(offset) == Some(&b'\n') && offset > 0 && bytes[offset - 1] == b'\r' {
+        offset - 1
+    } else {
+        offset
+    };
+    let start = source[..anchor]
+        .rfind(['\r', '\n'])
+        .map_or(0, |index| index + 1);
+    let end = source[anchor..]
+        .find(['\r', '\n'])
+        .map_or(source.len(), |index| anchor + index);
+    (start, end)
 }
 
 // One catalogue owns variants, stable codes and developer-facing explanations.
@@ -264,13 +292,10 @@ pub(crate) fn excerpt(span: Span, filename: &str, source: &str) -> String {
     let start = boundary(source, span.start);
     let end = boundary(source, span.end).max(start);
     let position = location(source, start);
-    let line_start = source[..start].rfind('\n').map_or(0, |index| index + 1);
-    let line_end = source[start..]
-        .find('\n')
-        .map_or(source.len(), |index| start + index);
-    let line = source[line_start..line_end].trim_end_matches('\r');
-    let visible_start = start.min(line_start + line.len());
-    let visible_end = end.min(line_start + line.len()).max(visible_start);
+    let (line_start, line_end) = physical_line(source, start);
+    let line = &source[line_start..line_end];
+    let visible_start = start.min(line_end);
+    let visible_end = end.min(line_end).max(visible_start);
     let indent = display_width(&source[line_start..visible_start]);
     let width = display_width(&source[visible_start..visible_end]).max(1);
     let gutter = position.line.to_string().len();

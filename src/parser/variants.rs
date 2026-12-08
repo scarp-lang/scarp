@@ -5,6 +5,31 @@ use crate::ast::{
 };
 use crate::types::MAX_VARIANT_CASES;
 
+fn match_integer(digits: &str, negative: bool, span: Span) -> Result<MatchLiteral, ParseError> {
+    let (digits, radix) = integer_digits_and_radix(digits);
+    let magnitude = u128::from_str_radix(digits, radix).map_err(|_| {
+        ParseError::new(
+            DiagnosticKind::InvalidInteger,
+            span,
+            "match integer literal requires valid digits and a magnitude fitting 128 bits",
+        )
+    })?;
+    if negative && magnitude == (1_u128 << 63) {
+        return Ok(MatchLiteral::Integer(i64::MIN));
+    }
+    if let Ok(number) = i64::try_from(magnitude) {
+        return Ok(MatchLiteral::Integer(if negative {
+            -number
+        } else {
+            number
+        }));
+    }
+    Ok(MatchLiteral::WideInteger {
+        negative,
+        magnitude,
+    })
+}
+
 impl Parser<'_> {
     #[inline(never)]
     pub(super) fn variant_into(
@@ -208,17 +233,9 @@ impl Parser<'_> {
                     kind: TokenKind::Integer(digits),
                     span,
                 }) => {
-                    let value = integer_magnitude(&digits)
-                        .and_then(|value| i64::try_from(value).ok())
-                        .ok_or_else(|| {
-                            ParseError::new(
-                                DiagnosticKind::InvalidInteger,
-                                span,
-                                "match literal is outside the signed 64-bit integer range",
-                            )
-                        })?;
+                    let literal = match_integer(&digits, false, span)?;
                     self.advance();
-                    (String::new(), span, Some(MatchLiteral::Integer(value)))
+                    (String::new(), span, Some(literal))
                 }
                 Some(Token {
                     kind: TokenKind::Minus,
@@ -232,23 +249,10 @@ impl Parser<'_> {
                     else {
                         return Err(self.expected("an integer literal after '-' in a match case"));
                     };
-                    let value = integer_magnitude(&digits).and_then(|magnitude| {
-                        if magnitude == (1_u64 << 63) {
-                            Some(i64::MIN)
-                        } else {
-                            i64::try_from(magnitude).ok().map(|number| -number)
-                        }
-                    });
                     let whole = Span::new(minus.start, span.end);
-                    let value = value.ok_or_else(|| {
-                        ParseError::new(
-                            DiagnosticKind::InvalidInteger,
-                            whole,
-                            "match literal is outside the signed 64-bit integer range",
-                        )
-                    })?;
+                    let literal = match_integer(&digits, true, whole)?;
                     self.advance();
-                    (String::new(), whole, Some(MatchLiteral::Integer(value)))
+                    (String::new(), whole, Some(literal))
                 }
                 Some(Token {
                     kind: TokenKind::String(value),

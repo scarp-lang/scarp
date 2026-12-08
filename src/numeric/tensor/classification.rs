@@ -1,6 +1,6 @@
 //! Stable multiclass cross-entropy over rank-two logits.
 //!
-//! Targets are checked host indices. Each row loss is computed with a
+//! Targets are checked host or source indices. Each row loss is computed with a
 //! maximum-shifted log-partition; no probability tensor is materialized.
 //! Optional label smoothing uses a uniform class prior.
 
@@ -17,14 +17,55 @@ fn shape_error(message: &str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::VectorLength, Span::default(), message)
 }
 
-fn geometry(logits: &NumericTensor, targets: &[usize]) -> Result<(usize, usize), Diagnostic> {
-    if logits.rank() != 2 {
+/// Source indices can stay in their immutable integer vector. Do not
+/// allocate a second, machine-width label array simply to call the kernel.
+#[derive(Clone, Copy)]
+pub(crate) enum Labels<'a> {
+    Host(&'a [usize]),
+    Source(&'a [i64]),
+}
+
+impl Labels<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::Host(values) => values.len(),
+            Self::Source(values) => values.len(),
+        }
+    }
+
+    fn first_invalid(self, classes: usize) -> Option<String> {
+        match self {
+            Self::Host(values) => values
+                .iter()
+                .find(|&&label| label >= classes)
+                .map(usize::to_string),
+            Self::Source(values) => values
+                .iter()
+                .find(|&&label| usize::try_from(label).map_or(true, |index| index >= classes))
+                .map(i64::to_string),
+        }
+    }
+
+    // Geometry validates the entire label vector before any step uses it.
+    fn at(self, row: usize) -> usize {
+        match self {
+            Self::Host(values) => values[row],
+            Self::Source(values) => values[row] as usize,
+        }
+    }
+}
+
+pub(crate) fn logits_shape(shape: &[usize]) -> Result<(usize, usize), Diagnostic> {
+    let [batch, classes] = shape else {
         return Err(shape_error(
             "cross entropy logits must be rank two [batch, classes]",
         ));
-    }
-    let batch = logits.shape()[0];
-    let classes = logits.shape()[1];
+    };
+    Ok((*batch, *classes))
+}
+
+fn geometry(logits: &NumericTensor, targets: Labels<'_>) -> Result<(usize, usize), Diagnostic> {
+    let (batch, classes) = logits_shape(logits.shape())?;
     if targets.len() != batch {
         return Err(shape_error(
             "cross entropy target count must match the logits batch",
@@ -36,7 +77,7 @@ fn geometry(logits: &NumericTensor, targets: &[usize]) -> Result<(usize, usize),
             "cross entropy requires at least one class",
         ));
     }
-    if let Some(&target) = targets.iter().find(|&&target| target >= classes) {
+    if let Some(target) = targets.first_invalid(classes) {
         return Err(Diagnostic::new(
             DiagnosticKind::VectorIndex,
             Span::default(),
@@ -108,12 +149,12 @@ pub fn softmax_cross_entropy(
     limits: TensorLimits,
 ) -> Result<NumericTensor, Diagnostic> {
     let mut budget = limits.budget();
-    softmax_cross_entropy_with_budget(logits, targets, label_smoothing, &mut budget)
+    softmax_cross_entropy_with_budget(logits, Labels::Host(targets), label_smoothing, &mut budget)
 }
 
 pub(crate) fn softmax_cross_entropy_with_budget(
     logits: &NumericTensor,
-    targets: &[usize],
+    targets: Labels<'_>,
     label_smoothing: f64,
     budget: &mut Budget,
 ) -> Result<NumericTensor, Diagnostic> {
@@ -121,7 +162,8 @@ pub(crate) fn softmax_cross_entropy_with_budget(
     let smooth = smoothing(label_smoothing)?;
     budget.charge(logits.len() as u64 * 8 + batch as u64 * 6, Span::default())?;
     let mut output = buffer(batch, budget, Span::default())?;
-    for (row, &target) in targets.iter().enumerate() {
+    for row in 0..batch {
+        let target = targets.at(row);
         let cells = &logits.cells()[row * classes..(row + 1) * classes];
         let partition = ShiftedPartition::new(cells)?;
         let target_gap = partition.weighted_gap(cells[target].get(), 1.0 - smooth, 1.0);
@@ -153,7 +195,7 @@ pub fn softmax_cross_entropy_backward(
     let mut budget = limits.budget();
     softmax_cross_entropy_backward_with_budget(
         logits,
-        targets,
+        Labels::Host(targets),
         label_smoothing,
         upstream,
         &mut budget,
@@ -162,7 +204,7 @@ pub fn softmax_cross_entropy_backward(
 
 pub(crate) fn softmax_cross_entropy_backward_with_budget(
     logits: &NumericTensor,
-    targets: &[usize],
+    targets: Labels<'_>,
     label_smoothing: f64,
     upstream: &NumericTensor,
     budget: &mut Budget,
@@ -176,7 +218,8 @@ pub(crate) fn softmax_cross_entropy_backward_with_budget(
     }
     budget.charge(logits.len() as u64 * 12 + batch as u64 * 8, Span::default())?;
     let mut output = buffer(logits.len(), budget, Span::default())?;
-    for (row, &target) in targets.iter().enumerate() {
+    for row in 0..batch {
+        let target = targets.at(row);
         let start = row * classes;
         let cells = &logits.cells()[start..start + classes];
         let partition = ShiftedPartition::new(cells)?;

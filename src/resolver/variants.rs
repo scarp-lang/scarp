@@ -53,6 +53,50 @@ pub(super) fn constructor(
     ))
 }
 
+fn literal_match_subject(kind: &SourceType) -> bool {
+    kind.as_primitive()
+        .is_some_and(|kind| kind == ValueType::String || kind.is_bitwise())
+}
+
+fn validate_literal(
+    expected: &SourceType,
+    literal: &MatchLiteral,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    let kind = expected.as_primitive().expect("scalar literal subject");
+    if let Some((negative, magnitude)) = literal.integer_parts() {
+        if kind == ValueType::Integer {
+            return if matches!(literal, MatchLiteral::Integer(_)) {
+                Ok(())
+            } else {
+                Err(Diagnostic::new(
+                    DiagnosticKind::InvalidInteger,
+                    span,
+                    "match literal is outside the signed 64-bit integer range",
+                ))
+            };
+        }
+        if kind.fixed_integer_width().is_some() {
+            return if crate::value::fixed_integer::literal_fits(kind, negative, magnitude) {
+                Ok(())
+            } else {
+                Err(Diagnostic::new(
+                    DiagnosticKind::InvalidInteger,
+                    span,
+                    format!("match literal is outside the range of {expected}"),
+                ))
+            };
+        }
+    } else if kind == ValueType::String {
+        return Ok(());
+    }
+    Err(Diagnostic::new(
+        DiagnosticKind::TypeMismatch,
+        span,
+        format!("literal case does not match subject type {expected}"),
+    ))
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct MatchTarget {
     pub instruction: usize,
@@ -77,7 +121,7 @@ impl Resolver<'_> {
         if subject.kind == ValueType::Boolean {
             return self.plan_boolean_match(subject, arms, span);
         }
-        if subject.kind == ValueType::Integer || subject.kind == ValueType::String {
+        if literal_match_subject(&subject.kind) {
             return self.plan_literal_match(subject, arms, span);
         }
         let subject_span = subject.syntax.nodes()[subject.syntax.root()].span;
@@ -275,7 +319,7 @@ impl Resolver<'_> {
         Ok((instruction, ValueType::Boolean.into(), tags))
     }
 
-    // Integer and text have open-ended value domains. Require an explicit
+    // Integer and text domains exceed the case budget, so require an explicit
     // wildcard and forbid overlapping equal-value cases, including differently
     // spelled radix values and escaped strings. The 33-arm parser bound also
     // bounds the linear dispatch plan and its compiler/runtime costs.
@@ -320,20 +364,7 @@ impl Resolver<'_> {
                     "integer or string match requires an exact literal case or _",
                 )
             })?;
-            let valid = matches!(
-                (&expected, literal),
-                (kind, MatchLiteral::Integer(_)) if *kind == ValueType::Integer
-            ) || matches!(
-                (&expected, literal),
-                (kind, MatchLiteral::Text(_)) if *kind == ValueType::String
-            );
-            if !valid {
-                return Err(Diagnostic::new(
-                    DiagnosticKind::TypeMismatch,
-                    arm.tag_span,
-                    format!("literal case does not match subject type {expected}"),
-                ));
-            }
+            validate_literal(&expected, literal, arm.tag_span)?;
             if let Some((_, first)) = literals.iter().find(|(existing, _)| *existing == literal) {
                 return Err(
                     coverage_error(arm.tag_span, "duplicate scalar literal case")
@@ -395,7 +426,7 @@ impl Resolver<'_> {
         let (instruction, kind, tags) =
             self.plan_match(statement.subject, &statement.arms, statement.span)?;
         let layout = kind.as_variant();
-        let scalar_literals = kind == ValueType::Integer || kind == ValueType::String;
+        let scalar_literals = literal_match_subject(&kind);
         let mut dispatch = vec![
             None;
             if scalar_literals {

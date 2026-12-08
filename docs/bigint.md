@@ -102,6 +102,21 @@ not factorization. For an odd prime denominator it gives the Legendre symbol.
 For a composite denominator, a result of `1` alone does **not** establish
 that the numerator is a quadratic residue. The operation is variable-time.
 
+### Kronecker symbol (development)
+
+`bigint_kronecker(a, n) -> integer` extends Jacobi to all signed BigInt
+denominators. It returns `-1`, `0`, or `1`. For `n = 0`, the result is
+`1` exactly for `a = ±1`, and `0` otherwise. A negative denominator adds
+a factor of `-1` only when the numerator is negative. An even denominator
+uses the numerator modulo 8 for its factor of 2, and gives zero if both
+operands are even. For example, `bigint_kronecker(bigint("3"), bigint("-10"))`
+returns `1`.
+
+This operation strips powers of two from the denominator, then uses the
+bounded Jacobi algorithm on the odd part. It does not factor the odd part
+and is variable-time. Like Jacobi, a result of `1` for a composite
+denominator is not by itself proof of a quadratic residue.
+
 ### Powers with BigInt exponents
 
 ```scarp

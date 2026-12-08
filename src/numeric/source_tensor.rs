@@ -18,6 +18,10 @@ pub(crate) enum TensorCall {
     BinaryBackward(TensorBinary),
     Matmul,
     MatmulBackward,
+    Attention,
+    AttentionBackward,
+    SoftmaxCrossEntropy,
+    SoftmaxCrossEntropyBackward,
     Unary(TensorUnary),
     UnaryBackward(TensorUnary),
     MathUnary(TensorMathUnary),
@@ -119,6 +123,10 @@ impl TensorCall {
             ("tensor_mul", true) => Self::BinaryBackward(TensorBinary::Multiply),
             ("tensor_div", true) => Self::BinaryBackward(TensorBinary::Divide),
             ("tensor_matmul", true) => Self::MatmulBackward,
+            ("tensor_attention", false) => Self::Attention,
+            ("tensor_attention", true) => Self::AttentionBackward,
+            ("tensor_softmax_cross_entropy", false) => Self::SoftmaxCrossEntropy,
+            ("tensor_softmax_cross_entropy", true) => Self::SoftmaxCrossEntropyBackward,
             ("tensor_sum_axis", true) => Self::SumAxisBackward,
             ("tensor_mean_axis", true) => Self::MeanAxisBackward,
             ("tensor_variance_axis", true) => Self::VarianceAxisBackward,
@@ -198,7 +206,9 @@ impl TensorCall {
         span: Span,
     ) -> Result<SourceType, Diagnostic> {
         let exact = match self {
-            Self::PadAxis | Self::PadAxisBackward => 5..=5,
+            Self::PadAxis | Self::PadAxisBackward | Self::AttentionBackward => 5..=5,
+            Self::Attention | Self::SoftmaxCrossEntropyBackward => 4..=4,
+            Self::SoftmaxCrossEntropy => 3..=3,
             Self::RepeatAxis | Self::RollAxis => 3..=3,
             Self::RepeatAxisBackward | Self::RollAxisBackward => 4..=4,
             Self::Loss(_) => 2..=2,
@@ -270,6 +280,54 @@ impl TensorCall {
         let shape = operand(0)?;
         match self {
             Self::Binary(_) | Self::Matmul => self.infer_binary(shape, operand(1)?, span),
+            Self::SoftmaxCrossEntropy | Self::SoftmaxCrossEntropyBackward => {
+                let (batch, _) = tensor::classification::logits_shape(shape)
+                    .map_err(|error| shape_error(span, error.message))?;
+                for (argument, expected) in [(1, ValueType::Integers), (2, ValueType::Float)] {
+                    let index = arguments[argument].expression;
+                    crate::resolver::require_type(
+                        &types[index],
+                        expected,
+                        syntax.nodes()[index].span,
+                    )?;
+                }
+                if matches!(self, Self::SoftmaxCrossEntropyBackward) {
+                    same_shape(&[batch], operand(3)?, span)?;
+                    Ok(types[arguments[0].expression].clone())
+                } else {
+                    source_shape(&[batch], span)
+                }
+            }
+            Self::Attention | Self::AttentionBackward => {
+                let key = operand(1)?;
+                let value = operand(2)?;
+                let causal = arguments[3].expression;
+                crate::resolver::require_type(
+                    &types[causal],
+                    ValueType::Boolean,
+                    syntax.nodes()[causal].span,
+                )?;
+                // The Boolean can depend on runtime inputs, so validate the
+                // shape common to both modes and check causal row equality
+                // in the shared execution kernel.
+                let geometry = tensor::attention::geometry(shape, key, value, false)
+                    .map_err(|error| shape_error(span, error.message))?;
+                let dimensions = geometry.dimensions();
+                let inferred = &dimensions[3 - geometry.rank()..];
+                let result = source_shape(inferred, span)?;
+                if matches!(self, Self::AttentionBackward) {
+                    same_shape(inferred, operand(4)?, span)?;
+                    Ok(SourceType::tuple(
+                        arguments[..3]
+                            .iter()
+                            .map(|argument| types[argument.expression].clone())
+                            .collect(),
+                    )
+                    .expect("three tensor gradients fit source tuple limits"))
+                } else {
+                    Ok(result)
+                }
+            }
             Self::Loss(_) | Self::LossBackward(_) => {
                 let other = operand(1)?;
                 let result = Self::Binary(TensorBinary::Add).infer_binary(shape, other, span)?;
@@ -758,6 +816,42 @@ impl TensorCall {
             usize::try_from(args[index].as_integer().expect("typed axis")).expect("checked axis")
         };
         let result = match self {
+            Self::SoftmaxCrossEntropy => tensor::classification::softmax_cross_entropy_with_budget(
+                input,
+                tensor::classification::Labels::Source(args[1].require_integers(span)?.as_slice()),
+                args[2].require_float(span)?,
+                budget,
+            )?,
+            Self::SoftmaxCrossEntropyBackward => {
+                tensor::classification::softmax_cross_entropy_backward_with_budget(
+                    input,
+                    tensor::classification::Labels::Source(
+                        args[1].require_integers(span)?.as_slice(),
+                    ),
+                    args[2].require_float(span)?,
+                    tensor_arg(3),
+                    budget,
+                )?
+            }
+            Self::Attention => tensor::attention::scaled_dot_product_attention_with_budget(
+                input,
+                tensor_arg(1),
+                tensor_arg(2),
+                args[3].as_boolean().expect("checked causal flag"),
+                budget,
+            )?,
+            Self::AttentionBackward => {
+                let (dq, dk, dv) =
+                    tensor::attention::scaled_dot_product_attention_backward_with_budget(
+                        input,
+                        tensor_arg(1),
+                        tensor_arg(2),
+                        args[3].as_boolean().expect("checked causal flag"),
+                        tensor_arg(4),
+                        budget,
+                    )?;
+                return crate::evaluator::make_tuple([wrap(dq), wrap(dk), wrap(dv)], budget, span);
+            }
             Self::Binary(op) => tensor::binary_with_budget(op, input, tensor_arg(1), budget)?,
             Self::Matmul => tensor::matmul_with_budget(input, tensor_arg(1), budget)?,
             Self::Unary(op) => tensor::unary_with_budget(op, input, budget)?,

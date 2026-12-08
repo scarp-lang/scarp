@@ -720,7 +720,8 @@ fn run_plan<'a>(
                                     // text comparisons pay for the full candidate bytes
                                     // before performing the comparison.
                                     let cost = match case {
-                                        MatchLiteral::Integer(_) => 1,
+                                        MatchLiteral::Integer(_)
+                                        | MatchLiteral::WideInteger { .. } => 1,
                                         MatchLiteral::Text(text) => 1_u64.saturating_add(
                                             (text.len() as u64).saturating_add(63) / 64,
                                         ),
@@ -729,6 +730,18 @@ fn run_plan<'a>(
                                     let matched = match (case, &value) {
                                         (MatchLiteral::Integer(want), Value::Integer(actual)) => {
                                             want == actual
+                                        }
+                                        (
+                                            case,
+                                            value @ (Value::FixedInteger(_)
+                                            | Value::WideFixedInteger(_)),
+                                        ) => {
+                                            let (negative, magnitude) = case
+                                                .integer_parts()
+                                                .expect("fixed integer literal was checked");
+                                            crate::value::fixed_integer::matches_literal(
+                                                value, negative, magnitude,
+                                            )
                                         }
                                         (MatchLiteral::Text(want), Value::String(actual)) => {
                                             want.as_str() == actual.as_ref()

@@ -78,6 +78,8 @@ enum Operation {
     Alias(usize),
     Binary(TensorBinary, usize, usize),
     Matmul(usize, usize),
+    Attention([usize; 3], AttentionMask),
+    Classification(usize, ClassifierConfig),
     Unary(TensorUnary, usize),
     MathUnary(TensorMathUnary, usize),
     Loss(TensorLoss, usize, usize),
@@ -107,6 +109,110 @@ enum Operation {
     MaxPool2d(usize, [usize; 4]),
 }
 
+#[derive(Debug, Clone, Copy)]
+enum AttentionMask {
+    Literal(bool),
+    Binding(usize),
+}
+
+impl AttentionMask {
+    fn compile(
+        syntax: &Expression,
+        index: usize,
+        slots: &[Option<usize>],
+    ) -> Result<Self, Diagnostic> {
+        let index = ungrouped(syntax, index);
+        let node = &syntax.nodes()[index];
+        match node.kind {
+            ExpressionKind::Boolean(value) => Ok(Self::Literal(value)),
+            ExpressionKind::Name(_) => slots[index].map(Self::Binding).ok_or_else(|| {
+                error(node.span, "attention mask requires a named Boolean binding")
+            }),
+            _ => Err(error(node.span, "attention mask in a tensor gradient must be a Boolean literal or named Boolean binding")),
+        }
+    }
+
+    fn read(self, environment: &[Value]) -> bool {
+        match self {
+            Self::Literal(value) => value,
+            Self::Binding(slot) => environment[slot]
+                .as_boolean()
+                .expect("typed attention mask binding"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ClassifierConfig {
+    labels: usize,
+    smoothing: Smoothing,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Smoothing {
+    Literal(f64),
+    Binding(usize),
+}
+
+impl ClassifierConfig {
+    fn compile(
+        syntax: &Expression,
+        labels: usize,
+        smoothing: usize,
+        slots: &[Option<usize>],
+    ) -> Result<Self, Diagnostic> {
+        let labels = ungrouped(syntax, labels);
+        let label_node = &syntax.nodes()[labels];
+        let label_slot = slots[labels]
+            .filter(|_| matches!(label_node.kind, ExpressionKind::Name(_)))
+            .ok_or_else(|| {
+                error(
+                    label_node.span,
+                    "classification labels in a tensor gradient must be a named integer vector",
+                )
+            })?;
+        let smoothing = ungrouped(syntax, smoothing);
+        let node = &syntax.nodes()[smoothing];
+        let invalid = || {
+            error(node.span, "label smoothing in a tensor gradient must be a float literal or named float binding")
+        };
+        let smoothing = match node.kind {
+            ExpressionKind::Float(value) => Smoothing::Literal(value.get()),
+            ExpressionKind::Name(_) => slots[smoothing]
+                .map(Smoothing::Binding)
+                .ok_or_else(invalid)?,
+            ExpressionKind::Negate { operand, .. } => {
+                let operand = ungrouped(syntax, operand);
+                let ExpressionKind::Float(value) = syntax.nodes()[operand].kind else {
+                    return Err(invalid());
+                };
+                Smoothing::Literal(-value.get())
+            }
+            _ => return Err(invalid()),
+        };
+        Ok(Self {
+            labels: label_slot,
+            smoothing,
+        })
+    }
+
+    fn read(self, environment: &[Value]) -> (tensor::classification::Labels<'_>, f64) {
+        let labels = environment[self.labels]
+            .as_integers()
+            .expect("typed classification labels");
+        let smoothing = match self.smoothing {
+            Smoothing::Literal(value) => value,
+            Smoothing::Binding(slot) => {
+                environment[slot].as_float().expect("typed label smoothing")
+            }
+        };
+        (
+            tensor::classification::Labels::Source(labels.as_slice()),
+            smoothing,
+        )
+    }
+}
+
 impl Operation {
     fn map(self, mut index: impl FnMut(usize) -> usize) -> Self {
         match self {
@@ -114,6 +220,8 @@ impl Operation {
             Self::Alias(a) => Self::Alias(index(a)),
             Self::Binary(op, a, b) => Self::Binary(op, index(a), index(b)),
             Self::Matmul(a, b) => Self::Matmul(index(a), index(b)),
+            Self::Attention(operands, mask) => Self::Attention(operands.map(index), mask),
+            Self::Classification(a, config) => Self::Classification(index(a), config),
             Self::Unary(op, a) => Self::Unary(op, index(a)),
             Self::MathUnary(op, a) => Self::MathUnary(op, index(a)),
             Self::Loss(op, a, b) => Self::Loss(op, index(a), index(b)),
@@ -271,6 +379,19 @@ impl TensorGraph {
                     let first = arguments[0].expression;
                     match operation {
                         TensorCall::Matmul => Operation::Matmul(first, arguments[1].expression),
+                        TensorCall::SoftmaxCrossEntropy => Operation::Classification(
+                            first,
+                            ClassifierConfig::compile(
+                                syntax,
+                                arguments[1].expression,
+                                arguments[2].expression,
+                                slots,
+                            )?,
+                        ),
+                        TensorCall::Attention => Operation::Attention(
+                            [first, arguments[1].expression, arguments[2].expression],
+                            AttentionMask::compile(syntax, arguments[3].expression, slots)?,
+                        ),
                         TensorCall::Unary(op) => Operation::Unary(op, first),
                         TensorCall::MathUnary(op) => Operation::MathUnary(op, first),
                         TensorCall::Loss(op) => Operation::Loss(op, first, arguments[1].expression),
@@ -513,6 +634,13 @@ impl TensorGraph {
                     tensor::binary_with_budget(op, input(a), input(b), budget)
                 }
                 Operation::Matmul(a, b) => tensor::matmul_with_budget(input(a), input(b), budget),
+                Operation::Classification(a, config) => {
+                    let (labels, smoothing) = config.read(environment);
+                    tensor::classification::softmax_cross_entropy_with_budget(input(a), labels, smoothing, budget)
+                }
+                Operation::Attention([q,k,v], mask) => tensor::attention::scaled_dot_product_attention_with_budget(
+                    input(q), input(k), input(v), mask.read(environment), budget,
+                ),
                 Operation::Unary(op, a) => tensor::unary_with_budget(op, input(a), budget),
                 Operation::MathUnary(op, a) => tensor::math_unary_with_budget(op, input(a), budget),
                 Operation::Loss(op, a, b) => {
@@ -647,7 +775,7 @@ impl TensorGraph {
             .rev()
         {
             if let Some(upstream) = gradients[id].take() {
-                self.backward(node, &upstream, values, gradients, budget)
+                self.backward(node, &upstream, values, gradients, budget, environment)
                     .map_err(|err| at(err, node.span))?;
             }
             // All consumers are later in the topological order and have run.
@@ -691,6 +819,7 @@ impl TensorGraph {
         values: &[Option<NumericTensor>],
         gradients: &mut [Option<NumericTensor>],
         budget: &mut Budget,
+        environment: &[Value],
     ) -> Result<(), Diagnostic> {
         let input = |id: usize| values[id].as_ref().expect("retained graph operand");
         let add = |gradients: &mut [Option<NumericTensor>],
@@ -712,6 +841,37 @@ impl TensorGraph {
         };
         match node.op {
             Operation::Input(_) => Ok(()),
+            Operation::Classification(a, config) => {
+                let (labels, smoothing) = config.read(environment);
+                let gradient = tensor::classification::softmax_cross_entropy_backward_with_budget(
+                    input(a),
+                    labels,
+                    smoothing,
+                    upstream,
+                    budget,
+                )?;
+                add(gradients, a, gradient, budget)
+            }
+            Operation::Attention(operands @ [q, k, v], mask) => {
+                let needed = operands.map(|id| self.nodes[id].active);
+                let adjoints = tensor::attention::selected_attention_adjoints_with_budget(
+                    input(q),
+                    input(k),
+                    input(v),
+                    mask.read(environment),
+                    upstream,
+                    needed,
+                    budget,
+                )?;
+                // A tensor binding may occupy more than one role. Keep their
+                // addition order when the graph accumulates these adjoints.
+                for (id, contribution) in operands.into_iter().zip(adjoints) {
+                    if let Some(contribution) = contribution {
+                        add(gradients, id, contribution, budget)?;
+                    }
+                }
+                Ok(())
+            }
             Operation::Binary(_, a, b)
             | Operation::Matmul(a, b)
             | Operation::Concatenate(a, b, _)

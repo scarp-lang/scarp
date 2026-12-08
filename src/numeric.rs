@@ -157,6 +157,7 @@ pub enum Builtin {
     BigIntToText,
     BigIntGcd,
     BigIntJacobi,
+    BigIntKronecker,
     BigIntLcm,
     BigIntSqrt,
     BigIntPowMod,
@@ -250,6 +251,7 @@ impl Builtin {
             "bigint_to_text" => Self::BigIntToText,
             "bigint_gcd" => Self::BigIntGcd,
             "bigint_jacobi" => Self::BigIntJacobi,
+            "bigint_kronecker" => Self::BigIntKronecker,
             "bigint_lcm" => Self::BigIntLcm,
             "bigint_sqrt" => Self::BigIntSqrt,
             "bigint_pow_mod" => Self::BigIntPowMod,
@@ -488,7 +490,7 @@ impl Builtin {
             }
             Self::BigIntNot => &[ValueType::BigInt],
             Self::BigIntShl | Self::BigIntShr => &[ValueType::BigInt, Integer],
-            Self::BigIntGcd | Self::BigIntJacobi | Self::BigIntLcm => {
+            Self::BigIntGcd | Self::BigIntJacobi | Self::BigIntKronecker | Self::BigIntLcm => {
                 &[ValueType::BigInt, ValueType::BigInt]
             }
             Self::BigIntSqrt => &[ValueType::BigInt],
@@ -618,6 +620,7 @@ impl Builtin {
             | Self::BigIntShr => ValueType::BigInt,
             Self::BigIntBitLength
             | Self::BigIntJacobi
+            | Self::BigIntKronecker
             | Self::BigIntDigits
             | Self::BigIntDigitSum
             | Self::BigIntTrailingZeros
@@ -772,6 +775,7 @@ impl Builtin {
                 | Self::BigIntToText
                 | Self::BigIntGcd
                 | Self::BigIntJacobi
+                | Self::BigIntKronecker
                 | Self::BigIntLcm
                 | Self::BigIntSqrt
                 | Self::BigIntPowMod
@@ -1571,6 +1575,7 @@ pub(crate) fn evaluate_with_spans(
         | Builtin::BigIntToText
         | Builtin::BigIntGcd
         | Builtin::BigIntJacobi
+        | Builtin::BigIntKronecker
         | Builtin::BigIntLcm
         | Builtin::BigIntSqrt
         | Builtin::BigIntPowMod

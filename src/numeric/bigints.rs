@@ -124,6 +124,17 @@ pub(super) fn evaluate(
                 argument_span(1),
             )
             .map(Value::Integer),
+        Builtin::BigIntKronecker => args[0]
+            .as_bigint()
+            .expect("typed bigint")
+            .kronecker(
+                args[1].as_bigint().expect("typed bigint"),
+                budget,
+                span,
+                argument_span(0),
+                argument_span(1),
+            )
+            .map(Value::Integer),
         Builtin::BigIntLcm => args[0]
             .as_bigint()
             .expect("typed bigint")

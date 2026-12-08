@@ -37,3 +37,25 @@ variant declarations.
 [Concrete Option and Result](../option-result.md) use the same checked case
 tables. Expression matches, nested variant tests, guards, and native aggregate
 lowering remain future work.
+
+## Exact fixed-width integer cases
+
+A fixed-width integer subject can use the same literal cases as an ordinary
+`integer`. The subject type determines the permitted range; case literals do
+not introduce implicit conversions elsewhere and can use decimal, binary, or
+hexadecimal spelling.
+
+```scarp
+bind flags = to_u64(bigint("18446744073709551615"));
+match on flags {
+    case 0 { print("none"); }
+    case 0xffffffffffffffff { print("all"); }
+    case _ { print("partial"); }
+}
+```
+
+The full `i128` and `u128` ranges are supported. All arms are range-checked at
+compile time, even if the subject is a constant. Different spellings of the
+same number are duplicates, including `-0` and `0`. The wildcard is required
+and must be last. The interpreter retains source-order dispatch and a bounded
+work charge per tested literal. This does not add native fixed-width dispatch.

@@ -2891,20 +2891,25 @@ fn reduce_binary(
     operands.push(binary(nodes, left, operator, right, span));
 }
 
-fn integer_magnitude(digits: &str) -> Option<u64> {
+fn integer_digits_and_radix(digits: &str) -> (&str, u32) {
     if let Some(digits) = digits
         .strip_prefix("0x")
         .or_else(|| digits.strip_prefix("0X"))
     {
-        u64::from_str_radix(digits, 16).ok()
+        (digits, 16)
     } else if let Some(digits) = digits
         .strip_prefix("0b")
         .or_else(|| digits.strip_prefix("0B"))
     {
-        u64::from_str_radix(digits, 2).ok()
+        (digits, 2)
     } else {
-        digits.parse().ok()
+        (digits, 10)
     }
+}
+
+fn integer_magnitude(digits: &str) -> Option<u64> {
+    let (digits, radix) = integer_digits_and_radix(digits);
+    u64::from_str_radix(digits, radix).ok()
 }
 
 fn infix_operator(kind: &TokenKind) -> Option<(BinaryOperator, u8)> {
