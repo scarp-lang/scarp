@@ -490,6 +490,89 @@ impl Code {
         Ok(())
     }
 
+    /// Scalar 64-bit ALU immediates are sign-extended from 8/32 bits.
+    /// The verified caller only uses operations with the same checked
+    /// flags and divisor-free evaluation as their register forms.
+    fn binary_immediate(
+        &mut self,
+        op: BinaryOperator,
+        value: i32,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        use BinaryOperator as Op;
+        let short = i8::try_from(value).ok();
+        if op == Op::Multiply {
+            // IMUL rax, rax, sign-extended immediate.
+            if let Some(immediate) = short {
+                self.push(&[0x48, 0x6b, 0xc0, immediate as u8])?;
+            } else {
+                self.push(&[0x48, 0x69, 0xc0])?;
+                self.push(&value.to_le_bytes())?;
+            }
+        } else {
+            let (group, accumulator_opcode) = match op {
+                Op::Add => (0xc0, 0x05),
+                Op::Subtract => (0xe8, 0x2d),
+                Op::BitAnd => (0xe0, 0x25),
+                Op::BitOr => (0xc8, 0x0d),
+                Op::BitXor => (0xf0, 0x35),
+                _ => return Err(invalid(span)),
+            };
+            if let Some(immediate) = short {
+                self.push(&[0x48, 0x83, group, immediate as u8])?;
+            } else {
+                self.push(&[0x48, accumulator_opcode])?;
+                self.push(&value.to_le_bytes())?;
+            }
+        }
+        if matches!(op, Op::Add | Op::Subtract | Op::Multiply) {
+            self.guard_overflow(span)?;
+        }
+        Ok(())
+    }
+
+    /// A statically in-range count does not need to be loaded or guarded.
+    /// The planner has already checked the Scarp width before instruction
+    /// selection; x86's masking is never used to validate a source count.
+    fn shift_immediate(
+        &mut self,
+        op: BinaryOperator,
+        width: IntegerWidth,
+        count: u8,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        use BinaryOperator as Op;
+        if count >= width.bits {
+            return Err(invalid(span));
+        }
+        let opcode = match op {
+            Op::ShiftLeft => 0xe0,                      // shl
+            Op::ShiftRight if width.signed => 0xf8,     // sar
+            Op::ShiftRight | Op::UnsignedRight => 0xe8, // shr
+            _ => return Err(invalid(span)),
+        };
+        if count == 0 {
+            return Ok(()); // all canonical incoming lanes are unchanged
+        }
+        if op == Op::UnsignedRight && width.signed {
+            self.normalize_width(IntegerWidth {
+                signed: false,
+                ..width
+            })?;
+        }
+        if count == 1 {
+            self.push(&[0x48, 0xd1, opcode])?;
+        } else {
+            self.push(&[0x48, 0xc1, opcode, count])?;
+        }
+        // A right shift of a canonical lane remains canonical: arithmetic
+        // extends its sign, logical produces a value below the sign bit.
+        if op == Op::ShiftLeft {
+            self.normalize_width(width)?;
+        }
+        Ok(())
+    }
+
     fn shift(&mut self, mod_rm: u8, max_count: u8, span: Span) -> Result<(), Diagnostic> {
         self.guard_shift_count(max_count, span)?;
         self.push(&[0x48, 0xd3, mod_rm])
@@ -728,6 +811,26 @@ fn comparison_guards(expr: &ScalarExpressionIr) -> Result<Vec<ComparisonGuard>, 
     {
         return Ok(guards);
     }
+    let (reads, targeted) = direct_operand_facts(expr)?;
+    for (pc, steps) in expr.steps.windows(3).enumerate() {
+        if let Some((dst, left, right, op)) = candidate(steps) {
+            if reads[dst] == 1 && !targeted[pc + 1] && !targeted[pc + 2] {
+                guards.try_reserve(1).map_err(|_| failure())?;
+                guards.push(ComparisonGuard {
+                    pc,
+                    left,
+                    right,
+                    op,
+                });
+            }
+        }
+    }
+    Ok(guards)
+}
+
+/// Verified use counts and alternate incoming edges for local fusions. Only a
+/// value with one read and no result role can lose its physical definition.
+fn direct_operand_facts(expr: &ScalarExpressionIr) -> Result<(Vec<u8>, Vec<bool>), Diagnostic> {
     let mut reads = Vec::<u8>::new();
     reads
         .try_reserve_exact(expr.registers.len())
@@ -754,20 +857,67 @@ fn comparison_guards(expr: &ScalarExpressionIr) -> Result<Vec<ComparisonGuard>, 
     for result in expr.results() {
         reads[result] = reads[result].saturating_add(1);
     }
+    Ok((reads, targeted))
+}
+
+#[derive(Clone, Copy)]
+struct ImmediateRhs {
+    pc: usize,
+    encoding: RhsEncoding,
+}
+
+#[derive(Clone, Copy)]
+enum RhsEncoding {
+    Alu(i32),
+    Shift { width: IntegerWidth, count: u8 },
+}
+
+fn immediate_rhs(expr: &ScalarExpressionIr) -> Result<Vec<ImmediateRhs>, Diagnostic> {
+    use BinaryOperator as Op;
+    let candidate =
+        |steps: &[super::Instruction]| match [&steps[0].kind, &steps[1].kind, &steps[2].kind] {
+            [&Operation::Integer { dst, value }, &Operation::Work, &Operation::Binary {
+                left, right, op, ..
+            }] if dst == right && expr.registers[right] == crate::value::ValueType::Integer => {
+                let left_type = expr.registers[left];
+                let encoding = match op {
+                    Op::ShiftLeft | Op::ShiftRight | Op::UnsignedRight => {
+                        let width = IntegerWidth::of(left_type)?;
+                        let count = u8::try_from(value).ok()?;
+                        if count >= width.bits {
+                            return None;
+                        }
+                        RhsEncoding::Shift { width, count }
+                    }
+                    Op::Add | Op::Subtract | Op::Multiply | Op::BitAnd | Op::BitOr | Op::BitXor
+                        if left_type == crate::value::ValueType::Integer =>
+                    {
+                        RhsEncoding::Alu(i32::try_from(value).ok()?)
+                    }
+                    _ => return None,
+                };
+                Some((dst, encoding))
+            }
+            _ => None,
+        };
+    let mut plan = Vec::new();
+    if !expr
+        .steps
+        .windows(3)
+        .any(|steps| candidate(steps).is_some())
+    {
+        return Ok(plan);
+    }
+    let (reads, targeted) = direct_operand_facts(expr)?;
     for (pc, steps) in expr.steps.windows(3).enumerate() {
-        if let Some((dst, left, right, op)) = candidate(steps) {
-            if reads[dst] == 1 && !targeted[pc + 1] && !targeted[pc + 2] {
-                guards.try_reserve(1).map_err(|_| failure())?;
-                guards.push(ComparisonGuard {
-                    pc,
-                    left,
-                    right,
-                    op,
-                });
+        if let Some((rhs, encoding)) = candidate(steps) {
+            if reads[rhs] == 1 && !targeted[pc + 1] && !targeted[pc + 2] {
+                plan.try_reserve(1).map_err(|_| failure())?;
+                plan.push(ImmediateRhs { pc, encoding });
             }
         }
     }
-    Ok(guards)
+    Ok(plan)
 }
 
 fn expression(
@@ -799,12 +949,23 @@ fn expression(
         Vec::new()
     };
     let mut guards = guards.into_iter().peekable();
+    let immediates = if control_flow && code.compact_fixed_lanes() {
+        immediate_rhs(expr)?
+    } else {
+        Vec::new()
+    };
+    let mut immediates = immediates.into_iter().peekable();
     for (pc, step) in expr.steps.iter().enumerate() {
         if control_flow {
             offsets.push(code.data.len());
         }
         if guards.peek().is_some_and(|guard| guard.pc == pc) {
             // The Boolean definition is consumed by the upcoming flag branch.
+            continue;
+        }
+        if immediates.peek().is_some_and(|rhs| rhs.pc == pc) {
+            // Keep both source Work events, but do not allocate/store a
+            // physical temporary value for the exclusive literal operand.
             continue;
         }
         match step.kind {
@@ -879,13 +1040,23 @@ fn expression(
                 op,
             } => {
                 code.load_temporary(home(left)?, 0)?;
-                code.load_temporary(home(right)?, 1)?;
-                if let Some(width) = IntegerWidth::fixed(expr.registers[left]) {
-                    code.fixed_binary(op, width, step.span)?;
-                } else if control_flow && op.is_comparison() {
-                    code.compare(op, true, step.span)?;
+                if immediates.peek().is_some_and(|rhs| rhs.pc + 2 == pc) {
+                    let rhs = immediates.next().expect("peeked literal RHS");
+                    match rhs.encoding {
+                        RhsEncoding::Alu(value) => code.binary_immediate(op, value, step.span)?,
+                        RhsEncoding::Shift { width, count } => {
+                            code.shift_immediate(op, width, count, step.span)?
+                        }
+                    }
                 } else {
-                    code.binary(op, checked, step.span)?;
+                    code.load_temporary(home(right)?, 1)?;
+                    if let Some(width) = IntegerWidth::fixed(expr.registers[left]) {
+                        code.fixed_binary(op, width, step.span)?;
+                    } else if control_flow && op.is_comparison() {
+                        code.compare(op, true, step.span)?;
+                    } else {
+                        code.binary(op, checked, step.span)?;
+                    }
                 }
                 code.store_temporary(home(dst)?)?;
             }
@@ -1818,6 +1989,67 @@ mod encoding_tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn immediate_rhs_plan_requires_an_exclusive_encodable_integer_on_every_edge() {
+        use super::super::Instruction;
+        use crate::value::ValueType;
+
+        let wrap = |kind| Instruction {
+            kind,
+            span: Span::default(),
+        };
+        let base = ScalarExpressionIr {
+            registers: vec![ValueType::Integer; 3],
+            slots: Vec::new(),
+            root: 2,
+            result_width: 1,
+            steps: [
+                Operation::Integer { dst: 0, value: 2 },
+                Operation::Integer {
+                    dst: 1,
+                    value: -128,
+                },
+                Operation::Work,
+                Operation::Binary {
+                    dst: 2,
+                    left: 0,
+                    right: 1,
+                    op: BinaryOperator::Add,
+                },
+            ]
+            .into_iter()
+            .map(wrap)
+            .collect(),
+        };
+        let plan = immediate_rhs(&base).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].pc, 1);
+        assert!(matches!(plan[0].encoding, RhsEncoding::Alu(-128)));
+
+        let mut wide = base.clone();
+        wide.steps[1].kind = Operation::Integer {
+            dst: 1,
+            value: 1_i64 << 31,
+        };
+        assert!(immediate_rhs(&wide).unwrap().is_empty());
+
+        let mut returned_literal = base.clone();
+        returned_literal.root = 1;
+        assert!(immediate_rhs(&returned_literal).unwrap().is_empty());
+
+        let mut separate_read = base.clone();
+        separate_read
+            .steps
+            .push(wrap(Operation::Move { dst: 2, src: 1 }));
+        assert!(immediate_rhs(&separate_read).unwrap().is_empty());
+
+        for target in [2, 3] {
+            let mut alternate_entry = base.clone();
+            alternate_entry.steps[0].kind = Operation::Jump { target };
+            assert!(immediate_rhs(&alternate_entry).unwrap().is_empty());
         }
     }
 

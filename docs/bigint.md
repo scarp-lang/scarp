@@ -140,6 +140,21 @@ the generally larger central binomial coefficient, so the configured
 digit limit can equal the Catalan result's exact size. Work and mutable
 limb allocations are charged under the normal BigInt limits.
 
+### Permutations with fixed points (development)
+
+`bigint_derangements(n) -> bigint` counts permutations of `n` distinct
+items that leave no item in its original position. It returns `1` for
+`n = 0` (the empty permutation), `0` for `n = 1`, and `9` for `n = 4`.
+
+`bigint_fixed_point_permutations(n, fixed) -> bigint` counts permutations
+with **exactly** `fixed` items in their original positions. Its `integer`
+arguments must satisfy `0 <= fixed <= n`. For example, there are six
+permutations of four items with exactly two fixed points, but none with
+exactly three. The calculation chooses the fixed positions and deranges
+only the remaining positions; it never enumerates permutations or forms
+`n!`. Both operations obey the normal BigInt digit, allocation, and work
+limits, and support pure functions.
+
 ### Prime factors of a binomial coefficient (development)
 
 `bigint_binomial_prime_valuation(n, k, p) -> integer` returns the exponent
@@ -165,6 +180,19 @@ of the prime `p` in `n!`. The index is a nonnegative `bigint`, and
 The calculation uses Legendre's formula without expanding the factorial.
 Its output can exceed the `integer` range, and large calculations use a
 single metered limb buffer for base conversion and the final result.
+
+### Stirling numbers of the second kind (development)
+
+`bigint_stirling_second(n,k) -> bigint` counts partitions of an
+`n`-element set into exactly `k` nonempty blocks. Its `integer` inputs
+require `0 <= k <= n`. There is one empty partition of the empty set.
+For example, `bigint_stirling_second(4,2)` returns `7`.
+
+The implementation follows one row of the recurrence, using at most
+`min(k,n-k)+1` slots and retaining only states that can contribute.
+The work and BigInt limb limits apply; row metadata also counts under
+the vector storage limit. The edge cases and the first subdiagonal do
+not need a row.
 
 ### Powers with BigInt exponents
 

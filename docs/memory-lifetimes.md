@@ -48,6 +48,10 @@ Clones, returned values, immutable vector windows, tiles and queued output event
 retain their own references to shared backing storage. Retiring a source slot
 does not change those values. Shared storage is released when its final holder
 is dropped. A small window can retain a much larger original buffer.
+A single-argument output statement can move its completed, charged value
+directly into the event queue instead of retaining a temporary argument
+buffer. Multi-argument statements still keep their partial values private
+until the last argument completes.
 
 ## Last-use retirement
 
@@ -62,6 +66,11 @@ The interpreter applies the plan when it reaches the next resolved operation
 after finishing the previous operation and any pending output. Calls and
 expression evaluation keep their temporaries until that point. The function
 body can release an unused parameter after defaults and preconditions finish.
+When the bounded retirement plan has room for a precondition schedule, a
+parameter that neither the body nor ensures can read may be retired sooner:
+after all defaults finish if no needs reads it, or after its last successful
+needs completes. A suspended call keeps the clause's inputs until it returns,
+and other aliases retain their own storage handles.
 After evaluating a return value, the interpreter clears frame-owned
 parameters that no postcondition can read, even on the lexical fallback
 path. The result keeps its own handle if it aliases a cleared parameter.

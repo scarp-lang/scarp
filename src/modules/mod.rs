@@ -140,10 +140,13 @@ impl SourceMap {
         Some((file, local, &self.text[file.range()]))
     }
     pub fn render(&self, error: &Diagnostic) -> String {
+        self.render_with(error, diagnostics::excerpt)
+    }
+    fn render_with(&self, error: &Diagnostic, excerpt: diagnostics::ExcerptRenderer) -> String {
         let mut text = error.to_string();
         if let Some((file, span, source)) = self.locate(error.span) {
             text.push('\n');
-            text.push_str(&diagnostics::excerpt(span, &file.name, source));
+            text.push_str(&excerpt(span, &file.name, source));
         } else {
             text.push_str(&format!("\n --> {}", self.entry));
         }
@@ -151,7 +154,7 @@ impl SourceMap {
             text.push_str(&format!("\n = note: {}", note.message));
             if let Some((file, span, source)) = self.locate(note.span) {
                 text.push('\n');
-                text.push_str(&diagnostics::excerpt(span, &file.name, source));
+                text.push_str(&excerpt(span, &file.name, source));
             }
         }
         if let Some(help) = &error.help {
@@ -190,6 +193,12 @@ pub struct ModuleDiagnostic {
 impl ModuleDiagnostic {
     pub fn render(&self) -> String {
         self.sources.render(&self.diagnostic)
+    }
+
+    /// Render the same diagnostic with bounded source excerpts.
+    pub fn render_compact(&self) -> String {
+        self.sources
+            .render_with(&self.diagnostic, diagnostics::compact_excerpt)
     }
 }
 impl fmt::Display for ModuleDiagnostic {
@@ -401,10 +410,11 @@ impl ModuleGraph {
         loader: &dyn SourceLoader,
         identity: String,
         label: String,
-        span: Span,
+        importer: Option<Span>,
         token_cache: Option<&mut cache::TokenCache>,
         mut syntax_cache: Option<&mut cache::SyntaxCache>,
     ) -> Result<SourceId, Diagnostic> {
+        let span = importer.unwrap_or_default();
         if self.modules.len() >= self.limits.max_files {
             return Err(limit(span, "unique module file count"));
         }
@@ -424,6 +434,13 @@ impl ModuleGraph {
         }
         self.source_bytes += source.len();
         let base = self.sources.add(label, &source)?;
+        // Read, identity, and size failures already point at the import.
+        // Frontend failures point inside the opened module instead; link
+        // them back to the exact declaration that caused it to be loaded.
+        let source_error = |error: Diagnostic| match importer {
+            Some(span) => error.with_related(span, "this import loads the failing module"),
+            None => error,
+        };
         let reused = match &mut syntax_cache {
             Some(cache) => cache.try_reuse(&identity, &source, base),
             None => None,
@@ -437,12 +454,12 @@ impl ModuleGraph {
             }
             .map_err(|mut error| {
                 shift(&mut error.span, base);
-                error
+                source_error(error)
             })?;
             for token in &mut tokens {
                 shift(&mut token.span, base);
             }
-            let program = parser::parse(&tokens)?;
+            let program = parser::parse(&tokens).map_err(source_error)?;
             if let Some(cache) = syntax_cache {
                 cache.store(&identity, &source, base, &program);
             }
@@ -451,7 +468,8 @@ impl ModuleGraph {
         let imports = validate_imports(
             &program,
             self.limits.max_imports.saturating_sub(self.imports),
-        )?;
+        )
+        .map_err(source_error)?;
         self.imports += imports.len();
         let id = self.modules.len();
         self.modules.push(ParsedModule {
@@ -482,7 +500,7 @@ impl ModuleGraph {
             loader,
             identity.clone(),
             entry.to_string(),
-            Span::default(),
+            None,
             token_cache.as_deref_mut(),
             syntax_cache.as_deref_mut(),
         )?;
@@ -538,7 +556,7 @@ impl ModuleGraph {
                     loader,
                     identity.clone(),
                     loader.display_name(&identity),
-                    import.span,
+                    Some(import.span),
                     token_cache.as_deref_mut(),
                     syntax_cache.as_deref_mut(),
                 )?;

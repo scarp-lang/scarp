@@ -200,6 +200,27 @@ struct PendingOutput<'a> {
     values: Vec<PrintValue<'a>>,
 }
 
+impl<'a> PendingOutput<'a> {
+    fn record_argument(&mut self, value: PrintValue<'a>, events: &mut Vec<OutputEvent<'a>>) {
+        if self.arguments.len() == 1 {
+            // This is already the completed statement: the capture charge
+            // succeeded, and there is no later argument that can fail or
+            // emit output. Append the exact final event without a scratch Vec.
+            debug_assert_eq!(self.index, 1);
+            debug_assert!(self.values.is_empty());
+            events.push(OutputEvent {
+                target: self.target,
+                value,
+                newline: self.newline,
+            });
+        } else {
+            // Keep multi-argument statements private until every argument has
+            // completed; a later evaluation may print or flush independently.
+            self.values.push(value);
+        }
+    }
+}
+
 struct Frame<'a> {
     function: Option<usize>,
     call_span: Span,
@@ -292,6 +313,14 @@ impl<'a> Frame<'a> {
     fn retire(&mut self, slots: &[usize]) {
         for &slot in slots {
             self.environment[slot] = Value::Unit;
+        }
+    }
+
+    fn retire_before_need(&mut self, next: usize) {
+        if let Some(plan) = self.retirement {
+            for slot in plan.before_need(next) {
+                self.environment[slot] = Value::Unit;
+            }
         }
     }
 
@@ -992,6 +1021,10 @@ fn run_plan<'a>(
                                 }
                                 if post {
                                     frame.retire_after_ensure();
+                                } else if let Stage::Needs(next) = frame.stage {
+                                    // Only a successful, fully evaluated clause
+                                    // can release its last-read parameters.
+                                    frame.retire_before_need(next);
                                 }
                             }
                             Completion::Output => {
@@ -1028,7 +1061,7 @@ fn run_plan<'a>(
                                 let value = PrintValue::Value(value);
                                 charge_capture(&value, &mut captured, options, output.span)?;
                                 if capture {
-                                    output.values.push(value);
+                                    output.record_argument(value, &mut events);
                                 }
                             }
                         }
@@ -1053,7 +1086,7 @@ fn run_plan<'a>(
                             let value = PrintValue::String(text);
                             charge_capture(&value, &mut captured, options, output.span)?;
                             if capture {
-                                output.values.push(value);
+                                output.record_argument(value, &mut events);
                             }
                         }
                         ResolvedArgument::Expression(expression) => {
@@ -1099,6 +1132,9 @@ fn run_plan<'a>(
                 Stage::Defaults(index) => {
                     let function = &program.functions[frame.function.unwrap()];
                     if index == function.defaults.len() {
+                        // Defaults can read earlier parameters even when no
+                        // needs clause or body operation will ever read them.
+                        frame.retire_before_need(0);
                         frame.stage = Stage::Needs(0);
                         continue;
                     }
@@ -1736,6 +1772,63 @@ mod retirement_runtime_tests {
         let (slots, _, _) = frame.take_spare_storage().unwrap();
         assert_eq!(slots, [Value::Unit, Value::Unit]);
         assert_eq!(result.as_str(), Some(returned.as_ref()));
+    }
+
+    #[test]
+    fn precondition_retirement_releases_only_dead_frame_owned_handles() {
+        let program = crate::compile(
+            r#"pure funcra f(unused: string, first: string, shared: string,
+                    body: string, post: string, alias: string = unused) -> string
+                needs text_len(first) > 0;
+                ensures result == post;
+                needs text_len(shared) + text_len(alias) > 0;
+                needs text_len(shared) > 0;
+                { return body; }"#,
+        )
+        .unwrap();
+        let function = &program.functions[0];
+        let owned: Vec<Arc<str>> = ["alias", "first", "shared", "body", "post"]
+            .into_iter()
+            .map(Arc::from)
+            .collect();
+        let watched: Vec<_> = owned.iter().map(Arc::downgrade).collect();
+        let alias = Arc::clone(&owned[0]);
+        let mut environment: Vec<_> = owned.into_iter().map(Value::String).collect();
+        environment.extend([Value::String(alias), Value::Unit]);
+        let mut frame = Frame {
+            function: Some(0),
+            call_span: Span::default(),
+            tail_sites: Vec::new(),
+            operations: &function.statements,
+            retirement: function.retirement.as_deref(),
+            previous_operation: None,
+            environment,
+            supplied: vec![true; 6],
+            pc: 0,
+            stage: Stage::Needs(0),
+            expression: None,
+            completion: Completion::Discard,
+            workspace: Workspace::default(),
+            output: None,
+            result: Value::Unit,
+        };
+
+        frame.retire_before_need(0);
+        assert_eq!(frame.environment[0], Value::Unit);
+        assert!(watched[0].upgrade().is_some(), "default owns its alias");
+        frame.retire_before_need(1);
+        assert!(watched[1].upgrade().is_none());
+        assert!(watched[2].upgrade().is_some());
+        frame.retire_before_need(2); // Skipped ensure, not a needs completion.
+        assert!(watched[0].upgrade().is_some());
+        frame.retire_before_need(3);
+        assert!(watched[0].upgrade().is_none());
+        assert!(watched[2].upgrade().is_some(), "a later needs reads shared");
+        frame.retire_before_need(4);
+        assert!(watched[2].upgrade().is_none());
+        assert!(watched[3..].iter().all(|value| value.upgrade().is_some()));
+        frame.enter_body();
+        assert!(watched[3..].iter().all(|value| value.upgrade().is_some()));
     }
 
     #[test]

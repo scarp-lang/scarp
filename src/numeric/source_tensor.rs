@@ -14,6 +14,8 @@ use crate::{
 
 use super::tensor::{embedding::EmbeddingBagMode, pairwise::PairwiseMetric};
 
+use super::tensor::segment::SegmentReduction;
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum TensorCall {
     Binary(TensorBinary),
@@ -45,6 +47,8 @@ pub(crate) enum TensorCall {
     Concatenate,
     StackPair,
     StackPairBackward,
+    Segment(SegmentReduction),
+    SegmentBackward(SegmentReduction),
     ConcatenateBackward,
     Sum,
     SumAxis,
@@ -190,6 +194,12 @@ impl TensorCall {
             ("tensor_concat", true) => Self::ConcatenateBackward,
             ("tensor_stack", false) => Self::StackPair,
             ("tensor_stack", true) => Self::StackPairBackward,
+            ("tensor_segment_sum", false) => Self::Segment(SegmentReduction::Sum),
+            ("tensor_segment_mean", false) => Self::Segment(SegmentReduction::Mean),
+            ("tensor_segment_max", false) => Self::Segment(SegmentReduction::Maximum),
+            ("tensor_segment_sum", true) => Self::SegmentBackward(SegmentReduction::Sum),
+            ("tensor_segment_mean", true) => Self::SegmentBackward(SegmentReduction::Mean),
+            ("tensor_segment_max", true) => Self::SegmentBackward(SegmentReduction::Maximum),
             ("tensor_reshape", false) => Self::Reshape,
             ("tensor_broadcast", false) => Self::Broadcast,
             ("tensor_transpose", false) => Self::Transpose,
@@ -315,8 +325,12 @@ impl TensorCall {
             | Self::ReverseAxisBackward
             | Self::CumulativeSumAxisBackward
             | Self::Concatenate
-            | Self::StackPair => 3..=3,
-            Self::ConcatenateBackward | Self::SliceAxis | Self::StackPairBackward => 4..=4,
+            | Self::StackPair
+            | Self::Segment(_) => 3..=3,
+            Self::ConcatenateBackward
+            | Self::SliceAxis
+            | Self::StackPairBackward
+            | Self::SegmentBackward(_) => 4..=4,
             Self::SliceAxisBackward => 5..=5,
         };
         if !exact.contains(&arguments.len()) || arguments.iter().any(|arg| arg.label.is_some()) {
@@ -528,6 +542,33 @@ impl TensorCall {
                     target[axis] = shape[from];
                 }
                 source_shape(&target[..shape.len()], span)
+            }
+            Self::Segment(_) | Self::SegmentBackward(_) => {
+                let index = arguments[1].expression;
+                let index_span = syntax.nodes()[index].span;
+                let ids = types[index].as_array().ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagnosticKind::TypeMismatch,
+                        index_span,
+                        "segment ids require a fixed integer array",
+                    )
+                })?;
+                crate::resolver::require_type(ids.element(), ValueType::Integer, index_span)?;
+                if shape.first().copied() != Some(ids.len()) {
+                    return Err(shape_error(
+                        span,
+                        "segment ids must match the leading input extent",
+                    ));
+                }
+                let segments = static_axis(syntax, arguments[2].expression)?;
+                let result = tensor::segment::output_shape(shape, segments)
+                    .map_err(|error| shape_error(span, error.message))?;
+                if matches!(self, Self::SegmentBackward(_)) {
+                    same_shape(&result[..shape.len()], operand(3)?, span)?;
+                    Ok(types[arguments[0].expression].clone())
+                } else {
+                    source_shape(&result[..shape.len()], span)
+                }
             }
             Self::StackPair | Self::StackPairBackward => {
                 let axis = static_axis(syntax, arguments[2].expression)?;
@@ -1183,6 +1224,23 @@ impl TensorCall {
                 }
             }
             Self::Transpose => tensor::transpose_with_budget(input, budget, span)?,
+            Self::Segment(operation) => tensor::segment::segment_reduce_with_budget(
+                operation,
+                input,
+                embedding_indices(1),
+                axis_arg(2),
+                budget,
+            )?,
+            Self::SegmentBackward(operation) => {
+                tensor::segment::segment_reduce_backward_with_budget(
+                    operation,
+                    input,
+                    embedding_indices(1),
+                    axis_arg(2),
+                    tensor_arg(3),
+                    budget,
+                )?
+            }
             Self::StackPair => {
                 tensor::stack_pair_with_budget(input, tensor_arg(1), axis_arg(2), budget)?
             }

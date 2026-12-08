@@ -69,8 +69,9 @@ print(original[1], changed[1]); // 8 99
 Negative or out-of-bounds indices raise E0063 at the index expression. Every
 successful update allocates a fresh fixed-array backing and charges the
 cumulative array allocation budget (E0064), including for nested arrays.
-This is not an in-place mutation; the existing indexed assignment restriction
-remains unchanged. See the [runnable update example](../examples/array_updates.srp).
+This is not an in-place mutation. Mutable bindings can instead use the
+[indexed assignment form](#indexed-assignment-to-a-mutable-binding) below.
+See the [runnable update example](../examples/array_updates.srp).
 
 ## Pure array reordering (development source)
 

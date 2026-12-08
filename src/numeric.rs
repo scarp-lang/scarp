@@ -199,7 +199,10 @@ pub enum Builtin {
     BigIntFibonacciMod,
     BigIntNextPrime,
     BigIntBinomial,
+    BigIntStirlingSecond,
     BigIntCatalan,
+    BigIntDerangements,
+    BigIntFixedPointPermutations,
     BigIntBinomialPrimeValuation,
     BigIntPermutation,
     BigIntIsPerfectSquare,
@@ -286,7 +289,10 @@ impl Builtin {
             "bigint_fibonacci_mod" => Self::BigIntFibonacciMod,
             "bigint_next_prime" => Self::BigIntNextPrime,
             "bigint_binomial" => Self::BigIntBinomial,
+            "bigint_stirling_second" => Self::BigIntStirlingSecond,
             "bigint_catalan" => Self::BigIntCatalan,
+            "bigint_derangements" => Self::BigIntDerangements,
+            "bigint_fixed_point_permutations" => Self::BigIntFixedPointPermutations,
             "bigint_binomial_prime_valuation" => Self::BigIntBinomialPrimeValuation,
             "bigint_permutation" => Self::BigIntPermutation,
             "bigint_is_perfect_square" => Self::BigIntIsPerfectSquare,
@@ -473,9 +479,15 @@ impl Builtin {
             | Self::BigIntLog2
             | Self::BigIntIsPrime
             | Self::BigIntIsProbablePrime => &[ValueType::BigInt],
-            Self::BigIntFactorial | Self::BigIntFibonacci | Self::BigIntCatalan => &[Integer],
+            Self::BigIntFactorial
+            | Self::BigIntFibonacci
+            | Self::BigIntCatalan
+            | Self::BigIntDerangements => &[Integer],
             Self::BigIntFibonacciMod => &[Integer, ValueType::BigInt],
-            Self::BigIntBinomial | Self::BigIntPermutation => &[Integer, Integer],
+            Self::BigIntBinomial
+            | Self::BigIntStirlingSecond
+            | Self::BigIntPermutation
+            | Self::BigIntFixedPointPermutations => &[Integer, Integer],
             Self::BigIntBinomialPrimeValuation => &[ValueType::BigInt, ValueType::BigInt, Integer],
             Self::BigIntRatioCmp => &[ValueType::BigInt; 4],
             Self::BigIntMin | Self::BigIntMax | Self::BigIntModInverse => {
@@ -651,7 +663,10 @@ impl Builtin {
             | Self::BigIntFibonacciMod
             | Self::BigIntNextPrime
             | Self::BigIntBinomial
+            | Self::BigIntStirlingSecond
             | Self::BigIntCatalan
+            | Self::BigIntDerangements
+            | Self::BigIntFixedPointPermutations
             | Self::BigIntPermutation
             | Self::BigIntReverse
             | Self::BigIntMin
@@ -819,7 +834,10 @@ impl Builtin {
                 | Self::BigIntFibonacciMod
                 | Self::BigIntNextPrime
                 | Self::BigIntBinomial
+                | Self::BigIntStirlingSecond
                 | Self::BigIntCatalan
+                | Self::BigIntDerangements
+                | Self::BigIntFixedPointPermutations
                 | Self::BigIntBinomialPrimeValuation
                 | Self::BigIntPermutation
                 | Self::BigIntIsPerfectSquare
@@ -1622,7 +1640,10 @@ pub(crate) fn evaluate_with_spans(
         | Builtin::BigIntFibonacciMod
         | Builtin::BigIntNextPrime
         | Builtin::BigIntBinomial
+        | Builtin::BigIntStirlingSecond
         | Builtin::BigIntCatalan
+        | Builtin::BigIntDerangements
+        | Builtin::BigIntFixedPointPermutations
         | Builtin::BigIntBinomialPrimeValuation
         | Builtin::BigIntPermutation
         | Builtin::BigIntIsPerfectSquare

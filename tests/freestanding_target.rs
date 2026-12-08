@@ -81,6 +81,38 @@ fn explicit_target_does_not_enable_host_effects() {
     }
 }
 
+/// Independently decode the first .text instruction, accepting a signed
+/// positive imm8 only on the hosted bounded path. Preserve the legacy
+/// checked imm32 opcode and require the canonical width for bounded forms.
+fn emitted_frame_bytes(elf: &[u8], mode: FreestandingFunctionMode) -> u32 {
+    let sections = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+    let field = sections + 64 + 24;
+    let at = u64::from_le_bytes(elf[field..field + 8].try_into().unwrap()) as usize;
+    match &elf[at..at + 3] {
+        [0x48, 0x83, 0xec] => {
+            assert!(matches!(mode, FreestandingFunctionMode::Bounded { .. }));
+            let operand = i8::from_le_bytes([elf[at + 3]]);
+            assert!(
+                operand > 0,
+                "sub rsp, imm8 must use a positive signed operand"
+            );
+            operand as u32
+        }
+        [0x48, 0x81, 0xec] => {
+            let operand = i32::from_le_bytes(elf[at + 3..at + 7].try_into().unwrap());
+            assert!(operand > 0);
+            if matches!(mode, FreestandingFunctionMode::Bounded { .. }) {
+                assert!(
+                    operand > i32::from(i8::MAX),
+                    "bounded small frame must use imm8"
+                );
+            }
+            operand as u32
+        }
+        actual => panic!("expected frame allocation as the first .text instruction: {actual:02x?}"),
+    }
+}
+
 #[test]
 fn reported_stack_layout_matches_emitted_small_frame_and_argument_count() {
     let target = FreestandingTarget::X86_64None;
@@ -100,14 +132,7 @@ fn reported_stack_layout_matches_emitted_small_frame_and_argument_count() {
             assert_eq!(layout.stack_argument_bytes(), count.saturating_sub(6) * 8);
             assert_eq!(layout.callee_stack_bytes() % 16, 0);
             assert!(layout.frame_bytes as usize <= target.max_frame_bytes());
-            // Read .text offset from the ELF section header, then independently
-            // inspect the actual sub rsp, imm32 instruction for these small frames.
-            let bytes = &artifact.kernel.object;
-            let shoff = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
-            let offset = shoff + 64 + 24;
-            let text = u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap()) as usize;
-            assert_eq!(&bytes[text..text + 3], &[0x48, 0x81, 0xec]);
-            let emitted = u32::from_le_bytes(bytes[text + 3..text + 7].try_into().unwrap());
+            let emitted = emitted_frame_bytes(&artifact.kernel.object, mode);
             assert_eq!(layout.frame_bytes, emitted);
         }
     }
@@ -125,12 +150,7 @@ fn reported_frame_matches_compact_prologue_after_temporary_reuse() {
     ] {
         let artifact =
             emit_freestanding_function(&source, FreestandingTarget::X86_64None, mode).unwrap();
-        let elf = &artifact.kernel.object;
-        let sections = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
-        let field = sections + 64 + 24;
-        let at = u64::from_le_bytes(elf[field..field + 8].try_into().unwrap()) as usize;
-        assert_eq!(&elf[at..at + 3], &[0x48, 0x81, 0xec]);
-        let allocated = u32::from_le_bytes(elf[at + 3..at + 7].try_into().unwrap());
+        let allocated = emitted_frame_bytes(&artifact.kernel.object, mode);
         assert!((8..=64).contains(&allocated));
         assert_eq!(artifact.layout.frame_bytes, allocated);
         assert_eq!(

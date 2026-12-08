@@ -149,6 +149,10 @@ does not include these tooling changes.
 | E0042 | Unknown alias/member or wrong symbol use | Check alias spelling, the member's declaration and whether it is callable |
 | E0043 | Path policy violation | Use a relative `/`-separated `.srp` path inside the root |
 
+When an opened dependency fails to tokenize, parse, or validate its imports,
+the original error stays in that dependency. A related location points to
+the immediate importing declaration; any original related sites come first.
+
 Duplicate functions retain E0020; alias/constant collisions use E0011 with a
 related declaration. Cross-file type errors include the parameter declaration;
 contract and arithmetic failures retain their bounded call traces. Each excerpt

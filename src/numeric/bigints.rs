@@ -42,6 +42,20 @@ pub(super) fn evaluate(
             argument_span(0),
         )
         .map(Value::BigInt),
+        Builtin::BigIntDerangements => BigInt::derangements(
+            args[0].as_integer().expect("typed integer"),
+            budget,
+            argument_span(0),
+        )
+        .map(Value::BigInt),
+        Builtin::BigIntFixedPointPermutations => BigInt::fixed_point_permutations(
+            args[0].as_integer().expect("typed integer"),
+            args[1].as_integer().expect("typed integer"),
+            budget,
+            span,
+            [argument_span(0), argument_span(1)],
+        )
+        .map(Value::BigInt),
         Builtin::BigIntBinomialPrimeValuation => BigInt::binomial_prime_valuation(
             args[0].as_bigint().expect("typed bigint"),
             args[1].as_bigint().expect("typed bigint"),
@@ -51,6 +65,14 @@ pub(super) fn evaluate(
             [argument_span(0), argument_span(1), argument_span(2)],
         )
         .map(Value::Integer),
+        Builtin::BigIntStirlingSecond => BigInt::stirling_second(
+            args[0].as_integer().expect("typed integer"),
+            args[1].as_integer().expect("typed integer"),
+            budget,
+            span,
+            [argument_span(0), argument_span(1)],
+        )
+        .map(Value::BigInt),
         Builtin::BigIntBinomial | Builtin::BigIntPermutation => {
             let n = args[0].as_integer().expect("typed integer");
             let k = args[1].as_integer().expect("typed integer");

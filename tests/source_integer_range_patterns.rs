@@ -139,9 +139,11 @@ fn disjoint_unsorted_adjacent_cases_preserve_existing_wildcard_and_native_limits
         Kind::NativeUnsupported
     );
 
-    let no_tail = r#"match on to_u8(0) { case 0 through 255 {} }"#;
+    let total = r#"match on to_u8(255) { case 0 through 255 { print("all"); } }"#;
+    assert_eq!(execute(total), "all\n");
+    let incomplete = r#"match on to_u8(0) { case 0 through 254 {} }"#;
     assert_eq!(
-        scarp::compile(no_tail).unwrap_err().kind,
+        scarp::compile(incomplete).unwrap_err().kind,
         Kind::MatchCoverage
     );
     let named_range = "match on false { case 0 through 1 {} case _ {} }";

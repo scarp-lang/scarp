@@ -25,6 +25,7 @@ mod number_theory;
 mod radix;
 mod ratios;
 mod sequences;
+mod stirling;
 mod utilities;
 
 const BASE: u64 = 1_000_000_000;

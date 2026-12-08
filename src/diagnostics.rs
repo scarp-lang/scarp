@@ -2,8 +2,10 @@
 
 use std::fmt;
 
+mod excerpt;
 mod json;
 mod location_index;
+use excerpt::ExcerptWindow;
 pub use json::write_json_message;
 pub(crate) use location_index::LocationIndex;
 
@@ -92,25 +94,6 @@ fn advance(mut position: Location, source: &str, start: usize, end: usize) -> Lo
         }
     }
     position
-}
-
-// The interior of CRLF belongs to the preceding physical line. Otherwise a
-// terminator immediately before the offset starts the next line. Keep byte
-// offsets untouched and omit either terminator from the rendered excerpt.
-fn physical_line(source: &str, offset: usize) -> (usize, usize) {
-    let bytes = source.as_bytes();
-    let anchor = if bytes.get(offset) == Some(&b'\n') && offset > 0 && bytes[offset - 1] == b'\r' {
-        offset - 1
-    } else {
-        offset
-    };
-    let start = source[..anchor]
-        .rfind(['\r', '\n'])
-        .map_or(0, |index| index + 1);
-    let end = source[anchor..]
-        .find(['\r', '\n'])
-        .map_or(source.len(), |index| anchor + index);
-    (start, end)
 }
 
 // One catalogue owns variants, stable codes and developer-facing explanations.
@@ -273,6 +256,16 @@ impl Diagnostic {
 
     /// Render the first affected source line with a caret and optional help.
     pub fn render(&self, filename: &str, source: &str) -> String {
+        self.render_with(filename, source, excerpt)
+    }
+
+    /// Render source excerpts with limited inline context. Reported line,
+    /// column and byte spans still refer to the complete original source.
+    pub fn render_compact(&self, filename: &str, source: &str) -> String {
+        self.render_with(filename, source, compact_excerpt)
+    }
+
+    fn render_with(&self, filename: &str, source: &str, excerpt: ExcerptRenderer) -> String {
         let mut rendered = format!("{self}\n{}", excerpt(self.span, filename, source));
         for related in &self.related {
             rendered.push_str(&format!(
@@ -288,19 +281,34 @@ impl Diagnostic {
     }
 }
 
+pub(crate) type ExcerptRenderer = fn(Span, &str, &str) -> String;
+
 pub(crate) fn excerpt(span: Span, filename: &str, source: &str) -> String {
+    render_excerpt(span, filename, source, ExcerptWindow::full)
+}
+
+pub(crate) fn compact_excerpt(span: Span, filename: &str, source: &str) -> String {
+    render_excerpt(span, filename, source, ExcerptWindow::new)
+}
+
+fn render_excerpt(
+    span: Span,
+    filename: &str,
+    source: &str,
+    excerpt_window: impl FnOnce(&str, usize) -> ExcerptWindow,
+) -> String {
     let start = boundary(source, span.start);
     let end = boundary(source, span.end).max(start);
     let position = location(source, start);
-    let (line_start, line_end) = physical_line(source, start);
-    let line = &source[line_start..line_end];
-    let visible_start = start.min(line_end);
-    let visible_end = end.min(line_end).max(visible_start);
-    let indent = display_width(&source[line_start..visible_start]);
-    let width = display_width(&source[visible_start..visible_end]).max(1);
+    let window = excerpt_window(source, start);
+    let line = &source[window.start..window.end];
+    let visible_end = end.clamp(window.anchor, window.end);
+    let (before, after) = window.markers();
+    let indent = before.len() + display_width(&source[window.start..window.anchor]);
+    let width = display_width(&source[window.anchor..visible_end]).max(1);
     let gutter = position.line.to_string().len();
     format!(
-        " --> {filename}:{}:{}\n{:gutter$} |\n{} | {}\n{:gutter$} | {}{}",
+        " --> {filename}:{}:{}\n{:gutter$} |\n{} | {before}{}{after}\n{:gutter$} | {}{}",
         position.line,
         position.column,
         "",

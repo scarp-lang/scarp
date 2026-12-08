@@ -94,14 +94,19 @@ fn match_subject_evaluates_once_and_later_branches_do_not_run() {
 }
 
 #[test]
-fn scalar_match_requires_an_exhaustive_wildcard() {
-    for source in [
-        "match on 1 { case 1 {} }",
-        "match on \"x\" { case \"x\" {} }",
-        "match on -1 { case -1 {} }",
-    ] {
-        rejection(source, DiagnosticKind::MatchCoverage, "requires case _");
+fn integer_gaps_and_missing_text_wildcards_are_diagnosed() {
+    for source in ["match on 1 { case 1 {} }", "match on -1 { case -1 {} }"] {
+        rejection(
+            source,
+            DiagnosticKind::MatchCoverage,
+            "-9223372036854775808 is not covered",
+        );
     }
+    rejection(
+        r#"match on "x" { case "x" {} }"#,
+        DiagnosticKind::MatchCoverage,
+        "requires case _",
+    );
 }
 
 #[test]

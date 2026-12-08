@@ -73,7 +73,7 @@ pub(crate) enum LookupIndices<'a> {
 }
 
 impl LookupIndices<'_> {
-    fn len(self) -> usize {
+    pub(super) fn len(self) -> usize {
         match self {
             Self::Host(indices) => indices.len(),
             Self::Source(indices) => indices.len(),
@@ -115,7 +115,7 @@ impl LookupIndices<'_> {
             .then_some(first)
     }
 
-    fn checked_at(self, offset: usize) -> Option<usize> {
+    pub(super) fn checked_at(self, offset: usize) -> Option<usize> {
         match self {
             Self::Host(indices) => Some(indices[offset]),
             Self::Source(indices) => usize::try_from(
@@ -127,8 +127,17 @@ impl LookupIndices<'_> {
         }
     }
 
-    fn at(self, offset: usize) -> usize {
+    pub(super) fn at(self, offset: usize) -> usize {
         self.checked_at(offset).expect("validated embedding index")
+    }
+    pub(super) fn display_index(self, offset: usize) -> String {
+        match self {
+            Self::Host(indices) => indices[offset].to_string(),
+            Self::Source(indices) => indices[offset]
+                .as_integer()
+                .expect("typed indices")
+                .to_string(),
+        }
     }
 }
 

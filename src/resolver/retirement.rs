@@ -30,6 +30,9 @@ pub(crate) struct RetirementPlan {
     slots: Box<[usize]>,
     // Sorted (completed contract index, parameter slot) pairs.
     after_ensures: Box<[(usize, usize)]>,
+    // Sorted (next precondition index, parameter slot) pairs. Index zero
+    // is immediately after all supplied arguments and defaults are available.
+    before_needs: Box<[(usize, usize)]>,
 }
 
 #[derive(Debug)]
@@ -110,6 +113,14 @@ impl RetirementPlan {
         edge.map_or(&[], |edge| &self.slots[edge.slots.clone()])
     }
 
+    pub(crate) fn before_need(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        let start = self.before_needs.partition_point(|&(i, _)| i < index);
+        self.before_needs[start..]
+            .iter()
+            .take_while(move |&&(i, _)| i == index)
+            .map(|&(_, slot)| slot)
+    }
+
     pub(crate) fn after_ensure(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
         let start = self.after_ensures.partition_point(|&(i, _)| i < index);
         let end = self.after_ensures.partition_point(|&(i, _)| i <= index);
@@ -165,6 +176,76 @@ pub(super) fn plan(program: &mut ResolvedProgram) {
         let plan = Arc::get_mut(plan).expect("new retirement plan has no shared references");
         plan.directory = EdgeDirectory::build(&plan.edges, &mut budget);
     }
+    // Optional contract retirement must not displace a body or ensure plan,
+    // nor crowd out the independent optional edge directories above.
+    for function in &mut program.functions {
+        if let Some(plan) = &mut function.retirement {
+            let plan = Arc::get_mut(plan).expect("new retirement plan has no shared references");
+            plan.before_needs = plan_need_retirement(&plan.entry, &function.contracts, &mut budget)
+                .unwrap_or_default();
+        }
+    }
+}
+
+fn plan_need_retirement(
+    entry: &[usize],
+    contracts: &[super::ResolvedContract],
+    budget: &mut AnalysisBudget,
+) -> Option<Box<[(usize, usize)]>> {
+    if entry.is_empty() || contracts.is_empty() || contracts.len() > budget.work {
+        return None;
+    }
+    // Reserve the actual retained cost (two scalar items per entry) before
+    // doing work. Slots live at body entry, including all ensure inputs, are
+    // ineligible even when their last precondition use is very early.
+    let retained = entry.len().checked_mul(2)?;
+    if retained > budget.retained {
+        return None;
+    }
+    // Charge the estimating scan even if the remaining work turns out
+    // unaffordable. Otherwise unsuccessful attempts could evade the
+    // aggregate compiler budget across many specializations.
+    budget.consume(contracts.len())?;
+    let log = entry.len().ilog2() as usize + 2;
+    let mut work = contracts
+        .len()
+        .checked_add(entry.len().checked_mul(log + 3)?)?;
+    if work > budget.work {
+        return None;
+    }
+    let mut has_needs = false;
+    for contract in contracts {
+        if !contract.postcondition {
+            has_needs = true;
+            work = work.checked_add(contract.expression.slots.len().checked_mul(log)?)?;
+            if work > budget.work {
+                return None;
+            }
+        }
+    }
+    if !has_needs || work > budget.work {
+        return None;
+    }
+    budget.consume(work)?;
+    let mut last = vec![0; entry.len()];
+    for (index, contract) in contracts.iter().enumerate() {
+        if !contract.postcondition {
+            for slot in contract.expression.slots.iter().flatten() {
+                if let Ok(position) = entry.binary_search(slot) {
+                    last[position] = index + 1;
+                }
+            }
+        }
+    }
+    // A last use at the final needs clause may still permit recovery before
+    // scanning trailing ensures. Everything with no needs use dies at zero.
+    let mut retirements = Vec::with_capacity(entry.len());
+    for (&slot, next) in entry.iter().zip(last) {
+        retirements.push((next, slot));
+    }
+    retirements.sort_unstable();
+    budget.retained -= retained;
+    Some(retirements.into_boxed_slice())
 }
 
 fn owns_payload(kind: Option<ValueType>) -> bool {
@@ -491,6 +572,7 @@ impl PlanBuilder {
             directory: None,
             slots: self.slots.into_boxed_slice(),
             after_ensures: after_ensures.into_boxed_slice(),
+            before_needs: Box::default(),
         })
     }
 }
@@ -512,6 +594,43 @@ mod tests {
             retained: 2048,
         };
         builder.finish(&mut budget, Vec::new()).unwrap()
+    }
+
+    #[test]
+    fn optional_precondition_metadata_respects_work_and_retention_budgets() {
+        let program = crate::compile(
+            r#"pure funcra check(before: string, after: string, keep: string) -> string
+                 needs text_len(after) > 0;
+                 ensures result == keep;
+                 { return keep; }"#,
+        )
+        .unwrap();
+        let function = &program.functions[0];
+        let plan = function.retirement.as_deref().unwrap();
+        assert_eq!(plan.on_entry(), [0, 1]);
+        assert_eq!(plan.before_need(0).collect::<Vec<_>>(), [0]);
+        assert_eq!(plan.before_need(1).collect::<Vec<_>>(), [1]);
+        assert_eq!(plan.before_need(2).count(), 0);
+        let mut capped = AnalysisBudget {
+            work: 100,
+            retained: 3,
+        };
+        assert!(plan_need_retirement(plan.on_entry(), &function.contracts, &mut capped).is_none());
+        assert_eq!((capped.work, capped.retained), (100, 3));
+        capped.retained = 4;
+        capped.work = 1;
+        assert!(plan_need_retirement(plan.on_entry(), &function.contracts, &mut capped).is_none());
+        assert_eq!((capped.work, capped.retained), (1, 4));
+        capped.work = 5;
+        assert!(plan_need_retirement(plan.on_entry(), &function.contracts, &mut capped).is_none());
+        assert_eq!((capped.work, capped.retained), (3, 4));
+        capped.work = 100;
+        assert_eq!(
+            &*plan_need_retirement(plan.on_entry(), &function.contracts, &mut capped).unwrap(),
+            &[(0, 0), (1, 1)]
+        );
+        assert_eq!(capped.retained, 0);
+        assert!(capped.work < 100);
     }
 
     #[test]

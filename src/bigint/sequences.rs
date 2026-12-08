@@ -130,6 +130,90 @@ impl BigInt {
         finish(result, false, budget, span)
     }
 
+    /// Number of permutations of n distinct items that move every item.
+    pub(crate) fn derangements(
+        n: i64,
+        budget: &mut Budget,
+        span: Span,
+    ) -> Result<Self, Diagnostic> {
+        let n = u64::try_from(n)
+            .map_err(|_| domain(span, "derangements require a nonnegative index"))?;
+        if n <= 2 {
+            return Self::from_integer(i64::from(n != 1), budget, span);
+        }
+
+        // D(n) = (n - 1)(D(n - 1) + D(n - 2)), and D(4) = 9.
+        // For n >= 4, D(n) >= 9*4^(n-4); since 4^5 > 10^3,
+        // floor(3*(n-4)/5)+1 lower-bounds the decimal digit count.
+        let lower = u128::from(n.saturating_sub(4)) * 3 / 5 + 1;
+        let lower = usize::try_from(lower).unwrap_or(usize::MAX);
+        budget.check_bigint_digits(lower, span)?;
+        budget.check_bigint_allocation(
+            lower
+                .div_ceil(9)
+                .checked_mul(std::mem::size_of::<u32>())
+                .ok_or_else(|| allocation(span))?,
+            span,
+        )?;
+        budget.charge(n - 2, span)?;
+
+        // Equivalent single-row recurrence D(i) = i*D(i-1) + (-1)^i.
+        // D(i) increases for i >= 2, so no completed intermediate is
+        // bigger than the answer. No factorial or signed BigInt temporary
+        // is constructed; the work and reallocations are budgeted.
+        let mut limbs = buffer(1, budget, span)?;
+        limbs.push(1);
+        for i in 3..=n {
+            multiply_selection_limb_buffer(&mut limbs, i, budget, span)?;
+            if i % 2 == 0 {
+                // The low limb of this even product is even because BASE
+                // is even, so adding one cannot carry out of it.
+                limbs[0] += 1;
+            } else {
+                // The product is positive. Borrow across any zero limbs,
+                // paying for the scan before modifying the magnitude.
+                budget.charge(limbs.len() as u64, span)?;
+                subtract_one(&mut limbs);
+            }
+            budget.check_bigint_digits(digits(&limbs), span)?;
+        }
+        finish(limbs, false, budget, span)
+    }
+
+    /// Choose fixed positions, then derange only the remaining positions.
+    pub(crate) fn fixed_point_permutations(
+        n: i64,
+        fixed: i64,
+        budget: &mut Budget,
+        span: Span,
+        [n_span, fixed_span]: [Span; 2],
+    ) -> Result<Self, Diagnostic> {
+        if n < 0 {
+            return Err(domain(
+                n_span,
+                "fixed-point permutations require nonnegative n",
+            ));
+        }
+        if fixed < 0 || fixed > n {
+            return Err(domain(
+                fixed_span,
+                "fixed-point permutations require 0 <= fixed <= n",
+            ));
+        }
+        let displaced = n - fixed;
+        match (fixed, displaced) {
+            (0, _) => Self::derangements(n, budget, n_span),
+            (_, 0) => Self::from_integer(1, budget, span),
+            (_, 1) => Self::from_integer(0, budget, span),
+            (_, 2) => Self::binomial(n, 2, budget, span),
+            _ => {
+                let derangements = Self::derangements(displaced, budget, span)?;
+                let choices = Self::binomial(n, fixed, budget, span)?;
+                multiply(&derangements, &choices, budget, span)
+            }
+        }
+    }
+
     pub(crate) fn permutation(
         n: i64,
         k: i64,
@@ -409,6 +493,18 @@ fn multiply_selection_limb_buffer(
         carry /= radix;
     }
     Ok(())
+}
+
+fn subtract_one(limbs: &mut Vec<u32>) {
+    for limb in limbs.iter_mut() {
+        if *limb == 0 {
+            *limb = (BASE - 1) as u32;
+        } else {
+            *limb -= 1;
+            break;
+        }
+    }
+    normalize(limbs);
 }
 
 fn range_product(lo: i64, hi: i64, budget: &mut Budget, span: Span) -> Result<BigInt, Diagnostic> {

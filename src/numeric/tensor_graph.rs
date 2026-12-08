@@ -18,6 +18,8 @@ use crate::{
 
 use super::tensor::{embedding::EmbeddingBagMode, pairwise::PairwiseMetric};
 
+use super::tensor::segment::SegmentReduction;
+
 const MAX_GRAPH_NODES: usize = 1024;
 
 #[derive(Clone, Copy)]
@@ -94,6 +96,7 @@ enum Operation {
     Transpose(usize),
     Concatenate(usize, usize, usize),
     StackPair(usize, usize, usize),
+    Segment(SegmentReduction, usize, usize, usize),
     SumAxis(usize, usize),
     MeanAxis(usize, usize),
     VarianceAxis(usize, usize),
@@ -251,6 +254,7 @@ impl Operation {
             Self::Broadcast(a) => Self::Broadcast(index(a)),
             Self::Transpose(a) => Self::Transpose(index(a)),
             Self::Concatenate(a, b, axis) => Self::Concatenate(index(a), index(b), axis),
+            Self::Segment(kind, a, ids, amount) => Self::Segment(kind, index(a), ids, amount),
             Self::StackPair(a, b, axis) => Self::StackPair(index(a), index(b), axis),
             Self::SumAxis(a, axis) => Self::SumAxis(index(a), axis),
             Self::MeanAxis(a, axis) => Self::MeanAxis(index(a), axis),
@@ -450,6 +454,18 @@ impl TensorGraph {
                         TensorCall::Reshape => Operation::Reshape(first),
                         TensorCall::Broadcast => Operation::Broadcast(first),
                         TensorCall::Transpose => Operation::Transpose(first),
+                        TensorCall::Segment(kind) => {
+                            let at = ungrouped(syntax, arguments[1].expression);
+                            let node = &syntax.nodes()[at];
+                            let ids=slots[at].filter(|_|matches!(node.kind,ExpressionKind::Name(_)))
+                                .ok_or_else(||error(node.span,"segment ids in a tensor gradient must be a named integer array"))?;
+                            Operation::Segment(
+                                kind,
+                                first,
+                                ids,
+                                source_tensor::static_axis(syntax, arguments[2].expression)?,
+                            )
+                        }
                         TensorCall::StackPair => Operation::StackPair(
                             first,
                             arguments[1].expression,
@@ -752,6 +768,9 @@ impl TensorGraph {
                 Operation::Transpose(a) => {
                     tensor::transpose_with_budget(input(a), budget, node.span)
                 }
+                Operation::Segment(kind,a,ids,amount) => tensor::segment::segment_reduce_with_budget(
+                    kind,input(a),embedding_indices(environment,ids),amount,budget,
+                ),
                 Operation::StackPair(a,b,axis) =>
                     tensor::stack_pair_with_budget(input(a),input(b),axis,budget),
                 Operation::Concatenate(a, b, axis) => {
@@ -968,6 +987,17 @@ impl TensorGraph {
                     }
                 }?;
                 add(gradients, a, grad, budget)
+            }
+            Operation::Segment(kind, a, ids, amount) => {
+                let derivative = tensor::segment::segment_reduce_backward_with_budget(
+                    kind,
+                    input(a),
+                    embedding_indices(environment, ids),
+                    amount,
+                    upstream,
+                    budget,
+                )?;
+                add(gradients, a, derivative, budget)
             }
             Operation::EmbeddingLookup(table, indices) => {
                 let derivative = tensor::embedding::embedding_lookup_backward_with_budget(

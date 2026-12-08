@@ -1311,7 +1311,11 @@ fn report_diagnostic(
     if json {
         let _ = error.write_json(&path.to_string_lossy(), source, errors);
     } else {
-        let _ = writeln!(errors, "{}", error.render(&path.to_string_lossy(), source));
+        let _ = writeln!(
+            errors,
+            "{}",
+            error.render_compact(&path.to_string_lossy(), source)
+        );
     }
     1
 }
@@ -1324,7 +1328,7 @@ fn report_module_diagnostic(
     if json {
         let _ = error.write_json(errors);
     } else {
-        let _ = writeln!(errors, "{}", error.render());
+        let _ = writeln!(errors, "{}", error.render_compact());
     }
     1
 }

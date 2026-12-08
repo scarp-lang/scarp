@@ -135,6 +135,55 @@ fn validate_literal(
     ))
 }
 
+type IntegerPoint = (bool, u128);
+
+fn integer_interval(literal: &MatchLiteral) -> Option<(IntegerPoint, IntegerPoint)> {
+    match literal {
+        MatchLiteral::IntegerRange(range) => Some((range.lower.parts(), range.upper.parts())),
+        literal => literal.integer_parts().map(|point| (point, point)),
+    }
+}
+
+// Call only after the literal planner checks the endpoints, order, and absence
+// of overlaps. Offset signed values into an exact monotone u128 domain; this
+// keeps both i128::MIN and u128::MAX representable without sentinel arithmetic.
+fn first_integer_gap(kind: ValueType, literals: &[(&MatchLiteral, Span)]) -> Option<String> {
+    let (width, signed) = kind.fixed_integer_width().unwrap_or((64, true));
+    let midpoint = if signed { 1_u128 << (width - 1) } else { 0 };
+    let last = u128::MAX >> (128 - width);
+    let offset = |(negative, magnitude)| {
+        if negative {
+            midpoint - magnitude
+        } else {
+            midpoint + magnitude
+        }
+    };
+    let mut intervals: Vec<_> = literals
+        .iter()
+        .map(|(literal, _)| {
+            let (lower, upper) = integer_interval(literal).expect("validated integer case");
+            (offset(lower), offset(upper))
+        })
+        .collect();
+    intervals.sort_unstable_by_key(|&(lower, _)| lower);
+
+    let mut next = 0;
+    for (lower, upper) in intervals {
+        if lower != next {
+            break;
+        }
+        if upper == last {
+            return None;
+        }
+        next = upper + 1;
+    }
+    Some(if next < midpoint {
+        format!("-{}", midpoint - next)
+    } else {
+        (next - midpoint).to_string()
+    })
+}
+
 fn cases_overlap(left: &MatchLiteral, right: &MatchLiteral) -> bool {
     let decimals = |literal: &MatchLiteral| match literal {
         MatchLiteral::Decimal(value) => Some((*value, *value)),
@@ -144,11 +193,7 @@ fn cases_overlap(left: &MatchLiteral, right: &MatchLiteral) -> bool {
     if let (Some((low_a, high_a)), Some((low_b, high_b))) = (decimals(left), decimals(right)) {
         return low_a <= high_b && low_b <= high_a;
     }
-    let interval = |literal: &MatchLiteral| match literal {
-        MatchLiteral::IntegerRange(range) => Some((range.lower.parts(), range.upper.parts())),
-        literal => literal.integer_parts().map(|point| (point, point)),
-    };
-    match (interval(left), interval(right)) {
+    match (integer_interval(left), integer_interval(right)) {
         (Some((low_a, high_a)), Some((low_b, high_b))) => {
             !compare_match_integers(low_a, high_b).is_gt()
                 && !compare_match_integers(low_b, high_a).is_gt()
@@ -379,8 +424,9 @@ impl Resolver<'_> {
         Ok((instruction, ValueType::Boolean.into(), tags))
     }
 
-    // Require an explicit wildcard and forbid overlapping cases, including differently
-    // spelled radix values and escaped strings. The 33-arm parser bound also
+    // Forbid overlapping cases, including differently spelled radix values and
+    // escaped strings. Check integer exhaustiveness by interval, not enumeration.
+    // The 33-arm parser bound also
     // bounds the linear dispatch plan and its compiler/runtime costs.
     #[inline(never)]
     fn plan_literal_match(
@@ -442,10 +488,20 @@ impl Resolver<'_> {
             literals.push((literal, arm.tag_span));
         }
         if wildcard.is_none() {
-            return Err(coverage_error(
-                span,
-                "non-exhaustive scalar match: an exact literal match requires case _",
-            ));
+            let primitive = expected.as_primitive().expect("scalar literal subject");
+            if !primitive.is_bitwise() {
+                return Err(coverage_error(
+                    span,
+                    "non-exhaustive scalar match: an exact literal match requires case _",
+                ));
+            }
+            if let Some(gap) = first_integer_gap(primitive, &literals) {
+                return Err(coverage_error(
+                    span,
+                    format!("non-exhaustive {primitive} match: {gap} is not covered"),
+                )
+                .with_help("cover the missing values or add a final case _"));
+            }
         }
         let instruction = self.emit(
             ResolvedStatement::MatchLiteral {
@@ -544,8 +600,11 @@ impl Resolver<'_> {
                 cases, otherwise, ..
             } = &mut self.statements[instruction].kind
             {
+                // Total integer matches have no semantic fallback. Reuse an
+                // existing target so the execution/retirement plans do not
+                // gain a fictitious path past a definitely-returning match.
+                *otherwise = fallback.unwrap_or_else(|| literal_cases[0].1);
                 *cases = literal_cases.into_boxed_slice();
-                *otherwise = fallback.expect("scalar match coverage requires a wildcard");
             }
         } else if let ResolvedStatement::Match { dispatch: plan, .. } =
             &mut self.statements[instruction].kind
