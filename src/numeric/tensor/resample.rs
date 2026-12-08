@@ -64,7 +64,7 @@ fn convex_mix(low: f64, high: f64, high_weight: f64) -> f64 {
     }
 }
 
-fn replaced_last(shape: &[usize], extent: usize) -> Result<Vec<usize>, Diagnostic> {
+pub(crate) fn replaced_last(shape: &[usize], extent: usize) -> Result<Vec<usize>, Diagnostic> {
     if shape.is_empty() || extent > MAX_VECTOR_LENGTH {
         return Err(shape_error(
             "resampling requires a non-scalar tensor and bounded output axis",
@@ -76,7 +76,7 @@ fn replaced_last(shape: &[usize], extent: usize) -> Result<Vec<usize>, Diagnosti
     Ok(output)
 }
 
-fn replaced_last_two(
+pub(crate) fn replaced_last_two(
     shape: &[usize],
     height: usize,
     width: usize,
@@ -169,6 +169,9 @@ pub(crate) fn resize_linear_backward_with_budget(
             "linear resize backward requires exact forward output shape",
         ));
     }
+    if upstream.is_empty() {
+        return empty_upstream_adjoint(original_shape, budget);
+    }
     let input_length = *original_shape.last().unwrap();
     let planes = crate::value::tensor_element_count(&original_shape[..original_shape.len() - 1])
         .ok_or_else(|| length_error(Span::default()))?;
@@ -202,6 +205,21 @@ pub(crate) fn resize_linear_backward_with_budget(
         }
     }
     finish(output, original_shape)
+}
+
+/// With no seed values there is no interpolation geometry to enumerate;
+/// only the actual output zeros are charged. Inactive planes may have an
+/// otherwise oversized, unused prefix product.
+fn empty_upstream_adjoint(
+    shape: &[usize],
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let span = Span::default();
+    let count = crate::value::tensor_element_count(shape).ok_or_else(|| length_error(span))?;
+    budget.charge(count as u64, span)?;
+    let mut cells = buffer(count, budget, span)?;
+    cells.resize(count, finite_number(0.0, span)?);
+    finish(cells, shape)
 }
 
 pub fn resize_bilinear(
@@ -305,6 +323,9 @@ pub(crate) fn resize_bilinear_backward_with_budget(
         return Err(shape_error(
             "bilinear resize backward requires exact forward output shape",
         ));
+    }
+    if upstream.is_empty() {
+        return empty_upstream_adjoint(original_shape, budget);
     }
     let rank = original_shape.len();
     let input_height = original_shape[rank - 2];

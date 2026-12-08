@@ -521,6 +521,9 @@ pub(crate) struct ResolvedFunction {
     pub slot_types: Vec<TypeId>,
     pub defaults: Vec<Option<ResolvedExpression>>,
     pub contracts: Vec<ResolvedContract>,
+    // None means no ensures; Some(empty) still represents a postcondition
+    // in a function without parameters. Words describe parameters, not result.
+    pub postcondition_parameter_reads: Option<Box<[u64]>>,
     pub result_slot: Option<usize>,
 }
 

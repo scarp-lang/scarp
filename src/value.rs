@@ -136,6 +136,12 @@ impl NumericVector {
         })
     }
 
+    /// A kernel may use this to avoid making a small output window pin
+    /// a much larger buffer, including through an already-windowed input.
+    pub(crate) fn backing_capacity(&self) -> usize {
+        self.storage.capacity()
+    }
+
     pub fn as_slice(&self) -> &[FiniteFloat] {
         &self.storage[self.offset..self.offset + self.length]
     }

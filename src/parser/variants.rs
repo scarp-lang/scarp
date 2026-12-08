@@ -1,7 +1,7 @@
 use super::*;
 use crate::ast::{
-    MatchArm, MatchIntegerEndpoint, MatchIntegerRange, MatchLiteral, MatchStatement,
-    TypeAnnotation, VariantCase, VariantConstructor, VariantDeclaration,
+    MatchArm, MatchDecimalRange, MatchIntegerEndpoint, MatchIntegerRange, MatchLiteral,
+    MatchStatement, TypeAnnotation, VariantCase, VariantConstructor, VariantDeclaration,
 };
 use crate::types::MAX_VARIANT_CASES;
 
@@ -28,6 +28,12 @@ fn match_integer(digits: &str, negative: bool, span: Span) -> Result<MatchLitera
         negative,
         magnitude,
     })
+}
+
+#[derive(Clone, Copy)]
+enum CaseNumber {
+    Integer,
+    Decimal,
 }
 
 impl Parser<'_> {
@@ -213,7 +219,10 @@ impl Parser<'_> {
                 .is_some_and(|t| matches!(&t.kind, TokenKind::Identifier(name) if name == "on"))
     }
 
-    fn match_integer_token(&mut self) -> Result<(MatchLiteral, Span), ParseError> {
+    fn match_number_token(
+        &mut self,
+        expected: Option<CaseNumber>,
+    ) -> Result<(MatchLiteral, Span), ParseError> {
         let minus = self
             .current()
             .filter(|token| token.kind == TokenKind::Minus)
@@ -221,19 +230,33 @@ impl Parser<'_> {
         if minus.is_some() {
             self.advance();
         }
-        let Some(Token {
-            kind: TokenKind::Integer(digits),
-            span,
-        }) = self.current().cloned()
-        else {
-            return Err(self.expected(if minus.is_some() {
-                "an integer literal after '-' in a match case"
-            } else {
-                "an integer endpoint after 'through' in a match case"
-            }));
+        let expectation = || {
+            self.expected(match (expected, minus.is_some()) {
+                (Some(CaseNumber::Decimal), _) => {
+                    "a decimal endpoint ending in 'd' after 'through' in a match case"
+                }
+                (_, true) => "an integer or decimal literal after '-' in a match case",
+                _ => "an integer endpoint after 'through' in a match case",
+            })
         };
-        let whole = minus.map_or(span, |minus| Span::new(minus.start, span.end));
-        let literal = match_integer(&digits, minus.is_some(), whole)?;
+        let token = self.current().cloned().ok_or_else(expectation)?;
+        let whole = minus.map_or(token.span, |minus| Span::new(minus.start, token.span.end));
+        let literal = match token.kind {
+            TokenKind::Integer(digits) if !matches!(expected, Some(CaseNumber::Decimal)) => {
+                match_integer(&digits, minus.is_some(), whole)?
+            }
+            TokenKind::Decimal(digits) if !matches!(expected, Some(CaseNumber::Integer)) => {
+                let value = parse_decimal_literal(&digits, whole)?;
+                let value = if minus.is_some() {
+                    crate::decimal::Decimal::new(-value.coefficient(), value.scale())
+                        .expect("negating a valid decimal preserves its bounds")
+                } else {
+                    value
+                };
+                MatchLiteral::Decimal(value)
+            }
+            _ => return Err(expectation()),
+        };
         self.advance();
         Ok((literal, whole))
     }
@@ -241,28 +264,44 @@ impl Parser<'_> {
     fn match_number_or_range(
         &mut self,
     ) -> Result<(String, Span, Option<MatchLiteral>), ParseError> {
-        let (lower, lower_span) = self.match_integer_token()?;
+        let (lower, lower_span) = self.match_number_token(None)?;
         if !self.keyword("through") {
             return Ok((String::new(), lower_span, Some(lower)));
         }
         self.advance();
-        let (upper, upper_span) = self.match_integer_token()?;
-        let endpoint = |literal: MatchLiteral, span| {
-            let (negative, magnitude) = literal.integer_parts().expect("parsed integer endpoint");
-            MatchIntegerEndpoint {
-                negative,
-                magnitude,
-                span,
-            }
+        let number = if matches!(lower, MatchLiteral::Decimal(_)) {
+            CaseNumber::Decimal
+        } else {
+            CaseNumber::Integer
         };
-        let range = MatchIntegerRange {
-            lower: endpoint(lower, lower_span),
-            upper: endpoint(upper, upper_span),
+        let (upper, upper_span) = self.match_number_token(Some(number))?;
+        let range = match (lower, upper) {
+            (MatchLiteral::Decimal(lower), MatchLiteral::Decimal(upper)) => {
+                MatchLiteral::DecimalRange(Box::new(MatchDecimalRange {
+                    lower: (lower, lower_span),
+                    upper: (upper, upper_span),
+                }))
+            }
+            (lower, upper) => {
+                let endpoint = |literal: MatchLiteral, span| {
+                    let (negative, magnitude) =
+                        literal.integer_parts().expect("parsed integer endpoint");
+                    MatchIntegerEndpoint {
+                        negative,
+                        magnitude,
+                        span,
+                    }
+                };
+                MatchLiteral::IntegerRange(Box::new(MatchIntegerRange {
+                    lower: endpoint(lower, lower_span),
+                    upper: endpoint(upper, upper_span),
+                }))
+            }
         };
         Ok((
             String::new(),
             Span::new(lower_span.start, upper_span.end),
-            Some(MatchLiteral::IntegerRange(Box::new(range))),
+            Some(range),
         ))
     }
 
@@ -283,7 +322,7 @@ impl Parser<'_> {
             self.advance();
             let (tag, tag_span, literal) = match self.current().cloned() {
                 Some(Token {
-                    kind: TokenKind::Integer(_) | TokenKind::Minus,
+                    kind: TokenKind::Integer(_) | TokenKind::Decimal(_) | TokenKind::Minus,
                     ..
                 }) => self.match_number_or_range()?,
                 Some(Token {

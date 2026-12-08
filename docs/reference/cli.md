@@ -81,11 +81,15 @@ for [structured diagnostics](../project-testing.md#structured-failure-reports).
 **Published in v0.0.6-alpha.10:** `scarp exec
 --input-file DATA.txt app.srp` selects a UTF-8 file as the program's explicit
 input source. `run FILE`, `run PROJECT` and `launch PROJECT` accept the
-same option. An input file takes priority over ambient stdin; normal input
-quotas, UTF-8 errors and transactional output remain unchanged. The path is
-relative to the process working directory, not automatically to the Scarp
-source directory. Static commands reject the flag. Input is streamed through
-a buffered file reader rather than loaded into memory all at once.
+same option. The path must resolve to a regular file; directories and other
+non-file inputs are rejected even if the program never requests input. A
+symlink to a regular file is accepted. Scarp checks this input after static
+source validation and before evaluation, including interactive prompts.
+The file takes priority over ambient stdin; normal input quotas, UTF-8 errors
+and transactional output remain unchanged. The path is relative to the
+process working directory, not automatically to the Scarp source directory.
+Static commands reject the flag. Input is streamed through a buffered file
+reader rather than loaded into memory all at once.
 
 **Published in v0.0.6-alpha.10:** `--interactive`
 allows `ask(prompt)` and `ask_or(prompt, fallback)` to flush a prompt before

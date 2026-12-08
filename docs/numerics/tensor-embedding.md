@@ -17,3 +17,19 @@ selection order. Unselected rows have zero gradient. The operation checks
 every index before publishing output, and never changes the table or the
 index array. To use it inside a tensor gradient expression, give the index
 array a named binding; the indices themselves are not differentiated.
+
+Consecutive increasing rows can share an immutable storage window instead
+of allocating a new buffer. Small slices are copied rather than retaining
+a disproportionately larger backing buffer. Selection order and ordinary
+work charges do not depend on this storage choice.
+
+## Grouped reductions
+
+`tensor_embedding_bag_sum(table, indices, offsets)` and
+`tensor_embedding_bag_mean(table, indices, offsets)` reduce groups of
+selected rows. Offsets are a fixed integer array: start with zero, end
+with the index count, and allow equal neighboring offsets for empty
+groups. The leading result dimension is the number of offsets minus one.
+Empty groups produce zeros. Append `_backward` and give the upstream
+tensor to obtain a table-shaped adjoint, or give both arrays named
+bindings to use the same kernel from the tape.

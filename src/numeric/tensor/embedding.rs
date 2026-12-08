@@ -104,13 +104,31 @@ impl LookupIndices<'_> {
         }
     }
 
-    fn at(self, offset: usize) -> usize {
-        match self {
-            Self::Host(indices) => indices[offset],
-            Self::Source(indices) => indices[offset]
-                .as_integer()
-                .expect("typed embedding indices") as usize,
+    /// Indices have already been validated against one vocabulary.
+    fn contiguous_start(self) -> Option<usize> {
+        if self.len() == 0 {
+            return None;
         }
+        let first = self.at(0);
+        (1..self.len())
+            .all(|offset| self.at(offset) == first + offset)
+            .then_some(first)
+    }
+
+    fn checked_at(self, offset: usize) -> Option<usize> {
+        match self {
+            Self::Host(indices) => Some(indices[offset]),
+            Self::Source(indices) => usize::try_from(
+                indices[offset]
+                    .as_integer()
+                    .expect("typed embedding indices"),
+            )
+            .ok(),
+        }
+    }
+
+    fn at(self, offset: usize) -> usize {
+        self.checked_at(offset).expect("validated embedding index")
     }
 }
 
@@ -136,13 +154,26 @@ pub(crate) fn embedding_lookup_with_budget(
     let shape = &shape[..table.rank()];
     let count = crate::value::tensor_element_count(shape).expect("validated lookup shape");
     budget.charge(count as u64 * 2 + indices.len() as u64, Span::default())?;
-    let mut output = buffer(count, budget, Span::default())?;
-    if count != 0 {
-        let row = count / indices.len();
-        for offset in 0..indices.len() {
-            let start = indices.at(offset) * row;
-            output.extend_from_slice(&table.cells()[start..start + row]);
+    if count == 0 {
+        return finish(Vec::new(), shape);
+    }
+    let row = count / indices.len();
+    // Copy small slices rather than retaining a large table transitively.
+    // Avoid overflow in the density comparison even for host-created Vecs.
+    if count >= table.as_vector().backing_capacity().div_ceil(4) {
+        if let Some(first) = indices.contiguous_start() {
+            let visible = table
+                .as_vector()
+                .window(first * row, count)
+                .expect("validated embedding interval");
+            return Ok(NumericTensor::from_vector(visible, shape)
+                .expect("validated embedding lookup shape"));
         }
+    }
+    let mut output = buffer(count, budget, Span::default())?;
+    for offset in 0..indices.len() {
+        let start = indices.at(offset) * row;
+        output.extend_from_slice(&table.cells()[start..start + row]);
     }
     finish(output, shape)
 }
@@ -204,14 +235,24 @@ pub(crate) fn embedding_lookup_backward_with_budget(
     finish(output, table_shape)
 }
 
-fn validate_offsets(offsets: &[usize], index_count: usize) -> Result<(), Diagnostic> {
-    if offsets.len() < 2 || offsets[0] != 0 || *offsets.last().unwrap() != index_count {
+fn validate_offsets(offsets: LookupIndices<'_>, index_count: usize) -> Result<(), Diagnostic> {
+    if offsets.len() < 2
+        || offsets.checked_at(0) != Some(0)
+        || offsets.checked_at(offsets.len() - 1) != Some(index_count)
+    {
         return Err(shape_error(
             "embedding bag offsets must start at zero and end at the index count",
         ));
     }
-    if offsets.windows(2).any(|pair| pair[0] > pair[1]) {
-        return Err(shape_error("embedding bag offsets must be nondecreasing"));
+    let mut previous = 0;
+    for index in 1..offsets.len() {
+        let Some(current) = offsets.checked_at(index) else {
+            return Err(shape_error("embedding bag offsets must be nonnegative"));
+        };
+        if current < previous {
+            return Err(shape_error("embedding bag offsets must be nondecreasing"));
+        }
+        previous = current;
     }
     Ok(())
 }
@@ -228,18 +269,24 @@ pub fn embedding_bag(
     limits: TensorLimits,
 ) -> Result<NumericTensor, Diagnostic> {
     let mut budget = limits.budget();
-    embedding_bag_with_budget(table, indices, offsets, mode, &mut budget)
+    embedding_bag_with_budget(
+        table,
+        LookupIndices::Host(indices),
+        LookupIndices::Host(offsets),
+        mode,
+        &mut budget,
+    )
 }
 
 pub(crate) fn embedding_bag_with_budget(
     table: &NumericTensor,
-    indices: &[usize],
-    offsets: &[usize],
+    indices: LookupIndices<'_>,
+    offsets: LookupIndices<'_>,
     mode: EmbeddingBagMode,
     budget: &mut Budget,
 ) -> Result<NumericTensor, Diagnostic> {
     let (vocabulary, row) = row_geometry(table)?;
-    validate_indices(indices, vocabulary)?;
+    indices.validate(vocabulary)?;
     validate_offsets(offsets, indices.len())?;
     let bags = offsets.len() - 1;
     let shape = bag_shape(table, bags)?;
@@ -252,12 +299,12 @@ pub(crate) fn embedding_bag_with_budget(
     )?;
     let mut output = buffer(count, budget, Span::default())?;
     for bag in 0..bags {
-        let range = offsets[bag]..offsets[bag + 1];
+        let range = offsets.at(bag)..offsets.at(bag + 1);
         let members = range.len();
         for cell in 0..row {
             let terms = range
                 .clone()
-                .map(|selection| Ok(table.cells()[indices[selection] * row + cell].get()));
+                .map(|selection| Ok(table.cells()[indices.at(selection) * row + cell].get()));
             let mut value = compensated(terms, Span::default())?;
             if mode == EmbeddingBagMode::Mean && members != 0 {
                 value /= members as f64;
@@ -277,13 +324,20 @@ pub fn embedding_bag_backward(
     limits: TensorLimits,
 ) -> Result<NumericTensor, Diagnostic> {
     let mut budget = limits.budget();
-    embedding_bag_backward_with_budget(table_shape, indices, offsets, mode, upstream, &mut budget)
+    embedding_bag_backward_with_budget(
+        table_shape,
+        LookupIndices::Host(indices),
+        LookupIndices::Host(offsets),
+        mode,
+        upstream,
+        &mut budget,
+    )
 }
 
 pub(crate) fn embedding_bag_backward_with_budget(
     table_shape: &[usize],
-    indices: &[usize],
-    offsets: &[usize],
+    indices: LookupIndices<'_>,
+    offsets: LookupIndices<'_>,
     mode: EmbeddingBagMode,
     upstream: &NumericTensor,
     budget: &mut Budget,
@@ -296,7 +350,7 @@ pub(crate) fn embedding_bag_backward_with_budget(
     let vocabulary = table_shape[0];
     let row = crate::value::tensor_element_count(&table_shape[1..])
         .ok_or_else(|| length_error(Span::default()))?;
-    validate_indices(indices, vocabulary)?;
+    indices.validate(vocabulary)?;
     validate_offsets(offsets, indices.len())?;
     let bags = offsets.len() - 1;
     let mut expected = [0; MAX_TENSOR_RANK];
@@ -317,15 +371,16 @@ pub(crate) fn embedding_bag_backward_with_budget(
     let mut output = buffer(table_count, budget, Span::default())?;
     output.resize(table_count, zero);
     for bag in 0..bags {
-        let start = offsets[bag];
-        let end = offsets[bag + 1];
+        let start = offsets.at(bag);
+        let end = offsets.at(bag + 1);
         let members = end - start;
         let factor = if mode == EmbeddingBagMode::Mean && members != 0 {
             1.0 / members as f64
         } else {
             1.0
         };
-        for &index in &indices[start..end] {
+        for selection in start..end {
+            let index = indices.at(selection);
             for cell in 0..row {
                 let destination = index * row + cell;
                 let contribution = upstream.cells()[bag * row + cell].get() * factor;

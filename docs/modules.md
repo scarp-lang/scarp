@@ -91,6 +91,9 @@ Canonicalization rejects symlinks resolving outside the root and deduplicates
 aliases of the same canonical path. Distinct hard-link paths are distinct
 identities. File case follows the host filesystem's canonicalization behavior.
 The entry path uses native OS encoding and need not have a `.srp` extension.
+When an in-root alias reaches an importing file, its canonical parent stays
+a native path. On Unix, a literal backslash or a non-Unicode byte in that
+directory name is not treated as portable import syntax.
 
 The filesystem loader assumes a trusted source tree. Its path checks are not a
 race-proof sandbox against someone concurrently replacing directories or

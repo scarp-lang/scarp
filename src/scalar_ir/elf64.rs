@@ -347,6 +347,10 @@ impl Code {
         self.push(&[0x48, 0x85, 0xc9])?; // test rcx, rcx
         self.branch_to_failure(Condition::Equal, CHECKED_KERNEL_DIVISION_BY_ZERO, span_id)?;
 
+        if self.compact_fixed_lanes() {
+            return self.compact_signed_division(remainder, minimum, span_id);
+        }
+
         // The quotient must fit the source width even when only RDX is used.
         self.push(&[0x48, 0x83, 0xf9, 0xff])?; // cmp rcx, -1
         let ordinary_divisor = self.near_branch(Condition::NotEqual)?;
@@ -356,6 +360,58 @@ impl Code {
         self.branch_to_failure(Condition::Equal, CHECKED_KERNEL_INTEGER_OVERFLOW, span_id)?;
         let division = self.data.len();
         patch_forward_branch(&mut self.data, ordinary_divisor, division)?;
+        self.emit_signed_divide(remainder)
+    }
+
+    /// Both divisor failures continue to share the original source span ID.
+    fn compact_signed_division(
+        &mut self,
+        remainder: bool,
+        minimum: i64,
+        span_id: u32,
+    ) -> Result<(), Diagnostic> {
+        self.push(&[0x48, 0x83, 0xf9, 0xff])?; // cmp rcx, -1
+        self.push(&[0x75, 0])?; // jne ordinary divisor (patched below)
+        let ordinary = self.data.len() - 1;
+
+        if minimum == i64::MIN {
+            // For a full-width divisor of -1, NEG computes the quotient
+            // and sets OF exactly for MIN / -1. Even the remainder must
+            // diagnose that overflow before returning its otherwise-zero value.
+            self.push(&[0x48, 0xf7, 0xd8])?; // neg rax
+            self.branch_to_failure(
+                Condition::Overflow,
+                CHECKED_KERNEL_INTEGER_OVERFLOW,
+                span_id,
+            )?;
+            if remainder {
+                self.push(&[0x31, 0xc0])?; // xor eax, eax
+            }
+            self.push(&[0xeb, 0])?; // jmp done (patched below)
+            let done = self.data.len() - 1;
+            let divide = self.data.len();
+            patch_short_forward_branch(&mut self.data, ordinary, divide)?;
+            self.emit_signed_divide(remainder)?;
+            let end = self.data.len();
+            patch_short_forward_branch(&mut self.data, done, end)
+        } else {
+            // Narrow values are already canonical sign-extended. Their
+            // minimum fits a sign-extended x86 CMP immediate.
+            if let Ok(imm) = i8::try_from(minimum) {
+                self.push(&[0x48, 0x83, 0xf8, imm as u8])?;
+            } else {
+                let imm = i32::try_from(minimum).map_err(|_| failure())?;
+                self.push(&[0x48, 0x3d])?; // cmp rax, sign-extended imm32
+                self.push(&imm.to_le_bytes())?;
+            }
+            self.branch_to_failure(Condition::Equal, CHECKED_KERNEL_INTEGER_OVERFLOW, span_id)?;
+            let divide = self.data.len();
+            patch_short_forward_branch(&mut self.data, ordinary, divide)?;
+            self.emit_signed_divide(remainder)
+        }
+    }
+
+    fn emit_signed_divide(&mut self, remainder: bool) -> Result<(), Diagnostic> {
         self.push(&[0x48, 0x99])?; // cqo (sign-extend RAX into RDX:RAX)
         self.push(&[0x48, 0xf7, 0xf9])?; // idiv rcx
         if remainder {
@@ -455,6 +511,24 @@ fn comparison_condition(op: BinaryOperator, signed: bool, when_true: bool) -> Op
         (Op::GreaterEqual, false) => Condition::AboveEqual,
         _ => return None,
     })
+}
+
+/// Patch a local, forward one-byte displacement without silently wrapping.
+fn patch_short_forward_branch(
+    code: &mut [u8],
+    displacement: usize,
+    target: usize,
+) -> Result<(), Diagnostic> {
+    if target > code.len() {
+        return Err(failure());
+    }
+    let offset = displacement
+        .checked_add(1)
+        .and_then(|end| target.checked_sub(end))
+        .and_then(|offset| i8::try_from(offset).ok())
+        .ok_or_else(failure)?;
+    *code.get_mut(displacement).ok_or_else(failure)? = offset as u8;
+    Ok(())
 }
 
 fn patch_forward_branch(
@@ -1506,6 +1580,59 @@ fn object_with_entry(
 #[cfg(test)]
 mod encoding_tests {
     use super::*;
+
+    #[test]
+    fn local_division_branches_never_wrap_displacements() {
+        let mut code = [0_u8; 130];
+        patch_short_forward_branch(&mut code, 0, 128).unwrap();
+        assert_eq!(code[0], 127);
+        assert!(patch_short_forward_branch(&mut code, 0, 129).is_err());
+        assert!(patch_short_forward_branch(&mut code, 1, 1).is_err());
+        assert!(patch_short_forward_branch(&mut code, 129, 131).is_err());
+        assert!(patch_short_forward_branch(&mut code, usize::MAX, 130).is_err());
+        patch_short_forward_branch(&mut code, 129, 130).unwrap();
+        assert_eq!(code[129], 0);
+    }
+
+    #[test]
+    fn compact_signed_division_shares_the_failure_span_and_excludes_legacy() {
+        let span = Span::new(18, 19);
+        for remainder in [false, true] {
+            for (minimum, expected) in [
+                (i64::MIN, &[0x48, 0xf7, 0xd8][..]), // neg rax
+                (-128, &[0x48, 0x83, 0xf8, 0x80][..]),
+                (-32768, &[0x48, 0x3d, 0, 0x80, 0xff, 0xff][..]),
+                (-2147483648, &[0x48, 0x3d, 0, 0, 0, 0x80][..]),
+            ] {
+                let mut hosted = Code::new(1, true).unwrap();
+                hosted.metered = true;
+                hosted.signed_division(remainder, minimum, span).unwrap();
+                assert_eq!(hosted.failure_spans, [span]);
+                assert_eq!(hosted.branches_to_failure.len(), 2);
+                assert!(hosted
+                    .data
+                    .windows(expected.len())
+                    .any(|bytes| bytes == expected));
+                for (profile, metered) in [
+                    (NativeProfile::Scalar, false),
+                    (NativeProfile::Firmware, true),
+                    (NativeProfile::Kernel, true),
+                ] {
+                    let mut legacy = Code::new(1, true).unwrap();
+                    legacy.profile = profile;
+                    legacy.metered = metered;
+                    legacy.signed_division(remainder, minimum, span).unwrap();
+                    assert_eq!(legacy.failure_spans, [span]);
+                    assert_eq!(legacy.branches_to_failure.len(), 2);
+                    assert!(hosted.data.len() < legacy.data.len());
+                    assert!(!legacy
+                        .data
+                        .windows(expected.len())
+                        .any(|bytes| bytes == expected));
+                }
+            }
+        }
+    }
 
     #[test]
     fn hosted_narrow_normalization_uses_single_flag_neutral_instructions() {

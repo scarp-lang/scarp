@@ -330,21 +330,36 @@ impl FileSourceLoader {
 }
 impl SourceLoader for FileSourceLoader {
     fn resolve(&self, importer: Option<&str>, specifier: &str) -> Result<String, SourceLoadError> {
-        let base = if let Some(importer) = importer {
+        let mut relative = if let Some(importer) = importer {
             let importing_path = self.path(importer);
             let parent = importing_path
                 .parent()
                 .ok_or_else(|| path_error("importing source has no parent"))?;
+            // Only the user-written specifier uses portable slash syntax.
+            // A parent obtained from a canonical native identity can
+            // contain non-Unicode components or Unix literal backslashes.
             parent
                 .strip_prefix(&self.root)
                 .map_err(|_| path_error("importer is outside the trusted source root"))?
-                .to_str()
-                .ok_or_else(|| path_error("source paths must be valid Unicode"))?
-                .replace('\\', "/")
+                .to_path_buf()
         } else {
-            String::new()
+            PathBuf::new()
         };
-        let relative = relative_path(&base, specifier, importer.is_some())?;
+        validate_path(specifier, importer.is_some())?;
+        for part in specifier.split('/') {
+            match part {
+                "." => {}
+                ".." => {
+                    if !relative.pop() {
+                        return Err(path_error("module path escapes the trusted source root"));
+                    }
+                }
+                name => relative.push(name),
+            }
+        }
+        if relative.as_os_str().is_empty() {
+            return Err(path_error("module path must identify a source file"));
+        }
         self.identify(&self.root.join(relative))
     }
     fn load(&self, identity: &str, max_bytes: usize) -> Result<String, SourceLoadError> {

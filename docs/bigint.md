@@ -117,6 +117,17 @@ bounded Jacobi algorithm on the odd part. It does not factor the odd part
 and is variable-time. Like Jacobi, a result of `1` for a composite
 denominator is not by itself proof of a quadratic residue.
 
+### Catalan numbers (development)
+
+`bigint_catalan(n) -> bigint` gives the standard Catalan sequence,
+including `bigint_catalan(0) = 1` and `bigint_catalan(9) = 4862`.
+It accepts nonnegative `integer` indices, and returns an exact BigInt.
+
+The cancelled recurrence divides before multiplying. It does not expand
+the generally larger central binomial coefficient, so the configured
+digit limit can equal the Catalan result's exact size. Work and mutable
+limb allocations are charged under the normal BigInt limits.
+
 ### Prime factors of a binomial coefficient (development)
 
 `bigint_binomial_prime_valuation(n, k, p) -> integer` returns the exponent

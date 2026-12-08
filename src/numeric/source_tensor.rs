@@ -12,7 +12,7 @@ use crate::{
     value::{NumericTensor, TensorValue, Value, ValueType, MAX_TENSOR_RANK},
 };
 
-use super::tensor::pairwise::PairwiseMetric;
+use super::tensor::{embedding::EmbeddingBagMode, pairwise::PairwiseMetric};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum TensorCall {
@@ -27,6 +27,8 @@ pub(crate) enum TensorCall {
     ClassTopK,
     EmbeddingLookup,
     EmbeddingLookupBackward,
+    EmbeddingBag(EmbeddingBagMode),
+    EmbeddingBagBackward(EmbeddingBagMode),
     Pairwise(PairwiseMetric),
     PairwiseBackward(PairwiseMetric),
     Unary(TensorUnary),
@@ -74,6 +76,11 @@ pub(crate) enum TensorCall {
     Conv1d,
     Conv1dBackward,
     ConvTranspose1d,
+    ConvTranspose1dBackward,
+    ResizeLinear,
+    ResizeLinearBackward,
+    ResizeBilinear,
+    ResizeBilinearBackward,
     Conv2d,
     Conv2dBackward,
     AveragePool1d,
@@ -137,6 +144,12 @@ impl TensorCall {
             ("tensor_class_topk", false) => Self::ClassTopK,
             ("tensor_embedding_lookup", false) => Self::EmbeddingLookup,
             ("tensor_embedding_lookup", true) => Self::EmbeddingLookupBackward,
+            ("tensor_embedding_bag_sum", false) => Self::EmbeddingBag(EmbeddingBagMode::Sum),
+            ("tensor_embedding_bag_mean", false) => Self::EmbeddingBag(EmbeddingBagMode::Mean),
+            ("tensor_embedding_bag_sum", true) => Self::EmbeddingBagBackward(EmbeddingBagMode::Sum),
+            ("tensor_embedding_bag_mean", true) => {
+                Self::EmbeddingBagBackward(EmbeddingBagMode::Mean)
+            }
             ("tensor_pairwise_sq_l2", false) => Self::Pairwise(PairwiseMetric::SquaredEuclidean),
             ("tensor_pairwise_l2", false) => Self::Pairwise(PairwiseMetric::Euclidean),
             ("tensor_pairwise_cosine", false) => Self::Pairwise(PairwiseMetric::CosineSimilarity),
@@ -191,6 +204,11 @@ impl TensorCall {
             ("tensor_roll_axis", false) => Self::RollAxis,
             ("tensor_conv1d", false) => Self::Conv1d,
             ("tensor_conv_transpose1d", false) => Self::ConvTranspose1d,
+            ("tensor_conv_transpose1d", true) => Self::ConvTranspose1dBackward,
+            ("tensor_resize_linear", false) => Self::ResizeLinear,
+            ("tensor_resize_linear", true) => Self::ResizeLinearBackward,
+            ("tensor_resize_bilinear", false) => Self::ResizeBilinear,
+            ("tensor_resize_bilinear", true) => Self::ResizeBilinearBackward,
             ("tensor_conv2d", false) => Self::Conv2d,
             ("tensor_avg_pool1d", false) => Self::AveragePool1d,
             ("tensor_max_pool1d", false) => Self::MaxPool1d,
@@ -227,14 +245,20 @@ impl TensorCall {
     ) -> Result<SourceType, Diagnostic> {
         let exact = match self {
             Self::PadAxis | Self::PadAxisBackward | Self::AttentionBackward => 5..=5,
-            Self::Attention | Self::SoftmaxCrossEntropyBackward => 4..=4,
-            Self::SoftmaxCrossEntropy => 3..=3,
+            Self::Attention | Self::SoftmaxCrossEntropyBackward | Self::EmbeddingBagBackward(_) => {
+                4..=4
+            }
+            Self::SoftmaxCrossEntropy | Self::EmbeddingBag(_) => 3..=3,
             Self::RepeatAxis | Self::RollAxis => 3..=3,
             Self::RepeatAxisBackward | Self::RollAxisBackward => 4..=4,
             Self::Loss(_) => 2..=2,
             Self::LossBackward(_) => 3..=3,
             Self::Conv1d => 6..=6,
             Self::Conv1dBackward | Self::ConvTranspose1d => 7..=7,
+            Self::ConvTranspose1dBackward => 8..=8,
+            Self::ResizeLinear => 3..=3,
+            Self::ResizeLinearBackward | Self::ResizeBilinear => 4..=4,
+            Self::ResizeBilinearBackward => 5..=5,
             Self::Conv2d => 10..=10,
             Self::Conv2dBackward => 11..=11,
             Self::AveragePool1d => 5..=5,
@@ -320,22 +344,50 @@ impl TensorCall {
                     source_shape(&result, span)
                 }
             }
-            Self::EmbeddingLookup | Self::EmbeddingLookupBackward => {
-                let index = arguments[1].expression;
-                let index_span = syntax.nodes()[index].span;
-                let indices = types[index].as_array().ok_or_else(|| {
-                    Diagnostic::new(
-                        DiagnosticKind::TypeMismatch,
+            Self::EmbeddingLookup
+            | Self::EmbeddingLookupBackward
+            | Self::EmbeddingBag(_)
+            | Self::EmbeddingBagBackward(_) => {
+                let fixed_integers = |argument: usize| -> Result<usize, Diagnostic> {
+                    let index = arguments[argument].expression;
+                    let index_span = syntax.nodes()[index].span;
+                    let indices = types[index].as_array().ok_or_else(|| {
+                        Diagnostic::new(
+                            DiagnosticKind::TypeMismatch,
+                            index_span,
+                            "embedding indices and offsets require fixed arrays of integer",
+                        )
+                    })?;
+                    crate::resolver::require_type(
+                        indices.element(),
+                        ValueType::Integer,
                         index_span,
-                        "embedding indices require a fixed array of integer",
-                    )
-                })?;
-                crate::resolver::require_type(indices.element(), ValueType::Integer, index_span)?;
-                let dimensions = tensor::embedding::lookup_shape(shape, indices.len())
+                    )?;
+                    Ok(indices.len())
+                };
+                let count = fixed_integers(1)?;
+                let dimensions =
+                    if matches!(self, Self::EmbeddingBag(_) | Self::EmbeddingBagBackward(_)) {
+                        let offsets = fixed_integers(2)?;
+                        if offsets < 2 {
+                            return Err(shape_error(
+                                span,
+                                "embedding bag needs at least two offsets",
+                            ));
+                        }
+                        tensor::embedding::lookup_shape(shape, offsets - 1)
+                    } else {
+                        tensor::embedding::lookup_shape(shape, count)
+                    }
                     .map_err(|error| shape_error(span, error.message))?;
                 let result = &dimensions[..shape.len()];
-                if matches!(self, Self::EmbeddingLookupBackward) {
-                    same_shape(result, operand(2)?, span)?;
+                let upstream = match self {
+                    Self::EmbeddingLookupBackward => Some(2),
+                    Self::EmbeddingBagBackward(_) => Some(3),
+                    _ => None,
+                };
+                if let Some(upstream) = upstream {
+                    same_shape(result, operand(upstream)?, span)?;
                     Ok(types[arguments[0].expression].clone())
                 } else {
                     source_shape(result, span)
@@ -699,7 +751,37 @@ impl TensorCall {
                     Ok(result)
                 }
             }
-            Self::ConvTranspose1d => {
+            Self::ResizeLinear
+            | Self::ResizeLinearBackward
+            | Self::ResizeBilinear
+            | Self::ResizeBilinearBackward => {
+                let axis = static_axis(syntax, arguments[1].expression)?;
+                let bilinear = matches!(self, Self::ResizeBilinear | Self::ResizeBilinearBackward);
+                let expected = if bilinear {
+                    let width = static_axis(syntax, arguments[2].expression)?;
+                    tensor::resample::replaced_last_two(shape, axis, width)
+                } else {
+                    tensor::resample::replaced_last(shape, axis)
+                }
+                .map_err(|error| shape_error(span, error.message))?;
+                let align = if bilinear { 3 } else { 2 };
+                let flag = arguments[align].expression;
+                crate::resolver::require_type(
+                    &types[flag],
+                    ValueType::Boolean,
+                    syntax.nodes()[flag].span,
+                )?;
+                if matches!(
+                    self,
+                    Self::ResizeLinearBackward | Self::ResizeBilinearBackward
+                ) {
+                    same_shape(&expected, operand(align + 1)?, span)?;
+                    Ok(types[arguments[0].expression].clone())
+                } else {
+                    source_shape(&expected, span)
+                }
+            }
+            Self::ConvTranspose1d | Self::ConvTranspose1dBackward => {
                 let kernel = operand(1)?;
                 if shape.is_empty() {
                     return Err(shape_error(
@@ -728,7 +810,16 @@ impl TensorCall {
                 )
                 .map_err(|error| shape_error(span, error.message))?;
                 same_shape(&forward[..rank], shape, span)?;
-                Ok(original_type)
+                if matches!(self, Self::ConvTranspose1dBackward) {
+                    same_shape(&original[..shape.len()], operand(7)?, span)?;
+                    Ok(SourceType::tuple(vec![
+                        types[arguments[0].expression].clone(),
+                        types[arguments[1].expression].clone(),
+                    ])
+                    .expect("two transposed convolution gradients fit the tuple"))
+                } else {
+                    Ok(original_type)
+                }
             }
             Self::Conv2d | Self::Conv2dBackward => {
                 let kernel = operand(1)?;
@@ -890,6 +981,15 @@ impl TensorCall {
         let axis_arg = |index: usize| {
             usize::try_from(args[index].as_integer().expect("typed axis")).expect("checked axis")
         };
+        let embedding_indices = |index: usize| {
+            tensor::embedding::LookupIndices::Source(
+                args[index]
+                    .as_array()
+                    .expect("typed embedding indices")
+                    .elements(),
+            )
+        };
+        let boolean_arg = |index: usize| args[index].as_boolean().expect("typed Boolean argument");
         let result = match self {
             Self::Pairwise(metric) => {
                 tensor::pairwise::pairwise_with_budget(metric, input, tensor_arg(1), budget)?
@@ -924,6 +1024,23 @@ impl TensorCall {
                             .elements(),
                     ),
                     tensor_arg(2),
+                    budget,
+                )?
+            }
+            Self::EmbeddingBag(mode) => tensor::embedding::embedding_bag_with_budget(
+                input,
+                embedding_indices(1),
+                embedding_indices(2),
+                mode,
+                budget,
+            )?,
+            Self::EmbeddingBagBackward(mode) => {
+                tensor::embedding::embedding_bag_backward_with_budget(
+                    input.shape(),
+                    embedding_indices(1),
+                    embedding_indices(2),
+                    mode,
+                    tensor_arg(3),
                     budget,
                 )?
             }
@@ -1180,6 +1297,34 @@ impl TensorCall {
                 axis_arg(5),
                 budget,
             )?,
+            Self::ResizeLinear => tensor::resample::resize_linear_with_budget(
+                input,
+                axis_arg(1),
+                boolean_arg(2),
+                budget,
+            )?,
+            Self::ResizeLinearBackward => tensor::resample::resize_linear_backward_with_budget(
+                input.shape(),
+                axis_arg(1),
+                boolean_arg(2),
+                tensor_arg(3),
+                budget,
+            )?,
+            Self::ResizeBilinear => tensor::resample::resize_bilinear_with_budget(
+                input,
+                axis_arg(1),
+                axis_arg(2),
+                boolean_arg(3),
+                budget,
+            )?,
+            Self::ResizeBilinearBackward => tensor::resample::resize_bilinear_backward_with_budget(
+                input.shape(),
+                axis_arg(1),
+                axis_arg(2),
+                boolean_arg(3),
+                tensor_arg(4),
+                budget,
+            )?,
             Self::ConvTranspose1d => tensor::conv_transpose1d_with_budget(
                 input,
                 tensor_arg(1),
@@ -1190,6 +1335,20 @@ impl TensorCall {
                 axis_arg(6),
                 budget,
             )?,
+            Self::ConvTranspose1dBackward => {
+                let (a, b) = tensor::conv_transpose1d_backward_with_budget(
+                    input,
+                    tensor_arg(1),
+                    axis_arg(2),
+                    axis_arg(3),
+                    axis_arg(4),
+                    axis_arg(5),
+                    axis_arg(6),
+                    tensor_arg(7),
+                    budget,
+                )?;
+                return crate::evaluator::make_tuple([wrap(a), wrap(b)], budget, span);
+            }
             Self::Conv2d => tensor::conv2d_with_budget(
                 input,
                 tensor_arg(1),

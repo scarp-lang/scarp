@@ -155,3 +155,114 @@ fn project_execution_accepts_the_same_explicit_input_file() {
         assert!(result.stderr.is_empty());
     }
 }
+
+#[test]
+fn explicitly_selected_directory_is_rejected_even_when_the_program_never_reads() {
+    let fixture = Fixture::new();
+    let project = fixture.0.join("project नमस्ते");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(
+        project.join("scarp.project"),
+        "project \"input-selection\" { version: \"0.1.0\" entry: \"src/main.srp\" type: \"application\" }",
+    ).unwrap();
+    let source = project.join("src/main.srp");
+    let directory = fixture.0.join("not input 🌍");
+    fs::create_dir(&directory).unwrap();
+    for source_text in [
+        "print(\"must not run\");",
+        "print(\"must not run\"); print(read_line());",
+    ] {
+        fs::write(&source, source_text).unwrap();
+        for (verb, target) in [
+            ("exec", &source),
+            ("run", &source),
+            ("exec", &project),
+            ("launch", &project),
+        ] {
+            for mode in ["text", "json"] {
+                // Interactive would make flushes visible once evaluation starts.
+                let interactive = Command::new(env!("CARGO_BIN_EXE_scarp"))
+                    .arg(verb)
+                    .arg("--interactive")
+                    .arg(format!("--diagnostic-format={mode}"))
+                    .arg("--input-file")
+                    .arg(&directory)
+                    .arg(target)
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    interactive.status.code(),
+                    Some(1),
+                    "{verb}, {mode}: {interactive:?}"
+                );
+                assert!(interactive.stdout.is_empty(), "{interactive:?}");
+                let stderr = std::str::from_utf8(&interactive.stderr).unwrap();
+                assert!(stderr.contains("could not open input file"), "{stderr}");
+                assert!(stderr.contains("not a regular file"), "{stderr}");
+                assert!(stderr.contains("not input 🌍"), "{stderr}");
+                if mode == "json" {
+                    assert!(stderr.starts_with(
+                        "{\"schema_version\":1,\"severity\":\"error\",\"code\":null,"
+                    ));
+                    assert!(
+                        stderr.contains("\"primary\":null,\"related\":[]"),
+                        "{stderr}"
+                    );
+                    assert_eq!(stderr.lines().count(), 1);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_input_file_does_not_change_static_source_diagnostic_precedence() {
+    let fixture = Fixture::new();
+    let source = fixture.file("invalid-source.srp", b"print(@);");
+    let result = Command::new(env!("CARGO_BIN_EXE_scarp"))
+        .args(["exec", "--diagnostic-format=json", "--input-file"])
+        .arg(&fixture.0)
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    let stderr = std::str::from_utf8(&result.stderr).unwrap();
+    assert!(stderr.contains("\"code\":\"E0001\""), "{stderr}");
+    assert!(!stderr.contains("could not open input file"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn links_to_regular_input_files_keep_working_but_directory_aliases_fail() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let source = fixture.file("app.srp", b"print(read_line());");
+    fixture.file("content.txt", "वास्तविक 🌏\r\n".as_bytes());
+    let file_alias = fixture.0.join("alias.txt");
+    let directory_alias = fixture.0.join("directory-alias.txt");
+    symlink("content.txt", &file_alias).unwrap();
+    symlink(".", &directory_alias).unwrap();
+
+    let run = |input: &PathBuf| {
+        Command::new(env!("CARGO_BIN_EXE_scarp"))
+            .args(["exec", "--input-file"])
+            .arg(input)
+            .arg(&source)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let valid = run(&file_alias);
+    assert!(valid.status.success(), "{valid:?}");
+    assert_eq!(valid.stdout, "वास्तविक 🌏\n".as_bytes());
+    assert!(valid.stderr.is_empty());
+
+    let invalid = run(&directory_alias);
+    assert_eq!(invalid.status.code(), Some(1), "{invalid:?}");
+    assert!(invalid.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr).contains("not a regular file"),
+        "{invalid:?}"
+    );
+}

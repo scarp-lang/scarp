@@ -550,3 +550,86 @@ fn inspection_cli_handles_native_non_unicode_entry_paths_according_to_the_filesy
         Err(error) => panic!("could not create native-path fixture: {error}"),
     }
 }
+
+#[cfg(unix)]
+fn native_importer_fixture(fixture: &Fixture, directory: &Path) -> PathBuf {
+    use std::os::unix::fs::symlink;
+    let nested = directory.join("group");
+    fs::create_dir_all(&nested).unwrap();
+    let actual = nested.join("main.srp");
+    fs::write(
+        &actual,
+        "import \"./empty/../sibling.srp\" as peer; import \"../../shared.srp\" as shared; print(peer.value + shared.value);",
+    ).unwrap();
+    fs::write(nested.join("sibling.srp"), "pub bind value=42;").unwrap();
+    fixture.file("shared.srp", "pub bind value=7;");
+    let entry = fixture.directory.join("entry alias.srp");
+    symlink(actual, &entry).unwrap();
+    entry
+}
+
+#[cfg(unix)]
+fn check_native_importer(fixture: &Fixture, entry: &Path) {
+    let loader = modules::FileSourceLoader::new(&fixture.directory).unwrap();
+    let program =
+        modules::compile_with_loader("entry alias.srp", &loader, ModuleLimits::default()).unwrap();
+    let mut output = Vec::new();
+    program
+        .execute(
+            &mut output,
+            &mut std::io::sink(),
+            ExecutionOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(output, b"49\n");
+    assert_eq!(program.sources().files().len(), 3);
+
+    for args in [
+        &["exec"][..],
+        &["verify"][..],
+        &["inspect", "modules", "--json"][..],
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_scarp"))
+            .args(args)
+            .arg(entry)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{args:?}: {result:?}");
+        assert!(result.stderr.is_empty(), "{args:?}: {result:?}");
+        match args[0] {
+            "exec" => assert_eq!(result.stdout, b"49\n"),
+            "verify" => assert!(result.stdout.is_empty()),
+            _ => assert!(String::from_utf8_lossy(&result.stdout).contains("sibling.srp")),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn portable_imports_keep_a_native_literal_backslash_in_the_importer_parent() {
+    let fixture = Fixture::new();
+    let folder = fixture.directory.join("example\\directory");
+    let entry = native_importer_fixture(&fixture, &folder);
+    // These are separate, ordinary host paths: the literal backslash does
+    // not separate directories on Unix, even when resolving a source alias.
+    fixture.file("example/directory/group/sibling.srp", "pub bind value=90;");
+    fixture.file("example/shared.srp", "pub bind value=10;");
+    check_native_importer(&fixture, &entry);
+}
+
+#[cfg(unix)]
+#[test]
+fn portable_imports_keep_a_native_non_unicode_importer_parent() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    let fixture = Fixture::new();
+    let folder = fixture
+        .directory
+        .join(OsString::from_vec(b"example-\xff".to_vec()));
+    match fs::create_dir(&folder) {
+        Ok(()) => {}
+        Err(error) if cfg!(target_os = "macos") && error.raw_os_error() == Some(92) => return,
+        Err(error) => panic!("could not create native directory fixture: {error}"),
+    }
+    let entry = native_importer_fixture(&fixture, &folder);
+    check_native_importer(&fixture, &entry);
+}

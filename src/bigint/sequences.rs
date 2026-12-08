@@ -83,6 +83,53 @@ impl BigInt {
         finish(result, false, budget, span)
     }
 
+    /// The nth Catalan number, without forming C(2n,n) or a factorial.
+    pub(crate) fn catalan(n: i64, budget: &mut Budget, span: Span) -> Result<Self, Diagnostic> {
+        let n = u64::try_from(n)
+            .map_err(|_| domain(span, "bigint_catalan requires a nonnegative index"))?;
+        if n < 2 {
+            return Self::from_integer(1, budget, span);
+        }
+
+        // C(4)=14, and C(i)/C(i-1) >= 3 for i >= 5. Since 3^20 > 10^9,
+        // floor(9*(n-4)/20)+2 is a conservative digit bound for n >= 4.
+        // Evaluate the bound at full word width before forming 4*i-2.
+        let lower = if n >= 4 {
+            u128::from(n - 4) * 9 / 20 + 2
+        } else {
+            1
+        };
+        let lower = usize::try_from(lower).unwrap_or(usize::MAX);
+        budget.check_bigint_digits(lower, span)?;
+        let minimum_payload = lower
+            .div_ceil(9)
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| allocation(span))?;
+        budget.check_bigint_allocation(minimum_payload, span)?;
+
+        // Passing the digit ceiling above implies n < 2^32 on every
+        // supported host. Neither denominator nor numerator can overflow.
+        let mut result = buffer(1, budget, span)?;
+        result.push(1);
+        for i in 2..=n {
+            budget.charge(4, span)?;
+            let denominator = i + 1;
+            let numerator = 4 * i - 2;
+            // gcd(4*i-2,i+1) = gcd(6,i+1). Cancel these word factors
+            // first. Integrality then forces the residual denominator
+            // to divide the old Catalan number, not the larger product.
+            let common = (if denominator % 2 == 0 { 2 } else { 1 })
+                * if denominator % 3 == 0 { 3 } else { 1 };
+            let divisor = denominator / common;
+            if divisor != 1 {
+                divide_selection_limb_buffer(&mut result, divisor, budget, span)?;
+            }
+            multiply_selection_limb_buffer(&mut result, numerator / common, budget, span)?;
+            budget.check_bigint_digits(digits(&result), span)?;
+        }
+        finish(result, false, budget, span)
+    }
+
     pub(crate) fn permutation(
         n: i64,
         k: i64,

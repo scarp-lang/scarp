@@ -234,6 +234,8 @@ pub enum MatchLiteral {
         magnitude: u128,
     },
     IntegerRange(Box<MatchIntegerRange>),
+    Decimal(crate::decimal::Decimal),
+    DecimalRange(Box<MatchDecimalRange>),
     Text(String),
 }
 
@@ -257,6 +259,13 @@ impl MatchIntegerEndpoint {
     }
 }
 
+/// Canonical decimal bounds and their individual source spans.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchDecimalRange {
+    pub lower: (crate::decimal::Decimal, Span),
+    pub upper: (crate::decimal::Decimal, Span),
+}
+
 /// Exact signed comparison without narrowing u128 or negating i128::MIN.
 pub(crate) fn compare_match_integers(
     (left_negative, left): (bool, u128),
@@ -271,6 +280,10 @@ pub(crate) fn compare_match_integers(
 }
 
 impl MatchLiteral {
+    pub(crate) fn is_range(&self) -> bool {
+        matches!(self, Self::IntegerRange(_) | Self::DecimalRange(_))
+    }
+
     pub(crate) fn integer_parts(&self) -> Option<(bool, u128)> {
         match self {
             Self::Integer(number) => {
@@ -280,7 +293,9 @@ impl MatchLiteral {
                 negative,
                 magnitude,
             } => Some((*negative, *magnitude)),
-            Self::IntegerRange(_) | Self::Text(_) => None,
+            Self::IntegerRange(_) | Self::Decimal(_) | Self::DecimalRange(_) | Self::Text(_) => {
+                None
+            }
         }
     }
 }

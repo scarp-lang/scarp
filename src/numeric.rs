@@ -198,6 +198,7 @@ pub enum Builtin {
     BigIntFibonacciMod,
     BigIntNextPrime,
     BigIntBinomial,
+    BigIntCatalan,
     BigIntBinomialPrimeValuation,
     BigIntPermutation,
     BigIntIsPerfectSquare,
@@ -283,6 +284,7 @@ impl Builtin {
             "bigint_fibonacci_mod" => Self::BigIntFibonacciMod,
             "bigint_next_prime" => Self::BigIntNextPrime,
             "bigint_binomial" => Self::BigIntBinomial,
+            "bigint_catalan" => Self::BigIntCatalan,
             "bigint_binomial_prime_valuation" => Self::BigIntBinomialPrimeValuation,
             "bigint_permutation" => Self::BigIntPermutation,
             "bigint_is_perfect_square" => Self::BigIntIsPerfectSquare,
@@ -469,7 +471,7 @@ impl Builtin {
             | Self::BigIntLog2
             | Self::BigIntIsPrime
             | Self::BigIntIsProbablePrime => &[ValueType::BigInt],
-            Self::BigIntFactorial | Self::BigIntFibonacci => &[Integer],
+            Self::BigIntFactorial | Self::BigIntFibonacci | Self::BigIntCatalan => &[Integer],
             Self::BigIntFibonacciMod => &[Integer, ValueType::BigInt],
             Self::BigIntBinomial | Self::BigIntPermutation => &[Integer, Integer],
             Self::BigIntBinomialPrimeValuation => &[ValueType::BigInt, ValueType::BigInt, Integer],
@@ -644,6 +646,7 @@ impl Builtin {
             | Self::BigIntFibonacciMod
             | Self::BigIntNextPrime
             | Self::BigIntBinomial
+            | Self::BigIntCatalan
             | Self::BigIntPermutation
             | Self::BigIntReverse
             | Self::BigIntMin
@@ -810,6 +813,7 @@ impl Builtin {
                 | Self::BigIntFibonacciMod
                 | Self::BigIntNextPrime
                 | Self::BigIntBinomial
+                | Self::BigIntCatalan
                 | Self::BigIntBinomialPrimeValuation
                 | Self::BigIntPermutation
                 | Self::BigIntIsPerfectSquare
@@ -1611,6 +1615,7 @@ pub(crate) fn evaluate_with_spans(
         | Builtin::BigIntFibonacciMod
         | Builtin::BigIntNextPrime
         | Builtin::BigIntBinomial
+        | Builtin::BigIntCatalan
         | Builtin::BigIntBinomialPrimeValuation
         | Builtin::BigIntPermutation
         | Builtin::BigIntIsPerfectSquare

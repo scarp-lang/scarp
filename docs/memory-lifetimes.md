@@ -57,6 +57,9 @@ The interpreter applies the plan when it reaches the next resolved operation
 after finishing the previous operation and any pending output. Calls and
 expression evaluation keep their temporaries until that point. The function
 body can release an unused parameter after defaults and preconditions finish.
+After evaluating a return value, the interpreter clears frame-owned
+parameters that no postcondition can read, even on the lexical fallback
+path. The result keeps its own handle if it aliases a cleared parameter.
 Parameters read by multiple postconditions stay live through their final
 possible read. The interpreter releases the frame's handle only after that
 condition succeeds, even if it suspended for a nested call. Returned values

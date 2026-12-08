@@ -2759,17 +2759,7 @@ impl Parser<'_> {
                 kind: TokenKind::Decimal(digits),
                 span,
             }) => {
-                // Parse the exact base-10 source spelling, without binary64.
-                let value = digits.parse::<crate::decimal::Decimal>().map_err(|error| {
-                    let kind = match error {
-                        crate::decimal::DecimalError::ScaleExceeded
-                        | crate::decimal::DecimalError::PrecisionExceeded => {
-                            DiagnosticKind::DecimalLimit
-                        }
-                        _ => DiagnosticKind::InvalidDecimal,
-                    };
-                    ParseError::new(kind, *span, error.to_string())
-                })?;
+                let value = parse_decimal_literal(digits, *span)?;
                 let span = *span;
                 self.advance();
                 Ok(push(nodes, ExpressionKind::Decimal(value), span))
@@ -2889,6 +2879,18 @@ fn reduce_binary(
     let right = operands.pop().unwrap();
     let left = operands.pop().unwrap();
     operands.push(binary(nodes, left, operator, right, span));
+}
+
+/// Use identical precision and syntax diagnostics for values and case endpoints.
+fn parse_decimal_literal(digits: &str, span: Span) -> Result<crate::decimal::Decimal, ParseError> {
+    digits.parse::<crate::decimal::Decimal>().map_err(|error| {
+        let kind = match error {
+            crate::decimal::DecimalError::ScaleExceeded
+            | crate::decimal::DecimalError::PrecisionExceeded => DiagnosticKind::DecimalLimit,
+            _ => DiagnosticKind::InvalidDecimal,
+        };
+        ParseError::new(kind, span, error.to_string())
+    })
 }
 
 fn integer_digits_and_radix(digits: &str) -> (&str, u32) {

@@ -16,7 +16,7 @@ use crate::{
     value::{FiniteFloat, NumericTensor, Value, ValueType},
 };
 
-use super::tensor::pairwise::PairwiseMetric;
+use super::tensor::{embedding::EmbeddingBagMode, pairwise::PairwiseMetric};
 
 const MAX_GRAPH_NODES: usize = 1024;
 
@@ -82,7 +82,8 @@ enum Operation {
     Matmul(usize, usize),
     Pairwise(PairwiseMetric, usize, usize),
     EmbeddingLookup(usize, usize),
-    Attention([usize; 3], AttentionMask),
+    EmbeddingBag(usize, usize, usize, EmbeddingBagMode),
+    Attention([usize; 3], BooleanConfig),
     Classification(usize, ClassifierConfig),
     Unary(TensorUnary, usize),
     MathUnary(TensorMathUnary, usize),
@@ -106,6 +107,8 @@ enum Operation {
     RepeatAxis(usize, usize, usize),
     RollAxis(usize, usize, i64),
     Conv1d(usize, usize, [usize; 4]),
+    ConvTranspose1d(usize, usize, [usize; 5]),
+    Resize(usize, ResizeGeometry, BooleanConfig),
     Conv2d(usize, usize, [usize; 8]),
     AveragePool1d(usize, [usize; 4]),
     MaxPool1d(usize, [usize; 2]),
@@ -114,25 +117,26 @@ enum Operation {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum AttentionMask {
+enum BooleanConfig {
     Literal(bool),
     Binding(usize),
 }
 
-impl AttentionMask {
+impl BooleanConfig {
     fn compile(
         syntax: &Expression,
         index: usize,
         slots: &[Option<usize>],
+        description: &str,
     ) -> Result<Self, Diagnostic> {
         let index = ungrouped(syntax, index);
         let node = &syntax.nodes()[index];
         match node.kind {
             ExpressionKind::Boolean(value) => Ok(Self::Literal(value)),
             ExpressionKind::Name(_) => slots[index].map(Self::Binding).ok_or_else(|| {
-                error(node.span, "attention mask requires a named Boolean binding")
+                error(node.span, &format!("{description} requires a named Boolean binding"))
             }),
-            _ => Err(error(node.span, "attention mask in a tensor gradient must be a Boolean literal or named Boolean binding")),
+            _ => Err(error(node.span, &format!("{description} in a tensor gradient must be a Boolean literal or named Boolean binding"))),
         }
     }
 
@@ -141,7 +145,7 @@ impl AttentionMask {
             Self::Literal(value) => value,
             Self::Binding(slot) => environment[slot]
                 .as_boolean()
-                .expect("typed attention mask binding"),
+                .expect("typed tensor Boolean configuration"),
         }
     }
 }
@@ -217,6 +221,12 @@ impl ClassifierConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ResizeGeometry {
+    Linear(usize),
+    Bilinear(usize, usize),
+}
+
 impl Operation {
     fn map(self, mut index: impl FnMut(usize) -> usize) -> Self {
         match self {
@@ -226,6 +236,9 @@ impl Operation {
             Self::Matmul(a, b) => Self::Matmul(index(a), index(b)),
             Self::Pairwise(metric, a, b) => Self::Pairwise(metric, index(a), index(b)),
             Self::EmbeddingLookup(table, indices) => Self::EmbeddingLookup(index(table), indices),
+            Self::EmbeddingBag(table, indices, offsets, mode) => {
+                Self::EmbeddingBag(index(table), indices, offsets, mode)
+            }
             Self::Attention(operands, mask) => Self::Attention(operands.map(index), mask),
             Self::Classification(a, config) => Self::Classification(index(a), config),
             Self::Unary(op, a) => Self::Unary(op, index(a)),
@@ -250,6 +263,10 @@ impl Operation {
             Self::RepeatAxis(a, axis, repeats) => Self::RepeatAxis(index(a), axis, repeats),
             Self::RollAxis(a, axis, shift) => Self::RollAxis(index(a), axis, shift),
             Self::Conv1d(a, b, geometry) => Self::Conv1d(index(a), index(b), geometry),
+            Self::Resize(a, geometry, align) => Self::Resize(index(a), geometry, align),
+            Self::ConvTranspose1d(a, b, geometry) => {
+                Self::ConvTranspose1d(index(a), index(b), geometry)
+            }
             Self::Conv2d(a, b, geometry) => Self::Conv2d(index(a), index(b), geometry),
             Self::AveragePool1d(a, geometry) => Self::AveragePool1d(index(a), geometry),
             Self::MaxPool1d(a, geometry) => Self::MaxPool1d(index(a), geometry),
@@ -385,14 +402,16 @@ impl TensorGraph {
                     let first = arguments[0].expression;
                     match operation {
                         TensorCall::Matmul => Operation::Matmul(first, arguments[1].expression),
-                        TensorCall::EmbeddingLookup => {
-                            let at = ungrouped(syntax, arguments[1].expression);
-                            let node = &syntax.nodes()[at];
-                            let index = slots[at]
-                                .filter(|_| matches!(node.kind, ExpressionKind::Name(_)))
-                                .ok_or_else(|| error(node.span, "embedding indices in a tensor gradient must be a named integer array"))?;
-                            Operation::EmbeddingLookup(first, index)
-                        }
+                        TensorCall::EmbeddingLookup => Operation::EmbeddingLookup(
+                            first,
+                            embedding_index_slot(syntax, arguments[1].expression, slots)?,
+                        ),
+                        TensorCall::EmbeddingBag(mode) => Operation::EmbeddingBag(
+                            first,
+                            embedding_index_slot(syntax, arguments[1].expression, slots)?,
+                            embedding_index_slot(syntax, arguments[2].expression, slots)?,
+                            mode,
+                        ),
                         TensorCall::Pairwise(metric) => {
                             Operation::Pairwise(metric, first, arguments[1].expression)
                         }
@@ -407,7 +426,12 @@ impl TensorGraph {
                         ),
                         TensorCall::Attention => Operation::Attention(
                             [first, arguments[1].expression, arguments[2].expression],
-                            AttentionMask::compile(syntax, arguments[3].expression, slots)?,
+                            BooleanConfig::compile(
+                                syntax,
+                                arguments[3].expression,
+                                slots,
+                                "attention mask",
+                            )?,
                         ),
                         TensorCall::Unary(op) => Operation::Unary(op, first),
                         TensorCall::MathUnary(op) => Operation::MathUnary(op, first),
@@ -494,6 +518,36 @@ impl TensorGraph {
                                 source_tensor::static_axis(syntax, arguments[5].expression)?,
                             ],
                         ),
+                        TensorCall::ResizeLinear | TensorCall::ResizeBilinear => {
+                            let axis = source_tensor::static_axis(syntax, arguments[1].expression)?;
+                            let (geometry, flag) =
+                                if matches!(operation, TensorCall::ResizeBilinear) {
+                                    let width = source_tensor::static_axis(
+                                        syntax,
+                                        arguments[2].expression,
+                                    )?;
+                                    (ResizeGeometry::Bilinear(axis, width), 3)
+                                } else {
+                                    (ResizeGeometry::Linear(axis), 2)
+                                };
+                            Operation::Resize(
+                                first,
+                                geometry,
+                                BooleanConfig::compile(
+                                    syntax,
+                                    arguments[flag].expression,
+                                    slots,
+                                    "resize coordinate flag",
+                                )?,
+                            )
+                        }
+                        TensorCall::ConvTranspose1d => {
+                            let mut geometry = [0; 5];
+                            for (axis, literal) in geometry.iter_mut().zip(&arguments[2..]) {
+                                *axis = source_tensor::static_axis(syntax, literal.expression)?;
+                            }
+                            Operation::ConvTranspose1d(first, arguments[1].expression, geometry)
+                        }
                         TensorCall::Conv2d => Operation::Conv2d(
                             first,
                             arguments[1].expression,
@@ -653,6 +707,9 @@ impl TensorGraph {
                 Operation::Matmul(a, b) => tensor::matmul_with_budget(input(a), input(b), budget),
                 Operation::EmbeddingLookup(table, indices) =>
                     tensor::embedding::embedding_lookup_with_budget(input(table), embedding_indices(environment, indices), budget),
+                Operation::EmbeddingBag(table, indices, offsets, mode) => tensor::embedding::embedding_bag_with_budget(
+                    input(table), embedding_indices(environment, indices), embedding_indices(environment, offsets), mode, budget,
+                ),
                 Operation::Pairwise(metric, a, b) => tensor::pairwise::pairwise_with_budget(metric, input(a), input(b), budget),
                 Operation::Classification(a, config) => {
                     let (labels, smoothing) = config.read(environment);
@@ -718,6 +775,15 @@ impl TensorGraph {
                 Operation::RollAxis(a, axis, shift) => {
                     tensor::roll_axis_with_budget(input(a), axis, shift, budget)
                 }
+                Operation::Resize(a, geometry, align) => {
+                    let align = align.read(environment);
+                    match geometry {
+                        ResizeGeometry::Linear(size) => tensor::resample::resize_linear_with_budget(input(a),size,align,budget),
+                        ResizeGeometry::Bilinear(height,width) => tensor::resample::resize_bilinear_with_budget(input(a),height,width,align,budget),
+                    }
+                }
+                Operation::ConvTranspose1d(a, b, [size, stride, dilation, left, right]) =>
+                    tensor::conv_transpose1d_with_budget(input(a), input(b), size, stride, dilation, left, right, budget),
                 Operation::Conv1d(a, b, [stride, dilation, pad_left, pad_right]) => {
                     tensor::conv1d_with_budget(
                         input(a), input(b), stride, dilation, pad_left, pad_right, budget,
@@ -861,10 +927,38 @@ impl TensorGraph {
         };
         match node.op {
             Operation::Input(_) => Ok(()),
+            Operation::Resize(a, geometry, align) => {
+                let align = align.read(environment);
+                let original = input(a).shape();
+                let grad = match geometry {
+                    ResizeGeometry::Linear(size) => {
+                        tensor::resample::resize_linear_backward_with_budget(
+                            original, size, align, upstream, budget,
+                        )
+                    }
+                    ResizeGeometry::Bilinear(height, width) => {
+                        tensor::resample::resize_bilinear_backward_with_budget(
+                            original, height, width, align, upstream, budget,
+                        )
+                    }
+                }?;
+                add(gradients, a, grad, budget)
+            }
             Operation::EmbeddingLookup(table, indices) => {
                 let derivative = tensor::embedding::embedding_lookup_backward_with_budget(
                     input(table).shape(),
                     embedding_indices(environment, indices),
+                    upstream,
+                    budget,
+                )?;
+                add(gradients, table, derivative, budget)
+            }
+            Operation::EmbeddingBag(table, indices, offsets, mode) => {
+                let derivative = tensor::embedding::embedding_bag_backward_with_budget(
+                    input(table).shape(),
+                    embedding_indices(environment, indices),
+                    embedding_indices(environment, offsets),
+                    mode,
                     upstream,
                     budget,
                 )?;
@@ -906,6 +1000,7 @@ impl TensorGraph {
             | Operation::Pairwise(_, a, b)
             | Operation::Concatenate(a, b, _)
             | Operation::Conv1d(a, b, _)
+            | Operation::ConvTranspose1d(a, b, _)
             | Operation::Conv2d(a, b, _)
             | Operation::Loss(_, a, b) => {
                 let (left, right) = match node.op {
@@ -935,6 +1030,19 @@ impl TensorGraph {
                         upstream,
                         budget,
                     )?,
+                    Operation::ConvTranspose1d(_, _, [size, stride, dilation, left, right]) => {
+                        tensor::conv_transpose1d_backward_with_budget(
+                            input(a),
+                            input(b),
+                            size,
+                            stride,
+                            dilation,
+                            left,
+                            right,
+                            upstream,
+                            budget,
+                        )?
+                    }
                     Operation::Conv1d(_, _, [stride, dilation, pad_left, pad_right]) => {
                         tensor::conv1d_backward_with_budget(
                             input(a),
@@ -1189,6 +1297,23 @@ fn fill(
         FiniteFloat::new(value).expect("finite gradient seed"),
     );
     tensor::finish(cells, input.shape()).map_err(|err| at(err, span))
+}
+
+fn embedding_index_slot(
+    syntax: &Expression,
+    index: usize,
+    slots: &[Option<usize>],
+) -> Result<usize, Diagnostic> {
+    let index = ungrouped(syntax, index);
+    let node = &syntax.nodes()[index];
+    slots[index]
+        .filter(|_| matches!(node.kind, ExpressionKind::Name(_)))
+        .ok_or_else(|| {
+            error(
+                node.span,
+                "embedding indices and offsets in a tensor gradient must be named integer arrays",
+            )
+        })
 }
 
 fn embedding_indices(environment: &[Value], slot: usize) -> tensor::embedding::LookupIndices<'_> {

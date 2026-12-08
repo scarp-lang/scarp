@@ -66,6 +66,8 @@ pub(super) fn resolve_function(
         resolver.slot_types.push(signature.result.clone());
     }
     let mut contracts = Vec::new();
+    let parameter_count = defaults.len();
+    let mut postcondition_parameter_reads = None;
     for contract in function.contracts {
         if contract.postcondition {
             if let Some(slot) = result_slot {
@@ -84,6 +86,18 @@ pub(super) fn resolve_function(
         }
         let expression = resolver.expression(contract.expression)?;
         require_type(&expression.kind, ValueType::Boolean, contract.span)?;
+        if contract.postcondition {
+            // All normal names (including names captured by compiled numeric
+            // graphs) are in the resolved slot table. Exclude the result slot.
+            let word_bits = u64::BITS as usize;
+            let reads = postcondition_parameter_reads
+                .get_or_insert_with(|| vec![0_u64; parameter_count.div_ceil(word_bits)]);
+            for &slot in expression.slots.iter().flatten() {
+                if slot < parameter_count {
+                    reads[slot / word_bits] |= 1 << (slot % word_bits);
+                }
+            }
+        }
         resolver.scopes[0].remove("result");
         contracts.push(ResolvedContract {
             expression,
@@ -118,6 +132,7 @@ pub(super) fn resolve_function(
             .collect::<Result<Vec<_>, _>>()?,
         defaults,
         contracts,
+        postcondition_parameter_reads: postcondition_parameter_reads.map(Vec::into_boxed_slice),
         result_slot,
     })
 }

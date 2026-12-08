@@ -918,7 +918,7 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             let result = if let Some(input_path) = input_file {
                 // Explicit file selection never touches ambient stdin. Open
                 // only after source graph compilation and static checks pass.
-                let file = match fs::File::open(input_path) {
+                let file = match open_program_input_file(Path::new(input_path)) {
                     Ok(file) => file,
                     Err(error) => {
                         let message = format!(
@@ -1021,17 +1021,34 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
     }
 }
 
-fn read_frontend_source(path: &Path) -> io::Result<String> {
-    // Reject a known non-regular path before opening it (for example a FIFO).
-    // The opened handle is then independently checked before any read.
-    if !fs::metadata(path)?.is_file() {
-        return Err(io::Error::new(
+fn require_regular_file(metadata: fs::Metadata) -> io::Result<fs::Metadata> {
+    if metadata.is_file() {
+        Ok(metadata)
+    } else {
+        Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "not a regular file",
-        ));
+        ))
     }
+}
+
+fn open_regular_path(path: &Path) -> io::Result<fs::File> {
+    // Reject known non-regular paths before opening them. Following a
+    // symlink to an ordinary file is supported; callers separately check
+    // the opened handle before consuming bytes.
+    require_regular_file(fs::metadata(path)?)?;
+    fs::File::open(path)
+}
+
+fn open_program_input_file(path: &Path) -> io::Result<fs::File> {
+    let file = open_regular_path(path)?;
+    require_regular_file(file.metadata()?)?;
+    Ok(file)
+}
+
+fn read_frontend_source(path: &Path) -> io::Result<String> {
     read_frontend_source_file(
-        fs::File::open(path)?,
+        open_regular_path(path)?,
         ModuleLimits::default().max_file_bytes,
     )
 }
@@ -1043,13 +1060,7 @@ fn read_frontend_source_file(file: fs::File, limit: usize) -> io::Result<String>
             format!("source file exceeds {limit} bytes"),
         )
     };
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
-    }
+    let metadata = require_regular_file(file.metadata()?)?;
     if metadata.len() > limit as u64 {
         return Err(too_large());
     }

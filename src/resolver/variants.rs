@@ -56,8 +56,9 @@ pub(super) fn constructor(
 }
 
 fn literal_match_subject(kind: &SourceType) -> bool {
-    kind.as_primitive()
-        .is_some_and(|kind| kind == ValueType::String || kind.is_bitwise())
+    kind.as_primitive().is_some_and(|kind| {
+        matches!(kind, ValueType::String | ValueType::Decimal) || kind.is_bitwise()
+    })
 }
 
 fn validate_integer_point(
@@ -87,6 +88,14 @@ fn validate_integer_point(
     ))
 }
 
+fn reversed_range(lower: Span, upper: Span) -> Diagnostic {
+    coverage_error(
+        upper,
+        "range upper endpoint must not be below its lower endpoint",
+    )
+    .with_related(lower, "the lower endpoint is here")
+}
+
 fn validate_literal(
     expected: &SourceType,
     literal: &MatchLiteral,
@@ -98,16 +107,23 @@ fn validate_literal(
             validate_integer_point(kind, range.lower.parts(), range.lower.span)?;
             validate_integer_point(kind, range.upper.parts(), range.upper.span)?;
             if compare_match_integers(range.lower.parts(), range.upper.parts()).is_gt() {
-                return Err(coverage_error(
-                    range.upper.span,
-                    "range upper endpoint must not be below its lower endpoint",
-                )
-                .with_related(range.lower.span, "the lower endpoint is here"));
+                return Err(reversed_range(range.lower.span, range.upper.span));
             }
             return Ok(());
         }
         if let Some(point) = literal.integer_parts() {
             return validate_integer_point(kind, point, span);
+        }
+    } else if kind == ValueType::Decimal {
+        match literal {
+            MatchLiteral::Decimal(_) => return Ok(()),
+            MatchLiteral::DecimalRange(range) => {
+                if range.lower.0 > range.upper.0 {
+                    return Err(reversed_range(range.lower.1, range.upper.1));
+                }
+                return Ok(());
+            }
+            _ => {}
         }
     } else if matches!(literal, MatchLiteral::Text(_)) && kind == ValueType::String {
         return Ok(());
@@ -120,6 +136,14 @@ fn validate_literal(
 }
 
 fn cases_overlap(left: &MatchLiteral, right: &MatchLiteral) -> bool {
+    let decimals = |literal: &MatchLiteral| match literal {
+        MatchLiteral::Decimal(value) => Some((*value, *value)),
+        MatchLiteral::DecimalRange(range) => Some((range.lower.0, range.upper.0)),
+        _ => None,
+    };
+    if let (Some((low_a, high_a)), Some((low_b, high_b))) = (decimals(left), decimals(right)) {
+        return low_a <= high_b && low_b <= high_a;
+    }
     let interval = |literal: &MatchLiteral| match literal {
         MatchLiteral::IntegerRange(range) => Some((range.lower.parts(), range.upper.parts())),
         literal => literal.integer_parts().map(|point| (point, point)),
@@ -178,7 +202,7 @@ impl Resolver<'_> {
             if arm.literal.is_some() {
                 return Err(case_error(
                     arm.tag_span,
-                    "integer/text literal patterns require an integer or string subject",
+                    "literal patterns require an integer, decimal, or string subject",
                 ));
             }
             if let Some(span) = wildcard {
@@ -355,8 +379,7 @@ impl Resolver<'_> {
         Ok((instruction, ValueType::Boolean.into(), tags))
     }
 
-    // Integer and text domains exceed the case budget, so require an explicit
-    // wildcard and forbid overlapping equal-value cases, including differently
+    // Require an explicit wildcard and forbid overlapping cases, including differently
     // spelled radix values and escaped strings. The 33-arm parser bound also
     // bounds the linear dispatch plan and its compiler/runtime costs.
     #[inline(never)]
@@ -397,7 +420,7 @@ impl Resolver<'_> {
             let literal = arm.literal.as_ref().ok_or_else(|| {
                 case_error(
                     arm.tag_span,
-                    "integer or string match requires an exact literal case or _",
+                    "scalar match requires an exact literal case or _",
                 )
             })?;
             validate_literal(&expected, literal, arm.tag_span)?;
@@ -405,9 +428,7 @@ impl Resolver<'_> {
                 .iter()
                 .find(|(existing, _)| cases_overlap(existing, literal))
             {
-                let (message, related) = if matches!(literal, MatchLiteral::IntegerRange(_))
-                    || matches!(existing, MatchLiteral::IntegerRange(_))
-                {
+                let (message, related) = if literal.is_range() || existing.is_range() {
                     (
                         "scalar case overlaps an earlier case",
                         "the first overlapping case is here",
@@ -423,7 +444,7 @@ impl Resolver<'_> {
         if wildcard.is_none() {
             return Err(coverage_error(
                 span,
-                "non-exhaustive scalar match: an integer or string match requires case _",
+                "non-exhaustive scalar match: an exact literal match requires case _",
             ));
         }
         let instruction = self.emit(

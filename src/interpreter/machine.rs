@@ -127,6 +127,24 @@ fn destructure_children<'a>(
         })
 }
 
+fn release_parameters_before_ensures(parameters: &mut [Value], reads: &[u64]) {
+    let word_bits = u64::BITS as usize;
+    debug_assert_eq!(parameters.len().div_ceil(word_bits), reads.len());
+    for (values, &live) in parameters.chunks_mut(word_bits).zip(reads) {
+        if live == 0 {
+            values.fill(Value::Unit);
+            continue;
+        }
+        let active_bits = u64::MAX >> (word_bits - values.len());
+        let mut dead = !live & active_bits;
+        while dead != 0 {
+            let offset = dead.trailing_zeros() as usize;
+            values[offset] = Value::Unit;
+            dead &= dead - 1;
+        }
+    }
+}
+
 struct PendingOutput<'a> {
     arguments: &'a [ResolvedArgument],
     target: OutputTarget,
@@ -229,17 +247,18 @@ impl<'a> Frame<'a> {
             return;
         };
         let function = &program.functions[id];
-        let postconditions = function
-            .contracts
-            .iter()
-            .any(|contract| contract.postcondition);
-        let preserved_parameters = if postconditions {
-            program.function_metadata(id).parameters.len()
+        let postcondition_reads = function.postcondition_parameter_reads.as_deref();
+        let preserved_parameters = if let Some(reads) = postcondition_reads {
+            let count = function.defaults.len();
+            // A return expression has no successor edge in the ordinary body
+            // plan. Drop its dead parameters now, even with lexical fallback.
+            release_parameters_before_ensures(&mut self.environment[..count], reads);
+            count
         } else {
             0
         };
-        // Contracts can inspect only parameters and the result. Release all
-        // other values, including locals bypassed by an early return.
+        // Contracts can inspect only parameters and the result. Release locals
+        // even if an early return bypassed their lexical retirement.
         for slot in &mut self.environment[preserved_parameters..] {
             *slot = Value::Unit;
         }
@@ -248,7 +267,7 @@ impl<'a> Frame<'a> {
         } else {
             self.result = value;
         }
-        self.stage = if postconditions {
+        self.stage = if postcondition_reads.is_some() {
             Stage::Ensures(0)
         } else {
             Stage::Done
@@ -547,7 +566,7 @@ fn run_plan<'a>(
                         let terminal = frame.function == Some(*id)
                             && matches!(frame.completion, Completion::Return)
                             && expression.syntax.root() == node
-                            && !function.contracts.iter().any(|c| c.postcondition);
+                            && function.postcondition_parameter_reads.is_none();
                         if !terminal && depth > options.max_call_depth {
                             return Err(limit(
                                 span,
@@ -721,8 +740,10 @@ fn run_plan<'a>(
                                     // before performing the comparison.
                                     let cost = match case {
                                         MatchLiteral::Integer(_)
-                                        | MatchLiteral::WideInteger { .. } => 1,
-                                        MatchLiteral::IntegerRange(_) => 2,
+                                        | MatchLiteral::WideInteger { .. }
+                                        | MatchLiteral::Decimal(_) => 1,
+                                        MatchLiteral::IntegerRange(_)
+                                        | MatchLiteral::DecimalRange(_) => 2,
                                         MatchLiteral::Text(text) => 1_u64.saturating_add(
                                             (text.len() as u64).saturating_add(63) / 64,
                                         ),
@@ -764,6 +785,13 @@ fn run_plan<'a>(
                                                 value, negative, magnitude,
                                             )
                                         }
+                                        (MatchLiteral::Decimal(want), Value::Decimal(actual)) => {
+                                            want == actual
+                                        }
+                                        (
+                                            MatchLiteral::DecimalRange(range),
+                                            Value::Decimal(actual),
+                                        ) => *actual >= range.lower.0 && *actual <= range.upper.0,
                                         (MatchLiteral::Text(want), Value::String(actual)) => {
                                             want.as_str() == actual.as_ref()
                                         }
@@ -1361,6 +1389,155 @@ mod retirement_runtime_tests {
         assert!(environment.iter().all(|value| *value == Value::Unit));
         assert!(supplied.iter().all(|&supplied| !supplied));
         assert_eq!(result.as_str(), Some("parameter"));
+    }
+
+    #[test]
+    fn return_only_parameter_is_released_before_the_first_postcondition() {
+        let program = crate::compile(
+            r#"pure funcra check(s: string) -> boolean { return text_len(s) == 1; }
+               pure funcra evaluate(dead: string, needed: string) -> integer
+                   ensures check(needed);
+                   { return text_len(dead); }"#,
+        )
+        .unwrap();
+        let function = &program.functions[1];
+        for retirement in [None, function.retirement.as_deref()] {
+            let unused: Arc<str> = Arc::from("released after return evaluation");
+            let required: Arc<str> = Arc::from("a");
+            let unused_ref = Arc::downgrade(&unused);
+            let required_ref = Arc::downgrade(&required);
+            let length = unused.len() as i64;
+            let mut frame = Frame {
+                function: Some(1),
+                call_span: Span::default(),
+                tail_sites: Vec::new(),
+                operations: &function.statements,
+                retirement,
+                previous_operation: None,
+                environment: vec![Value::String(unused), Value::String(required), Value::Unit],
+                supplied: vec![true; 2],
+                pc: 0,
+                stage: Stage::Body,
+                expression: None,
+                completion: Completion::Discard,
+                workspace: Workspace::default(),
+                output: None,
+                result: Value::Unit,
+            };
+            frame.finish(&program, Value::Integer(length));
+            assert!(matches!(frame.stage, Stage::Ensures(0)));
+            assert!(
+                unused_ref.upgrade().is_none(),
+                "return-only parameter still owned at ensure entry"
+            );
+            assert!(
+                required_ref.upgrade().is_some(),
+                "contract input must stay available"
+            );
+            assert_eq!(frame.take_result(&program), Value::Integer(length));
+        }
+    }
+
+    #[test]
+    fn return_retirement_tracks_parameter_words_without_treating_result_as_a_parameter() {
+        let parameters = (0..130)
+            .map(|i| format!("v{i}: string"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let source = format!(
+            r#"pure funcra pair({parameters}) -> string
+                needs text_len(v20) == 1;
+                ensures text_len(v0) + text_len(v63) == 2;
+                ensures text_len(v64) + text_len(v129) == 2 and text_len(result) == 1;
+                {{ return v128; }}"#
+        );
+        let program = crate::compile(&source).unwrap();
+        let function = &program.functions[0];
+        let live = function.postcondition_parameter_reads.as_deref().unwrap();
+        assert_eq!(live, [1 | (1_u64 << 63), 1, 2]);
+        let mut weak_values = Vec::new();
+        let mut environment: Vec<_> = (0..130)
+            .map(|_| {
+                let text: Arc<str> = Arc::from("x");
+                weak_values.push(Arc::downgrade(&text));
+                Value::String(text)
+            })
+            .collect();
+        let returned = environment[128].clone();
+        environment.push(Value::from("old result"));
+        let mut frame = Frame {
+            function: Some(0),
+            call_span: Span::default(),
+            tail_sites: Vec::new(),
+            operations: &function.statements,
+            retirement: None,
+            previous_operation: None,
+            environment,
+            supplied: vec![true; 130],
+            pc: 0,
+            stage: Stage::Body,
+            expression: None,
+            completion: Completion::Discard,
+            workspace: Workspace::default(),
+            output: None,
+            result: Value::Unit,
+        };
+        frame.finish(&program, returned);
+        for (slot, value) in frame.environment[..130].iter().enumerate() {
+            let required = [0, 63, 64, 129].contains(&slot);
+            assert_eq!(value.as_str().is_some(), required, "frame slot {slot}");
+            assert_eq!(
+                weak_values[slot].strong_count(),
+                usize::from(required || slot == 128),
+                "heap ownership at {slot}",
+            );
+        }
+        assert_eq!(frame.take_result(&program).as_str(), Some("x"));
+        assert!(weak_values[128].upgrade().is_none());
+        let calls = std::iter::repeat("\"x\"")
+            .take(130)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut out = Vec::new();
+        crate::run(&format!("{source} print(pair({calls}));"), &mut out).unwrap();
+        assert_eq!(out, b"x\n");
+    }
+
+    #[test]
+    fn parameterless_postcondition_is_not_an_uncontracted_terminal_call() {
+        let source = "pure funcra fail() -> integer ensures false; { return 17; }
+                      print(99); print(fail());";
+        let program = crate::compile(source).unwrap();
+        let function = &program.functions[0];
+        assert_eq!(
+            function.postcondition_parameter_reads.as_deref(),
+            Some(&[][..])
+        );
+        let mut out = Vec::new();
+        let crate::RunError::Diagnostic(failed) = crate::run(source, &mut out).unwrap_err() else {
+            panic!("expected an atomic runtime diagnostic");
+        };
+        assert_eq!(
+            failed.kind,
+            crate::diagnostics::DiagnosticKind::ContractViolation
+        );
+        assert!(out.is_empty());
+
+        let recursive = "pure funcra recur() -> integer ensures true; { return recur(); }
+                         print(recur());";
+        let options = crate::ExecutionOptions {
+            max_call_depth: 2,
+            max_calls: 100,
+            ..crate::ExecutionOptions::default()
+        };
+        let crate::RunError::Diagnostic(failed) =
+            crate::run_with_options(recursive, &mut out, options).unwrap_err()
+        else {
+            panic!("postconditions cannot allow terminal frame reuse");
+        };
+        assert_eq!(failed.kind, crate::diagnostics::DiagnosticKind::CallLimit);
+        assert!(failed.message.contains("function call depth"));
+        assert!(out.is_empty());
     }
 
     #[test]

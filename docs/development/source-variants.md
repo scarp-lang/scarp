@@ -79,3 +79,16 @@ intervals may appear in any order. `case _` is still required, including if
 the cases span a fixed-width type. No numbers are expanded or allocated to
 test an interval; its two bounds consume two work units in source-order
 dispatch. This is for the interpreter, not native code.
+
+## Exact decimal cases
+
+A `decimal` subject supports exact suffixed cases and closed intervals.
+`case -0.25d through 0.75d` includes both bounds, without passing through a
+binary float. Both bounds must have the decimal suffix; the bare integer
+`0` and binary float `0.0` are not interchangeable with `0.0d`.
+
+Different decimal spellings of the same number (including trailing zeros and
+negative zero) are duplicates. Intervals and literal cases may not overlap.
+Precision and scale limits also apply to unselected endpoints. Use a final
+`case _` to cover remaining values. This interpreter feature does not add
+native decimal dispatch.

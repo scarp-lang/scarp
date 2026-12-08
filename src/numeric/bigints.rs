@@ -36,6 +36,12 @@ pub(super) fn evaluate(
             [argument_span(0), argument_span(1)],
         )
         .map(Value::BigInt),
+        Builtin::BigIntCatalan => BigInt::catalan(
+            args[0].as_integer().expect("typed integer"),
+            budget,
+            argument_span(0),
+        )
+        .map(Value::BigInt),
         Builtin::BigIntBinomialPrimeValuation => BigInt::binomial_prime_valuation(
             args[0].as_bigint().expect("typed bigint"),
             args[1].as_bigint().expect("typed bigint"),

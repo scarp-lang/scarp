@@ -116,3 +116,73 @@ fn empty_host_embedding_does_not_materialize_an_unused_oversized_row_shape() {
         table
     );
 }
+
+#[test]
+fn embedding_bags_keep_empty_partitions_and_weight_duplicate_rows() {
+    let actual = output(
+        r#"
+        bind table:tensor<float,3,2>=[[1.0,2.0],[3.0,4.0],[5.0,6.0]];
+        bind ids=[array:1,1,2,0];
+        bind offsets=[array:0,2,2,4];
+        bind seed:tensor<float,3,2>=[[1.0,2.0],[9.0,8.0],[6.0,8.0]];
+        bind sums:tensor<float,3,2>=tensor_embedding_bag_sum(table,ids,offsets);
+        bind (means,adj)=tensor_vjp(table,tensor_embedding_bag_mean(table,ids,offsets),seed);
+        print(sums); print(means); print(adj);
+        print(adj==tensor_embedding_bag_mean_backward(table,ids,offsets,seed));
+        bind (other,ds)=tensor_vjp(table,tensor_embedding_bag_sum(table,ids,offsets),seed);
+        print(other==sums);
+        print(ds==tensor_embedding_bag_sum_backward(table,ids,offsets,seed));
+    "#,
+    );
+    assert_eq!(
+        actual,
+        concat!(
+            "tensor<float, 3, 2> [6.0, 8.0, 0.0, 0.0, 6.0, 8.0]\n",
+            "tensor<float, 3, 2> [3.0, 4.0, 0.0, 0.0, 3.0, 4.0]\n",
+            "tensor<float, 3, 2> [3.0, 4.0, 1.0, 2.0, 3.0, 4.0]\n",
+            "true\ntrue\ntrue\n",
+        )
+    );
+}
+
+#[test]
+fn embedding_bags_do_not_accept_malformed_offsets_or_wrong_upstream() {
+    let prefix = r#"
+        bind table:tensor<float,2,2>=[[1.0,2.0],[3.0,4.0]];
+        bind ids=[array:0,1];
+        bind seed:tensor<float,1,2>=[[1.0,1.0]];
+    "#;
+    for (call, kind) in [
+        (
+            "tensor_embedding_bag_sum(table,ids,[array:0])",
+            Kind::TensorShape,
+        ),
+        (
+            "tensor_embedding_bag_sum(table,ids,[array:0.0,2.0])",
+            Kind::TypeMismatch,
+        ),
+        (
+            "tensor_embedding_bag_sum_backward(table,ids,[array:0,1,2],seed)",
+            Kind::TensorShape,
+        ),
+        (
+            "tensor_value_grad(table,tensor_sum(tensor_embedding_bag_sum(table,ids,[array:0,2])))",
+            Kind::AutoDiffExpression,
+        ),
+    ] {
+        let source = format!("{prefix} print({call});");
+        assert_eq!(scarp::compile(&source).unwrap_err().kind, kind, "{call}");
+    }
+    for offsets in ["1,2", "0,1", "0,-1,2", "0,3,2", "0,9223372036854775807,2"] {
+        let source = format!(
+            "{prefix} print(7); print(tensor_embedding_bag_sum(table,ids,[array:{offsets}]));"
+        );
+        let mut bytes = Vec::new();
+        let RunError::Diagnostic(error) = scarp::run(&source, &mut bytes).unwrap_err() else {
+            panic!("invalid partition must fail");
+        };
+        assert_eq!(error.kind, Kind::VectorLength);
+        assert!(error.message.contains("offsets"));
+        assert!(bytes.is_empty());
+    }
+}
