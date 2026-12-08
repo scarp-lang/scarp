@@ -335,3 +335,345 @@ fn generated_take_and_repeat_adjoint_identities() {
         }
     }
 }
+
+#[test]
+fn empty_layouts_do_not_require_bounded_products_of_unused_axes() {
+    let high = scarp::value::MAX_VECTOR_LENGTH;
+    let tiny_budget = TensorLimits {
+        max_steps: 10,
+        max_vector_bytes: 0,
+    };
+    let shape = [high, high, 0, high, high];
+    let input = t(&[], &shape);
+    for axis in [0, 1, 3, 4] {
+        let mut selected_shape = shape;
+        selected_shape[axis] = 2;
+        let selected = take_axis(&input, axis, &[high - 1, 0], tiny_budget).unwrap();
+        assert_eq!(selected.shape(), selected_shape);
+        assert!(selected.is_empty());
+        assert_eq!(
+            take_axis_backward(&shape, axis, &[high - 1, 0], &selected, tiny_budget).unwrap(),
+            input
+        );
+        assert_eq!(
+            take_axis(&input, axis, &[high], tiny_budget)
+                .unwrap_err()
+                .kind,
+            Kind::VectorIndex
+        );
+        assert_eq!(repeat_axis(&input, axis, 1, tiny_budget).unwrap(), input);
+        assert_eq!(
+            repeat_axis_backward(&shape, axis, 1, &input, tiny_budget).unwrap(),
+            input
+        );
+        assert_eq!(
+            pad_axis(&input, axis, 0, 0, 1.0, tiny_budget).unwrap(),
+            input
+        );
+        assert_eq!(
+            pad_axis_backward(&shape, axis, 0, 0, &input, tiny_budget).unwrap(),
+            input
+        );
+    }
+    let empty = diagonal(&t(&[], &[high, high, 0, 2]), 0, tiny_budget).unwrap();
+    assert_eq!(empty.shape(), &[high, high, 0]);
+    assert_eq!(
+        diagonal_backward(&[high, high, 0, 2], 0, &empty, tiny_budget)
+            .unwrap()
+            .shape(),
+        &[high, high, 0, 2]
+    );
+    let empty = trace(&t(&[], &[high, high, 0, high, high]), 0, tiny_budget).unwrap();
+    assert_eq!(empty.shape(), &[high, high, 0]);
+    assert_eq!(
+        trace_backward(&shape, 0, &empty, tiny_budget).unwrap(),
+        input
+    );
+}
+
+#[test]
+fn layout_backward_rejects_out_of_bounds_rank_without_panicking() {
+    let overrank = [0; scarp::value::MAX_TENSOR_RANK + 1];
+    let empty = t(&[], &[0]);
+    for error in [
+        take_axis_backward(&overrank, 0, &[], &empty, LIMITS).unwrap_err(),
+        pad_axis_backward(&overrank, 0, 0, 0, &empty, LIMITS).unwrap_err(),
+        repeat_axis_backward(&overrank, 0, 1, &empty, LIMITS).unwrap_err(),
+        diagonal_backward(&overrank, 0, &empty, LIMITS).unwrap_err(),
+        trace_backward(&overrank, 0, &empty, LIMITS).unwrap_err(),
+    ] {
+        assert_eq!(error.kind, Kind::VectorLength);
+    }
+}
+
+#[test]
+fn zero_cell_work_stays_bounded_but_shape_changes_still_validate() {
+    let limits = TensorLimits {
+        max_steps: 0,
+        max_vector_bytes: 0,
+    };
+    let empty = t(&[], &[256, 256, 0]);
+    // There are no cells, even though a nested copy loop could run 16M times.
+    let expanded = repeat_axis(&empty, 1, 256, limits).unwrap();
+    assert_eq!(expanded.shape(), &[256, 65536, 0]);
+    assert!(expanded.is_empty());
+    assert_eq!(
+        repeat_axis_backward(empty.shape(), 1, 256, &expanded, limits).unwrap(),
+        empty
+    );
+    assert_eq!(
+        repeat_axis(&empty, 1, 257, limits).unwrap_err().kind,
+        Kind::VectorLength
+    );
+    assert_eq!(
+        pad_axis(&empty, 1, 1, 0, f64::INFINITY, limits)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber
+    );
+
+    // Padding the only empty axis makes it nonempty, so the output must
+    // still be metered and the original cells have an empty gradient.
+    let empty = t(&[], &[3, 0, 2]);
+    let filled = pad_axis(&empty, 1, 1, 2, -4.0, LIMITS).unwrap();
+    assert_eq!(filled, t(&[-4.0; 18], &[3, 3, 2]));
+    assert_eq!(
+        pad_axis_backward(empty.shape(), 1, 1, 2, &filled, limits).unwrap(),
+        empty
+    );
+}
+
+#[test]
+fn gather_vjp_retains_finite_cancellation_after_intermediate_overflow() {
+    let max = f64::MAX;
+    let tiny = f64::from_bits(1);
+    let indices = [2, 0, 2, 2, 0, 2];
+    let window = NumericVector::new(&[
+        -1.0, -1.0, max, -max, 7.0, 8.0, max, -max, tiny, -tiny, 2.0, 3.0, -max, max, -max, max,
+        -5.0, 1.0, -max, max, -tiny, tiny, 11.0, -2.0, max, -max, 1.0, 1.0,
+    ])
+    .unwrap()
+    .window(2, 24)
+    .unwrap();
+    let g = NumericTensor::from_vector(window, &[2, 6, 2]).unwrap();
+    let result = take_axis_backward(&[2, 3, 2], 1, &indices, &g, LIMITS).unwrap();
+    assert_eq!(
+        result,
+        t(
+            &[9.0, 11.0, 0.0, 0.0, max, -max, 6.0, -1.0, 0.0, 0.0, -max, max],
+            &[2, 3, 2]
+        )
+    );
+
+    // After large opposite terms cancel, preserve a binary64 subnormal,
+    // both when the fast compensated pass succeeds and when it overflows.
+    for terms in [
+        [max, tiny, -max, 0.0, -0.0],
+        [max, max, tiny, -max, -max],
+        [max, max, -max, -max, tiny],
+        [-max, tiny, -max, max, max],
+    ] {
+        let result = take_axis_backward(&[1], 0, &[0; 5], &t(&terms, &[5]), LIMITS).unwrap();
+        assert_eq!(result.cells()[0].get().to_bits(), 1, "{terms:?}");
+    }
+}
+
+#[test]
+fn gather_vjp_distinguishes_overflow_from_budget_exhaustion() {
+    let max = f64::MAX;
+    let g = t(&[max, max, -max], &[3]);
+    let fallback_disabled = TensorLimits {
+        max_steps: 13,
+        ..LIMITS
+    };
+    assert_eq!(
+        take_axis_backward(&[1], 0, &[0; 3], &g, fallback_disabled)
+            .unwrap_err()
+            .kind,
+        Kind::ExecutionLimit
+    );
+    let genuine_overflow = t(&[max, max], &[2]);
+    assert_eq!(
+        take_axis_backward(&[1], 0, &[0; 2], &genuine_overflow, LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber
+    );
+    let distinct = t(&[max, -max, 1.0], &[3]);
+    let exact_budget = TensorLimits {
+        max_steps: 16,
+        max_vector_bytes: 32,
+    };
+    assert_eq!(
+        take_axis_backward(&[4], 0, &[2, 0, 3], &distinct, exact_budget).unwrap(),
+        t(&[-max, 0.0, max, 1.0], &[4])
+    );
+}
+
+#[test]
+fn gather_vjp_matches_independent_integer_scatter_oracle() {
+    for extent in [1, 2, 7, 21] {
+        for outer in [1, 2, 3] {
+            for inner in [1, 2, 5] {
+                for family in 0_usize..21 {
+                    let selected: Vec<_> = (0..18)
+                        .map(|slot| (slot * (family + 1) + slot / 2 + family) % extent)
+                        .collect();
+                    let values: Vec<_> = (0..outer * selected.len() * inner)
+                        .map(|cell| (cell * 23 + family * 13) as i32 % 77 - 38)
+                        .collect();
+                    let mut reference = Vec::new();
+                    for plane in 0..outer {
+                        for target in 0..extent {
+                            for lane in 0..inner {
+                                let value: i32 = selected
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, id)| **id == target)
+                                    .map(|(slot, _)| {
+                                        values[(plane * selected.len() + slot) * inner + lane]
+                                    })
+                                    .sum();
+                                reference.push(f64::from(value));
+                            }
+                        }
+                    }
+                    let upstream = t(
+                        &values.into_iter().map(f64::from).collect::<Vec<_>>(),
+                        &[outer, selected.len(), inner],
+                    );
+                    let original = [outer, extent, inner];
+                    let actual =
+                        take_axis_backward(&original, 1, &selected, &upstream, LIMITS).unwrap();
+                    assert_eq!(
+                        actual,
+                        t(&reference, &original),
+                        "extent={extent}; outer={outer}; inner={inner}; family={family}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn gather_vjp_keeps_zero_initialization_for_singletons_and_unselected_slots() {
+    for (ids, values) in [
+        (vec![1], vec![-0.0]),
+        (vec![1, 2], vec![-0.0, -0.0]),
+        (vec![0, 0, 1], vec![2.0, -2.0, -0.0]),
+    ] {
+        let g = t(&values, &[values.len()]);
+        let result = take_axis_backward(&[3], 0, &ids, &g, LIMITS).unwrap();
+        assert_eq!(
+            result
+                .cells()
+                .iter()
+                .map(|cell| cell.get().to_bits())
+                .collect::<Vec<_>>(),
+            [0; 3]
+        );
+    }
+}
+
+#[test]
+fn gather_forward_reuses_contiguous_visible_windows() {
+    let backing = NumericVector::new(&(0..28).map(f64::from).collect::<Vec<_>>()).unwrap();
+    let input = NumericTensor::from_vector(backing.window(2, 24).unwrap(), &[1, 6, 4]).unwrap();
+    let limits = TensorLimits {
+        max_steps: 3,
+        max_vector_bytes: 0,
+    };
+    let gathered = take_axis(&input, 1, &[2, 3, 4], limits).unwrap();
+    assert_eq!(gathered.shape(), &[1, 3, 4]);
+    assert_eq!(gathered.cells(), &input.cells()[8..20]);
+    assert_eq!(gathered.cells().as_ptr(), input.cells()[8..20].as_ptr());
+    assert_eq!(
+        take_axis(
+            &input,
+            1,
+            &[2, 3, 4],
+            TensorLimits {
+                max_steps: 2,
+                ..limits
+            }
+        )
+        .unwrap_err()
+        .kind,
+        Kind::ExecutionLimit
+    );
+    let budget_free = TensorLimits {
+        max_steps: 0,
+        ..limits
+    };
+    assert!(take_axis(&input, 1, &[], budget_free).unwrap().is_empty());
+    assert_eq!(
+        take_axis(&input, 1, &[2, 3, 6], budget_free)
+            .unwrap_err()
+            .kind,
+        Kind::VectorIndex
+    );
+}
+
+#[test]
+fn gather_forward_shares_nonleading_identity_but_copies_disjoint_slabs() {
+    let input = t(&(0..24).map(f64::from).collect::<Vec<_>>(), &[2, 6, 2]);
+    let no_copy = TensorLimits {
+        max_steps: 100,
+        max_vector_bytes: 0,
+    };
+    let identity = take_axis(&input, 1, &[0, 1, 2, 3, 4, 5], no_copy).unwrap();
+    assert_eq!(identity, input);
+    assert_eq!(identity.cells().as_ptr(), input.cells().as_ptr());
+
+    for ids in [&[1, 2, 3][..], &[2, 2, 3], &[3, 2, 1], &[1, 3, 5]] {
+        assert_eq!(
+            take_axis(&input, 1, ids, no_copy).unwrap_err().kind,
+            Kind::VectorBudget
+        );
+        let gathered = take_axis(&input, 1, ids, LIMITS).unwrap();
+        let expected: Vec<_> = (0..2)
+            .flat_map(|plane| {
+                ids.iter()
+                    .flat_map(move |id| [plane * 12 + id * 2, plane * 12 + id * 2 + 1])
+            })
+            .map(|index| index as f64)
+            .collect();
+        assert_eq!(gathered, t(&expected, &[2, 3, 2]));
+    }
+    // The same subset of the leading axis is one contiguous slab.
+    let leading = take_axis(&input, 0, &[1], no_copy).unwrap();
+    assert_eq!(leading.shape(), &[1, 6, 2]);
+    assert_eq!(leading.cells().as_ptr(), input.cells()[12..].as_ptr());
+}
+
+#[test]
+fn every_contiguous_gather_window_matches_independent_coordinates() {
+    for shape in [[1, 1, 4], [1, 4, 5], [2, 2, 4], [3, 1, 5]] {
+        let n = shape.iter().product::<usize>();
+        let input = t(&(0..n).map(|cell| cell as f64).collect::<Vec<_>>(), &shape);
+        for axis in 0..3 {
+            for start in 0..shape[axis] {
+                for end in start + 1..=shape[axis] {
+                    let selected: Vec<_> = (start..end).collect();
+                    let actual = take_axis(&input, axis, &selected, LIMITS).unwrap();
+                    let mut expected = Vec::new();
+                    for first in 0..shape[0] {
+                        for second in 0..shape[1] {
+                            for third in 0..shape[2] {
+                                if (start..end).contains(&[first, second, third][axis]) {
+                                    expected.push(
+                                        ((first * shape[1] + second) * shape[2] + third) as f64,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let mut output_shape = shape;
+                    output_shape[axis] = selected.len();
+                    assert_eq!(actual, t(&expected, &output_shape));
+                }
+            }
+        }
+    }
+}

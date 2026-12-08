@@ -577,3 +577,90 @@ fn explicit_rms_backward_preserves_a_direction_below_the_forward_rounding_floor(
     "#;
     assert_eq!(numbers(source), [0.0, 0.5, 0.0]);
 }
+
+#[test]
+fn source_softmax_tail_adjoints_survive_probability_underflow() {
+    let source = r#"
+        bind x: tensor<float, 2> = [0.0,-800.0];
+        bind g: tensor<float, 2> = [0.0,1.7976931348623157e308];
+        bind h: tensor<float, 2> = [1.7976931348623157e308,0.0];
+        bind ds = tensor_softmax_axis_backward(x,0,g);
+        bind dl = tensor_logsoftmax_axis_backward(x,0,h);
+        print(ds[0]); print(ds[1]); print(dl[1]);
+    "#;
+    let actual = numbers(source);
+    assert_eq!(actual[0], -actual[1]);
+    assert!((actual[1] / 6.593712959512199e-40 - 1.0).abs() < 1e-14);
+    assert!((actual[2] / -6.593712959512199e-40 - 1.0).abs() < 1e-14);
+}
+
+#[test]
+fn explicit_logsoftmax_backward_preserves_the_subnormal_group_correction() {
+    let source = r#"
+        bind x:tensor<float,6> = [0.0,0.0,0.0,0.0,0.0,0.0];
+        bind g:tensor<float,6> = [
+            1.7976931348623157e308,1.7976931348623157e308,
+            -1.7976931348623157e308,-1.7976931348623157e308,3e-323,0.0
+        ];
+        bind dx = tensor_logsoftmax_axis_backward(x,0,g);
+        print(dx[4]); print(dx[5]);
+    "#;
+    let actual = numbers(source);
+    let tiny = f64::from_bits(1);
+    assert_eq!(actual, [tiny * 5.0, -tiny]);
+}
+
+#[test]
+fn source_axis_execution_does_not_compute_geometry_for_empty_tensor_cells() {
+    let source = r#"
+        bind empty: tensor<float, 0> = [];
+        bind wide = tensor_reshape(empty, 65536, 65536, 65536, 65536, 0, 3);
+        print(tensor_reverse_axis(wide, 5));
+        print(tensor_mean_axis(wide, 5));
+        print(tensor_slice_axis(wide, 5, 0, 2));
+        bind thin = tensor_reshape(empty, 4096, 4096, 0, 4096);
+        print(tensor_cumsum_axis(thin, 2));
+        print(tensor_cumsum_axis_backward(thin, 2, thin));
+    "#;
+    assert_eq!(
+        output(source),
+        concat!(
+            "tensor<float, 65536, 65536, 65536, 65536, 0, 3> []\n",
+            "tensor<float, 65536, 65536, 65536, 65536, 0> []\n",
+            "tensor<float, 65536, 65536, 65536, 65536, 0, 2> []\n",
+            "tensor<float, 4096, 4096, 0, 4096> []\n",
+            "tensor<float, 4096, 4096, 0, 4096> []\n",
+        )
+    );
+}
+
+#[test]
+fn source_singleton_permute_and_transpose_only_charge_the_original_payload() {
+    let source = r#"
+        bind x: tensor<float, 2, 1, 3, 1> = [[[[1.0], [-0.0], [3.0]]], [[[4.0], [5.0], [6.0]]]];
+        print(tensor_permute(x, 1, 0, 3, 2));
+        print(tensor_transpose(x));
+    "#;
+    let exact = ExecutionOptions {
+        max_vector_bytes: 48,
+        ..ExecutionOptions::default()
+    };
+    scarp::check_with_options(source, exact).unwrap();
+    assert_eq!(
+        output(source),
+        "tensor<float, 1, 2, 1, 3> [1.0, -0.0, 3.0, 4.0, 5.0, 6.0]\n\
+         tensor<float, 2, 1, 1, 3> [1.0, -0.0, 3.0, 4.0, 5.0, 6.0]\n"
+    );
+    assert_eq!(
+        scarp::check_with_options(
+            source,
+            ExecutionOptions {
+                max_vector_bytes: 47,
+                ..exact
+            },
+        )
+        .unwrap_err()
+        .kind,
+        Kind::VectorBudget
+    );
+}

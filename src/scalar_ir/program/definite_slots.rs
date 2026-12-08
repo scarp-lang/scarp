@@ -5,7 +5,7 @@
 //! predecessor has initialized the slot since its most recent retirement.
 //! It never executes user expressions or assumes a branch's runtime value.
 
-use super::{ProgramOp, ScalarProgramIr};
+use super::{C11OutputArgument, ProgramOp, ScalarProgramIr};
 use crate::{
     diagnostics::{Diagnostic, Span},
     scalar_ir::{invalid, Operation, ScalarExpressionIr},
@@ -188,7 +188,7 @@ impl ScalarProgramIr {
             let mut next = states[pc].ok_or_else(|| invalid(self.steps[pc].span))?;
             let step = &self.steps[pc].kind;
             match step {
-                ProgramOp::Store { slot, value } => {
+                ProgramOp::Store { slot, value } | ProgramOp::ReturnThrough { slot, value, .. } => {
                     for local in *slot..*slot + value.result_width {
                         next.insert(local);
                     }
@@ -238,10 +238,14 @@ impl ScalarProgramIr {
             let span = instruction.span;
             match &instruction.kind {
                 ProgramOp::Return { value }
+                | ProgramOp::ReturnThrough { value, .. }
                 | ProgramOp::Store { value, .. }
                 | ProgramOp::Destructure { value, .. }
                 | ProgramOp::RepeatInit { count: value, .. }
                 | ProgramOp::Assert { condition: value }
+                | ProgramOp::Require { condition: value }
+                | ProgramOp::Ensure { condition: value }
+                | ProgramOp::MatchBoolean { value, .. }
                 | ProgramOp::MatchInteger { value, .. }
                 | ProgramOp::PrintValue { value }
                 | ProgramOp::Evaluate { value } => needs_expression(known, value)?,
@@ -250,6 +254,13 @@ impl ScalarProgramIr {
                         needs_slot(known, lane, span)?;
                     }
                     needs_expression(known, value)?;
+                }
+                ProgramOp::C11Output { arguments, .. } => {
+                    for argument in arguments {
+                        if let C11OutputArgument::Scalar(value) = argument {
+                            needs_expression(known, value)?;
+                        }
+                    }
                 }
                 ProgramOp::Update { slot, value, .. } => {
                     needs_slot(known, *slot, span)?;
@@ -269,6 +280,7 @@ impl ScalarProgramIr {
                 ProgramOp::JumpIfFalse { condition, .. } => {
                     needs_expression(known, condition)?;
                 }
+                ProgramOp::ReturnResult { slot } => needs_slot(known, *slot, span)?,
                 ProgramOp::Jump { .. }
                 | ProgramOp::LoopControl { .. }
                 | ProgramOp::Retire { .. }
@@ -341,6 +353,38 @@ mod tests {
             first.kind = ProgramOp::Jump { target: 1 };
         }
         assert_rejected(&ir);
+    }
+
+    #[test]
+    fn skip_initial_store_is_rejected_at_later_c11_output_argument() {
+        let source = "var x=7; write(1, \"text\", x);";
+        let resolved = compile(source).unwrap();
+        native_preflight::inspect_c11(&resolved).unwrap();
+        let mut ir = ScalarProgramIr::lower(&resolved).unwrap();
+        ir.steps[0].kind = ProgramOp::Jump { target: 1 };
+        let error = ir.verify().unwrap_err();
+        let load = source.rfind('x').unwrap();
+        assert_eq!(error.span, Span::new(load, load + 1));
+    }
+
+    #[test]
+    fn boolean_match_verifies_both_branch_edges_and_subject_initialization() {
+        let source = "var b=true; match on b { case false { print(1); } case true { print(2); } }";
+        let resolved = compile(source).unwrap();
+        native_preflight::inspect_c11(&resolved).unwrap();
+        let mut ir = ScalarProgramIr::lower(&resolved).unwrap();
+        let ProgramOp::MatchBoolean {
+            on_false, on_true, ..
+        } = ir.steps[1].kind
+        else {
+            panic!("expected boolean dispatch");
+        };
+        let exits: Vec<_> = ir.steps[1].kind.successors(1).collect();
+        assert_eq!(exits, [on_false, on_true]);
+        ir.steps[0].kind = ProgramOp::Jump { target: 1 };
+        let error = ir.verify().unwrap_err();
+        let start = source.find("on b").unwrap() + 3;
+        assert_eq!(error.span, Span::new(start, start + 1));
     }
 
     #[test]

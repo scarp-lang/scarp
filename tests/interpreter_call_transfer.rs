@@ -214,3 +214,322 @@ fn repeated_unicode_literal_charges_bytes_per_visit_without_committing_output_on
         assert!(diagnostic.contains("--max-text-bytes"), "{diagnostic}");
     }
 }
+
+#[test]
+fn selected_conditional_tail_paths_do_not_accumulate_user_frames() {
+    let program = Program::new(
+        r#"
+        pure funcra spin(n: integer, left: string, right: string, extra: string = left) -> string
+            needs text_len(left) > 0;
+        {
+            return if n == 0 { extra }
+                elif n % 2 == 0 { spin(right: left, n: n - 1, left: right) }
+                else { if true { spin(n - 1, right, left) } else { "unselected" } };
+        }
+        print(spin(extra: "first-only", n: 401, right: "right", left: "left"));
+        "#,
+    );
+    for mode in ["run", "check"] {
+        let exact = ["--max-call-depth", "1", "--max-calls", "402"];
+        let output = program.invoke(mode, &exact);
+        assert!(output.status.success(), "{mode}: {:?}", output);
+        assert_eq!(
+            output.stdout,
+            if mode == "run" {
+                b"right\n".as_slice()
+            } else {
+                b""
+            }
+        );
+        assert!(output.stderr.is_empty());
+
+        let output = program.invoke(mode, &["--max-call-depth", "1", "--max-calls", "401"]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("total function call limit of 401"));
+    }
+}
+
+#[test]
+fn conditional_calls_with_a_pending_value_use_or_contract_require_a_frame() {
+    for source in [
+        r#"
+        pure funcra f(n: integer) -> integer {
+            return if n == 0 { 0 } else { 1 + f(n - 1) };
+        }
+        print(f(2));
+        "#,
+        r#"
+        pure funcra f(n: integer) -> boolean {
+            return if n == 0 { true } else { if f(n - 1) { true } else { false } };
+        }
+        print(f(2));
+        "#,
+        r#"
+        pure funcra f(n: integer) -> boolean {
+            return if n == 0 { true } else { true and f(n - 1) };
+        }
+        print(f(2));
+        "#,
+        r#"
+        pure funcra f(n: integer) -> integer
+            ensures result == n;
+        {
+            return if n == 0 { 0 } else { f(n - 1) };
+        }
+        print(f(2));
+        "#,
+    ] {
+        let program = Program::new(source);
+        for mode in ["run", "check"] {
+            let output = program.invoke(mode, &["--max-call-depth", "1"]);
+            assert_eq!(output.status.code(), Some(1), "{source}");
+            assert!(output.stdout.is_empty(), "{source}");
+            assert!(
+                String::from_utf8(output.stderr)
+                    .unwrap()
+                    .contains("function call depth limit of 1"),
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mutual_tail_replacement_checks_the_new_slots_without_counting_the_old_frame() {
+    let program = Program::new(
+        r#"
+        pure funcra first(n: integer, word: string) -> string {
+            bind saved = word;
+            return if n == 0 { saved } else { second(out: saved, n: n - 1) };
+        }
+        pure funcra second(n: integer, out: string, marker: string = out) -> string
+            needs text_len(marker) > 0;
+        {
+            bind proof = marker;
+            bind count = n;
+            return if count == 0 { proof } else { first(count - 1, proof) };
+        }
+        pure funcra parent(n: integer) -> string {
+            bind prefix = "retained";
+            return prefix + first(n, prefix);
+        }
+        print(parent(301));
+        "#,
+    );
+    for mode in ["run", "check"] {
+        let enough = [
+            "--max-call-depth",
+            "2",
+            "--max-live-slots",
+            "9",
+            "--max-calls",
+            "303",
+        ];
+        let result = program.invoke(mode, &enough);
+        assert!(result.status.success(), "{mode}: {:?}", result);
+        assert_eq!(
+            result.stdout,
+            if mode == "run" {
+                b"retainedretained\n".as_slice()
+            } else {
+                b""
+            }
+        );
+        assert!(result.stderr.is_empty());
+
+        let result = program.invoke(mode, &["--max-call-depth", "2", "--max-live-slots", "8"]);
+        assert_eq!(result.status.code(), Some(1), "{mode}: {:?}", result);
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8(result.stderr)
+            .unwrap()
+            .contains("live binding slot limit of 8"));
+
+        let result = program.invoke(
+            mode,
+            &[
+                "--max-call-depth",
+                "2",
+                "--max-live-slots",
+                "9",
+                "--max-calls",
+                "302",
+            ],
+        );
+        assert_eq!(result.status.code(), Some(1), "{mode}: {:?}", result);
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8(result.stderr)
+            .unwrap()
+            .contains("total function call limit of 302"));
+    }
+}
+
+#[test]
+fn only_a_recursive_group_can_forward_and_ensures_keep_their_caller() {
+    let plain = Program::new(
+        r#"
+        pure funcra child(n: integer) -> integer { return n; }
+        pure funcra parent(n: integer) -> integer { return child(n); }
+        print(parent(1));
+        "#,
+    );
+    let contracted = Program::new(
+        r#"
+        pure funcra first(n: integer) -> integer
+            ensures result == n;
+        {
+            return if n == 0 { 0 } else { second(n) };
+        }
+        pure funcra second(n: integer) -> integer { return first(n - 1); }
+        print("queued");
+        print(first(1));
+        "#,
+    );
+    for mode in ["run", "check"] {
+        for program in [&plain, &contracted] {
+            let result = program.invoke(mode, &["--max-call-depth", "1"]);
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty());
+            assert!(String::from_utf8(result.stderr)
+                .unwrap()
+                .contains("function call depth limit of 1"));
+        }
+        let result = contracted.invoke(mode, &["--max-call-depth", "2"]);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8(result.stderr)
+            .unwrap()
+            .contains("ensures contract failed"));
+    }
+}
+
+#[test]
+fn each_generic_instance_uses_the_group_of_its_declaration() {
+    let program = Program::new(
+        r#"
+        pure funcra first<T>(n: integer, payload: T) -> T {
+            return if n == 0 { payload } else { second::<T>(payload: payload, n: n - 1) };
+        }
+        pure funcra second<T>(n: integer, payload: T) -> T {
+            return if n == 0 { payload } else { first::<T>(n - 1, payload) };
+        }
+        print(first::<string>(318, "payload"));
+        print(second::<integer>(313, 42));
+        "#,
+    );
+    let output = program.invoke("exec", &["--max-call-depth", "1"]);
+    assert!(output.status.success(), "{:?}", output);
+    assert_eq!(output.stdout, b"payload\n42\n");
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn wide_to_narrow_mutual_tails_keep_outgoing_bits_when_storage_is_trimmed() {
+    let defaults = (0..160)
+        .map(|index| format!(", a{index}: string = keep"))
+        .collect::<String>();
+    let source = format!(
+        r#"
+        pure funcra narrow(n: integer, keep: string) -> string {{
+            return if n == 0 {{ keep }} else {{ wide(n - 1, keep, a159: "live") }};
+        }}
+        pure funcra wide(n: integer, keep: string{defaults}) -> string
+            needs a0 == keep;
+        {{
+            return if n == 0 {{ a159 }} else {{ narrow(n - 1, a159) }};
+        }}
+        print(narrow(31, "seed"), narrow(32, "seed"));
+        "#,
+    );
+    let program = Program::new(&source);
+    for mode in ["run", "check"] {
+        let output = program.invoke(mode, &["--max-call-depth", "1", "--max-live-slots", "163"]);
+        assert!(output.status.success(), "{mode}: {:?}", output);
+        assert_eq!(
+            output.stdout,
+            if mode == "run" {
+                b"live live\n".as_slice()
+            } else {
+                b""
+            }
+        );
+        assert!(output.stderr.is_empty());
+
+        let smaller = program.invoke(mode, &["--max-call-depth", "1", "--max-live-slots", "162"]);
+        assert_eq!(smaller.status.code(), Some(1));
+        assert!(smaller.stdout.is_empty());
+        assert!(String::from_utf8(smaller.stderr)
+            .unwrap()
+            .contains("live binding slot limit of 162"));
+    }
+}
+
+#[test]
+fn forwarding_without_eliding_the_caller_preserves_cli_limits_and_contracts() {
+    let program = Program::new(
+        r#"
+        pure funcra child(value: string) -> string needs text_len(value) > 0;
+        { return value; }
+
+        pure funcra parent(body_only: string, forwarded: string, expected: string) -> string
+            ensures result == expected;
+        {
+            return if text_len(body_only) != 0 { ((child(value: forwarded))) } else { "" };
+        }
+
+        print("pending");
+        print(parent("temporary", "सही", "सही"));
+        "#,
+    );
+    for mode in ["run", "check"] {
+        let output = program.invoke(mode, &["--max-calls", "2", "--max-call-depth", "2"]);
+        assert!(output.status.success(), "{mode}: {output:?}");
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            output.stdout,
+            if mode == "run" {
+                "pending\nसही\n".as_bytes()
+            } else {
+                b""
+            }
+        );
+
+        for (flag, amount, expected) in [
+            ("--max-call-depth", "1", "function call depth limit of 1"),
+            ("--max-calls", "1", "total function call limit of 1"),
+            ("--max-live-slots", "5", "live binding slot limit of 5"),
+        ] {
+            let output = program.invoke(mode, &[flag, amount]);
+            assert_eq!(output.status.code(), Some(1), "{mode}: {output:?}");
+            assert!(output.stdout.is_empty());
+            let reported = String::from_utf8(output.stderr).unwrap();
+            assert!(reported.contains(expected), "{mode}: {reported}");
+        }
+    }
+}
+
+#[test]
+fn failed_callee_precondition_still_precedes_preserved_caller_postcondition() {
+    let program = Program::new(
+        r#"
+        pure funcra child(input: string) -> string needs text_len(input) > 0;
+        { return input; }
+
+        pure funcra parent(input: string) -> string ensures result == "never";
+        { return child(input); }
+
+        print("hidden");
+        print(parent(""));
+        "#,
+    );
+    for mode in ["run", "check"] {
+        let output = program.invoke(mode, &[]);
+        assert_eq!(output.status.code(), Some(1), "{mode}: {output:?}");
+        assert!(output.stdout.is_empty());
+        let diagnostic = String::from_utf8(output.stderr).unwrap();
+        assert!(diagnostic.contains("needs contract failed in funcra child"));
+        assert!(!diagnostic.contains("ensures contract failed"));
+    }
+}

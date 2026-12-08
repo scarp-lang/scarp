@@ -38,3 +38,61 @@ fn json_usage_keeps_nested_context_instead_of_the_global_menu() {
         assert!(errors.contains(&format!("\"help\":\"Usage: scarp inspect {topic} ")));
     }
 }
+
+#[test]
+fn usage_diagnostics_keep_json_after_missing_operands_or_inspect_topics() {
+    for (args, message) in [
+        (
+            &["exec", "--input-file", "--diagnostic-format=json"][..],
+            "--input-file requires a path",
+        ),
+        (
+            &["exec", "--max-steps", "--diagnostic-format=json"][..],
+            "execution limits must contain decimal digits only",
+        ),
+        (
+            &[
+                "exec",
+                "--max-steps",
+                "nonsense",
+                "--diagnostic-format=json",
+            ][..],
+            "execution limits must contain decimal digits only",
+        ),
+        (
+            &["inspect", "--diagnostic-format=json"][..],
+            "expected inspect tokens",
+        ),
+        (
+            &["inspect", "bogus", "--diagnostic-format=json"][..],
+            "expected inspect tokens",
+        ),
+        (
+            &["inspect", "ast", "--unknown", "--diagnostic-format=json"][..],
+            "expected a command and a file path",
+        ),
+    ] {
+        let result = cli(args);
+        assert_eq!(result.status.code(), Some(2), "{args:?}: {result:?}");
+        assert!(result.stdout.is_empty(), "{args:?}: {result:?}");
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            stderr.starts_with("{\"schema_version\":1,"),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(stderr.lines().count(), 1, "{args:?}: {stderr}");
+        assert!(stderr.contains(message), "{args:?}: {stderr}");
+    }
+
+    for args in [
+        &["exec", "--input-file", "--", "--diagnostic-format=json"][..],
+        &["exec", "--max-steps", "--", "--diagnostic-format=json"][..],
+        &["inspect", "bogus", "--", "--diagnostic-format=json"][..],
+        &["inspect", "ast", "missing.srp", "--diagnostic-format=json"][..],
+    ] {
+        let result = cli(args);
+        assert_eq!(result.status.code(), Some(2), "{args:?}: {result:?}");
+        assert!(result.stdout.is_empty());
+        assert!(result.stderr.starts_with(b"error:"), "{args:?}: {result:?}");
+    }
+}

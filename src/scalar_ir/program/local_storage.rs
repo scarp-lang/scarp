@@ -28,7 +28,10 @@ impl Access {
             }
         }
         match op {
-            ProgramOp::Store { slot, .. } => writes.insert(group[*slot]),
+            ProgramOp::Store { slot, .. } | ProgramOp::ReturnThrough { slot, .. } => {
+                writes.insert(group[*slot])
+            }
+            ProgramOp::ReturnResult { slot } => reads.insert(group[*slot]),
             ProgramOp::Destructure { stores, .. } => {
                 for (slot, _) in stores {
                     writes.insert(group[*slot]);

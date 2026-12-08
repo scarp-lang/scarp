@@ -18,6 +18,16 @@ pub(crate) enum TensorCall {
     BinaryBackward(TensorBinary),
     Matmul,
     MatmulBackward,
+    Solve,
+    SolveBackward,
+    Inverse,
+    InverseBackward,
+    Determinant,
+    DeterminantScaled,
+    Slogdet,
+    SlogdetBackward,
+    Diagonal,
+    DiagonalEmbed,
     Unary(TensorUnary),
     UnaryBackward(TensorUnary),
     MathUnary(TensorMathUnary),
@@ -119,6 +129,16 @@ impl TensorCall {
             ("tensor_mul", true) => Self::BinaryBackward(TensorBinary::Multiply),
             ("tensor_div", true) => Self::BinaryBackward(TensorBinary::Divide),
             ("tensor_matmul", true) => Self::MatmulBackward,
+            ("tensor_solve", true) => Self::SolveBackward,
+            ("tensor_solve", false) => Self::Solve,
+            ("tensor_inverse", true) => Self::InverseBackward,
+            ("tensor_inverse", false) => Self::Inverse,
+            ("tensor_determinant", false) => Self::Determinant,
+            ("tensor_determinant_scaled", false) => Self::DeterminantScaled,
+            ("tensor_slogdet", false) => Self::Slogdet,
+            ("tensor_slogdet", true) => Self::SlogdetBackward,
+            ("tensor_diagonal", false) => Self::Diagonal,
+            ("tensor_diagonal_embed", false) => Self::DiagonalEmbed,
             ("tensor_sum_axis", true) => Self::SumAxisBackward,
             ("tensor_mean_axis", true) => Self::MeanAxisBackward,
             ("tensor_variance_axis", true) => Self::VarianceAxisBackward,
@@ -218,9 +238,21 @@ impl TensorCall {
             Self::Reshape | Self::Broadcast => 1..=1 + MAX_TENSOR_RANK,
             Self::PermuteAxes => 2..=1 + MAX_TENSOR_RANK,
             Self::PermuteAxesBackward => 3..=2 + MAX_TENSOR_RANK,
-            Self::Unary(_) | Self::MathUnary(_) | Self::Transpose | Self::Sum | Self::Item => 1..=1,
+            Self::Unary(_)
+            | Self::MathUnary(_)
+            | Self::Transpose
+            | Self::Inverse
+            | Self::Determinant
+            | Self::DeterminantScaled
+            | Self::Slogdet
+            | Self::Sum
+            | Self::Item => 1..=1,
             Self::Binary(_)
             | Self::Matmul
+            | Self::Solve
+            | Self::InverseBackward
+            | Self::SlogdetBackward
+            | Self::Diagonal
             | Self::UnaryBackward(_)
             | Self::MathUnaryBackward(_)
             | Self::SumAxis
@@ -235,6 +267,7 @@ impl TensorCall {
             | Self::CumulativeSumAxis => 2..=2,
             Self::BinaryBackward(_)
             | Self::MatmulBackward
+            | Self::SolveBackward
             | Self::SumAxisBackward
             | Self::MeanAxisBackward
             | Self::VarianceAxisBackward
@@ -246,7 +279,7 @@ impl TensorCall {
             | Self::ReverseAxisBackward
             | Self::CumulativeSumAxisBackward
             | Self::Concatenate => 3..=3,
-            Self::ConcatenateBackward | Self::SliceAxis => 4..=4,
+            Self::ConcatenateBackward | Self::SliceAxis | Self::DiagonalEmbed => 4..=4,
             Self::SliceAxisBackward => 5..=5,
         };
         if !exact.contains(&arguments.len()) || arguments.iter().any(|arg| arg.label.is_some()) {
@@ -270,6 +303,72 @@ impl TensorCall {
         let shape = operand(0)?;
         match self {
             Self::Binary(_) | Self::Matmul => self.infer_binary(shape, operand(1)?, span),
+            Self::Solve | Self::SolveBackward => {
+                let size = square_matrix_extent(shape, span)?;
+                let rhs = operand(1)?;
+                if !matches!(rhs, [rows] | [rows, _] if *rows == size) {
+                    return Err(shape_error(
+                        span,
+                        "matrix solve right-hand side must be [n] or [n, columns]",
+                    ));
+                }
+                if matches!(self, Self::SolveBackward) {
+                    same_shape(rhs, operand(2)?, span)?;
+                    Ok(SourceType::tuple(vec![
+                        types[arguments[0].expression].clone(),
+                        types[arguments[1].expression].clone(),
+                    ])
+                    .expect("two linear gradients fit source tuple limits"))
+                } else {
+                    Ok(types[arguments[1].expression].clone())
+                }
+            }
+            Self::Inverse | Self::InverseBackward | Self::Determinant => {
+                square_matrix_extent(shape, span)?;
+                if matches!(self, Self::InverseBackward) {
+                    same_shape(shape, operand(1)?, span)?;
+                }
+                if matches!(self, Self::Determinant) {
+                    Ok(ValueType::Float.into())
+                } else {
+                    Ok(types[arguments[0].expression].clone())
+                }
+            }
+            Self::SlogdetBackward => {
+                square_matrix_extent(shape, span)?;
+                let upstream = arguments[1].expression;
+                crate::resolver::require_type(
+                    &types[upstream],
+                    ValueType::Float,
+                    syntax.nodes()[upstream].span,
+                )?;
+                Ok(types[arguments[0].expression].clone())
+            }
+            Self::DeterminantScaled | Self::Slogdet => {
+                square_matrix_extent(shape, span)?;
+                let mut items = vec![ValueType::Integer.into(), ValueType::Float.into()];
+                if matches!(self, Self::DeterminantScaled) {
+                    items.push(ValueType::Integer.into());
+                }
+                Ok(SourceType::tuple(items).expect("bounded determinant result type"))
+            }
+            Self::Diagonal => {
+                let offset = static_integer(syntax, arguments[1].expression)?;
+                let geometry = tensor::linear::matrix_diagonal_shape(shape, offset)
+                    .map_err(|error| shape_error(span, error.message))?;
+                source_shape(&[geometry.len], span)
+            }
+            Self::DiagonalEmbed => {
+                let rows = static_axis(syntax, arguments[1].expression)?;
+                let columns = static_axis(syntax, arguments[2].expression)?;
+                let offset = static_integer(syntax, arguments[3].expression)?;
+                let target = [rows, columns];
+                let result = source_shape(&target, span)?;
+                let geometry = tensor::linear::matrix_diagonal_shape(&target, offset)
+                    .map_err(|error| shape_error(span, error.message))?;
+                same_shape(&[geometry.len], shape, span)?;
+                Ok(result)
+            }
             Self::Loss(_) | Self::LossBackward(_) => {
                 let other = operand(1)?;
                 let result = Self::Binary(TensorBinary::Add).infer_binary(shape, other, span)?;
@@ -760,6 +859,65 @@ impl TensorCall {
         let result = match self {
             Self::Binary(op) => tensor::binary_with_budget(op, input, tensor_arg(1), budget)?,
             Self::Matmul => tensor::matmul_with_budget(input, tensor_arg(1), budget)?,
+            Self::Solve => tensor::linear::matrix_solve_with_budget(input, tensor_arg(1), budget)?,
+            Self::SolveBackward => {
+                let (matrix, rhs) = tensor::linear::matrix_solve_backward_with_budget(
+                    input,
+                    tensor_arg(1),
+                    tensor_arg(2),
+                    budget,
+                )?;
+                return crate::evaluator::make_tuple([wrap(matrix), wrap(rhs)], budget, span);
+            }
+            Self::Inverse => tensor::linear::matrix_inverse_with_budget(input, budget)?,
+            Self::InverseBackward => {
+                tensor::linear::matrix_inverse_backward_with_budget(input, tensor_arg(1), budget)?
+            }
+            Self::Determinant => {
+                let value = tensor::linear::matrix_determinant_with_budget(input, budget)?;
+                return Ok(Value::Float(crate::value::finite_number(value, span)?));
+            }
+            Self::DeterminantScaled => {
+                let (sign, mantissa, exponent) =
+                    tensor::linear::matrix_determinant_scaled_with_budget(input, budget)?;
+                return crate::evaluator::make_tuple(
+                    [
+                        Value::Integer(sign),
+                        Value::Float(crate::value::finite_number(mantissa, span)?),
+                        Value::Integer(exponent),
+                    ],
+                    budget,
+                    span,
+                );
+            }
+            Self::Slogdet => {
+                let (sign, magnitude) = tensor::linear::matrix_slogdet_with_budget(input, budget)?;
+                return crate::evaluator::make_tuple(
+                    [
+                        Value::Integer(sign),
+                        Value::Float(crate::value::finite_number(magnitude, span)?),
+                    ],
+                    budget,
+                    span,
+                );
+            }
+            Self::SlogdetBackward => tensor::linear::matrix_slogdet_backward_with_budget(
+                input,
+                args[1].require_float(span)?,
+                budget,
+            )?,
+            Self::Diagonal => tensor::linear::matrix_diagonal_with_budget(
+                input,
+                args[1].as_integer().expect("checked diagonal offset"),
+                budget,
+            )?,
+            Self::DiagonalEmbed => tensor::linear::matrix_diagonal_embed_with_budget(
+                input,
+                axis_arg(1),
+                axis_arg(2),
+                args[3].as_integer().expect("checked diagonal offset"),
+                budget,
+            )?,
             Self::Unary(op) => tensor::unary_with_budget(op, input, budget)?,
             Self::UnaryBackward(op) => {
                 tensor::unary_backward_with_budget(op, input, tensor_arg(1), budget)?
@@ -1148,6 +1306,16 @@ pub(crate) fn tensor_shape(kind: &SourceType, span: Span) -> Result<&[usize], Di
 pub(crate) fn source_shape(shape: &[usize], span: Span) -> Result<SourceType, Diagnostic> {
     SourceType::tensor(shape)
         .ok_or_else(|| shape_error(span, "tensor shape exceeds rank, axis, or cell limits"))
+}
+
+fn square_matrix_extent(shape: &[usize], span: Span) -> Result<usize, Diagnostic> {
+    match shape {
+        [rows, columns] if rows == columns => Ok(*rows),
+        _ => Err(shape_error(
+            span,
+            "matrix operation requires a square rank-two tensor",
+        )),
+    }
 }
 
 fn shape_error(span: Span, message: impl Into<String>) -> Diagnostic {

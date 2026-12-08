@@ -136,6 +136,15 @@ impl BigInt {
         if let Some(n) = self.as_u64() {
             return prime_u64(n, budget, span);
         }
+        if let Some(n) = self.magnitude_u128() {
+            if n < FIRST_THIRTEEN_BASE_PSEUDOPRIME {
+                return prime_below_first_thirteen_base_pseudoprime(n, budget, span);
+            }
+            if n == FIRST_THIRTEEN_BASE_PSEUDOPRIME {
+                // The boundary itself is a known composite, not a prime.
+                return Ok(false);
+            }
+        }
         if !self.is_probable_prime(budget, span)? {
             return Ok(false);
         }
@@ -172,6 +181,11 @@ impl BigInt {
         }
         if self.is_even() {
             return Ok(false);
+        }
+        if let Some(n) = self.magnitude_u128() {
+            if n < WIDE_MODULUS_LIMIT {
+                return passes_wide_prime_witnesses(n, &WIDE_PRIME_BASES[..12], budget, span);
+            }
         }
         let one = Self::from_integer(1, budget, span)?;
         let two = Self::from_integer(2, budget, span)?;
@@ -253,7 +267,7 @@ pub(super) fn product_range(
 
 // Return a product only if it fits the mathematical bound. Division is
 // used only for ambiguous digit sizes, preventing oversized intermediates.
-fn bounded_product(
+pub(super) fn bounded_product(
     a: &BigInt,
     b: &BigInt,
     limit: &BigInt,
@@ -340,6 +354,93 @@ fn pow_mod_big_exponent(
     Ok(result)
 }
 
+// Sorenson and Webster, Theorem 1.1 (https://doi.org/10.1090/mcom/3134):
+// the smallest strong pseudoprime to the first 13 prime bases. Passing
+// those bases proves primality strictly below this value, not above it.
+pub(super) const FIRST_THIRTEEN_BASE_PSEUDOPRIME: u128 = 3_317_044_064_679_887_385_961_981;
+// Three 32-bit digits cover every residue, while adding two products
+// of a <95-bit residue and a 32-bit digit still fits in u128.
+const WIDE_MODULUS_LIMIT: u128 = 1_u128 << 95;
+const WIDE_PRIME_BASES: [u128; 13] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41];
+
+pub(super) fn prime_below_first_thirteen_base_pseudoprime(
+    n: u128,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<bool, Diagnostic> {
+    debug_assert!(n < FIRST_THIRTEEN_BASE_PSEUDOPRIME);
+    passes_wide_prime_witnesses(n, &WIDE_PRIME_BASES, budget, span)
+}
+
+fn passes_wide_prime_witnesses(
+    n: u128,
+    bases: &[u128],
+    budget: &mut Budget,
+    span: Span,
+) -> Result<bool, Diagnostic> {
+    debug_assert!(n > u128::from(u64::MAX) && n < WIDE_MODULUS_LIMIT);
+    // All inputs exceed every small divisor tested here.
+    budget.charge(bases.len() as u64, span)?;
+    if bases.iter().any(|a| n % a == 0) {
+        return Ok(false);
+    }
+
+    let s = (n - 1).trailing_zeros();
+    let d = (n - 1) >> s;
+    let bits = u128::BITS - d.leading_zeros();
+    // Each witness performs at most two products per exponent bit plus
+    // s-1 squarings. Prepay before each witness, so an early rejection
+    // need not spend the quota for later witnesses.
+    let witness_cost = 16 * u64::from(2 * bits + s);
+    'witness: for &base in bases {
+        budget.charge(witness_cost, span)?;
+        let mut x = pow_mod_wide_prime(base, d, n);
+        if x == 1 || x == n - 1 {
+            continue;
+        }
+        for _ in 1..s {
+            x = mul_mod_wide_prime(x, x, n);
+            if x == n - 1 {
+                continue 'witness;
+            }
+            if x == 1 {
+                return Ok(false);
+            }
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn mul_mod_wide_prime(a: u128, b: u128, modulus: u128) -> u128 {
+    debug_assert!(a < modulus && b < modulus && modulus < WIDE_MODULUS_LIMIT);
+    if let Some(product) = a.checked_mul(b) {
+        return product % modulus;
+    }
+
+    // Three base-2^32 digits cover residues below 2^95. After
+    // each reduction, residue < modulus, so residue*2^32 plus
+    // a*digit is below 2^128 and fits in u128.
+    let mask = u128::from(u32::MAX);
+    let high = (a * (b >> 64)) % modulus;
+    let middle = ((high << 32) + a * ((b >> 32) & mask)) % modulus;
+    ((middle << 32) + a * (b & mask)) % modulus
+}
+
+fn pow_mod_wide_prime(mut base: u128, mut exponent: u128, modulus: u128) -> u128 {
+    let mut result = 1;
+    while exponent != 0 {
+        if exponent & 1 != 0 {
+            result = mul_mod_wide_prime(result, base, modulus);
+        }
+        exponent >>= 1;
+        if exponent != 0 {
+            base = mul_mod_wide_prime(base, base, modulus);
+        }
+    }
+    result
+}
+
 fn mul_mod_u64(a: u64, b: u64, modulus: u64) -> u64 {
     ((u128::from(a) * u128::from(b)) % u128::from(modulus)) as u64
 }
@@ -391,4 +492,65 @@ pub(super) fn prime_u64(n: u64, budget: &mut Budget, span: Span) -> Result<bool,
         return Ok(false);
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod wide_prime_tests {
+    use super::*;
+
+    fn repeated_add_mod(a: u128, mut b: u128, n: u128) -> u128 {
+        let mut addend = a;
+        let mut result = 0;
+        while b != 0 {
+            if b & 1 != 0 {
+                result += addend;
+                if result >= n {
+                    result -= n;
+                }
+            }
+            addend *= 2;
+            if addend >= n {
+                addend -= n;
+            }
+            b >>= 1;
+        }
+        result
+    }
+
+    #[test]
+    fn wide_modular_products_match_independent_addition() {
+        let limit = FIRST_THIRTEEN_BASE_PSEUDOPRIME;
+        let mut state = 42_u128;
+        let mut sample = || {
+            state = state
+                .wrapping_mul(47_026_247_687_942_121_848_144_207_491_837_523_525)
+                .wrapping_add(11);
+            state
+        };
+        let mut wide_products = 0;
+        for n in [
+            1_u128 << 64 | 13,
+            1_u128 << 72 | 3,
+            1_u128 << 80 | 13,
+            limit - 168,
+            limit,
+            WIDE_MODULUS_LIMIT - 19,
+            WIDE_MODULUS_LIMIT - 1,
+        ] {
+            for a in [0, 1, u128::from(u64::MAX), n / 2, n - 2, n - 1] {
+                for b in [0, 1, 1 << 32, 1 << 64, n / 2, n - 1] {
+                    assert_eq!(mul_mod_wide_prime(a, b, n), repeated_add_mod(a, b, n));
+                }
+            }
+            for _ in 0..100 {
+                let (a, b) = (sample() % n, sample() % n);
+                wide_products += usize::from(a.checked_mul(b).is_none());
+                assert_eq!(mul_mod_wide_prime(a, b, n), repeated_add_mod(a, b, n));
+            }
+        }
+        assert!(
+            wide_products >= 400,
+            "wide path rarely exercised: {wide_products}"
+        );
+    }
 }

@@ -78,6 +78,10 @@ enum Operation {
     Alias(usize),
     Binary(TensorBinary, usize, usize),
     Matmul(usize, usize),
+    Solve(usize, usize),
+    Inverse(usize),
+    Diagonal(usize, i64),
+    DiagonalEmbed(usize, i64),
     Unary(TensorUnary, usize),
     MathUnary(TensorMathUnary, usize),
     Loss(TensorLoss, usize, usize),
@@ -98,6 +102,7 @@ enum Operation {
     PermuteAxes(usize, [usize; crate::value::MAX_TENSOR_RANK], usize),
     CumulativeSumAxis(usize, usize),
     RepeatAxis(usize, usize, usize),
+    PadAxis(usize, [usize; 3], PadValue),
     RollAxis(usize, usize, i64),
     Conv1d(usize, usize, [usize; 4]),
     Conv2d(usize, usize, [usize; 8]),
@@ -107,6 +112,51 @@ enum Operation {
     MaxPool2d(usize, [usize; 4]),
 }
 
+#[derive(Debug, Clone, Copy)]
+enum PadValue {
+    Literal(f64),
+    Binding(usize),
+}
+
+impl PadValue {
+    fn compile(
+        syntax: &Expression,
+        index: usize,
+        slots: &[Option<usize>],
+    ) -> Result<Self, Diagnostic> {
+        let index = ungrouped(syntax, index);
+        let node = &syntax.nodes()[index];
+        match &node.kind {
+            ExpressionKind::Float(value) => return Ok(Self::Literal(value.get())),
+            ExpressionKind::Name(_) => {
+                if let Some(slot) = slots[index] {
+                    return Ok(Self::Binding(slot));
+                }
+            }
+            ExpressionKind::Negate { operand, .. } => {
+                let id = ungrouped(syntax, *operand);
+                if let ExpressionKind::Float(value) = syntax.nodes()[id].kind {
+                    return Ok(Self::Literal(-value.get()));
+                }
+            }
+            _ => {}
+        }
+        Err(error(
+            node.span,
+            "tensor gradient padding fill must be a float literal or named float binding",
+        ))
+    }
+
+    fn read(self, environment: &[Value]) -> f64 {
+        match self {
+            Self::Literal(value) => value,
+            Self::Binding(slot) => environment[slot]
+                .as_float()
+                .expect("checked gradient padding fill"),
+        }
+    }
+}
+
 impl Operation {
     fn map(self, mut index: impl FnMut(usize) -> usize) -> Self {
         match self {
@@ -114,6 +164,10 @@ impl Operation {
             Self::Alias(a) => Self::Alias(index(a)),
             Self::Binary(op, a, b) => Self::Binary(op, index(a), index(b)),
             Self::Matmul(a, b) => Self::Matmul(index(a), index(b)),
+            Self::Solve(a, b) => Self::Solve(index(a), index(b)),
+            Self::Inverse(a) => Self::Inverse(index(a)),
+            Self::Diagonal(a, offset) => Self::Diagonal(index(a), offset),
+            Self::DiagonalEmbed(a, offset) => Self::DiagonalEmbed(index(a), offset),
             Self::Unary(op, a) => Self::Unary(op, index(a)),
             Self::MathUnary(op, a) => Self::MathUnary(op, index(a)),
             Self::Loss(op, a, b) => Self::Loss(op, index(a), index(b)),
@@ -134,6 +188,7 @@ impl Operation {
             Self::PermuteAxes(a, axes, rank) => Self::PermuteAxes(index(a), axes, rank),
             Self::CumulativeSumAxis(a, axis) => Self::CumulativeSumAxis(index(a), axis),
             Self::RepeatAxis(a, axis, repeats) => Self::RepeatAxis(index(a), axis, repeats),
+            Self::PadAxis(a, geometry, fill) => Self::PadAxis(index(a), geometry, fill),
             Self::RollAxis(a, axis, shift) => Self::RollAxis(index(a), axis, shift),
             Self::Conv1d(a, b, geometry) => Self::Conv1d(index(a), index(b), geometry),
             Self::Conv2d(a, b, geometry) => Self::Conv2d(index(a), index(b), geometry),
@@ -271,6 +326,16 @@ impl TensorGraph {
                     let first = arguments[0].expression;
                     match operation {
                         TensorCall::Matmul => Operation::Matmul(first, arguments[1].expression),
+                        TensorCall::Solve => Operation::Solve(first, arguments[1].expression),
+                        TensorCall::Inverse => Operation::Inverse(first),
+                        TensorCall::Diagonal => Operation::Diagonal(
+                            first,
+                            source_tensor::static_integer(syntax, arguments[1].expression)?,
+                        ),
+                        TensorCall::DiagonalEmbed => Operation::DiagonalEmbed(
+                            first,
+                            source_tensor::static_integer(syntax, arguments[3].expression)?,
+                        ),
                         TensorCall::Unary(op) => Operation::Unary(op, first),
                         TensorCall::MathUnary(op) => Operation::MathUnary(op, first),
                         TensorCall::Loss(op) => Operation::Loss(op, first, arguments[1].expression),
@@ -335,6 +400,15 @@ impl TensorGraph {
                         TensorCall::CumulativeSumAxis => Operation::CumulativeSumAxis(
                             first,
                             source_tensor::static_axis(syntax, arguments[1].expression)?,
+                        ),
+                        TensorCall::PadAxis => Operation::PadAxis(
+                            first,
+                            [
+                                source_tensor::static_axis(syntax, arguments[1].expression)?,
+                                source_tensor::static_axis(syntax, arguments[2].expression)?,
+                                source_tensor::static_axis(syntax, arguments[3].expression)?,
+                            ],
+                            PadValue::compile(syntax, arguments[4].expression, slots)?,
                         ),
                         TensorCall::RepeatAxis => Operation::RepeatAxis(
                             first,
@@ -513,6 +587,16 @@ impl TensorGraph {
                     tensor::binary_with_budget(op, input(a), input(b), budget)
                 }
                 Operation::Matmul(a, b) => tensor::matmul_with_budget(input(a), input(b), budget),
+                Operation::Solve(a, b) => {
+                    tensor::linear::matrix_solve_with_budget(input(a), input(b), budget)
+                }
+                Operation::Inverse(a) => tensor::linear::matrix_inverse_with_budget(input(a), budget),
+                Operation::Diagonal(a, offset) => {
+                    tensor::linear::matrix_diagonal_with_budget(input(a), offset, budget)
+                }
+                Operation::DiagonalEmbed(a, offset) => tensor::linear::matrix_diagonal_embed_with_budget(
+                    input(a), shape[0], shape[1], offset, budget,
+                ),
                 Operation::Unary(op, a) => tensor::unary_with_budget(op, input(a), budget),
                 Operation::MathUnary(op, a) => tensor::math_unary_with_budget(op, input(a), budget),
                 Operation::Loss(op, a, b) => {
@@ -564,6 +648,9 @@ impl TensorGraph {
                 Operation::CumulativeSumAxis(a, axis) => {
                     tensor::cumulative_sum_axis_with_budget(input(a), axis, budget)
                 }
+                Operation::PadAxis(a, [axis, before, after], fill) => tensor::pad_axis_with_budget(
+                    input(a), axis, before, after, fill.read(environment), budget,
+                ),
                 Operation::RepeatAxis(a, axis, repeats) => {
                     tensor::repeat_axis_with_budget(input(a), axis, repeats, budget)
                 }
@@ -647,7 +734,8 @@ impl TensorGraph {
             .rev()
         {
             if let Some(upstream) = gradients[id].take() {
-                self.backward(node, &upstream, values, gradients, budget)
+                let primal = values[id].as_ref().expect("graph primal for backward");
+                self.backward(node, primal, &upstream, values, gradients, budget)
                     .map_err(|err| at(err, node.span))?;
             }
             // All consumers are later in the topological order and have run.
@@ -687,6 +775,7 @@ impl TensorGraph {
     fn backward(
         &self,
         node: &Node,
+        primal: &NumericTensor,
         upstream: &NumericTensor,
         values: &[Option<NumericTensor>],
         gradients: &mut [Option<NumericTensor>],
@@ -712,8 +801,36 @@ impl TensorGraph {
         };
         match node.op {
             Operation::Input(_) => Ok(()),
+            Operation::Inverse(id) => {
+                let value =
+                    tensor::linear::matrix_inverse_adjoint_from_primal(primal, upstream, budget)?;
+                add(gradients, id, value, budget)
+            }
+            Operation::Diagonal(id, offset) => {
+                let shape = input(id).shape();
+                let value = tensor::linear::matrix_diagonal_embed_with_budget(
+                    upstream, shape[0], shape[1], offset, budget,
+                )?;
+                add(gradients, id, value, budget)
+            }
+            Operation::DiagonalEmbed(id, offset) => {
+                let value = tensor::linear::matrix_diagonal_with_budget(upstream, offset, budget)?;
+                add(gradients, id, value, budget)
+            }
+            Operation::PadAxis(id, [axis, before, after], _) => {
+                let value = tensor::pad_axis_backward_with_budget(
+                    input(id).shape(),
+                    axis,
+                    before,
+                    after,
+                    upstream,
+                    budget,
+                )?;
+                add(gradients, id, value, budget)
+            }
             Operation::Binary(_, a, b)
             | Operation::Matmul(a, b)
+            | Operation::Solve(a, b)
             | Operation::Concatenate(a, b, _)
             | Operation::Conv1d(a, b, _)
             | Operation::Conv2d(a, b, _)
@@ -729,6 +846,12 @@ impl TensorGraph {
                     Operation::Matmul(_, _) => {
                         tensor::matmul_backward_with_budget(input(a), input(b), upstream, budget)?
                     }
+                    Operation::Solve(_, _) => tensor::linear::matrix_solve_adjoint_from_primal(
+                        input(a),
+                        primal,
+                        upstream,
+                        budget,
+                    )?,
                     Operation::Concatenate(_, _, axis) => tensor::concatenate_backward_with_budget(
                         input(a).shape(),
                         input(b).shape(),
@@ -1023,7 +1146,7 @@ fn sum_operand(
 }
 
 fn unsupported(span: Span) -> Diagnostic {
-    error(span, "unsupported tensor gradient operation; use named tensors, arithmetic, matmul, unary activations, reshape, broadcast, transpose, tensor_concat, reductions, normalization, slicing, permutation, reverse, cumulative-sum, convolution or pooling tensor operations")
+    error(span, "unsupported tensor gradient operation; use named tensors, arithmetic, matmul, solve, inverse, unary activations, reshape, broadcast, transpose, tensor_concat, reductions, normalization, slicing, permutation, reverse, cumulative-sum, convolution or pooling tensor operations")
 }
 
 fn at(mut error: Diagnostic, span: Span) -> Diagnostic {

@@ -126,3 +126,65 @@ fn repeated_equal_precedence_uses_iterative_expression_nodes() {
     }
     assert_eq!(binary_nodes, 4096);
 }
+
+#[test]
+fn each_tier_and_long_falls_preserve_every_tree_edge_and_byte_span() {
+    let mut sequences = vec![
+        // Every pending slot is occupied before these drops, replacements
+        // and rises. Equal substitutions exercise left association too.
+        vec![
+            OPS[0], OPS[1], OPS[2], OPS[3], OPS[6], OPS[8], OPS[9], OPS[1], OPS[6], OPS[0],
+        ],
+        vec![OPS[0], OPS[1], OPS[2], OPS[3], OPS[6], OPS[8]],
+        vec![
+            OPS[3], OPS[8], OPS[2], OPS[6], OPS[1], OPS[10], OPS[0], OPS[8],
+        ],
+    ];
+    let mut state = 0x6c65_7665_6c73_u64;
+    for length in (6..=20).cycle().take(2048) {
+        let mut operators = Vec::new();
+        for _ in 0..length {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            operators.push(OPS[state as usize % OPS.len()]);
+        }
+        sequences.push(operators);
+    }
+    for operators in sequences {
+        let terms = (0..=operators.len())
+            .map(|offset| offset.to_string())
+            .collect::<Vec<_>>();
+        let mut source = String::from("// नमस्ते 🧪\r\nbind value=");
+        for (term, (operator, _)) in terms.iter().zip(&operators) {
+            source.push_str(term);
+            source.push(' ');
+            source.push_str(operator);
+            source.push(' ');
+        }
+        source.push_str(terms.last().unwrap());
+        source.push(';');
+        let tree = scarp::parse(&source).unwrap();
+        let Statement::Declaration { initializer, .. } = &tree.statements[0] else {
+            panic!("expected binding");
+        };
+        let terms = terms.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(
+            signature(initializer, initializer.root(), &source),
+            oracle(&operators, &terms),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn mixed_operator_continuations_are_independent_in_nested_expressions() {
+    let source = r#"pure funcra keep(x: integer) -> integer { return x; }
+bind xs = [array: 2 + 3 * 4, 100 / 5 + 1 * 4];
+print(8 | 4 ^ 3 & 7 << 1 + 2 * 3,
+      1 + keep(3 + xs[0 + 1 * 0] * 2) * 4,
+      (((((2 + 3 * 4) ^ (6 & 3)) + 5 * 2))));"#;
+    let mut output = Vec::new();
+    scarp::run(source, &mut output).unwrap();
+    assert_eq!(output, b"12 125 22\n");
+}

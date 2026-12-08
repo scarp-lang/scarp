@@ -4,7 +4,7 @@ use std::fmt::{self, Write};
 
 mod json;
 mod location_index;
-pub use json::write_json_message;
+pub use json::{write_json_message, write_json_positioned_message};
 pub(crate) use location_index::LocationIndex;
 
 /// A half-open byte range in the original UTF-8 source.
@@ -289,40 +289,43 @@ impl Diagnostic {
 
     /// Render the first affected source line with a caret and optional help.
     pub fn render(&self, filename: &str, source: &str) -> String {
-        let mut rendered = format!("{self}\n{}", excerpt(self.span, filename, source));
+        let mut rendered = self.to_string();
+        rendered.push('\n');
+        append_excerpt(&mut rendered, self.span, filename, source, |start| {
+            location(source, start)
+        });
         for related in &self.related {
-            rendered.push_str(&format!(
-                "\n = note: {}\n{}",
-                related.message,
-                excerpt(related.span, filename, source)
-            ));
+            write!(rendered, "\n = note: {}\n", related.message).unwrap();
+            append_excerpt(&mut rendered, related.span, filename, source, |start| {
+                location(source, start)
+            });
         }
         if let Some(help) = &self.help {
-            rendered.push_str(&format!("\n = help: {help}"));
+            write!(rendered, "\n = help: {help}").unwrap();
         }
         rendered
     }
 }
 
-pub(crate) fn excerpt(span: Span, filename: &str, source: &str) -> String {
-    excerpt_at(span, filename, source, |start| location(source, start))
-}
-
-pub(crate) fn indexed_excerpt(
+pub(crate) fn append_indexed_excerpt(
+    rendered: &mut String,
     span: Span,
     filename: &str,
     source: &str,
     index: &LocationIndex,
-) -> String {
-    excerpt_at(span, filename, source, |start| index.at(source, start))
+) {
+    append_excerpt(rendered, span, filename, source, |start| {
+        index.at(source, start)
+    })
 }
 
-fn excerpt_at(
+fn append_excerpt(
+    rendered: &mut String,
     span: Span,
     filename: &str,
     source: &str,
     position_of: impl FnOnce(usize) -> Location,
-) -> String {
+) {
     let start = boundary(source, span.start);
     let end = boundary(source, span.end).max(start);
     let position = position_of(start);
@@ -335,9 +338,16 @@ fn excerpt_at(
     let visible_end = end.min(line_start + line.len()).max(visible_start);
     let indent = display_width(&source[line_start..visible_start]);
     let width = display_width(&source[visible_start..visible_end]).max(1);
-    let gutter = position.line.to_string().len();
-    format!(
-        " --> {}:{}:{}\n{:gutter$} |\n{} | {}\n{:gutter$} | {}{}",
+    let gutter = position.line.ilog10() as usize + 1;
+
+    // Reserve for the raw line and its markers, then render into the final
+    // report. UTF-8 and escaped controls keep their original display rules.
+    // In particular, a large column must not allocate separate padding,
+    // caret and per-excerpt strings proportional to the length of the line.
+    rendered.reserve(line.len() + indent + width);
+    write!(
+        rendered,
+        " --> {}:{}:{}\n{:gutter$} |\n{} | {}\n{:gutter$} | ",
         DiagnosticPath(filename),
         position.line,
         position.column,
@@ -345,9 +355,25 @@ fn excerpt_at(
         position.line,
         DisplayText(line),
         "",
-        " ".repeat(indent),
-        "^".repeat(width),
     )
+    .unwrap();
+    append_marker_run(
+        rendered,
+        "                                                                ",
+        indent,
+    );
+    append_marker_run(
+        rendered,
+        "^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
+        width,
+    );
+}
+
+fn append_marker_run(rendered: &mut String, block: &str, width: usize) {
+    for _ in 0..width / block.len() {
+        rendered.push_str(block);
+    }
+    rendered.push_str(&block[..width % block.len()]);
 }
 
 struct DisplayText<'a>(&'a str);

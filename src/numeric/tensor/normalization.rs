@@ -2,8 +2,8 @@
 //!
 //! Statistics are evaluated in scale-normalized coordinates. This avoids
 //! squaring huge finite values merely to normalize them. Forward and backward
-//! kernels allocate only their final tensor outputs; statistics are recomputed
-//! per feature/row instead of retained in an unbounded tape.
+//! kernels normally allocate only their output tensors. An exceptional affine
+//! adjoint replay may reserve one budgeted scratch tensor of normalized cells.
 
 use crate::{
     diagnostics::{Diagnostic, DiagnosticKind, Span},
@@ -12,7 +12,10 @@ use crate::{
     value::{finite_number, FiniteFloat, NumericTensor},
 };
 
-use super::{finish, variance::exponent_product, TensorLimits};
+use super::{
+    exact_sum::sum_with_overflow_fallback, finish, linear::exact_products,
+    variance::exponent_product, TensorLimits,
+};
 
 fn shape_error(message: &str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::VectorLength, Span::default(), message)
@@ -82,6 +85,59 @@ fn batch_input_gradient(
         exponent_product([centered, scale, inverse_std, count.recip()])
     };
     finite_number(value, Span::default())
+}
+
+fn batch_gradient_sum(
+    cotangents: impl ExactSizeIterator<Item = f64> + Clone,
+    budget: &mut Budget,
+) -> Result<f64, Diagnostic> {
+    sum_with_overflow_fallback(cotangents, budget, Span::default()).map(FiniteFloat::get)
+}
+
+fn batch_gradient_dot(
+    terms: impl ExactSizeIterator<Item = (f64, f64)> + Clone,
+    budget: &mut Budget,
+) -> Result<f64, Diagnostic> {
+    let span = Span::default();
+    if let Ok(value) = compensated(terms.clone().map(|(g, x)| Ok(g * x)), span) {
+        return Ok(value);
+    }
+    let count = terms.len();
+    exact_products::bounded_dot_terms(terms, count, budget)
+}
+
+fn batch_gradient_cell(
+    gradient: f64,
+    normalized: f64,
+    totals: [f64; 2],
+    scale: f64,
+    inverse_std: f64,
+    count: f64,
+    budget: &mut Budget,
+) -> Result<FiniteFloat, Diagnostic> {
+    let span = Span::default();
+    let [sum_g, sum_gx] = totals;
+    let centered = count * gradient - sum_g - normalized * sum_gx;
+    if centered.is_finite() {
+        return batch_input_gradient(centered, scale, inverse_std, count);
+    }
+    if scale == 0.0 {
+        // The scale output is still computed independently; only the input
+        // gradient vanishes when this feature's affine multiplier is zero.
+        return finite_number(0.0, span);
+    }
+
+    // In the exceptional range divide before combining. A quarter-scale
+    // accumulator leaves headroom even if centering would exceed MAX.
+    // The factor of four is restored only as part of the final product.
+    let portion = 0.25 / count;
+    let terms = [
+        (gradient, 0.25),
+        (-sum_g, portion),
+        (-sum_gx, normalized * portion),
+    ];
+    let residual = exact_products::bounded_dot_terms(terms.into_iter(), terms.len(), budget)?;
+    finite_number(exponent_product([residual, 4.0, scale, inverse_std]), span)
 }
 
 /// Affine normalization in a coordinate system that retains the group's
@@ -259,17 +315,17 @@ pub(crate) fn batch_norm_backward_with_budget(
     let mut dbias = buffer(features, budget, Span::default())?;
     for (feature, gamma_value) in gamma.iter().enumerate() {
         let group = statistics(input, feature, features, rows, epsilon_value)?;
-        let sum_g = compensated(
-            (0..rows).map(|row| Ok(upstream.cells()[row * features + feature].get())),
-            Span::default(),
+        let sum_g = batch_gradient_sum(
+            (0..rows).map(|row| upstream.cells()[row * features + feature].get()),
+            budget,
         )?;
-        let sum_gx = compensated(
+        let sum_gx = batch_gradient_dot(
             (0..rows).map(|row| {
                 let index = row * features + feature;
                 let xhat = group.normalized(input.cells()[index].get());
-                Ok(upstream.cells()[index].get() * xhat)
+                (upstream.cells()[index].get(), xhat)
             }),
-            Span::default(),
+            budget,
         )?;
         dscale.push(finite_number(sum_gx, Span::default())?);
         dbias.push(finite_number(sum_g, Span::default())?);
@@ -278,9 +334,15 @@ pub(crate) fn batch_norm_backward_with_budget(
             let index = row * features + feature;
             let g = upstream.cells()[index].get();
             let xhat = group.normalized(input.cells()[index].get());
-            let centered = finite_number(count * g - sum_g - xhat * sum_gx, Span::default())?.get();
-            dx[index] =
-                batch_input_gradient(centered, gamma_value.get(), group.physical_inv, count)?;
+            dx[index] = batch_gradient_cell(
+                g,
+                xhat,
+                [sum_g, sum_gx],
+                gamma_value.get(),
+                group.physical_inv,
+                count,
+                budget,
+            )?;
         }
     }
     Ok((
@@ -334,6 +396,60 @@ pub(crate) fn layer_norm_with_budget(
     finish(output, input.shape())
 }
 
+fn replay_layer_affine_adjoint(
+    input: &NumericTensor,
+    upstream: &NumericTensor,
+    epsilon_value: f64,
+    dscale: &mut [FiniteFloat],
+    dbias: &mut [FiniteFloat],
+    budget: &mut Budget,
+) -> Result<(), Diagnostic> {
+    let span = Span::default();
+    let rows = input.shape()[0];
+    let features = input.shape()[1];
+    // Recompute each group's statistics once before processing the
+    // strided columns. Account for the scratch cells separately from
+    // the three parameter/input gradient outputs.
+    budget.charge(input.len() as u64 * 18 + rows as u64 * 8, span)?;
+    let mut normalized = buffer(input.len(), budget, span)?;
+    for row in 0..rows {
+        let start = row * features;
+        let group = statistics(input, start, 1, features, epsilon_value)?;
+        for cell in &input.cells()[start..start + features] {
+            normalized.push(finite_number(group.normalized(cell.get()), span)?);
+        }
+    }
+
+    for feature in 0..features {
+        let pairs = || {
+            (0..rows).map(|row| {
+                let index = row * features + feature;
+                (upstream.cells()[index].get(), normalized[index].get())
+            })
+        };
+        let scale_sum = pairs().try_fold(0.0, |total, (g, x)| {
+            FiniteFloat::new(total + g * x).map(FiniteFloat::get)
+        });
+        let bias_sum = pairs().try_fold(0.0, |total, (g, _)| {
+            FiniteFloat::new(total + g).map(FiniteFloat::get)
+        });
+        // Keep the original source-order accumulation for unaffected
+        // lanes. On overflow, replay only their own contributing column.
+        dscale[feature] = match scale_sum {
+            Some(value) => finite_number(value, span)?,
+            None => finite_number(
+                exact_products::bounded_dot_terms(pairs(), rows, budget)?,
+                span,
+            )?,
+        };
+        dbias[feature] = match bias_sum {
+            Some(value) => finite_number(value, span)?,
+            None => sum_with_overflow_fallback(pairs().map(|(g, _)| g), budget, span)?,
+        };
+    }
+    Ok(())
+}
+
 pub fn layer_norm_backward(
     input: &NumericTensor,
     scale: &NumericTensor,
@@ -376,6 +492,7 @@ pub(crate) fn layer_norm_backward_with_budget(
     dscale.resize(features, zero);
     let mut dbias = buffer(features, budget, Span::default())?;
     dbias.resize(features, zero);
+    let mut retry_affine = false;
     for row in 0..rows {
         let start = row * features;
         let group = statistics(input, start, 1, features, epsilon_value)?;
@@ -405,14 +522,32 @@ pub(crate) fn layer_norm_backward_with_budget(
             let index = start + feature;
             let g = upstream.cells()[index].get();
             let xhat = group.normalized(input.cells()[index].get());
-            dscale[feature] = finite_number(dscale[feature].get() + g * xhat, Span::default())?;
-            dbias[feature] = finite_number(dbias[feature].get() + g, Span::default())?;
+            if !retry_affine {
+                let scale_sum = FiniteFloat::new(dscale[feature].get() + g * xhat);
+                let bias_sum = FiniteFloat::new(dbias[feature].get() + g);
+                if let (Some(scale_sum), Some(bias_sum)) = (scale_sum, bias_sum) {
+                    dscale[feature] = scale_sum;
+                    dbias[feature] = bias_sum;
+                } else {
+                    retry_affine = true;
+                }
+            }
             let weighted = finite_number(g * gamma[feature].get(), Span::default())?.get();
             let centered =
                 finite_number(count * weighted - sum_g - xhat * sum_gx, Span::default())?.get();
             let factor = group.physical_inv / count;
             dx[index] = finite_number(factor * centered, Span::default())?;
         }
+    }
+    if retry_affine {
+        replay_layer_affine_adjoint(
+            input,
+            upstream,
+            epsilon_value,
+            &mut dscale,
+            &mut dbias,
+            budget,
+        )?;
     }
     Ok((
         finish(dx, input.shape())?,

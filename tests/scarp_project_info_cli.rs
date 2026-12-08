@@ -467,3 +467,148 @@ fn buffered_output_failures_use_each_projects_parsed_diagnostic_format() {
         assert_eq!(diagnostic.lines().count(), 1, "{diagnostic}");
     }
 }
+
+#[test]
+fn unknown_project_topics_honor_structured_usage_before_the_separator() {
+    let args = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_scarp"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let json = args(&["project", "typo", "--diagnostic-format=json"]);
+    let text = args(&["project", "typo", "--", "--diagnostic-format=json"]);
+    for error in [&json, &text] {
+        assert_eq!(error.status.code(), Some(2), "{error:?}");
+        assert!(error.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&error.stderr).contains("expected 'project info'"));
+    }
+    assert!(json.stderr.starts_with(b"{"), "{json:?}");
+    assert_eq!(json.stderr.iter().filter(|&&b| b == b'\n').count(), 1);
+    assert!(text.stderr.starts_with(b"error: "), "{text:?}");
+}
+
+#[test]
+fn declarative_errors_expose_exact_manifest_spans_to_all_project_commands() {
+    let ws = Workspace::new();
+    let root = init(&ws, "manifest-locations");
+    let path = root.join("scarp.project");
+    let source = "\u{feff}project \"नमस्ते\" {\r\n// comment\rentry: \"नमस्ते.srp\" 💥\n}";
+    fs::write(&path, source).unwrap();
+    let start = source.find('💥').unwrap();
+    let end = start + '💥'.len_utf8();
+    let primary = format!(
+        r#""primary":{{"path":"scarp.project","span":[{start},{end}],"start":{{"line":3,"column":21}},"end":{{"line":3,"column":22}}}}"#
+    );
+    for command in [
+        vec!["project", "info"],
+        vec!["exec"],
+        vec!["run"],
+        vec!["launch", "."],
+        vec!["verify"],
+        vec!["test", "--json=v2"],
+        vec!["inspect", "ast", "."],
+        vec!["inspect", "modules", "."],
+    ] {
+        let mut args = command;
+        let format_index = args
+            .iter()
+            .position(|arg| *arg == ".")
+            .unwrap_or(args.len());
+        args.insert(format_index, "--diagnostic-format=json");
+        let result = cli(&args, &root);
+        assert_eq!(result.status.code(), Some(1), "{args:?}: {result:?}");
+        assert!(result.stdout.is_empty(), "{args:?}: {result:?}");
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(stderr.lines().count(), 1);
+        assert!(
+            stderr.contains("scarp.project:3:21: unexpected character in manifest"),
+            "{stderr}"
+        );
+        assert!(stderr.contains(&primary), "{args:?}: {stderr}");
+        assert!(!stderr.contains("manifest-locations"), "{stderr}");
+    }
+
+    // EOF highlights a zero-width position, including the three BOM bytes,
+    // and counts the BOM as one scalar on the first line.
+    let source = "\u{feff}project \"अ\" {";
+    fs::write(path, source).unwrap();
+    let eof = cli(&["project", "info", "--diagnostic-format=json"], &root);
+    let eof = String::from_utf8(eof.stderr).unwrap();
+    let byte = source.len();
+    assert!(eof.contains(&format!(
+        r#""span":[{byte},{byte}],"start":{{"line":1,"column":15}},"end":{{"line":1,"column":15}}"#
+    )), "{eof}");
+}
+
+#[test]
+fn legacy_manifest_stays_strict_with_bare_cr_and_positions_bad_fields() {
+    let ws = Workspace::new();
+    let root = init(&ws, "legacy-line-endings");
+    fs::remove_file(root.join("scarp.project")).unwrap();
+    let path = root.join("Scarp.project");
+    for ending in ["\n", "\r\n", "\r"] {
+        fs::write(
+            &path,
+            format!("scarp-project: 1{ending}name: नमस्ते{ending}entry: src/main.srp{ending}"),
+        )
+        .unwrap();
+        let output = cli(&["project", "info", "--json"], &root);
+        assert!(output.status.success(), "{ending:?}: {output:?}");
+        assert!(output.stderr.is_empty());
+        assert!(std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .contains("\"format\":\"legacy-v1\""));
+        assert!(cli(&["verify"], &root).status.success());
+    }
+
+    // Unicode before the bad field and a BOM make character and byte offsets differ.
+    let invalid = "\u{feff}scarp-project: 1\r\nname: नमस्ते\rentry: ../outside.srp\n";
+    fs::write(&path, invalid).unwrap();
+    let start = invalid.find("../").unwrap();
+    let end = start + 1;
+    let expected = format!(
+        r#""span":[{start},{end}],"start":{{"line":3,"column":8}},"end":{{"line":3,"column":9}}"#
+    );
+    for command in [
+        &["project", "info", "--diagnostic-format=json"][..],
+        &["exec", "--diagnostic-format=json"][..],
+        &["test", "--diagnostic-format=json"][..],
+    ] {
+        let output = cli(command, &root);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("entry must be a contained, relative .srp path without traversal"),
+            "{stderr}"
+        );
+        assert!(stderr.contains(&expected), "{stderr}");
+        assert_eq!(stderr.lines().count(), 1);
+    }
+
+    // Do not loosen field order, required fields, or extra-line rules.
+    for (text, message) in [
+        (
+            "scarp-project: 1\rentry: src/main.srp\rname: app",
+            "expected 'name: NAME' as the second manifest line",
+        ),
+        (
+            "scarp-project: 1\rname: app\r",
+            "expected 'entry: SOURCE.srp' as the third manifest line",
+        ),
+        (
+            "scarp-project: 1\rname: app\rentry: src/main.srp\r\r",
+            "unknown or duplicate project manifest fields",
+        ),
+    ] {
+        fs::write(&path, text).unwrap();
+        let output = cli(&["project", "info"], &root);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!("error: {message}\n")
+        );
+    }
+}

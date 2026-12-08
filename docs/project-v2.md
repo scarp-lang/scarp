@@ -94,13 +94,21 @@ Other fields and duplicate fields are errors, not silently ignored.
 The resolver canonicalizes the project directory and entry path, rejects
 manifest symlinks, and rejects an entry symlink that resolves outside the
 project root. It does not search ancestor directories or silently adopt
-an outside source file. Compiler imports are subject to the existing
-module resolver and its own safety checks.
+an outside source file. When you run, verify or inspect a project, imports
+are relative to the source file that declares them, but are bounded by the
+project root. For example, `src/main.srp` may import `../shared/util.srp`
+within the project. Parent traversal and symlinks may not escape the root.
+Passing `src/main.srp` directly instead of the project directory continues
+to use `src/` as the standalone source boundary.
 
 Errors report the manifest's approximate `line:column` for lexical or
 syntactic failures and maintain the compiler's established exit status and
 schema-v1 JSON error envelope when requested with
-`--diagnostic-format=json`.
+`--diagnostic-format=json`. Both manifest formats recognize LF, CRLF and
+bare CR line endings. Manifest syntax and field errors include a `primary` location with the relative manifest name and byte span in the
+original UTF-8 file, including any BOM. CRLF, LF, and CR are each treated
+as line breaks; columns count Unicode scalars. Filesystem and invalid UTF-8
+errors do not have a primary source location.
 
 ## CLI behavior
 
@@ -110,6 +118,8 @@ schema-v1 JSON error envelope when requested with
 | `scarp run DIRECTORY` | Execute declared project entry using existing interpreter |
 | `scarp run` | Execute the project in the current directory |
 | `scarp verify DIRECTORY` | Compile and type-check project without runtime execution |
+| `scarp inspect tokens DIRECTORY` | Show tokens in the manifest entry without following imports |
+| `scarp inspect ast DIRECTORY` | Parse the manifest entry without following imports or type-checking |
 | `scarp test [DIRECTORY]` | Execute nonrecursive `tests/*.srp` test programs  |
 | `scarp project info [OPTIONS] [DIRECTORY]` | Display read-only, validated project metadata  |
 | `scarp launch DIRECTORY` | Existing explicit project command, now resolves both manifests |

@@ -454,3 +454,57 @@ fn exact_same_sign_bag_retry_charges_before_replay_without_extra_tensor_storage(
     assert_eq!(evaluate(1_332).unwrap_err().kind, Kind::ExecutionLimit);
     assert_eq!(evaluate(1_333).unwrap(), t(&[2.0 * (max / 3.0)], &[1, 1]));
 }
+
+#[test]
+fn mean_bag_adjoint_is_identity_for_one_repeated_destination() {
+    let tiny = f64::from_bits(1);
+    for occurrences in [1, 3, 7, 31] {
+        let upstream = t(&[f64::MAX, tiny, -tiny, -10.0], &[1, 4]);
+        let indices = vec![1; occurrences];
+        let result = embedding_bag_backward(
+            &[2, 4],
+            &indices,
+            &[0, occurrences],
+            EmbeddingBagMode::Mean,
+            &upstream,
+            LIMITS,
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            t(&[0.0, 0.0, 0.0, 0.0, f64::MAX, tiny, -tiny, -10.0], &[2, 4]),
+        );
+    }
+}
+
+#[test]
+fn mean_bag_adjoint_replay_respects_single_destination_and_empty_bags() {
+    let max = f64::MAX;
+    let tiny = f64::from_bits(1);
+    let upstream = t(&[max, max, 77.0, -max, -max, tiny, 10.0], &[7, 1]);
+    let mut indices = vec![1; 15];
+    indices.extend([0, 1]);
+    let offsets = [0, 3, 6, 6, 9, 12, 15, 17];
+    let result = embedding_bag_backward(
+        &[2, 1],
+        &indices,
+        &offsets,
+        EmbeddingBagMode::Mean,
+        &upstream,
+        LIMITS,
+    )
+    .unwrap();
+    assert_eq!(result, t(&[5.0, 5.0 + tiny], &[2, 1]));
+
+    let tail_only = t(&[max, max, 77.0, -max, -max, tiny], &[6, 1]);
+    let result = embedding_bag_backward(
+        &[2, 1],
+        &indices[..15],
+        &offsets[..7],
+        EmbeddingBagMode::Mean,
+        &tail_only,
+        LIMITS,
+    )
+    .unwrap();
+    assert_eq!(result, t(&[0.0, tiny], &[2, 1]));
+}

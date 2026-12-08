@@ -7,7 +7,7 @@ use crate::{
     value::{finite_number, FiniteFloat, NumericTensor},
 };
 
-use super::{finish, variance::exponent_product_ratio, TensorLimits};
+use super::{finish, linear::exact_products, variance::exponent_product_ratio, TensorLimits};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairwiseMetric {
@@ -262,6 +262,88 @@ fn weighted_cosine_direction(direction: f64, scale: f64, upstream: f64) -> f64 {
     }
 }
 
+fn scatter_squared_adjoint(
+    left: &NumericTensor,
+    right: &NumericTensor,
+    upstream: &NumericTensor,
+    grad_left: &mut [FiniteFloat],
+    grad_right: &mut [FiniteFloat],
+) -> bool {
+    let width = left.shape()[1];
+    let rows_right = right.shape()[0];
+    for left_row in 0..left.shape()[0] {
+        for right_row in 0..rows_right {
+            let g = upstream.cells()[left_row * rows_right + right_row].get();
+            if g == 0.0 {
+                continue;
+            }
+            for column in 0..width {
+                let li = left_row * width + column;
+                let ri = right_row * width + column;
+                let term = squared_distance_contribution(
+                    left.cells()[li].get(),
+                    right.cells()[ri].get(),
+                    g,
+                );
+                let updated = (
+                    FiniteFloat::new(grad_left[li].get() + term),
+                    FiniteFloat::new(grad_right[ri].get() - term),
+                );
+                let (Some(a), Some(b)) = updated else {
+                    return false;
+                };
+                grad_left[li] = a;
+                grad_right[ri] = b;
+            }
+        }
+    }
+    true
+}
+
+fn replay_squared_side(
+    own: &NumericTensor,
+    other: &NumericTensor,
+    upstream: &NumericTensor,
+    transposed: bool,
+    output: &mut [FiniteFloat],
+    budget: &mut Budget,
+) -> Result<(), Diagnostic> {
+    let span = Span::default();
+    let (rows, width) = (own.shape()[0], own.shape()[1]);
+    let others = other.shape()[0];
+    budget.charge(upstream.len() as u64 * (width as u64 * 8 + 4), span)?;
+    for (index, cell) in output.iter_mut().enumerate() {
+        let (row, column) = (index / width, index % width);
+        let x = own.cells()[index].get();
+        let inputs = || {
+            (0..others).filter_map(|other_row| {
+                let weight_index = if transposed {
+                    other_row * rows + row
+                } else {
+                    row * others + other_row
+                };
+                let weight = upstream.cells()[weight_index].get();
+                (weight != 0.0).then(|| (weight, other.cells()[other_row * width + column].get()))
+            })
+        };
+        let ordinary = inputs().try_fold(0.0, |sum, (g, y)| {
+            FiniteFloat::new(sum + squared_distance_contribution(x, y, g)).map(FiniteFloat::get)
+        });
+        let value = match ordinary {
+            Some(value) => value,
+            None => {
+                // Expand 2*g*(x-y) into two original finite products
+                // rather than materializing an overflowing difference or
+                // summing already-rounded products after cancellation.
+                let pairs = inputs().flat_map(|(g, y)| [(g, x), (-g, y)]);
+                exact_products::doubled_dot_terms(pairs, 2 * others, budget)?
+            }
+        };
+        *cell = finite_number(value, span)?;
+    }
+    Ok(())
+}
+
 pub fn pairwise_backward(
     metric: PairwiseMetric,
     left: &NumericTensor,
@@ -295,6 +377,16 @@ pub(crate) fn pairwise_backward_with_budget(
     let mut grad_right = buffer(right.len(), budget, Span::default())?;
     grad_left.resize(left.len(), zero);
     grad_right.resize(right.len(), zero);
+    if metric == PairwiseMetric::SquaredEuclidean {
+        if !scatter_squared_adjoint(left, right, upstream, &mut grad_left, &mut grad_right) {
+            replay_squared_side(left, right, upstream, false, &mut grad_left, budget)?;
+            replay_squared_side(right, left, upstream, true, &mut grad_right, budget)?;
+        }
+        return Ok((
+            finish(grad_left, left.shape())?,
+            finish(grad_right, right.shape())?,
+        ));
+    }
     for left_row in 0..rows_left {
         for right_row in 0..rows_right {
             let g = upstream.cells()[left_row * rows_right + right_row].get();
@@ -303,23 +395,7 @@ pub(crate) fn pairwise_backward_with_budget(
             }
             match metric {
                 PairwiseMetric::SquaredEuclidean => {
-                    for column in 0..width {
-                        let li = left_row * width + column;
-                        let ri = right_row * width + column;
-                        let contribution = finite_number(
-                            squared_distance_contribution(
-                                left.cells()[li].get(),
-                                right.cells()[ri].get(),
-                                g,
-                            ),
-                            Span::default(),
-                        )?
-                        .get();
-                        grad_left[li] =
-                            finite_number(grad_left[li].get() + contribution, Span::default())?;
-                        grad_right[ri] =
-                            finite_number(grad_right[ri].get() - contribution, Span::default())?;
-                    }
+                    unreachable!("squared distance uses its bounded replay path");
                 }
                 PairwiseMetric::Euclidean => {
                     let (scale, sum, half_scale) =

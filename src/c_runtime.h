@@ -22,9 +22,16 @@ static inline int scarp_fail(struct scarp_workspace *w, uint32_t code,
     w->error_code = code; w->error_start = start; w->error_end = end;
     return 0;
 }
+static inline int scarp_charge(struct scarp_workspace *w, uint64_t amount,
+    uint64_t start, uint64_t end) {
+    if (amount > w->remaining) {
+        w->remaining = 0;
+        return scarp_fail(w, 17u, start, end);
+    }
+    w->remaining -= amount; return 1;
+}
 static inline int scarp_step(struct scarp_workspace *w, uint64_t start, uint64_t end) {
-    if (!w->remaining) return scarp_fail(w, 17u, start, end);
-    --w->remaining; return 1;
+    return scarp_charge(w, 1, start, end);
 }
 static inline int64_t scarp_from_bits(uint64_t value) {
     return value <= (uint64_t)INT64_MAX ? (int64_t)value
@@ -81,14 +88,19 @@ static inline int scarp_write(struct scarp_workspace *w, const struct scarp_host
         return scarp_fail(w, SCARP_OUTPUT_ERROR, start, end);
     return 1;
 }
+static inline int scarp_delimiter(struct scarp_workspace *w, const struct scarp_host *host,
+    int newline, uint64_t start, uint64_t end) {
+    static const uint8_t bytes[] = {32,10};
+    return scarp_write(w,host,bytes + newline,1,start,end);
+}
 static inline int scarp_print(struct scarp_workspace *w, const struct scarp_host *host,
-    int64_t value, int boolean, uint64_t start, uint64_t end) {
+    int64_t value, int boolean, int newline, uint64_t start, uint64_t end) {
     uint8_t buffer[22]; size_t cursor = sizeof buffer;
     uint64_t magnitude;
     static const uint8_t yes[] = {116,114,117,101,10};
     static const uint8_t no[] = {102,97,108,115,101,10};
-    if (boolean) return scarp_write(w,host,value ? yes : no,value ? sizeof yes : sizeof no,start,end);
-    magnitude = scarp_magnitude(value); buffer[--cursor] = 10;
+    if (boolean) return scarp_write(w,host,value ? yes : no,(value ? sizeof yes : sizeof no) - (size_t)!newline,start,end);
+    magnitude = scarp_magnitude(value); if (newline) buffer[--cursor] = 10;
     do { buffer[--cursor] = (uint8_t)(48 + magnitude % 10); magnitude /= 10; } while (magnitude);
     if (value < 0) buffer[--cursor] = 45;
     return scarp_write(w,host,buffer + cursor,sizeof buffer - cursor,start,end);

@@ -485,3 +485,115 @@ fn generated_dense_cases_remain_finite_and_centered() {
         }
     }
 }
+
+#[test]
+fn batch_adjoint_recovers_wide_cancellation_and_preserves_the_bias_remainder() {
+    let m = f64::MAX;
+    let tiny = f64::from_bits(1);
+    let input = t(&[3.0; 5], &[5, 1]);
+    let upstream = t(&[m, m, -m, -m, tiny], &[5, 1]);
+    let scale = t(&[0.25], &[1]);
+    let bias = t(&[0.0], &[1]);
+    let (dx, dscale, dbias) =
+        batch_norm_backward(&input, &scale, &bias, 1.0, &upstream, LIMITS).unwrap();
+    assert_eq!(dx, t(&[m / 4.0, m / 4.0, -m / 4.0, -m / 4.0, 0.0], &[5, 1]));
+    assert_eq!(dscale, bias);
+    assert_eq!(dbias, t(&[tiny], &[1]));
+}
+
+#[test]
+fn batch_adjoint_fuses_opposite_centering_terms_before_gamma_scaling() {
+    let m = f64::MAX;
+    let input = t(&[2.0; 3], &[3, 1]);
+    let upstream = t(&[m, -m, -m], &[3, 1]);
+    let scale = t(&[0.5], &[1]);
+    let bias = t(&[0.0], &[1]);
+    let (dx, dscale, dbias) =
+        batch_norm_backward(&input, &scale, &bias, 1.0, &upstream, LIMITS).unwrap();
+    let expected = [m / 2.0 + m / 6.0, -m / 3.0, -m / 3.0];
+    for (actual, expected) in dx.cells().iter().zip(expected) {
+        assert!(actual.get().to_bits().abs_diff(expected.to_bits()) <= 2);
+    }
+    assert_eq!(dscale, bias);
+    assert_eq!(dbias, t(&[-m], &[1]));
+}
+
+#[test]
+fn batch_adjoint_does_not_hide_true_bias_overflow_behind_zero_gamma() {
+    let m = f64::MAX;
+    let input = t(&[0.0; 2], &[2, 1]);
+    let upstream = t(&[m, m], &[2, 1]);
+    let zero = t(&[0.0], &[1]);
+    assert_eq!(
+        batch_norm_backward(&input, &zero, &zero, 1.0, &upstream, LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber,
+    );
+}
+
+#[test]
+fn layer_affine_adjoint_recovers_finite_strided_cancellation() {
+    let m = f64::MAX;
+    let tiny = f64::from_bits(1);
+    let input = t(&[m, -m, m, -m, m, -m, m, -m, m, -m], &[5, 2]);
+    let upstream = t(&[m, 2.0, m, 3.0, -m, -4.0, -m, 5.0, tiny, -6.0], &[5, 2]);
+    let zero = t(&[0.0, 0.0], &[2]);
+    let (dx, dscale, dbias) =
+        layer_norm_backward(&input, &zero, &zero, tiny, &upstream, LIMITS).unwrap();
+    assert_eq!(dx, t(&[0.0; 10], &[5, 2]));
+    assert_eq!(dscale, t(&[tiny, 0.0], &[2]));
+    assert_eq!(dbias, t(&[tiny, 0.0], &[2]));
+}
+
+#[test]
+fn layer_affine_adjoint_reports_a_true_unrepresentable_scale_gradient() {
+    let m = f64::MAX;
+    let tiny = f64::from_bits(1);
+    let input = t(&[m, -m, -m, m], &[2, 2]);
+    let upstream = t(&[m, 1.0, -m, 1.0], &[2, 2]);
+    let zero = t(&[0.0, 0.0], &[2]);
+    assert_eq!(
+        layer_norm_backward(&input, &zero, &zero, tiny, &upstream, LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber,
+    );
+}
+
+#[test]
+fn layer_affine_replay_charges_temporary_payload_and_extra_work() {
+    let m = f64::MAX;
+    let tiny = f64::from_bits(1);
+    let input = t(&[m, -m, m, -m, m, -m], &[3, 2]);
+    let upstream = t(&[m, 2.0, m, 3.0, -m, -4.0], &[3, 2]);
+    let zero = t(&[0.0, 0.0], &[2]);
+    for (limits, expected) in [
+        (
+            TensorLimits {
+                max_steps: 216,
+                max_vector_bytes: 128,
+            },
+            Kind::ExecutionLimit,
+        ),
+        (
+            TensorLimits {
+                max_vector_bytes: 80,
+                ..LIMITS
+            },
+            Kind::VectorBudget,
+        ),
+    ] {
+        assert_eq!(
+            layer_norm_backward(&input, &zero, &zero, tiny, &upstream, limits)
+                .unwrap_err()
+                .kind,
+            expected,
+        );
+    }
+    let (dx, dscale, dbias) =
+        layer_norm_backward(&input, &zero, &zero, tiny, &upstream, LIMITS).unwrap();
+    assert_eq!(dx, t(&[0.0; 6], &[3, 2]));
+    assert_eq!(dscale, t(&[m, -1.0], &[2]));
+    assert_eq!(dbias, t(&[m, 1.0], &[2]));
+}

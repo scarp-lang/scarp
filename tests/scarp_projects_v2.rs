@@ -369,3 +369,106 @@ fn lowercase_manifest_precedes_legacy_when_both_are_present() {
     fs::remove_file(project.join("scarp.project")).unwrap();
     assert_eq!(execute(&["verify"], &project).status.code(), Some(1));
 }
+
+#[test]
+fn scaffolding_errors_support_structured_diagnostics_without_creating_a_project() {
+    let workspace = Workspace::new();
+    fs::create_dir(workspace.child("existing")).unwrap();
+    fs::write(workspace.child("existing/sentinel"), b"keep me").unwrap();
+
+    for command in ["init", "create"] {
+        for (tail, expected_code, expected_text) in [
+            (
+                &["--diagnostic-format=json"][..],
+                2,
+                "expected a new project directory",
+            ),
+            (
+                &["one", "two", "--diagnostic-format=json"][..],
+                2,
+                "expected a new project directory",
+            ),
+            (
+                &[
+                    "--diagnostic-format=text",
+                    "--diagnostic-format=json",
+                    "one",
+                ][..],
+                2,
+                "diagnostic format cannot be repeated",
+            ),
+            (
+                &["--diagnostic-format=xml", "one"][..],
+                2,
+                "diagnostic format must be json or text",
+            ),
+            (
+                &["--diagnostic-format=json", "existing"][..],
+                1,
+                "could not create project directory",
+            ),
+        ] {
+            let mut args = vec![command];
+            args.extend_from_slice(tail);
+            let result = inside(&args, &workspace.0);
+            assert_eq!(
+                result.status.code(),
+                Some(expected_code),
+                "{args:?}: {result:?}"
+            );
+            assert!(result.stdout.is_empty(), "{args:?}: {result:?}");
+            let stderr = String::from_utf8(result.stderr).unwrap();
+            assert!(stderr.contains(expected_text), "{args:?}: {stderr}");
+            if tail.contains(&"--diagnostic-format=json") {
+                assert!(
+                    stderr.starts_with("{\"schema_version\":1,"),
+                    "{args:?}: {stderr}"
+                );
+                assert_eq!(stderr.lines().count(), 1, "{args:?}: {stderr}");
+            } else {
+                assert!(stderr.starts_with("error: "), "{args:?}: {stderr}");
+            }
+        }
+    }
+
+    assert!(!workspace.child("one").exists());
+    assert!(!workspace.child("two").exists());
+    assert!(!workspace.child("existing/scarp.project").exists());
+    assert_eq!(
+        fs::read(workspace.child("existing/sentinel")).unwrap(),
+        b"keep me"
+    );
+}
+
+#[test]
+fn scaffolding_keeps_success_output_and_uses_opaque_paths_after_separator() {
+    for command in ["init", "create"] {
+        let workspace = Workspace::new();
+        let ordinary = inside(
+            &[command, "normal नमस्ते", "--diagnostic-format=json"],
+            &workspace.0,
+        );
+        assert!(ordinary.status.success(), "{ordinary:?}");
+        assert_eq!(
+            ordinary.stdout,
+            "Created Scarp project: normal नमस्ते\n".as_bytes()
+        );
+        assert!(ordinary.stderr.is_empty());
+        assert!(workspace.child("normal नमस्ते/scarp.project").is_file());
+
+        let literal = "--diagnostic-format=text";
+        let created = inside(
+            &[command, "--diagnostic-format=json", "--", literal],
+            &workspace.0,
+        );
+        assert!(created.status.success(), "{created:?}");
+        assert!(created.stderr.is_empty());
+        assert!(workspace.child(literal).join("scarp.project").is_file());
+        let verified = execute(&["verify"], &workspace.child(literal));
+        assert!(verified.status.success(), "{verified:?}");
+
+        let conflict = inside(&[command, "--", literal], &workspace.0);
+        assert_eq!(conflict.status.code(), Some(1), "{conflict:?}");
+        assert!(conflict.stderr.starts_with(b"error: "), "{conflict:?}");
+    }
+}

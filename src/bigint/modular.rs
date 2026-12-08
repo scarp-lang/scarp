@@ -3,12 +3,142 @@
 //! side-channel-resistant cryptographic primitive.
 use super::*;
 
-enum ModularExponent<'a> {
+pub(super) enum ModularExponent<'a> {
     Small(u128),
     Limbs(&'a [u32]),
 }
 
 impl BigInt {
+    /// Return (base^count, 1 + base + ... + base^(count-1)) modulo m.
+    /// Compose blocks, rather than dividing by base-1 (which might
+    /// have no modular inverse). Count may have arbitrarily many limbs.
+    pub(crate) fn geometric_mod(
+        &self,
+        count: &Self,
+        modulus: &Self,
+        budget: &mut Budget,
+        span: Span,
+        [base_span, count_span, modulus_span]: [Span; 3],
+    ) -> Result<(Self, Self), Diagnostic> {
+        if count.is_negative() {
+            return Err(Diagnostic::new(
+                DiagnosticKind::NumericDomain,
+                count_span,
+                "bigint_geometric_mod requires a nonnegative term count",
+            ));
+        }
+        if modulus.is_zero() || modulus.is_negative() {
+            return Err(Diagnostic::new(
+                DiagnosticKind::NumericDomain,
+                modulus_span,
+                "bigint_geometric_mod requires a positive modulus",
+            ));
+        }
+        for (operand, at) in [
+            (self, base_span),
+            (count, count_span),
+            (modulus, modulus_span),
+        ] {
+            budget.check_bigint_digits(operand.decimal_digits(), at)?;
+        }
+        budget.charge(5, span)?;
+        if modulus.limbs.as_slice() == [1] {
+            let zero = Self::from_integer(0, budget, span)?;
+            return Ok((zero.clone(), zero));
+        }
+        if count.is_zero() {
+            return Ok((
+                Self::from_integer(1, budget, span)?,
+                Self::from_integer(0, budget, span)?,
+            ));
+        }
+        let parity = count.limbs[0] & 1;
+        let count_one = count.limbs.as_slice() == [1];
+        let exponent = |budget: &mut Budget| -> Result<_, Diagnostic> {
+            budget.charge(count.limbs.len().min(5) as u64, count_span)?;
+            Ok(count
+                .magnitude_as_u128()
+                .map_or(ModularExponent::Limbs(&count.limbs), ModularExponent::Small))
+        };
+        budget.charge(modulus.limbs.len().min(3) as u64, modulus_span)?;
+        if let Some(m) = (modulus.limbs.len() <= 3)
+            .then(|| modulus.magnitude_u64())
+            .flatten()
+        {
+            let q = word_residue(self, m, budget, base_span)?;
+            let pair = match q {
+                q if count_one => (q, 1),
+                0 => (0, 1),
+                1 => (1, word_residue(count, m, budget, count_span)?),
+                q if q == m - 1 => {
+                    if parity == 0 {
+                        (1, 0)
+                    } else {
+                        (q, 1)
+                    }
+                }
+                q => {
+                    let m = u128::from(m);
+                    let (power, series) = modular_power(
+                        (u128::from(q), 1),
+                        exponent(budget)?,
+                        budget,
+                        span,
+                        |&(left_p, left_s), &(right_p, right_s), budget| {
+                            budget.charge(9, span)?;
+                            let cross = (left_p * right_s) % m;
+                            Ok(((left_p * right_p) % m, (left_s + cross) % m))
+                        },
+                    )?;
+                    (power as u64, series as u64)
+                }
+            };
+            let power = Self::from_word_magnitude(pair.0, false, budget, span)?;
+            let series = if pair.0 == pair.1 {
+                power.clone()
+            } else {
+                Self::from_word_magnitude(pair.1, false, budget, span)?
+            };
+            return Ok((power, series));
+        }
+
+        let negative_unit = self.is_negative() && self.limbs.as_slice() == [1];
+        if negative_unit && parity == 0 {
+            return Ok((
+                Self::from_integer(1, budget, span)?,
+                Self::from_integer(0, budget, span)?,
+            ));
+        }
+        let q = Self::modular_remainder(self, modulus, budget, base_span)?;
+        if count_one || q.is_zero() {
+            return Ok((q, Self::from_integer(1, budget, span)?));
+        }
+        if q.limbs.as_slice() == [1] {
+            return Ok((
+                q,
+                Self::modular_remainder(count, modulus, budget, count_span)?,
+            ));
+        }
+        if negative_unit {
+            return Ok((q, Self::from_integer(1, budget, span)?));
+        }
+        // Concatenating lengths l and r gives P(l+r)=P(l)*P(r)
+        // and S(l+r)=S(l)+P(l)*S(r). Decimal-limb grouping in
+        // modular_power permits arbitrarily wide counts without bit copies.
+        modular_power(
+            (q, Self::from_integer(1, budget, span)?),
+            exponent(budget)?,
+            budget,
+            span,
+            |(left_p, left_s), (right_p, right_s), budget| {
+                let power = left_p.multiply_mod(right_p, modulus, budget, span, [span; 3])?;
+                let cross = left_p.multiply_mod(right_s, modulus, budget, span, [span; 3])?;
+                let series = add_canonical_residues(left_s, &cross, modulus, budget, span)?;
+                Ok((power, series))
+            },
+        )
+    }
+
     /// Merge two congruences and return their canonical residue and period.
     pub(crate) fn merge_congruences(
         a: &Self,
@@ -43,9 +173,9 @@ impl BigInt {
             let period = if period == u128::from(m_word) {
                 m.clone()
             } else {
-                from_crt_magnitude(period, budget, span)?
+                Self::from_u128_magnitude(period, budget, span)?
             };
-            return Ok((from_crt_magnitude(solution, budget, span)?, period));
+            return Ok((Self::from_u128_magnitude(solution, budget, span)?, period));
         }
         let a = Self::modular_remainder(a, m, budget, span)?;
         if n.limbs.as_slice() == [1] {
@@ -87,9 +217,94 @@ impl BigInt {
         Ok((solution, period))
     }
 
+    /// Solve a*x = b mod m. If d = gcd(a,m) divides b, exactly one
+    /// residue modulo m/d represents every integer solution.
+    pub(crate) fn solve_linear_congruence(
+        &self,
+        rhs: &Self,
+        modulus: &Self,
+        budget: &mut Budget,
+        span: Span,
+        modulus_span: Span,
+    ) -> Result<(Self, Self), Diagnostic> {
+        if modulus.is_negative() || modulus.is_zero() {
+            return Err(Diagnostic::new(
+                DiagnosticKind::NumericDomain,
+                modulus_span,
+                "bigint_solve_linear_congruence requires a positive modulus",
+            ));
+        }
+        for operand in [self, rhs, modulus] {
+            budget.check_bigint_digits(operand.decimal_digits(), span)?;
+        }
+        budget.charge(modulus.limbs.len().min(3) as u64 + 1, span)?;
+        if modulus.limbs.as_slice() == [1] {
+            return Ok((Self::from_integer(0, budget, span)?, modulus.clone()));
+        }
+        if let Some(m) = modulus.magnitude_u64() {
+            let a = word_residue(self, m, budget, span)?;
+            let b = word_residue(rhs, m, budget, span)?;
+            let divisor = number_theory::word_gcd(a, m, budget, span)?;
+            if b % divisor != 0 {
+                return Err(inconsistent_linear_congruence(span));
+            }
+            let period = m / divisor;
+            let residue = if period == 1 || b == 0 {
+                0
+            } else {
+                let inverse = sequences::inverse_word(a / divisor, period, budget, span)?;
+                budget.charge(4, span)?;
+                (u128::from(b / divisor) * u128::from(inverse) % u128::from(period)) as u64
+            };
+            let period = if period == m {
+                modulus.clone()
+            } else {
+                Self::from_word_magnitude(period, false, budget, span)?
+            };
+            return Ok((
+                Self::from_word_magnitude(residue, false, budget, span)?,
+                period,
+            ));
+        }
+
+        // Reduce first, so even a wide signed caller coefficient cannot
+        // force a Euclidean iteration with values larger than the modulus.
+        let a = Self::modular_remainder(self, modulus, budget, span)?;
+        let b = Self::modular_remainder(rhs, modulus, budget, span)?;
+        if a.is_zero() {
+            return if b.is_zero() {
+                Ok((b, Self::from_integer(1, budget, span)?))
+            } else {
+                Err(inconsistent_linear_congruence(span))
+            };
+        }
+        let divisor = a.gcd(modulus, budget, span)?;
+        let (a, b, period) = if divisor.limbs.as_slice() == [1] {
+            (a, b, modulus.clone())
+        } else {
+            let (reduced_b, leftover) = divmod(&b, &divisor, budget, span)?;
+            if !leftover.is_zero() {
+                return Err(inconsistent_linear_congruence(span));
+            }
+            (
+                quotient(&a, &divisor, budget, span)?,
+                reduced_b,
+                quotient(modulus, &divisor, budget, span)?,
+            )
+        };
+        if b.is_zero() || a.limbs.as_slice() == [1] {
+            return Ok((b, period));
+        }
+        let inverse = a.mod_inverse(&period, budget, span)?;
+        // Even though the final residue fits in m/d, the full product
+        // need not fit the configured digit quota.
+        let residue = b.multiply_mod(&inverse, &period, budget, span, [span; 3])?;
+        Ok((residue, period))
+    }
+
     /// Return the nonnegative residue of a signed integer modulo a positive
     /// modulus, with truncating division internally.
-    fn modular_remainder(
+    pub(super) fn modular_remainder(
         value: &Self,
         modulus: &Self,
         budget: &mut Budget,
@@ -163,6 +378,171 @@ impl BigInt {
             (a, n) = (next, a);
         }
         Ok(if n.limbs.as_slice() == [1] { sign } else { 0 })
+    }
+
+    /// Compute a canonical signed product modulo a positive BigInt.
+    /// Unlike multiplying before reduction, a small digit cap need not
+    /// admit the unchecked full product.
+    pub(crate) fn multiply_mod(
+        &self,
+        right: &Self,
+        modulus: &Self,
+        budget: &mut Budget,
+        span: Span,
+        [left_span, right_span, m_span]: [Span; 3],
+    ) -> Result<Self, Diagnostic> {
+        if modulus.is_negative() || modulus.is_zero() {
+            return Err(Diagnostic::new(
+                DiagnosticKind::NumericDomain,
+                m_span,
+                "bigint_mul_mod requires a positive modulus",
+            ));
+        }
+        for (value, at) in [(self, left_span), (right, right_span), (modulus, m_span)] {
+            budget.check_bigint_digits(value.decimal_digits(), at)?;
+        }
+        budget.charge(modulus.limbs.len().min(3) as u64 + 1, span)?;
+        if let Some(m) = (modulus.limbs.len() <= 3)
+            .then(|| modulus.magnitude_u64())
+            .flatten()
+        {
+            if m == 1 {
+                return Self::from_integer(0, budget, span);
+            }
+            let a = word_residue(self, m, budget, left_span)?;
+            let b = word_residue(right, m, budget, right_span)?;
+            budget.charge(4, span)?;
+            let residue = u128::from(a) * u128::from(b) % u128::from(m);
+            return Self::from_word_magnitude(residue as u64, false, budget, span);
+        }
+
+        let left = Self::modular_remainder(self, modulus, budget, left_span)?;
+        let right = Self::modular_remainder(right, modulus, budget, right_span)?;
+        if left.is_zero() || right.is_zero() {
+            return Self::from_integer(0, budget, span);
+        }
+        if left.limbs.as_slice() == [1] {
+            return Ok(right);
+        }
+        if right.limbs.as_slice() == [1] {
+            return Ok(left);
+        }
+        if budget
+            .check_bigint_digits(left.decimal_digits() + right.decimal_digits(), span)
+            .is_ok()
+        {
+            return Self::modular_product(&left, &right, modulus, budget, span);
+        }
+
+        // Scan the narrower residue to minimize bit conversion and modular
+        // additions. Only the accumulator has a mutable modulus-width buffer.
+        let (factor, addend) = if left.decimal_digits() <= right.decimal_digits() {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let words = factor.magnitude_words(budget, span)?;
+        let mut acc = buffer(modulus.limbs.len(), budget, span)?;
+        budget.charge(modulus.limbs.len() as u64, span)?;
+        acc.resize(modulus.limbs.len(), 0);
+        for (index, &word) in words.iter().rev().enumerate() {
+            let first = if index == 0 { word.leading_zeros() } else { 0 };
+            for bit in (0..u32::BITS - first).rev() {
+                add_reduced_limbs(&mut acc, None, &modulus.limbs, budget, span)?;
+                if word & (1 << bit) != 0 {
+                    add_reduced_limbs(&mut acc, Some(&addend.limbs), &modulus.limbs, budget, span)?;
+                }
+            }
+        }
+        finish(acc, false, budget, span)
+    }
+
+    /// Compute n! modulo a positive BigInt without expanding n!.
+    pub(crate) fn factorial_mod(
+        n: i64,
+        modulus: &Self,
+        budget: &mut Budget,
+        span: Span,
+        [n_span, m_span]: [Span; 2],
+    ) -> Result<Self, Diagnostic> {
+        let n = u64::try_from(n).map_err(|_| {
+            Diagnostic::new(
+                DiagnosticKind::NumericDomain,
+                n_span,
+                "bigint_factorial_mod requires a nonnegative index",
+            )
+        })?;
+        if modulus.is_negative() || modulus.is_zero() {
+            return Err(Diagnostic::new(
+                DiagnosticKind::NumericDomain,
+                m_span,
+                "bigint_factorial_mod requires a positive modulus",
+            ));
+        }
+        budget.check_bigint_digits(modulus.decimal_digits(), m_span)?;
+        budget.charge(modulus.limbs.len().min(3) as u64 + 1, span)?;
+        if let Some(m) = (modulus.limbs.len() <= 3)
+            .then(|| modulus.magnitude_u64())
+            .flatten()
+        {
+            // A factor of m appears in n! whenever m <= n. Include the
+            // modulus-one edge independently, because 0! is also 0 mod 1.
+            if m == 1 || n >= m {
+                return Self::from_integer(0, budget, span);
+            }
+            let mut product = 1_u128;
+            for i in 2..=n {
+                budget.charge(4, span)?;
+                product = product * u128::from(i) % u128::from(m);
+                if product == 0 {
+                    return Self::from_integer(0, budget, span);
+                }
+            }
+            return Self::from_word_magnitude(product as u64, false, budget, span);
+        }
+
+        if n < 2 {
+            return Self::from_integer(1, budget, span);
+        }
+        let upper = n.saturating_mul(u64::from(n.ilog10() + 1));
+        if upper < modulus.decimal_digits() as u64 {
+            // Every factor is < 10^digits(n), so the full factorial is
+            // provably smaller than the modulus. Avoid full-width scratch.
+            return Self::factorial(n as i64, budget, span);
+        }
+
+        let width = modulus.limbs.len();
+        let mut product = buffer(width, budget, span)?;
+        let mut staging = buffer(width, budget, span)?;
+        budget.charge(width as u64 * 2, span)?;
+        product.resize(width, 0);
+        staging.resize(width, 0);
+        product[0] = 1;
+        for i in 2..=n {
+            budget.charge(width as u64 * 4 + 1, span)?;
+            if !multiply_word_below_modulus(&product, i, &modulus.limbs, &mut staging) {
+                // Start with the leading one and fold the remaining
+                // digits of i. Both working buffers stay the same size.
+                staging.copy_from_slice(&product);
+                for bit in (0..i.ilog2()).rev() {
+                    add_reduced_limbs(&mut staging, None, &modulus.limbs, budget, span)?;
+                    if i & (1 << bit) != 0 {
+                        add_reduced_limbs(
+                            &mut staging,
+                            Some(&product),
+                            &modulus.limbs,
+                            budget,
+                            span,
+                        )?;
+                    }
+                }
+            }
+            std::mem::swap(&mut product, &mut staging);
+            if product.iter().all(|&limb| limb == 0) {
+                break;
+            }
+        }
+        finish(product, false, budget, span)
     }
 
     /// Exact base^exponent mod modulus with repeated squaring and reduction
@@ -289,6 +669,119 @@ impl BigInt {
     }
 }
 
+// Add reduced magnitudes without allocating a temporary carry limb
+// whose digits can exceed the caller's cap even when both residues fit.
+pub(super) fn add_canonical_residues(
+    a: &BigInt,
+    b: &BigInt,
+    modulus: &BigInt,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<BigInt, Diagnostic> {
+    budget.charge(1, span)?;
+    if a.is_zero() {
+        return Ok(b.clone());
+    }
+    if b.is_zero() {
+        return Ok(a.clone());
+    }
+    let width = modulus.limbs.len();
+    if a.limbs.len().max(b.limbs.len()) + 1 < width {
+        return add(a, b, budget, span);
+    }
+    let mut sum = buffer(width, budget, span)?;
+    budget.charge(width as u64, span)?;
+    sum.extend_from_slice(&a.limbs);
+    sum.resize(width, 0);
+    add_reduced_limbs(&mut sum, Some(&b.limbs), &modulus.limbs, budget, span)?;
+    finish(sum, false, budget, span)
+}
+
+pub(super) fn word_residue(
+    value: &BigInt,
+    modulus: u64,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<u64, Diagnostic> {
+    budget.charge(value.limbs.len() as u64 * 3 + 1, span)?;
+    let m = u128::from(modulus);
+    let residue = value.limbs.iter().rev().fold(0_u128, |carry, &limb| {
+        (carry * u128::from(BASE) + u128::from(limb)) % m
+    }) as u64;
+    Ok(if value.is_negative() && residue != 0 {
+        modulus - residue
+    } else {
+        residue
+    })
+}
+
+// Add residues in place (or double when no operand is supplied). Represent
+// the possible extra limb as a single carry bit, not an out-of-quota BigInt.
+// Since both operands are < modulus, one conditional reduction is enough.
+fn add_reduced_limbs(
+    acc: &mut [u32],
+    addend: Option<&[u32]>,
+    modulus: &[u32],
+    budget: &mut Budget,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    debug_assert_eq!(acc.len(), modulus.len());
+    budget.charge(acc.len() as u64 * 4 + 1, span)?;
+    let mut carry = 0_u64;
+    for (i, limb) in acc.iter_mut().enumerate() {
+        let right = match addend {
+            Some(right) => right.get(i).copied().unwrap_or(0),
+            None => *limb,
+        };
+        let sum = u64::from(*limb) + u64::from(right) + carry;
+        *limb = (sum % BASE) as u32;
+        carry = sum / BASE;
+    }
+    if carry != 0 || acc.iter().rev().cmp(modulus.iter().rev()) != Ordering::Less {
+        let mut borrow = 0_u64;
+        for (limb, &sub) in acc.iter_mut().zip(modulus) {
+            let value = u64::from(*limb);
+            let sub = u64::from(sub) + borrow;
+            let needed = u64::from(value < sub);
+            *limb = (value + needed * BASE - sub) as u32;
+            borrow = needed;
+        }
+        debug_assert_eq!(carry, borrow);
+    }
+    Ok(())
+}
+
+// Try one exact schoolbook column pass before falling back to modular
+// doubling. A top carry remains unmaterialized, so a failed probe does not
+// allocate an oversized BigInt or charge its digit quota.
+fn multiply_word_below_modulus(
+    value: &[u32],
+    factor: u64,
+    modulus: &[u32],
+    destination: &mut [u32],
+) -> bool {
+    debug_assert_eq!(value.len(), destination.len());
+    debug_assert_eq!(value.len(), modulus.len());
+    let radix = u128::from(BASE);
+    let factor = u128::from(factor);
+    let mut carry = 0_u128;
+    for (&digit, out) in value.iter().zip(destination.iter_mut()) {
+        let column = u128::from(digit) * factor + carry;
+        *out = (column % radix) as u32;
+        carry = column / radix;
+    }
+    carry == 0 && destination.iter().rev().cmp(modulus.iter().rev()) == Ordering::Less
+}
+
+fn inconsistent_linear_congruence(span: Span) -> Diagnostic {
+    Diagnostic::new(
+        DiagnosticKind::NumericDomain,
+        span,
+        "bigint_solve_linear_congruence has no integer solution",
+    )
+    .with_help("the right-hand side must be divisible by gcd(coefficient, modulus)")
+}
+
 fn inconsistent_crt(span: Span) -> Diagnostic {
     Diagnostic::new(
         DiagnosticKind::NumericDomain,
@@ -359,31 +852,6 @@ fn merge_word_congruences(
     Ok((u128::from(a) + u128::from(m) * step, period))
 }
 
-fn from_crt_magnitude(
-    mut magnitude: u128,
-    budget: &mut Budget,
-    span: Span,
-) -> Result<BigInt, Diagnostic> {
-    if let Ok(word) = u64::try_from(magnitude) {
-        return BigInt::from_word_magnitude(word, false, budget, span);
-    }
-    // A u128 requires at most five base-10^9 limbs. Use stack scratch and
-    // charge allocation only for the exact canonical output limb count.
-    budget.charge(5, span)?;
-    let mut stack = [0_u32; 5];
-    let mut count = 0;
-    while magnitude != 0 {
-        stack[count] = (magnitude % u128::from(BASE)) as u32;
-        magnitude /= u128::from(BASE);
-        count += 1;
-    }
-    let digits = &stack[..count];
-    budget.check_bigint_digits(super::digits(digits), span)?;
-    let mut limbs = buffer(count, budget, span)?;
-    limbs.extend_from_slice(digits);
-    finish(limbs, false, budget, span)
-}
-
 /// Binary Jacobi after signed reduction, with no temporary BigInt limbs.
 fn jacobi_word(mut a: u64, mut n: u64, budget: &mut Budget, span: Span) -> Result<i64, Diagnostic> {
     debug_assert!(n > 1 && n & 1 == 1 && a < n);
@@ -411,7 +879,7 @@ fn jacobi_word(mut a: u64, mut n: u64, budget: &mut Budget, span: Span) -> Resul
 
 /// For each exponent limb extend the processed prefix from e to
 /// e*BASE + digit. Both representations share the same operation schedule.
-fn modular_power<T: Clone>(
+pub(super) fn modular_power<T: Clone>(
     factor: T,
     exponent: ModularExponent<'_>,
     budget: &mut Budget,

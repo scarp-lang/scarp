@@ -167,11 +167,42 @@ fn native_batch(
             "\n#undef SCARP_SLOT_COUNT\n#undef SCARP_TEMP_COUNT\n#undef SCARP_OUTPUT_ERROR\n",
         );
     }
-    source.push_str("static uint8_t bytes[65536]; static size_t used;\nstatic int capture(void *context,const uint8_t *data,size_t count) {size_t i; (void)context; if(count>sizeof bytes-used) {return 1;} for(i=0;i<count;++i) {bytes[used++]=data[i];} return 0;}\nint main(void) {\n");
-    for (index, (_, limits)) in case_ids.into_iter().zip(cases) {
-        source.push_str(&format!("{{static struct scarp_case{index}_workspace w; struct scarp_case{index}_host host; uint32_t code,checked; uint64_t start,end; size_t i; host.context=0;host.write=capture;used=0;checked=scarp_case{index}_validate(&w,UINT64_C({}),{});start=w.error_start;end=w.error_end;code=scarp_case{index}_run(&w,&host,UINT64_C({}),{});if(code!=checked||start!=w.error_start||end!=w.error_end) return 2;printf(\"%u:%llu:%llu:\",(unsigned)code,(unsigned long long)w.error_start,(unsigned long long)w.error_end);for(i=0;i<used;++i)printf(\"%02x\",(unsigned)bytes[i]);printf(\"\\n\");}}\n",limits.max_steps,limits.max_prints,limits.max_steps,limits.max_prints));
+    source.push_str(
+        "static uint8_t bytes[65536]; static size_t used;\n\
+         static int capture(void *context,const uint8_t *data,size_t count) {\n\
+         size_t i; (void)context; if(!count || count>sizeof bytes-used) return 1;\n\
+         for(i=0;i<count;++i) {bytes[used++]=data[i];} return 0;}\n\
+         static void report(uint32_t code,uint64_t start,uint64_t end) {\n\
+         size_t i; printf(\"%u:%llu:%llu:\",(unsigned)code,(unsigned long long)start,(unsigned long long)end);\n\
+         for(i=0;i<used;++i) {printf(\"%02x\",(unsigned)bytes[i]);} printf(\"\\n\");}\n",
+    );
+    for index in 0..implementations.len() {
+        source.push_str(&format!(
+            "static int run_case_{index}(uint64_t steps,size_t prints) {{\n\
+             static struct scarp_case{index}_workspace w;\n\
+             const struct scarp_case{index}_host host={{0,capture}};\n\
+             uint32_t code,checked; uint64_t start,end; used=0;\n\
+             checked=scarp_case{index}_validate(&w,steps,prints);start=w.error_start;end=w.error_end;\n\
+             code=scarp_case{index}_run(&w,&host,steps,prints);\n\
+             if(code!=checked||start!=w.error_start||end!=w.error_end) return 0;\n\
+             report(code,w.error_start,w.error_end);return 1;}}\n"
+        ));
     }
-    source.push_str("return 0;}\n");
+    source.push_str(
+        "struct test_case {int (*run)(uint64_t,size_t); uint64_t steps; size_t prints;};\n\
+         static const struct test_case cases[] = {\n",
+    );
+    for (index, (_, limits)) in case_ids.into_iter().zip(cases) {
+        source.push_str(&format!(
+            "{{run_case_{index},UINT64_C({}),{}}},\n",
+            limits.max_steps, limits.max_prints,
+        ));
+    }
+    source.push_str(
+        "};\nint main(void) {\n\
+         size_t i; for(i=0;i<sizeof cases/sizeof cases[0];++i) {\n\
+         if(!cases[i].run(cases[i].steps,cases[i].prints)) return 2;} return 0;}\n",
+    );
     fs::write(directory.0.join("host.c"), source).unwrap();
     let executable = directory
         .0
@@ -179,6 +210,7 @@ fn native_batch(
     let mut command = Command::new(cc);
     command.current_dir(&directory.0).args([
         "-std=c11",
+        "-pedantic-errors",
         "-Wall",
         "-Wextra",
         "-Werror",
@@ -218,19 +250,12 @@ fn scalar_preflight_keeps_exact_c_workspace_and_typed_plan_parity() {
     let emitted = c_backend::emit_c(source).unwrap();
     assert_eq!(emitted, c_backend::emit_program(&typed).unwrap());
     assert!(emitted.contains("#define SCARP_SLOT_COUNT 1\n#define SCARP_TEMP_COUNT 3\n"));
-    assert!(emitted.contains("static const uint8_t text[]={195,169,0};"));
+    assert!(emitted.contains("static const uint8_t text0[]={195,169,};"));
 
     let no_bindings = c_backend::emit_c("print(true);").unwrap();
     assert!(no_bindings.contains("#define SCARP_SLOT_COUNT 1\n#define SCARP_TEMP_COUNT 1\n"));
 
-    // Structural acceptance is unchanged for the experimental scalar subset.
-    for source in [
-        "print(1.5);",
-        "print();",
-        "eprint(1);",
-        "write(1);",
-        "print(1, 2);",
-    ] {
+    for source in ["print(1.5);", "eprint(1);", r#"write("x", 1.0);"#] {
         assert_eq!(
             c_backend::emit_c(source).unwrap_err().kind,
             DiagnosticKind::NativeUnsupported,
@@ -246,8 +271,8 @@ fn unsupported_modern_features_are_rejected_before_generating_c() {
         "bind x = 1.0;",
         "bind x = \"text\";",
         "print(1.0);",
-        "print(1, 2);",
-        "write(1);",
+        "print(1, 2.0);",
+        "ewrite(1);",
         "eprint(1);",
         "print(to_float(1));",
         "funcra answer() -> integer { return 42; } print(1);",
@@ -536,4 +561,177 @@ fn scalar_conditional_expression_support_does_not_expand_binding_only_elf64() {
             .kind,
         DiagnosticKind::NativeUnsupported
     );
+}
+
+#[test]
+fn scalar_stdout_forms_match_interpreter_bytes_errors_and_exact_budgets() {
+    let Some(cc) = compiler() else { return };
+    let fixtures = [
+        "print(); println(); write(); write(\"\"); print(\"\");",
+        "write(\"\", \"\", \"\"); print(\"\", \"\", \"\"); print();",
+        "write(\"नमस्ते 🌍\", true, -9223372036854775808); println(9223372036854775807, false, \"\");",
+        "write(\"café\", 1, if true { 4 } else { 1 / 0 }); print(false and (1 / 0 == 0), 9);",
+        "write(\"prefix\"); println(\"do not publish\", 1 / 0, 2);",
+        "write(\"prefix\"); print(1 << 64, 1 / 0); write(\"unreachable\");",
+        "write(\"prefix\"); print(9223372036854775807 + 1, 1 / 0);",
+        "var n=0; repeat 3 as i { n+=i; write(i, n); print(); }",
+        "write(\"join\", 0); write(true); write(false, \"tail\"); print(\"\", 1);",
+    ];
+    let mut cases = Vec::new();
+    for source in fixtures {
+        for max_prints in [0, 1, 2, 4, 8] {
+            for max_steps in 0..=30 {
+                cases.push((
+                    source,
+                    ExecutionLimits {
+                        max_steps,
+                        max_prints,
+                    },
+                ));
+            }
+        }
+    }
+    for optimization in ["-O0", "-O2"] {
+        let outputs = native_batch(&cc, &cases, optimization);
+        assert_eq!(outputs.len(), cases.len());
+        for ((source, limits), actual) in cases.iter().zip(outputs) {
+            assert_eq!(
+                actual,
+                reference(source, *limits, 1),
+                "{optimization} at limits {limits:?}: {source}",
+            );
+        }
+    }
+}
+
+#[test]
+fn stdout_callback_failures_follow_validation_and_nonempty_fragments() {
+    let Some(cc) = compiler() else { return };
+    let limits = ExecutionLimits::default();
+    let empty = "write(); write(\"\");";
+    assert_eq!(native(&cc, empty, limits, "-O2", true, 2), "0:0:0:");
+
+    let separator = "write(\"\", \"\");";
+    assert_eq!(
+        native(&cc, separator, limits, "-O2", true, 1),
+        format!("65535:0:{}:", separator.len()),
+    );
+
+    let late_error = "write(\"prefix\", 1); print(\"before\", 1 / 0);";
+    let result = native(&cc, late_error, limits, "-O2", true, 1);
+    assert!(result.starts_with("8:"), "{result}");
+    assert_eq!(result, reference(late_error, limits, 1));
+}
+
+#[test]
+fn scalar_assertions_and_integer_matches_preserve_exact_control_flow_and_budgets() {
+    let Some(cc) = compiler() else { return };
+    let mut fixtures = vec![
+        r#"write("café 🌍", 1); assert(false); print(8);"#.to_owned(),
+        "assert(1 / 0 == 0); print(0);".to_owned(),
+        "assert(false and (1 / 0 == 0));".to_owned(),
+        "if false { assert(false); } assert(true or (1 / 0 == 0)); print(true);".to_owned(),
+        "repeat 4 as i { assert(i < 4); print(i); }".to_owned(),
+        "print(7); match on 1 / 0 { case 0 {print(0);} case _ {print(1);} }".to_owned(),
+        "match on 3 { case 3 {bind x=7; print(x);} case 8 {assert(false);} case _ {assert(false);} } print(9);".to_owned(),
+        "match on 8 { case 3 {assert(false);} case 8 {print(8);} case _ {assert(false);} }".to_owned(),
+        "match on 5 { case 3 {assert(false);} case 8 {assert(false);} case _ {print(5);} }".to_owned(),
+        "match on -9223372036854775808 { case 9223372036854775807 {assert(false);} case -9223372036854775808 {print(1);} case _ {assert(false);} }".to_owned(),
+        "repeat 4 as i { match on i { case 0 {continue;} case 3 {break;} case _ {print(i);} } print(9); }".to_owned(),
+    ];
+    let dense_cases = (0..16)
+        .rev()
+        .map(|value| format!("case {value} {{ print({value}); }}"))
+        .collect::<String>();
+    fixtures.push(format!(
+        "repeat 4 as i {{ match on i*7 {{ {dense_cases} case _ {{ print(-1); }} }} }}"
+    ));
+    let mut cases = Vec::new();
+    for source in &fixtures {
+        for max_prints in [1, 9] {
+            for max_steps in 0..=84 {
+                cases.push((
+                    source.as_str(),
+                    ExecutionLimits {
+                        max_steps,
+                        max_prints,
+                    },
+                ));
+            }
+        }
+    }
+    for optimization in ["-O0", "-O2"] {
+        let outputs = native_batch(&cc, &cases, optimization);
+        assert_eq!(outputs.len(), cases.len());
+        for ((source, limits), actual) in cases.iter().zip(outputs) {
+            assert_eq!(
+                actual,
+                reference(source, *limits, 1),
+                "{optimization} with {limits:?}: {source}",
+            );
+        }
+    }
+}
+
+#[test]
+fn c11_control_flow_keeps_target_and_unsupported_payload_boundaries() {
+    let bare = "assert(true);";
+    assert!(c_backend::emit_c(bare).is_ok());
+    assert_eq!(
+        scarp::native_object::emit_elf64_integer_kernel(bare)
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::NativeUnsupported,
+    );
+    for source in [
+        r#"assert(false, "custom text");"#,
+        r#"match on "x" { case "x" { print(1); } case _ { print(0); } }"#,
+    ] {
+        assert_eq!(
+            c_backend::emit_c(source).unwrap_err().kind,
+            DiagnosticKind::NativeUnsupported,
+            "{source}",
+        );
+    }
+}
+
+#[test]
+fn boolean_match_dispatch_is_atomic_and_metered_without_integer_match_probe_cost() {
+    let Some(cc) = compiler() else { return };
+    let fixtures = [
+        "match on false { case true {assert(false);} case false {print(0);} }",
+        "match on true { case false {assert(false);} case true {print(1);} }",
+        "match on true { case true {print(7);} case _ {assert(false);} }",
+        "match on false { case true {assert(false);} case _ {print(9);} }",
+        r#"write("हिंदी 🌍"); match on 1 / 0 == 0 { case _ {print(9);} }"#,
+        "match on true or (1 / 0 == 0) { case _ {print(8);} }",
+        r#"var n=2; match on n<3 { case true {bind x=n+1; write(x, true);} case false {bind x=4; write(x, false);} } print(n);"#,
+        "repeat 5 as i { match on i==1 { case true {continue;} case false {match on i==3 { case true {break;} case _ {print(i);} } } } }",
+        "repeat 2 as i { match on i==1 { case false {write(9);} case true {assert(false);} } }",
+    ];
+    let mut cases = Vec::new();
+    for source in fixtures {
+        for max_prints in [0, 1, 3, 8] {
+            for max_steps in 0..=54 {
+                cases.push((
+                    source,
+                    ExecutionLimits {
+                        max_steps,
+                        max_prints,
+                    },
+                ));
+            }
+        }
+    }
+    for optimization in ["-O0", "-O2"] {
+        let outputs = native_batch(&cc, &cases, optimization);
+        assert_eq!(outputs.len(), cases.len());
+        for ((source, limits), actual) in cases.iter().zip(outputs) {
+            assert_eq!(
+                actual,
+                reference(source, *limits, 1),
+                "{optimization} with {limits:?}: {source}",
+            );
+        }
+    }
 }

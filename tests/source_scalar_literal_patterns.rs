@@ -195,10 +195,45 @@ fn literal_diagnostic_spans_are_utf8_byte_exact() {
 }
 
 #[test]
-fn native_scalar_backend_rejects_literal_dispatch() {
-    let program = scarp::compile("match on 7 { case 7 {} case _ {} }").unwrap();
+fn c11_script_accepts_integer_and_boolean_dispatch_but_not_text_dispatch() {
+    for source in [
+        "match on 7 { case 7 { print(1); } case _ { print(0); } }",
+        "match on true { case false { print(0); } case true { print(1); } }",
+    ] {
+        let program = scarp::compile(source).unwrap();
+        let emitted = scarp::c_backend::emit_program(&program).unwrap();
+        assert_eq!(emitted, scarp::c_backend::emit_c(source).unwrap());
+    }
+
+    let source = r#"match on "नमस्ते" { case "नमस्ते" { print(1); } case _ { print(0); } }"#;
+    assert_eq!(output(source), "1\n");
+    let program = scarp::compile(source).unwrap();
     assert_eq!(
         scarp::c_backend::emit_program(&program).unwrap_err().kind,
-        DiagnosticKind::NativeUnsupported
+        DiagnosticKind::NativeUnsupported,
     );
+}
+
+#[test]
+fn binding_only_elf64_does_not_admit_script_dispatch() {
+    for source in [
+        "match on 7 { case 7 {} case _ {} }",
+        "match on true { case true {} case false {} }",
+        r#"match on "text" { case "text" {} case _ {} }"#,
+    ] {
+        assert_eq!(
+            scarp::native_object::emit_elf64_integer_kernel(source)
+                .unwrap_err()
+                .kind,
+            DiagnosticKind::NativeUnsupported,
+            "{source}",
+        );
+        assert_eq!(
+            scarp::native_object::emit_elf64_checked_integer_kernel(source)
+                .expect_err("binding-only checked ELF64 must reject dispatch")
+                .kind,
+            DiagnosticKind::NativeUnsupported,
+            "{source}",
+        );
+    }
 }

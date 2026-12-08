@@ -36,13 +36,16 @@ fn register_sets(len: usize) -> Result<Vec<RegisterSet>, Diagnostic> {
 impl TemporaryLayout {
     /// The containing program has already verified the expression's indices,
     /// definite initialization and forward-only edges.
-    pub(super) fn plan_verified(expression: &ScalarExpressionIr) -> Result<Self, Diagnostic> {
+    pub(super) fn plan_verified(
+        expression: &ScalarExpressionIr,
+        coalesce: bool,
+    ) -> Result<Self, Diagnostic> {
         if expression
             .steps
             .iter()
             .any(|step| matches!(step.kind, Operation::Branch { .. } | Operation::Jump { .. }))
         {
-            return Self::plan_branches(expression);
+            return Self::plan_branches(expression, coalesce);
         }
 
         let mut last_use = vec![None; expression.registers.len()];
@@ -109,7 +112,7 @@ impl TemporaryLayout {
         })
     }
 
-    fn plan_branches(expression: &ScalarExpressionIr) -> Result<Self, Diagnostic> {
+    fn plan_branches(expression: &ScalarExpressionIr, coalesce: bool) -> Result<Self, Diagnostic> {
         let registers = expression.registers.len();
         let mut target_states = vec![None; expression.steps.len() + 1];
         let mut targets = 0;
@@ -126,6 +129,7 @@ impl TemporaryLayout {
         }
         let mut live_targets = register_sets(targets)?;
         let mut conflicts = register_sets(registers)?;
+        let mut legacy_copy_conflicts = None;
         let mut written = RegisterSet::EMPTY;
         // Include the implicit read performed when the emitter loads the result.
         let mut fallthrough = RegisterSet::EMPTY;
@@ -157,12 +161,28 @@ impl TemporaryLayout {
                 written.insert(dst);
                 outgoing.remove(dst);
             }
+            let dead_copy_source = match step.kind {
+                Operation::Move { dst, src }
+                    if coalesce && dst != src && !outgoing.contains(src) =>
+                {
+                    if legacy_copy_conflicts.is_none() {
+                        legacy_copy_conflicts = Some(register_sets(registers)?);
+                    }
+                    let extra = legacy_copy_conflicts.as_mut().ok_or_else(failure)?;
+                    extra[dst].insert(src);
+                    extra[src].insert(dst);
+                    Some(src)
+                }
+                _ => None,
+            };
             for dst in writes.into_iter().flatten() {
                 // A store cannot overwrite anything still live after it.
-                // Keep the two destinations and all operands separate at dispatch.
+                // Keep the two destinations and all operands separate at dispatch,
+                // except a copy from a dead source. In that case using the same
+                // slot already implements the copy; other conflicts still apply.
                 let mut neighbors = outgoing;
                 for src in inputs.clone().chain(writes.into_iter().flatten()) {
-                    if src != dst {
+                    if src != dst && Some(src) != dead_copy_source {
                         neighbors.insert(src);
                     }
                 }
@@ -197,28 +217,44 @@ impl TemporaryLayout {
             }
         }
 
-        let mut slots = vec![usize::MAX; registers];
-        let mut count = 0;
-        // Color deterministically by register number using the lowest
-        // available slot. Repeated definitions of one register share a slot.
-        for register in written.members() {
-            let mut occupied = RegisterSet::EMPTY;
-            for neighbor in conflicts[register].members() {
-                let assigned = slots[neighbor];
-                if assigned != usize::MAX {
-                    occupied.insert(assigned);
+        let color = |legacy_conflicts: Option<&[RegisterSet]>| -> Result<Self, Diagnostic> {
+            let mut slots = vec![usize::MAX; registers];
+            let mut count = 0;
+            // Color deterministically by register number using the lowest
+            // available slot. Repeated definitions of one register share a slot.
+            for register in written.members() {
+                let mut neighbors = conflicts[register];
+                if let Some(extra) = legacy_conflicts {
+                    neighbors.union(extra[register]);
                 }
+                let mut occupied = RegisterSet::EMPTY;
+                for neighbor in neighbors.members() {
+                    let assigned = slots[neighbor];
+                    if assigned != usize::MAX {
+                        occupied.insert(assigned);
+                    }
+                }
+                let slot = occupied.first_free().ok_or_else(failure)?;
+                slots[register] = slot;
+                count = count.max(slot + 1);
             }
-            let slot = occupied.first_free().ok_or_else(failure)?;
-            slots[register] = slot;
-            count = count.max(slot + 1);
+            Ok(Self {
+                slots,
+                count,
+                r11: false,
+                has_branches: true,
+            })
+        };
+        let optimized = color(None)?;
+        if let Some(extra) = legacy_copy_conflicts.as_deref() {
+            let legacy = color(Some(extra))?;
+            // Removing edges from a greedy coloring can sometimes increase
+            // its color count. Never make an existing caller stack limit fail.
+            if legacy.count < optimized.count {
+                return Ok(legacy);
+            }
         }
-        Ok(Self {
-            slots,
-            count,
-            r11: false,
-            has_branches: true,
-        })
+        Ok(optimized)
     }
 
     /// Move slot zero's noninterfering lifetimes into caller-saved R11.
@@ -282,7 +318,7 @@ mod tests {
 
     fn plan(expression: &ScalarExpressionIr) -> Result<TemporaryLayout, Diagnostic> {
         expression.verify()?;
-        TemporaryLayout::plan_verified(expression)
+        TemporaryLayout::plan_verified(expression, false)
     }
 
     fn expression(source: &str) -> ScalarExpressionIr {
@@ -401,6 +437,45 @@ mod tests {
     }
 
     #[test]
+    fn coalescing_never_aliases_a_copy_source_live_on_the_taken_edge() {
+        let ir = ScalarExpressionIr {
+            registers: vec![ValueType::Boolean; 5],
+            slots: Vec::new(),
+            root: 0,
+            result_width: 1,
+            steps: [
+                Operation::Boolean {
+                    dst: 1,
+                    value: true,
+                },
+                Operation::Boolean {
+                    dst: 2,
+                    value: false,
+                },
+                Operation::Move { dst: 3, src: 1 },
+                Operation::Branch {
+                    condition: 2,
+                    when_true: true,
+                    target: 6,
+                },
+                Operation::Move { dst: 0, src: 3 },
+                Operation::Jump { target: 7 },
+                Operation::Move { dst: 0, src: 1 },
+                Operation::Move { dst: 4, src: 0 },
+            ]
+            .into_iter()
+            .map(|kind| Instruction {
+                kind,
+                span: Span::default(),
+            })
+            .collect(),
+        };
+        ir.verify().unwrap();
+        let layout = TemporaryLayout::plan_verified(&ir, true).unwrap();
+        assert_ne!(layout.slot(1).unwrap(), layout.slot(3).unwrap());
+    }
+
+    #[test]
     fn allocation_distinguishes_a_value_live_on_both_edges_from_a_killed_one() {
         let mut ir = ScalarExpressionIr {
             registers: vec![ValueType::Boolean; 5],
@@ -444,6 +519,9 @@ mod tests {
         // borrow its slot.
         assert_eq!(layout.slot(0).unwrap(), layout.slot(2).unwrap());
         assert_ne!(layout.slot(0).unwrap(), layout.slot(3).unwrap());
+        let coalesced = TemporaryLayout::plan_verified(&ir, true).unwrap();
+        assert_eq!(coalesced.slot(0).unwrap(), coalesced.slot(3).unwrap());
+        assert!(coalesced.count() <= layout.count());
 
         ir.steps[5].kind = Operation::Move { dst: 4, src: 3 };
         let layout = plan(&ir).unwrap();

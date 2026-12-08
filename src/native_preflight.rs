@@ -17,6 +17,7 @@ const MAX_OPERATIONS: usize = 4096;
 const MAX_EXPRESSION_NODES: usize = 1024;
 const MAX_TOTAL_EXPRESSION_NODES: usize = 16384;
 const MAX_LITERAL_BYTES: usize = 65536;
+const MAX_OUTPUT_ARGUMENTS: usize = 16384;
 
 /// Backend workspace requirements after checking the exact supported subset.
 /// These are logical counts, not a process-heap allocation bound.
@@ -33,7 +34,7 @@ fn unsupported(span: Span) -> Diagnostic {
         "program exceeds the experimental scalar C11 subset or its resource limits",
     )
     .with_help(
-        "use scalar integer/boolean expressions and one-argument stdout print; see docs/proposals/0035-native-scalar-c11.md",
+        "use scalar integer/boolean expressions and scalar or literal stdout arguments; see docs/proposals/0035-native-scalar-c11.md",
     )
 }
 
@@ -280,9 +281,10 @@ fn verify_operation_types(program: &ResolvedProgram) -> Result<(), Diagnostic> {
             ResolvedStatement::RepeatNext { index_slot } => slots
                 .get(*index_slot)
                 .is_some_and(|kind| kind == &ValueType::Integer),
-            ResolvedStatement::JumpIfFalse { condition, .. } => {
-                condition.kind == ValueType::Boolean
-            }
+            ResolvedStatement::JumpIfFalse { condition, .. }
+            | ResolvedStatement::Assert { condition, .. } => condition.kind == ValueType::Boolean,
+            ResolvedStatement::MatchLiteral { value, .. } => value.kind == ValueType::Integer,
+            ResolvedStatement::Match { value, .. } => value.kind == ValueType::Boolean,
             _ => true,
         };
         if !valid {
@@ -326,68 +328,74 @@ fn inspect_for(
     let mut temporary_count = 1usize;
     let mut expression_nodes = 0usize;
     let mut literal_bytes = 0usize;
-    for operation in &program.statements {
-        let expression = match &operation.kind {
-            ResolvedStatement::Store { value, .. }
-            | ResolvedStatement::Update { value, .. }
-            | ResolvedStatement::RepeatInit { count: value, .. } => Some(value),
-            ResolvedStatement::JumpIfFalse { condition, .. } => Some(condition),
-            ResolvedStatement::Output {
-                arguments,
-                target: OutputTarget::Stdout,
-                newline: true,
-            } if arguments.len() == 1 => match &arguments[0] {
-                ResolvedArgument::Expression(value) => Some(value),
-                ResolvedArgument::String(value) => {
-                    literal_bytes = literal_bytes
-                        .checked_add(value.len())
-                        .ok_or_else(|| unsupported(operation.span))?;
-                    None
-                }
-            },
-            ResolvedStatement::Jump { .. }
-            | ResolvedStatement::LoopControl { .. }
-            | ResolvedStatement::Retire { .. }
-            | ResolvedStatement::RepeatGuard { .. }
-            | ResolvedStatement::RepeatNext { .. } => None,
-            _ => return Err(unsupported(operation.span)),
-        };
-        if let Some(expression) = expression {
+    let mut output_arguments = 0usize;
+    let mut inspect_expression =
+        |expression: &crate::resolver::ResolvedExpression, span: Span| -> Result<(), Diagnostic> {
             verify_expression_shape(expression, program.binding_types(), backend)?;
             if !matches!(
                 expression.kind.as_primitive(),
                 Some(ValueType::Integer | ValueType::Boolean)
             ) {
-                return Err(unsupported(operation.span));
-            }
-            for node in expression.syntax.nodes() {
-                if !matches!(
-                    node.kind,
-                    ExpressionKind::Integer(_)
-                        | ExpressionKind::Boolean(_)
-                        | ExpressionKind::Name(_)
-                        | ExpressionKind::Negate { .. }
-                        | ExpressionKind::BitNot { .. }
-                        | ExpressionKind::Not { .. }
-                        | ExpressionKind::Binary { .. }
-                        | ExpressionKind::Logical { .. }
-                        | ExpressionKind::Group { .. }
-                        | ExpressionKind::Conditional { .. }
-                ) {
-                    return Err(unsupported(node.span));
-                }
+                return Err(unsupported(span));
             }
             let count = expression.syntax.nodes().len();
             temporary_count = temporary_count.max(count);
             expression_nodes = expression_nodes
                 .checked_add(count)
-                .ok_or_else(|| unsupported(operation.span))?;
-        }
-        if temporary_count > MAX_EXPRESSION_NODES
-            || expression_nodes > MAX_TOTAL_EXPRESSION_NODES
-            || literal_bytes > MAX_LITERAL_BYTES
-        {
-            return Err(unsupported(operation.span));
+                .filter(|&total| total <= MAX_TOTAL_EXPRESSION_NODES)
+                .ok_or_else(|| unsupported(span))?;
+            Ok(())
+        };
+    for operation in &program.statements {
+        let span = operation.span;
+        match &operation.kind {
+            ResolvedStatement::Store { value, .. }
+            | ResolvedStatement::Update { value, .. }
+            | ResolvedStatement::RepeatInit { count: value, .. }
+            | ResolvedStatement::JumpIfFalse {
+                condition: value, ..
+            } => {
+                inspect_expression(value, span)?;
+            }
+            ResolvedStatement::Assert {
+                condition,
+                message: None,
+            } if backend == ScalarBackend::C11 => inspect_expression(condition, span)?,
+            ResolvedStatement::MatchLiteral { value, .. } if backend == ScalarBackend::C11 => {
+                inspect_expression(value, span)?;
+            }
+            ResolvedStatement::Match { value, .. } if backend == ScalarBackend::C11 => {
+                inspect_expression(value, span)?;
+            }
+            ResolvedStatement::Output {
+                arguments,
+                target: OutputTarget::Stdout,
+                newline,
+            } if backend == ScalarBackend::C11 || (*newline && arguments.len() == 1) => {
+                // Empty string arguments emit no payload but still have a
+                // separator and C source cost. Bound them independently.
+                output_arguments = output_arguments
+                    .checked_add(arguments.len())
+                    .filter(|&total| total <= MAX_OUTPUT_ARGUMENTS)
+                    .ok_or_else(|| unsupported(span))?;
+                for argument in arguments {
+                    match argument {
+                        ResolvedArgument::Expression(value) => inspect_expression(value, span)?,
+                        ResolvedArgument::String(value) => {
+                            literal_bytes = literal_bytes
+                                .checked_add(value.len())
+                                .filter(|&total| total <= MAX_LITERAL_BYTES)
+                                .ok_or_else(|| unsupported(span))?;
+                        }
+                    }
+                }
+            }
+            ResolvedStatement::Jump { .. }
+            | ResolvedStatement::LoopControl { .. }
+            | ResolvedStatement::Retire { .. }
+            | ResolvedStatement::RepeatGuard { .. }
+            | ResolvedStatement::RepeatNext { .. } => {}
+            _ => return Err(unsupported(span)),
         }
     }
     Ok(ScalarRequirements {
@@ -399,7 +407,10 @@ fn inspect_for(
 #[cfg(test)]
 mod tests {
     use super::inspect;
-    use crate::{compile, diagnostics::DiagnosticKind};
+    use crate::{
+        compile,
+        diagnostics::{DiagnosticKind, Span},
+    };
 
     #[test]
     fn counts_scalar_storage_and_utf8_literals_without_execution() {
@@ -425,6 +436,94 @@ mod tests {
                 DiagnosticKind::NativeUnsupported,
                 "{source}"
             );
+        }
+    }
+
+    #[test]
+    fn c11_output_caps_count_later_expressions_and_empty_arguments() {
+        use super::{inspect_c11, MAX_OUTPUT_ARGUMENTS};
+        let source = format!("print(1,\"{}\"); print(\"\",\"x\");", "a".repeat(65536));
+        let program = compile(&source).unwrap();
+        assert_eq!(
+            inspect_c11(&program).unwrap_err().kind,
+            DiagnosticKind::NativeUnsupported
+        );
+
+        let prefix = "\"\",".repeat(MAX_OUTPUT_ARGUMENTS / 2 - 1);
+        let program = compile(&format!("write({prefix}\"\"); write({prefix}\"\");")).unwrap();
+        assert!(inspect_c11(&program).is_ok());
+
+        let program = compile(&format!("write({prefix}\"\"); write({prefix}\"\",\"\");")).unwrap();
+        assert_eq!(
+            inspect_c11(&program).unwrap_err().kind,
+            DiagnosticKind::NativeUnsupported
+        );
+
+        let program = compile("print(true, \"text\", 1 + 2 * 3);").unwrap();
+        assert_eq!(inspect_c11(&program).unwrap().temporary_count, 5);
+        assert_eq!(
+            inspect(&program).unwrap_err().kind,
+            DiagnosticKind::NativeUnsupported
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_c11_control_flow_before_emitting_c() {
+        let source =
+            "match on 1 { case 1 { print(1); } case 2 { print(2); } case _ { print(3); } }";
+        for duplicate in [false, true] {
+            let mut program = compile(source).unwrap();
+            let bad_target = program.statements.len() + 1;
+            let crate::resolver::ResolvedStatement::MatchLiteral {
+                cases, otherwise, ..
+            } = &mut program.statements[0].kind
+            else {
+                panic!("expected literal dispatch");
+            };
+            if duplicate {
+                cases[1].0 = cases[0].0.clone();
+            } else {
+                *otherwise = bad_target;
+            }
+            assert_eq!(
+                crate::c_backend::emit_program(&program).unwrap_err().kind,
+                DiagnosticKind::NativeUnsupported,
+            );
+        }
+
+        let mut program = compile("assert(1 < 2);").unwrap();
+        let crate::resolver::ResolvedStatement::Assert { condition, .. } =
+            &mut program.statements[0].kind
+        else {
+            panic!("expected assertion");
+        };
+        condition.kind = crate::value::ValueType::Integer.into();
+        assert_eq!(
+            crate::c_backend::emit_program(&program).unwrap_err().kind,
+            DiagnosticKind::NativeUnsupported,
+        );
+    }
+
+    #[test]
+    fn boolean_dispatch_rejects_corrupt_arity_and_targets() {
+        let source = "match on true { case false { print(0); } case true { print(1); } }";
+        for corruption in 0..3 {
+            let mut program = compile(source).unwrap();
+            let Span { start, end } = program.statements[0].span;
+            let bad_target = program.statements.len() + 1;
+            let crate::resolver::ResolvedStatement::Match { dispatch, .. } =
+                &mut program.statements[0].kind
+            else {
+                panic!("expected boolean dispatch");
+            };
+            match corruption {
+                0 => *dispatch = Box::new([]),
+                1 => dispatch[0].instruction = bad_target,
+                _ => dispatch[1].instruction = 0,
+            }
+            let error = crate::c_backend::emit_program(&program).unwrap_err();
+            assert_eq!(error.kind, DiagnosticKind::NativeUnsupported);
+            assert_eq!(error.span, Span::new(start, end));
         }
     }
 

@@ -104,7 +104,7 @@ pub(crate) fn reduce_axis_with_budget(
     let (shape, rank) = output_shape(input, axis, keep_dims)?;
     let shape = &shape[..rank];
     let output_count = count(shape)?;
-    let (outer, extent, inner) = outer_inner(input.shape(), axis)?;
+    let extent = input.shape()[axis];
     if extent == 0 && output_count != 0 {
         return Err(domain(
             Span::default(),
@@ -116,6 +116,7 @@ pub(crate) fn reduce_axis_with_budget(
     if output_count == 0 {
         return finish(output, shape);
     }
+    let (outer, extent, inner) = outer_inner(input.shape(), axis)?;
     debug_assert_eq!(output_count, outer * inner);
     for outer_index in 0..outer {
         for inner_index in 0..inner {
@@ -248,7 +249,7 @@ pub(crate) fn reduce_axis_backward_with_budget(
             "tensor reduction backward requires the exact forward output shape",
         ));
     }
-    let (outer, extent, inner) = outer_inner(input.shape(), axis)?;
+    let extent = input.shape()[axis];
     let output_count = upstream.len();
     if extent == 0 && output_count != 0 {
         return Err(domain(
@@ -264,6 +265,7 @@ pub(crate) fn reduce_axis_backward_with_budget(
     if input.is_empty() {
         return finish(gradient, input.shape());
     }
+    let (outer, extent, inner) = outer_inner(input.shape(), axis)?;
     debug_assert_eq!(output_count, outer * inner);
     for outer_index in 0..outer {
         for inner_index in 0..inner {

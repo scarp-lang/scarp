@@ -2082,42 +2082,50 @@ impl Parser<'_> {
         Ok(left)
     }
 
-    // Allocate operator/operand stacks only when precedence rises. Keep their
-    // storage out of simple terms nested under calls, groups and collections.
+    // Keep the infix continuations out of the common recursive expression
+    // frame. At any point, their precedences strictly increase, so there is
+    // at most one pending operation per precedence tier, however long the
+    // chain is. Its left operand belongs to that continuation; the current
+    // right operand is passed separately.
     #[inline(never)]
     fn infix_chain(
         &mut self,
         nodes: &mut Vec<ExpressionNode>,
         depth: usize,
         left: usize,
-        pending: (BinaryOperator, Span, u8),
-        right: usize,
+        pending: (BinaryOperator, Span, InfixTier),
+        mut right: usize,
     ) -> Result<usize, ParseError> {
-        // Both stacks are about to receive another operator/operand pair.
-        // A small initial capacity avoids reallocating immediately on entry.
-        let mut operands = Vec::with_capacity(4);
-        operands.extend([left, right]);
-        let mut operators = Vec::with_capacity(4);
-        operators.push(pending);
-        while let Some((operator, precedence)) =
+        let (operator, span, tier) = pending;
+        let mut stack = [PendingInfix {
+            left,
+            operator,
+            span,
+            tier,
+        }; InfixTier::COUNT];
+        let mut count = 1;
+        while let Some((operator, tier)) =
             self.current().and_then(|token| infix_operator(&token.kind))
         {
             let span = self.current().unwrap().span;
-            while operators
-                .last()
-                .is_some_and(|(_, _, previous)| *previous >= precedence)
-            {
-                let (operator, span, _) = operators.pop().unwrap();
-                reduce_binary(nodes, &mut operands, operator, span);
+            while count > 0 && stack[count - 1].tier >= tier {
+                count -= 1;
+                right = stack[count].finish(nodes, right);
             }
-            operators.push((operator, span, precedence));
+            stack[count] = PendingInfix {
+                left: right,
+                operator,
+                span,
+                tier,
+            };
+            count += 1;
             self.advance();
-            operands.push(self.unary(nodes, depth)?);
+            right = self.unary(nodes, depth)?;
         }
-        while let Some((operator, span, _)) = operators.pop() {
-            reduce_binary(nodes, &mut operands, operator, span);
+        for pending in stack[..count].iter().rev() {
+            right = pending.finish(nodes, right);
         }
-        Ok(operands.pop().unwrap())
+        Ok(right)
     }
 
     fn unary(
@@ -2824,69 +2832,77 @@ impl Parser<'_> {
         if max_openings < 4 {
             return Ok(None);
         }
-        enum Operator {
-            Opening(Span),
-            Binary(BinaryOperator, Span, u8),
+        struct Continuation {
+            token: usize,
+            left: usize,
         }
-        let mut operators: Vec<Operator> = Vec::new();
-        let mut operands: Vec<usize> = Vec::new();
+        // Each pending operator owns just its left node and original token
+        // index. Group markers use the same stack, eliminating a separately
+        // grown operand buffer without allocating on the recursive path.
+        let mut pending =
+            Vec::<Continuation>::with_capacity(max_openings.min(MAX_EXPRESSION_DEPTH));
+        let mut current = None;
         let mut open_groups = 0;
         while self.cursor <= final_position {
             let token = self.current().expect("preflight validated expression");
             match &token.kind {
                 TokenKind::LeftParen => {
-                    let span = token.span;
-                    self.expression_depth(depth + open_groups, span)?;
+                    self.expression_depth(depth + open_groups, token.span)?;
                     open_groups += 1;
-                    operators.push(Operator::Opening(span));
+                    pending.push(Continuation {
+                        token: self.cursor,
+                        left: 0, // Not read for group markers.
+                    });
                     self.advance();
                 }
                 TokenKind::Integer(_) => {
-                    operands.push(self.atom(nodes)?);
+                    current = Some(self.atom(nodes)?);
                 }
                 TokenKind::RightParen => {
                     open_groups -= 1;
                     let closing = token.span;
                     self.advance();
+                    let mut right = current.take().expect("preflight checked group operand");
                     loop {
-                        match operators.pop().expect("preflight checked balanced groups") {
-                            Operator::Opening(opening) => {
-                                let expression =
-                                    operands.pop().expect("preflight checked group operand");
-                                operands.push(push(
-                                    nodes,
-                                    ExpressionKind::Group { expression },
-                                    Span::new(opening.start, closing.end),
-                                ));
-                                break;
-                            }
-                            Operator::Binary(operator, span, _) => {
-                                reduce_binary(nodes, &mut operands, operator, span);
-                            }
+                        let frame = pending.pop().expect("preflight checked balanced groups");
+                        let opener = &self.tokens[frame.token];
+                        if opener.kind == TokenKind::LeftParen {
+                            current = Some(push(
+                                nodes,
+                                ExpressionKind::Group { expression: right },
+                                Span::new(opener.span.start, closing.end),
+                            ));
+                            break;
                         }
+                        let (operator, _) =
+                            infix_operator(&opener.kind).expect("preflight checked operator");
+                        right = binary(nodes, frame.left, operator, right, opener.span);
                     }
                 }
                 kind => {
-                    let (operator, precedence) =
+                    let (_, precedence) =
                         infix_operator(kind).expect("preflight validated infix operator");
-                    let span = token.span;
+                    let token = self.cursor;
                     self.advance();
-                    while matches!(
-                        operators.last(),
-                        Some(Operator::Binary(_, _, old)) if *old >= precedence
-                    ) {
-                        let Some(Operator::Binary(operator, span, _)) = operators.pop() else {
-                            unreachable!("checked binary operator");
+                    let mut left = current.take().expect("preflight checked operator operand");
+                    while let Some(frame) = pending.last() {
+                        let old_token = &self.tokens[frame.token];
+                        let Some((old_operator, old_precedence)) = infix_operator(&old_token.kind)
+                        else {
+                            break; // A group opener starts a new precedence stack.
                         };
-                        reduce_binary(nodes, &mut operands, operator, span);
+                        if old_precedence < precedence {
+                            break;
+                        }
+                        let frame = pending.pop().expect("checked pending continuation");
+                        left = binary(nodes, frame.left, old_operator, left, old_token.span);
                     }
-                    operators.push(Operator::Binary(operator, span, precedence));
+                    pending.push(Continuation { token, left });
                 }
             }
         }
-        debug_assert!(operators.is_empty());
-        debug_assert_eq!(operands.len(), 1);
-        Ok(operands.pop())
+        debug_assert!(pending.is_empty());
+        Ok(current)
     }
 
     // Compact a chain whose enclosing groups contain only their next group.
@@ -3208,17 +3224,6 @@ fn assignment_operator(kind: &TokenKind) -> Option<AssignmentOperator> {
     })
 }
 
-fn reduce_binary(
-    nodes: &mut Vec<ExpressionNode>,
-    operands: &mut Vec<usize>,
-    operator: BinaryOperator,
-    span: Span,
-) {
-    let right = operands.pop().unwrap();
-    let left = operands.pop().unwrap();
-    operands.push(binary(nodes, left, operator, right, span));
-}
-
 fn integer_magnitude(digits: &str) -> Option<u64> {
     if let Some(digits) = digits
         .strip_prefix("0x")
@@ -3235,19 +3240,48 @@ fn integer_magnitude(digits: &str) -> Option<u64> {
     }
 }
 
-fn infix_operator(kind: &TokenKind) -> Option<(BinaryOperator, u8)> {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum InfixTier {
+    Or,
+    Xor,
+    And,
+    Shift,
+    Add,
+    Multiply,
+}
+
+impl InfixTier {
+    const COUNT: usize = Self::Multiply as usize + 1;
+}
+
+#[derive(Clone, Copy)]
+struct PendingInfix {
+    left: usize,
+    operator: BinaryOperator,
+    span: Span,
+    tier: InfixTier,
+}
+
+impl PendingInfix {
+    fn finish(self, nodes: &mut Vec<ExpressionNode>, right: usize) -> usize {
+        binary(nodes, self.left, self.operator, right, self.span)
+    }
+}
+
+fn infix_operator(kind: &TokenKind) -> Option<(BinaryOperator, InfixTier)> {
+    use InfixTier::*;
     Some(match kind {
-        TokenKind::BitOr => (BinaryOperator::BitOr, 1),
-        TokenKind::BitXor => (BinaryOperator::BitXor, 2),
-        TokenKind::BitAnd => (BinaryOperator::BitAnd, 3),
-        TokenKind::ShiftLeft => (BinaryOperator::ShiftLeft, 4),
-        TokenKind::ShiftRight => (BinaryOperator::ShiftRight, 4),
-        TokenKind::UnsignedRight => (BinaryOperator::UnsignedRight, 4),
-        TokenKind::Plus => (BinaryOperator::Add, 5),
-        TokenKind::Minus => (BinaryOperator::Subtract, 5),
-        TokenKind::Star => (BinaryOperator::Multiply, 6),
-        TokenKind::Slash => (BinaryOperator::Divide, 6),
-        TokenKind::Percent => (BinaryOperator::Remainder, 6),
+        TokenKind::BitOr => (BinaryOperator::BitOr, Or),
+        TokenKind::BitXor => (BinaryOperator::BitXor, Xor),
+        TokenKind::BitAnd => (BinaryOperator::BitAnd, And),
+        TokenKind::ShiftLeft => (BinaryOperator::ShiftLeft, Shift),
+        TokenKind::ShiftRight => (BinaryOperator::ShiftRight, Shift),
+        TokenKind::UnsignedRight => (BinaryOperator::UnsignedRight, Shift),
+        TokenKind::Plus => (BinaryOperator::Add, Add),
+        TokenKind::Minus => (BinaryOperator::Subtract, Add),
+        TokenKind::Star => (BinaryOperator::Multiply, Multiply),
+        TokenKind::Slash => (BinaryOperator::Divide, Multiply),
+        TokenKind::Percent => (BinaryOperator::Remainder, Multiply),
         _ => return None,
     })
 }

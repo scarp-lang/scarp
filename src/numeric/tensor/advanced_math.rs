@@ -4,7 +4,13 @@
 //! shape exactly. Reverse calls are explicit vector-Jacobian products; no
 //! forward-output cache is retained between calls.
 
-use super::{finish, TensorLimits};
+use super::{
+    finish,
+    variance::{
+        exponent_product, exponent_product_ratio, weighted_exponential_tail, MIN_WEIGHTED_SHIFT,
+    },
+    TensorLimits,
+};
 use crate::{
     diagnostics::{Diagnostic, Span},
     limits::Budget,
@@ -76,6 +82,42 @@ fn sigmoid(x: f64) -> f64 {
         let e = x.exp();
         e / (1.0 + e)
     }
+}
+
+// Below this boundary exp(x) approaches the binary64 subnormal range.
+// At x < -700 the omitted sigmoid denominator rounds to one, and its
+// contribution to 1 + x in the derivative is far below one rounding bit.
+const ACTIVATION_TAIL_START: f64 = -700.0;
+// For x <= -1500, even MAX * (|x| - 1) * exp(x) rounds to zero.
+// This bound also avoids splitting huge negative inputs into exponentials.
+const SWISH_ZERO_TAIL: f64 = -1500.0;
+
+fn swish_value(x: f64) -> f64 {
+    if x <= SWISH_ZERO_TAIL {
+        -0.0
+    } else if x < ACTIVATION_TAIL_START {
+        weighted_exponential_tail(x, 1.0, x)
+    } else {
+        x * sigmoid(x)
+    }
+}
+
+fn scaled_exp_tail(x: f64, upstream: f64) -> f64 {
+    if x <= MIN_WEIGHTED_SHIFT {
+        0.0_f64.copysign(upstream)
+    } else {
+        weighted_exponential_tail(x, 1.0, upstream)
+    }
+}
+
+fn swish_tail_adjoint(x: f64, upstream: f64) -> f64 {
+    if x <= SWISH_ZERO_TAIL {
+        return 0.0_f64.copysign(-upstream);
+    }
+    // Form (1 + x) * upstream * exp(x) with the range of the full
+    // product, not the range of any single multiplication.
+    let fourth = (0.25 * x).exp();
+    exponent_product([upstream, 1.0 + x, fourth, fourth, fourth, fourth])
 }
 
 fn gelu_forward(x: f64) -> f64 {
@@ -157,7 +199,7 @@ fn forward_cell(operation: TensorMathUnary, x: f64, span: Span) -> Result<Finite
             }
             1.0 / x
         }
-        TensorMathUnary::Swish => x * sigmoid(x),
+        TensorMathUnary::Swish => swish_value(x),
         TensorMathUnary::Elu => {
             if x >= 0.0 {
                 x
@@ -179,6 +221,18 @@ fn forward_cell(operation: TensorMathUnary, x: f64, span: Span) -> Result<Finite
         TensorMathUnary::Gelu => gelu_forward(x),
     };
     finite_number(value, span)
+}
+
+fn weighted_log_slope(upstream: f64, multiplier: f64, input: f64) -> f64 {
+    let slope = multiplier / input;
+    if slope.is_normal() {
+        // Preserve the usual two rounding steps for ordinary magnitudes.
+        upstream * slope
+    } else {
+        // The local reciprocal can overflow or round as a subnormal before
+        // the cotangent rescales it. Keep the three exponents separate.
+        exponent_product_ratio([upstream, multiplier], input)
+    }
 }
 
 fn weighted_derivative(
@@ -230,24 +284,35 @@ fn weighted_derivative(
         TensorMathUnary::Asinh => {
             return finite_number(upstream / x.hypot(1.0), span);
         }
-        TensorMathUnary::Expm1 => x.exp(),
+        TensorMathUnary::Expm1 => {
+            if x < ACTIVATION_TAIL_START {
+                return finite_number(scaled_exp_tail(x, upstream), span);
+            }
+            x.exp()
+        }
         TensorMathUnary::Ln1p => {
             if x <= -1.0 {
                 return Err(domain(span, "tensor ln1p requires input greater than -1"));
             }
-            1.0 / (1.0 + x)
+            return finite_number(weighted_log_slope(upstream, 1.0, 1.0 + x), span);
         }
         TensorMathUnary::Log2 => {
             if x <= 0.0 {
                 return Err(domain(span, "tensor log2 requires positive input"));
             }
-            (1.0 / std::f64::consts::LN_2) / x
+            return finite_number(
+                weighted_log_slope(upstream, std::f64::consts::LOG2_E, x),
+                span,
+            );
         }
         TensorMathUnary::Log10 => {
             if x <= 0.0 {
                 return Err(domain(span, "tensor log10 requires positive input"));
             }
-            (1.0 / std::f64::consts::LN_10) / x
+            return finite_number(
+                weighted_log_slope(upstream, std::f64::consts::LOG10_E, x),
+                span,
+            );
         }
         TensorMathUnary::Reciprocal => {
             // The forward validation already proved x is nonzero and its
@@ -257,12 +322,17 @@ fn weighted_derivative(
             return finite_number((-upstream / x) / x, span);
         }
         TensorMathUnary::Swish => {
+            if x < ACTIVATION_TAIL_START {
+                return finite_number(swish_tail_adjoint(x, upstream), span);
+            }
             let s = sigmoid(x);
             s + x * s * (1.0 - s)
         }
         TensorMathUnary::Elu => {
             if x >= 0.0 {
                 1.0
+            } else if x < ACTIVATION_TAIL_START {
+                return finite_number(scaled_exp_tail(x, upstream), span);
             } else {
                 x.exp()
             }
@@ -411,6 +481,70 @@ mod tests {
             math_unary(TensorMathUnary::Reciprocal, &t(&[2.0, -4.0]), LIMITS).unwrap(),
             t(&[0.5, -0.25])
         );
+    }
+
+    fn assert_tail_bits(actual: f64, expected: u64) {
+        let bits = actual.to_bits();
+        assert_eq!(bits >> 63, expected >> 63);
+        if expected & 0x7ff0_0000_0000_0000 == 0 {
+            assert_eq!(bits, expected, "subnormal or signed zero at {actual}");
+        } else {
+            // libm can differ across hosts; the decimal oracle is rounded
+            // only after computing the full expression at 170 digits.
+            assert!(
+                bits.abs_diff(expected) <= 4,
+                "{bits:#018x} vs {expected:#018x}"
+            );
+        }
+    }
+
+    #[test]
+    fn swish_forward_retains_the_negative_subnormal_tail() {
+        let input = t(&[-743.0, -746.0, -747.0, -750.0, -751.0, -800.0, -f64::MAX]);
+        let result = math_unary(TensorMathUnary::Swish, &input, LIMITS).unwrap();
+        let expected = [0x0c40, 0x009d, 0x003a, 3, 1, 0, 0];
+        for (cell, magnitude) in result.cells().iter().zip(expected) {
+            assert_tail_bits(cell.get(), (1 << 63) | magnitude);
+        }
+    }
+
+    #[test]
+    fn weighted_activation_tails_retain_representable_adjoint_values() {
+        let input = t(&[
+            -709.0, -746.0, -800.0, -1_000.0, -1_455.0, -1_460.0, -1_500.0,
+        ]);
+        let exponentials = [
+            0x4001_7fca_bbc0_4670,
+            0x3caa_e63b_e970_9cf1,
+            0x37cc_b83c_5252_2377,
+            0x25c3_c421_9e41_8953,
+            0,
+            0,
+            0,
+        ];
+        let swish = [
+            0xc098_32b6_579f_e167,
+            0xbd43_9201_1696_2e2f,
+            0xb866_68c1_113b_972c,
+            0xa663_4897_cc24_6fb9,
+            0x8000_0000_0000_029c,
+            0x8000_0000_0000_0005,
+            0x8000_0000_0000_0000,
+        ];
+        for (operation, expected) in [
+            (TensorMathUnary::Expm1, exponentials),
+            (TensorMathUnary::Elu, exponentials),
+            (TensorMathUnary::Swish, swish),
+        ] {
+            for sign in [1.0, -1.0] {
+                let upstream = t(&[sign * f64::MAX; 7]);
+                let output = math_unary_backward(operation, &input, &upstream, LIMITS).unwrap();
+                let sign_bit = if sign < 0.0 { 1 << 63 } else { 0 };
+                for (cell, expected) in output.cells().iter().zip(expected) {
+                    assert_tail_bits(cell.get(), expected ^ sign_bit);
+                }
+            }
+        }
     }
 
     #[test]

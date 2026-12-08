@@ -385,7 +385,7 @@ fn write_report(
     version: JsonVersion,
     cases: &[Case],
 ) -> std::io::Result<()> {
-    use super::project_info::quote_json;
+    use crate::json::string;
 
     let mode = if list_only { "list" } else { "run" };
     let schema = match version {
@@ -407,14 +407,15 @@ fn write_report(
         } else {
             "passed"
         };
-        write!(
-            stdout,
-            "{{\"path\":{},\"status\":\"{status}\"",
-            quote_json(&case.path)
-        )?;
+        stdout.write_all(b"{\"path\":")?;
+        string(stdout, &case.path)?;
+        write!(stdout, ",\"status\":\"{status}\"")?;
         if let (false, Some(error)) = (list_only, &case.error) {
             match error {
-                ReportFailure::Text(error) => write!(stdout, ",\"error\":{}", quote_json(error))?,
+                ReportFailure::Text(error) => {
+                    stdout.write_all(b",\"error\":")?;
+                    string(stdout, error)?;
+                }
                 ReportFailure::Structured { phase, diagnostic } => {
                     write!(stdout, ",\"phase\":\"{phase}\",\"diagnostic\":")?;
                     stdout.write_all(diagnostic)?;
@@ -426,12 +427,32 @@ fn write_report(
     writeln!(stdout, "]}}")
 }
 
+#[derive(Default)]
+struct JsonBytes(usize);
+
+impl Write for JsonBytes {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.checked_add(bytes.len()).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "JSON byte count overflow")
+        })?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn v2_diagnostic_budget(label: &str, case_count: usize) -> Option<usize> {
-    let path_bytes = super::project_info::quote_json(label).len();
+    // Run the actual encoder against a counter rather than allocating a
+    // quoted copy. Budget and output cannot diverge when escapes change.
+    let mut path = JsonBytes::default();
+    crate::json::string(&mut path, label).ok()?;
     // Reserve worst-case case framing, including delimiters, and the full
     // outer report framing. Unused case shares need not be allocated.
-    ((MAX_V2_REPORT_BYTES - V2_HEADER_RESERVE) / case_count)
-        .checked_sub(path_bytes + V2_CASE_SYNTAX_RESERVE)
+    (MAX_V2_REPORT_BYTES - V2_HEADER_RESERVE)
+        .checked_div(case_count)?
+        .checked_sub(path.0.checked_add(V2_CASE_SYNTAX_RESERVE)?)
         .filter(|&bytes| bytes >= V2_MIN_DIAGNOSTIC_BYTES)
 }
 
@@ -457,7 +478,7 @@ pub fn run(
     };
     let project = match super::project::info(directory) {
         Ok(project) => project,
-        Err(error) => return reporter.write(error, stderr),
+        Err(error) => return error.report(stderr, json_diagnostics),
     };
     let files = match discover(&project.root) {
         Ok(files) => files,
@@ -634,6 +655,107 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v2_escaped_path_budget_counts_bytes_including_both_quotes() {
+        let baseline = v2_diagnostic_budget("", 4).unwrap();
+        for (label, encoded_payload_bytes) in [
+            ("scripts/test.srp", 16),
+            ("नाम.srp", 13),
+            ("🪷", 4),
+            ("\"\\\n\r\t", 10),
+            ("\u{0000}\u{001f}\u{007f}\u{0085}\u{009f}", 30),
+            ("\u{00a0}\u{2028}\u{feff}", 8),
+        ] {
+            assert_eq!(
+                v2_diagnostic_budget(label, 4),
+                Some(baseline - encoded_payload_bytes),
+                "{label:?}"
+            );
+        }
+        assert_eq!(v2_diagnostic_budget("", 0), None);
+
+        let allowance = v2_diagnostic_budget("", MAX_TESTS).unwrap();
+        let fit = "a".repeat(allowance - V2_MIN_DIAGNOSTIC_BYTES);
+        assert_eq!(
+            v2_diagnostic_budget(&fit, MAX_TESTS),
+            Some(V2_MIN_DIAGNOSTIC_BYTES)
+        );
+        assert_eq!(v2_diagnostic_budget(&(fit + "a"), MAX_TESTS), None);
+    }
+
+    #[test]
+    fn streaming_reports_keep_v1_and_v2_escaping_and_field_order() {
+        let path = "tests/🪷\"\\\u{0085}.srp";
+        let cases = [
+            Case {
+                path: path.into(),
+                error: Some(ReportFailure::Text("expected\n\t\r\u{0001}न".into())),
+            },
+            Case {
+                path: "tests/pass.srp".into(),
+                error: None,
+            },
+        ];
+        let escaped_path = r#"tests/🪷\"\\\u0085.srp"#;
+        let mut report = Vec::new();
+        write_report(&mut report, 2, 1, 1, false, JsonVersion::V1, &cases).unwrap();
+        let expected_v1 = format!(
+            "{{\"schema_version\":1,\"mode\":\"run\",\"discovered\":2,\"passed\":1,\"failed\":1,\"tests\":[{{\"path\":\"{escaped_path}\",\"status\":\"failed\",\"error\":\"expected\\n\\t\\r\\u0001न\"}},{{\"path\":\"tests/pass.srp\",\"status\":\"passed\"}}]}}\n"
+        );
+        assert_eq!(report, expected_v1.as_bytes());
+
+        let structured = [
+            Case {
+                path: path.into(),
+                error: Some(ReportFailure::Structured {
+                    phase: "runtime",
+                    diagnostic: br#"{"code":"E0002","message":"fail"}"#.to_vec(),
+                }),
+            },
+            Case {
+                path: "tests/pass.srp".into(),
+                error: None,
+            },
+        ];
+        report.clear();
+        write_report(&mut report, 2, 1, 1, false, JsonVersion::V2, &structured).unwrap();
+        let expected_v2 = format!(
+            "{{\"schema_version\":2,\"mode\":\"run\",\"discovered\":2,\"passed\":1,\"failed\":1,\"tests\":[{{\"path\":\"{escaped_path}\",\"status\":\"failed\",\"phase\":\"runtime\",\"diagnostic\":{{\"code\":\"E0002\",\"message\":\"fail\"}}}},{{\"path\":\"tests/pass.srp\",\"status\":\"passed\"}}]}}\n"
+        );
+        assert_eq!(report, expected_v2.as_bytes());
+
+        // A partially accepting writer must receive exactly the same bytes,
+        // report its actual error kind, and not append unrelated text.
+        struct Prefix {
+            limit: usize,
+            bytes: Vec<u8>,
+        }
+        impl Write for Prefix {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let count = bytes.len().min(self.limit - self.bytes.len());
+                if count == 0 {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                self.bytes.extend_from_slice(&bytes[..count]);
+                Ok(count)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for limit in 0..expected_v2.len() {
+            let mut prefix = Prefix {
+                limit,
+                bytes: Vec::new(),
+            };
+            let failure = write_report(&mut prefix, 2, 1, 1, false, JsonVersion::V2, &structured)
+                .unwrap_err();
+            assert_eq!(failure.kind(), std::io::ErrorKind::BrokenPipe);
+            assert_eq!(prefix.bytes, &expected_v2.as_bytes()[..limit]);
+        }
+    }
 
     #[test]
     fn complete_v2_report_fits_when_every_case_uses_its_escaped_byte_share() {

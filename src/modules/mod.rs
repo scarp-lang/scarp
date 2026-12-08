@@ -165,38 +165,31 @@ impl SourceMap {
         Some((file, local, self.source(id)?))
     }
     pub fn render(&self, error: &Diagnostic) -> String {
+        use fmt::Write as _;
+
         let mut text = error.to_string();
-        if let Some((file, span, source)) = self.locate(error.span) {
-            text.push('\n');
-            text.push_str(&diagnostics::indexed_excerpt(
-                span,
-                &file.name,
-                source,
-                &file.location_index,
-            ));
-        } else {
-            text.push_str(&format!(
-                "\n --> {}",
-                diagnostics::DiagnosticPath(&self.entry)
-            ));
+        if !self.append_excerpt(&mut text, error.span) {
+            write!(text, "\n --> {}", diagnostics::DiagnosticPath(&self.entry)).unwrap();
         }
         for note in &error.related {
-            text.push_str(&format!("\n = note: {}", note.message));
-            if let Some((file, span, source)) = self.locate(note.span) {
-                text.push('\n');
-                text.push_str(&diagnostics::indexed_excerpt(
-                    span,
-                    &file.name,
-                    source,
-                    &file.location_index,
-                ));
-            }
+            write!(text, "\n = note: {}", note.message).unwrap();
+            self.append_excerpt(&mut text, note.span);
         }
         if let Some(help) = &error.help {
-            text.push_str(&format!("\n = help: {help}"));
+            write!(text, "\n = help: {help}").unwrap();
         }
         text
     }
+
+    fn append_excerpt(&self, text: &mut String, span: Span) -> bool {
+        let Some((file, span, source)) = self.locate(span) else {
+            return false;
+        };
+        text.push('\n');
+        diagnostics::append_indexed_excerpt(text, span, &file.name, source, &file.location_index);
+        true
+    }
+
     fn add(&mut self, name: String, mut source: String) -> Result<(SourceId, usize), Diagnostic> {
         let start = self.coordinate_bytes;
         let next = start
@@ -886,16 +879,27 @@ pub fn compile_file_with_constant_limits(
     resolve_with_constant_limits(load_file(path.as_ref(), limits)?, constants)
 }
 fn load_file(path: &Path, limits: ModuleLimits) -> Result<ModuleGraph, ModuleDiagnostic> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    load_file_in_root(path, parent, limits)
+}
+
+/// Load a native entry file using an explicitly selected trusted source root.
+/// Import specifiers remain relative to their importing file and cannot
+/// escape the root. Labels and source diagnostics retain native path display.
+pub fn load_file_in_root(
+    path: &Path,
+    root: &Path,
+    limits: ModuleLimits,
+) -> Result<ModuleGraph, ModuleDiagnostic> {
     let label = path.to_string_lossy().into_owned();
     let make_error = |message: String| ModuleDiagnostic {
         diagnostic: Diagnostic::new(Kind::ModuleLoad, Span::default(), message),
         sources: Arc::new(SourceMap::new(label.clone())),
     };
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let loader = FileSourceLoader::new(parent)
+    let loader = FileSourceLoader::new(root)
         .map_err(|e| make_error(format!("could not read '{}': {e}", path.display())))?;
     let identity = loader.identify(path).map_err(|error| ModuleDiagnostic {
         diagnostic: load_error(error, Span::default()),

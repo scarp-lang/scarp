@@ -359,30 +359,54 @@ pub(crate) enum ResolvedCall {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum BigIntTupleIntrinsic {
     DivMod,
+    EuclideanDivMod,
     ExtendedGcd,
     Crt,
+    LinearCongruence,
+    GeometricMod,
+    ReconstructRatio,
+    Recurrence2Mod,
+    BestRatio,
+    LogSplit,
 }
 
 impl BigIntTupleIntrinsic {
     fn named(name: &str) -> Option<Self> {
         Some(match name {
             "bigint_divmod" => Self::DivMod,
+            "bigint_divmod_euclidean" => Self::EuclideanDivMod,
             "bigint_extended_gcd" => Self::ExtendedGcd,
             "bigint_crt" => Self::Crt,
+            "bigint_solve_linear_congruence" => Self::LinearCongruence,
+            "bigint_geometric_mod" => Self::GeometricMod,
+            "bigint_reconstruct_ratio" => Self::ReconstructRatio,
+            "bigint_recurrence2_mod" => Self::Recurrence2Mod,
+            "bigint_best_ratio" => Self::BestRatio,
+            "bigint_log_split" => Self::LogSplit,
             _ => return None,
         })
     }
 
     pub(crate) fn arity(self) -> usize {
         match self {
-            Self::DivMod | Self::ExtendedGcd => 2,
-            Self::Crt => 4,
+            Self::DivMod | Self::EuclideanDivMod | Self::ExtendedGcd | Self::LogSplit => 2,
+            Self::Crt | Self::ReconstructRatio => 4,
+            Self::LinearCongruence | Self::GeometricMod | Self::BestRatio => 3,
+            Self::Recurrence2Mod => 6,
         }
     }
 
     fn result_arity(self) -> usize {
         match self {
-            Self::DivMod | Self::Crt => 2,
+            Self::DivMod
+            | Self::EuclideanDivMod
+            | Self::Crt
+            | Self::LinearCongruence
+            | Self::GeometricMod
+            | Self::ReconstructRatio
+            | Self::Recurrence2Mod
+            | Self::BestRatio
+            | Self::LogSplit => 2,
             Self::ExtendedGcd => 3,
         }
     }
@@ -520,6 +544,7 @@ pub fn write_function_insight(
 pub(crate) struct ResolvedFunction {
     pub statements: Vec<ResolvedOperation>,
     pub retirement: Option<std::sync::Arc<retirement::RetirementPlan>>,
+    pub mutual_tail_group: Option<std::num::NonZeroUsize>,
     pub slots: usize,
     pub slot_types: Vec<TypeId>,
     pub defaults: Vec<Option<ResolvedExpression>>,
@@ -2540,10 +2565,17 @@ fn resolve_expression(
                         || arguments.iter().any(|a| a.label.is_some())
                     {
                         let arity = match operation {
-                            BigIntTupleIntrinsic::DivMod | BigIntTupleIntrinsic::ExtendedGcd => {
-                                "two"
+                            BigIntTupleIntrinsic::DivMod
+                            | BigIntTupleIntrinsic::EuclideanDivMod
+                            | BigIntTupleIntrinsic::ExtendedGcd
+                            | BigIntTupleIntrinsic::LogSplit => "two",
+                            BigIntTupleIntrinsic::Crt | BigIntTupleIntrinsic::ReconstructRatio => {
+                                "four"
                             }
-                            BigIntTupleIntrinsic::Crt => "four",
+                            BigIntTupleIntrinsic::LinearCongruence
+                            | BigIntTupleIntrinsic::GeometricMod
+                            | BigIntTupleIntrinsic::BestRatio => "three",
+                            BigIntTupleIntrinsic::Recurrence2Mod => "six",
                         };
                         return Err(Diagnostic::new(
                             DiagnosticKind::CallArguments,

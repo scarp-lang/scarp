@@ -129,12 +129,25 @@ impl NumericTensor {
         NumericTile::from_vector(self.cells.clone(), self.dimensions[0], self.dimensions[1])
     }
 
+    // The caller has validated that axes is a full permutation. Reordering
+    // only unit axes cannot change any visible row-major cell positions.
+    pub(crate) fn permutation_reuses_storage(&self, axes: &[usize]) -> bool {
+        let non_unit = || {
+            axes.iter()
+                .copied()
+                .filter(|&input| self.dimensions[input] != 1)
+        };
+        self.is_empty()
+            || non_unit()
+                .zip(non_unit().skip(1))
+                .all(|(left, right)| left < right)
+    }
+
     /// Rearrange axes; output axis `i` corresponds to input axis `axes[i]`.
     ///
-    /// The work is bounded by rank * element count. Identity and empty
-    /// permutations share existing storage; other permutations allocate at
-    /// most MAX_VECTOR_LENGTH cells. This host API does not meter interpreter
-    /// execution and must not be exposed as an unmetered source built-in.
+    /// The work is bounded by rank * element count. Permutations that do not
+    /// move cells share storage; others allocate at most MAX_VECTOR_LENGTH
+    /// cells. This host API is not metered, unlike the source wrapper.
     pub fn permute(&self, axes: &[usize]) -> Option<Self> {
         if axes.len() != self.rank {
             return None;
@@ -149,21 +162,45 @@ impl NumericTensor {
             shape[output] = self.dimensions[input];
         }
         let shape = &shape[..self.rank];
-        if self.is_empty() || axes.iter().copied().eq(0..self.rank) {
+        if self.permutation_reuses_storage(axes) {
             return self.reshape(shape);
         }
 
         let mut cells = Vec::new();
         cells.try_reserve_exact(self.len()).ok()?;
+        // Unchanged trailing axes remain contiguous in the original buffer.
+        // Jump between those blocks with a mixed-radix cursor so a nontrivial
+        // permutation performs no per-cell divisions or checked offsets.
+        let suffix = axes
+            .iter()
+            .rev()
+            .copied()
+            .zip((0..self.rank).rev())
+            .take_while(|(input, output)| input == output)
+            .count();
+        let prefix = self.rank - suffix;
+        let block = shape[prefix..].iter().product::<usize>();
+        let mut input_strides = [0; MAX_TENSOR_RANK];
+        let mut stride = 1;
+        for axis in (0..self.rank).rev() {
+            input_strides[axis] = stride;
+            stride *= self.dimensions[axis];
+        }
+
         let mut coordinates = [0; MAX_TENSOR_RANK];
-        for flat in 0..self.len() {
-            let mut remainder = flat;
-            for (output, &input) in axes.iter().enumerate().rev() {
-                let axis = shape[output];
-                coordinates[input] = remainder % axis;
-                remainder /= axis;
+        let mut offset = 0;
+        while cells.len() < self.len() {
+            cells.extend_from_slice(&self.cells()[offset..offset + block]);
+            for axis in (0..prefix).rev() {
+                let stride = input_strides[axes[axis]];
+                if coordinates[axis] + 1 < shape[axis] {
+                    coordinates[axis] += 1;
+                    offset += stride;
+                    break;
+                }
+                offset -= coordinates[axis] * stride;
+                coordinates[axis] = 0;
             }
-            cells.push(self.get(&coordinates[..self.rank])?);
         }
         Self::from_vector(NumericVector::from_finite(cells)?, shape)
     }

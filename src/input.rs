@@ -394,7 +394,7 @@ fn metered_line_prefix(
 ) -> Result<(Option<usize>, usize), Diagnostic> {
     const BYTE_STEPS: u64 = 3;
     let affordable = (budget.remaining_steps() / BYTE_STEPS).min(scan.len() as u64) as usize;
-    let newline = scan[..affordable].iter().position(|&byte| byte == b'\n');
+    let newline = first_line_feed(&scan[..affordable]);
     let count = newline.map_or(affordable, |index| index + 1);
     budget.charge(count as u64 * BYTE_STEPS, span)?;
     if newline.is_none() && affordable < scan.len() {
@@ -404,6 +404,31 @@ fn metered_line_prefix(
         unreachable!("remaining work cannot pay for the next input byte");
     }
     Ok((newline, count))
+}
+
+/// Test eight lanes at once; use scalar search only in the matching word
+/// or its final short tail. The word test detects presence, not position:
+/// subtraction can propagate a borrow across lanes next to a match.
+fn first_line_feed(bytes: &[u8]) -> Option<usize> {
+    const LF: u64 = u64::from_ne_bytes([b'\n'; 8]);
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+
+    let mut words = bytes.chunks_exact(8);
+    for (index, word) in words.by_ref().enumerate() {
+        let lanes = u64::from_ne_bytes(word.try_into().expect("eight input bytes")) ^ LF;
+        if lanes.wrapping_sub(LOW) & !lanes & HIGH != 0 {
+            return word
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map(|offset| index * 8 + offset);
+        }
+    }
+    words
+        .remainder()
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .map(|offset| bytes.len() / 8 * 8 + offset)
 }
 
 fn invalid_line_encoding(span: Span) -> Diagnostic {
@@ -428,6 +453,61 @@ fn prompt_io(span: Span) -> Diagnostic {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn newline_word_search_matches_scalar_for_unaligned_binary_buffers() {
+        let mut random = 0xa244_ea01_u32;
+        let mut storage = [0; 72];
+        for _ in 0..512 {
+            for byte in &mut storage {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                *byte = random.to_le_bytes()[0];
+            }
+            for start in 0..8 {
+                for end in start..=storage.len() {
+                    let bytes = &storage[start..end];
+                    assert_eq!(
+                        first_line_feed(bytes),
+                        bytes.iter().position(|&byte| byte == b'\n'),
+                        "start {start}, end {end}, bytes {bytes:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn newline_search_preserves_budget_and_reader_tail_across_word_boundaries() {
+        for index in 0..=32 {
+            let mut stream = vec![b'x'; index];
+            stream.extend_from_slice(b"\nnext\r\n");
+            let span = Span::default();
+            let steps = 1 + 3 * (index + 1) as u64;
+            let mut reader = Cursor::new(&stream);
+            let mut input = InputState::new(Some(&mut reader), InputLimits::default());
+            let error = input
+                .read_line(&mut Budget::new(steps - 1), span)
+                .unwrap_err();
+            assert_eq!(error.kind, Kind::ExecutionLimit, "LF at {index}");
+            assert_eq!(input.usage(), (1, 0));
+            assert_eq!(reader.position(), 0);
+
+            let mut input = InputState::new(Some(&mut reader), InputLimits::default());
+            let mut budget = Budget::new(steps);
+            let first = input.read_line(&mut budget, span).unwrap().unwrap();
+            assert_eq!(first.as_str().unwrap().as_bytes(), &stream[..index]);
+            assert_eq!(input.usage(), (1, index + 1));
+            assert_eq!(budget.usage().steps, steps);
+            let next = input
+                .read_line(&mut Budget::new(100), span)
+                .unwrap()
+                .unwrap();
+            assert_eq!(next.as_str(), Some("next"));
+            assert_eq!(input.usage(), (2, stream.len()));
+        }
+    }
 
     #[test]
     fn bulk_scan_matches_incremental_charges_and_first_error() {

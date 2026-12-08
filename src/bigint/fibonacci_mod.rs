@@ -20,37 +20,91 @@ impl BigInt {
                 "bigint_fibonacci_mod index must be nonnegative",
             )
         })?;
-        if modulus.is_zero() || modulus.is_negative() {
+        validate_modulus(modulus, budget, span, modulus_span, "bigint_fibonacci_mod")?;
+        Self::fibonacci_mod_native_index(u128::from(n), modulus, budget, span)
+    }
+
+    pub(crate) fn fibonacci_mod_big(
+        index: &Self,
+        modulus: &Self,
+        budget: &mut Budget,
+        span: Span,
+        [index_span, modulus_span]: [Span; 2],
+    ) -> Result<Self, Diagnostic> {
+        if index.is_negative() {
             return Err(Diagnostic::new(
                 DiagnosticKind::NumericDomain,
-                modulus_span,
-                "bigint_fibonacci_mod modulus must be positive",
+                index_span,
+                "bigint_fibonacci_mod_big index must be nonnegative",
             ));
         }
-        budget.check_bigint_digits(modulus.decimal_digits(), modulus_span)?;
-        // A modulus that fits u128 has at most five decimal limbs.
-        budget.charge(5, span)?;
+        budget.check_bigint_digits(index.decimal_digits(), index_span)?;
+        validate_modulus(
+            modulus,
+            budget,
+            span,
+            modulus_span,
+            "bigint_fibonacci_mod_big",
+        )?;
+        if modulus.limbs.as_slice() == [1] {
+            return Self::from_integer(0, budget, span);
+        }
+        if let Some(n) = index.magnitude_as_u128() {
+            return Self::fibonacci_mod_native_index(n, modulus, budget, span);
+        }
+
+        let words = index.magnitude_words(budget, index_span)?;
+        let (top, lower) = words.split_last().expect("large nonzero index");
+        let lower_width = lower.len() * u32::BITS as usize;
+        let top_width_below_leading_one = (u32::BITS - 1 - top.leading_zeros()) as usize;
+        let bits = (0..lower_width + top_width_below_leading_one)
+            .rev()
+            .map(|shift| {
+                words[shift / u32::BITS as usize] >> (shift % u32::BITS as usize) & 1 != 0
+            });
+        Self::fibonacci_mod_lower_bits(bits, modulus, budget, span)
+    }
+
+    fn fibonacci_mod_native_index(
+        n: u128,
+        modulus: &Self,
+        budget: &mut Budget,
+        span: Span,
+    ) -> Result<Self, Diagnostic> {
         if n == 0 || modulus.limbs.as_slice() == [1] {
             return Self::from_integer(0, budget, span);
         }
         if n == 1 {
             return Self::from_integer(1, budget, span);
         }
+        let bits = (0..u128::BITS - 1 - n.leading_zeros())
+            .rev()
+            .map(|shift| (n >> shift) & 1 != 0);
+        Self::fibonacci_mod_lower_bits(bits, modulus, budget, span)
+    }
+
+    fn fibonacci_mod_lower_bits(
+        bits: impl ExactSizeIterator<Item = bool>,
+        modulus: &Self,
+        budget: &mut Budget,
+        span: Span,
+    ) -> Result<Self, Diagnostic> {
         if let Some(native) = modulus.magnitude_as_u128() {
             if let Ok(word) = u64::try_from(native) {
-                let residue = word_fibonacci_mod(n, word, budget, span)?;
+                let residue = word_fibonacci_mod(bits, word, budget, span)?;
                 return Self::from_word_magnitude(residue, false, budget, span);
             }
-            let residue = wide_fibonacci_mod(n, native, budget, span)?;
+            let residue = wide_fibonacci_mod(bits, native, budget, span)?;
             return native_residue(residue, budget, span);
         }
 
         let one = Self::from_integer(1, budget, span)?;
         let (mut a, mut b) = (one.clone(), one);
-        for shift in (0..lower_bits(n)).rev() {
+        let count = bits.len();
+        for (index, odd) in bits.enumerate() {
             budget.charge(1, span)?;
-            let odd = (n >> shift) & 1 != 0;
-            if shift == 0 && odd {
+            let last = index + 1 == count;
+            if last && odd {
                 return odd_residue(&a, &b, modulus, budget, span);
             }
             // F(2k) = F(k) * (2 F(k+1) - F(k)). Every add/subtract
@@ -58,7 +112,7 @@ impl BigInt {
             let twice_b = add_residues(&b, &b, modulus, budget, span)?;
             let delta = sub_residues(&twice_b, &a, modulus, budget, span)?;
             let even = Self::modular_product(&a, &delta, modulus, budget, span)?;
-            if shift == 0 {
+            if last {
                 return Ok(even);
             }
             let next = odd_residue(&a, &b, modulus, budget, span)?;
@@ -73,28 +127,41 @@ impl BigInt {
     }
 }
 
-fn lower_bits(n: u64) -> u32 {
-    debug_assert!(n >= 2);
-    u64::BITS - 1 - n.leading_zeros()
+fn validate_modulus(
+    modulus: &BigInt,
+    budget: &mut Budget,
+    span: Span,
+    modulus_span: Span,
+    function: &str,
+) -> Result<(), Diagnostic> {
+    if modulus.is_zero() || modulus.is_negative() {
+        return Err(Diagnostic::new(
+            DiagnosticKind::NumericDomain,
+            modulus_span,
+            format!("{function} modulus must be positive"),
+        ));
+    }
+    budget.check_bigint_digits(modulus.decimal_digits(), modulus_span)?;
+    // A modulus that fits u128 has at most five decimal limbs.
+    budget.charge(5, span)
 }
 
 fn word_fibonacci_mod(
-    n: u64,
+    bits: impl ExactSizeIterator<Item = bool>,
     modulus: u64,
     budget: &mut Budget,
     span: Span,
 ) -> Result<u64, Diagnostic> {
-    let steps = lower_bits(n);
     // Prepay the bounded word multiplications, reductions and loop updates.
-    budget.charge(u64::from(steps) * 12, span)?;
+    budget.charge(bits.len() as u64 * 12, span)?;
     let m = u128::from(modulus);
     let (mut a, mut b) = (1_u128, 1_u128);
-    for shift in (0..steps).rev() {
+    for bit in bits {
         // Each individual product fits u128 even for u64::MAX, but their
         // sum might not, so reduce each square before adding.
         let even = a * ((2 * b + m - a) % m) % m;
         let odd = (a * a % m + b * b % m) % m;
-        (a, b) = if (n >> shift) & 1 != 0 {
+        (a, b) = if bit {
             (odd, (even + odd) % m)
         } else {
             (even, odd)
@@ -104,13 +171,13 @@ fn word_fibonacci_mod(
 }
 
 fn wide_fibonacci_mod(
-    n: u64,
+    bits: impl ExactSizeIterator<Item = bool>,
     modulus: u128,
     budget: &mut Budget,
     span: Span,
 ) -> Result<u128, Diagnostic> {
     let (mut a, mut b) = (1, 1);
-    for shift in (0..lower_bits(n)).rev() {
+    for bit in bits {
         budget.charge(4, span)?;
         let twice_b = native_add_mod(b, b, modulus);
         let delta = if twice_b >= a {
@@ -122,7 +189,7 @@ fn wide_fibonacci_mod(
         let aa = native_mul_mod(a, a, modulus, budget, span)?;
         let bb = native_mul_mod(b, b, modulus, budget, span)?;
         let odd = native_add_mod(aa, bb, modulus);
-        (a, b) = if (n >> shift) & 1 != 0 {
+        (a, b) = if bit {
             (odd, native_add_mod(even, odd, modulus))
         } else {
             (even, odd)

@@ -10,27 +10,6 @@ pub const MANIFEST_V2: &str = "scarp.project";
 const MAX_MANIFEST_BYTES: u64 = 4096;
 const STARTER: &[u8] = b"print(\"Hello from Scarp!\");\n";
 
-fn valid_name(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 96
-        && value.trim() == value
-        && !value
-            .chars()
-            .any(|ch| ch.is_control() || matches!(ch, ':' | '/' | '\\'))
-}
-
-fn valid_entry(value: &str) -> bool {
-    value.len() <= 512
-        && value.ends_with(".srp")
-        && !value
-            .chars()
-            .any(|ch| ch.is_control() || matches!(ch, '\\' | ':'))
-        && value
-            .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..")
-        && !Path::new(value).is_absolute()
-}
-
 /// Create a project with the canonical lowercase `scarp.project` v2 manifest.
 /// Alias `init` to keep a single secure non-overwriting scaffolding path.
 pub fn create(directory: &Path) -> Result<(), String> {
@@ -183,11 +162,67 @@ fn select_manifest(
     }
 }
 
+#[derive(Debug)]
+pub enum ProjectError {
+    Other(String),
+    Syntax {
+        error: crate::project_manifest::SyntaxError,
+        filename: &'static str,
+        bom_bytes: usize,
+    },
+}
+
+impl From<String> for ProjectError {
+    fn from(value: String) -> Self {
+        Self::Other(value)
+    }
+}
+
+impl From<&str> for ProjectError {
+    fn from(value: &str) -> Self {
+        Self::Other(value.into())
+    }
+}
+
+impl ProjectError {
+    pub fn report(&self, out: &mut impl Write, json: bool) -> u8 {
+        use scarp::diagnostics::{self, Location, Span};
+        let _ = match self {
+            Self::Other(message) if json => diagnostics::write_json_message(message, None, out),
+            Self::Other(message) => writeln!(out, "error: {message}"),
+            Self::Syntax {
+                error,
+                filename,
+                bom_bytes,
+            } if json => {
+                // The parser excludes the BOM from its grammar and text
+                // message. Transport positions refer to bytes on disk.
+                let location = |mut value: Location| {
+                    if *bom_bytes != 0 && value.line == 1 {
+                        value.column += 1;
+                    }
+                    value
+                };
+                diagnostics::write_json_positioned_message(
+                    &error.to_string(),
+                    filename,
+                    Span::new(error.span.start + bom_bytes, error.span.end + bom_bytes),
+                    location(error.start),
+                    location(error.end),
+                    out,
+                )
+            }
+            Self::Syntax { error, .. } => writeln!(out, "error: {error}"),
+        };
+        1
+    }
+}
+
 /// Read the same strictly bounded project manifest used by run/verify, with no
 /// source execution, imports, network access or dependency installation.
 ///
 /// Returns validated metadata only after checking the canonical entrypoint.
-pub fn info(directory: &Path) -> Result<ProjectInfo, String> {
+pub fn info(directory: &Path) -> Result<ProjectInfo, ProjectError> {
     let root = fs::canonicalize(directory)
         .map_err(|error| format!("could not open project '{}': {error}", directory.display()))?;
     if !root.is_dir() {
@@ -215,33 +250,22 @@ pub fn info(directory: &Path) -> Result<ProjectInfo, String> {
     let content = std::str::from_utf8(&bytes).map_err(|_| "project manifest must be UTF-8")?;
     // Editors may save UTF-8 manifests with a single leading BOM. Keep it
     // inside the raw byte limit, but out of format detection and grammar.
-    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let grammar = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let bom_bytes = content.len() - grammar.len();
+    let content = grammar;
+    let syntax_error = |error| ProjectError::Syntax {
+        error,
+        filename: if manifest_path.file_name() == Some(std::ffi::OsStr::new(MANIFEST)) {
+            MANIFEST
+        } else {
+            MANIFEST_V2
+        },
+        bom_bytes,
+    };
     let (name, version, entry, kind, format, manifest_filename) = if content
         .starts_with("scarp-project:")
     {
-        // Legacy v1 remains accepted verbatim. Preserve its strict line
-        // order and diagnostics for previously generated projects.
-        let mut lines = content.lines();
-        if lines.next() != Some("scarp-project: 1") {
-            return Err("expected 'scarp-project: 1' as the first manifest line".into());
-        }
-        let name = lines
-            .next()
-            .and_then(|line| line.strip_prefix("name: "))
-            .ok_or("expected 'name: NAME' as the second manifest line")?;
-        if !valid_name(name) {
-            return Err("invalid project name in manifest".into());
-        }
-        let entry = lines
-            .next()
-            .and_then(|line| line.strip_prefix("entry: "))
-            .ok_or("expected 'entry: SOURCE.srp' as the third manifest line")?;
-        if lines.next().is_some() {
-            return Err("unknown or duplicate project manifest fields".into());
-        }
-        if !valid_entry(entry) {
-            return Err("entry must be a contained, relative .srp path without traversal".into());
-        }
+        let (name, entry) = crate::project_manifest::parse_legacy(content).map_err(syntax_error)?;
         (
             name.to_owned(),
             None,
@@ -251,7 +275,7 @@ pub fn info(directory: &Path) -> Result<ProjectInfo, String> {
             MANIFEST,
         )
     } else {
-        let manifest = crate::project_manifest::parse(content)?;
+        let manifest = crate::project_manifest::parse(content).map_err(syntax_error)?;
         (
             manifest.name,
             Some(manifest.version),
@@ -279,12 +303,6 @@ pub fn info(directory: &Path) -> Result<ProjectInfo, String> {
         manifest_filename,
         entry_path: target,
     })
-}
-
-/// Resolve a user-selected project root to one existing, contained .srp file.
-/// No ancestor search, symlink escape, source execution, or registry access.
-pub fn entry_file(directory: &Path) -> Result<PathBuf, String> {
-    info(directory).map(|project| project.entry_path)
 }
 
 #[cfg(test)]

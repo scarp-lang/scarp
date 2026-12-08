@@ -270,8 +270,9 @@ fn escaped_failure_message_cannot_insert_extra_diagnostic_lines() {
 }
 
 #[test]
-fn experimental_c_backend_explicitly_rejects_assertion_statements() {
-    let failure = scarp::c_backend::emit_c("assert(true);").unwrap_err();
+fn experimental_c_backend_accepts_bare_assertions_but_rejects_custom_messages() {
+    assert!(scarp::c_backend::emit_c("assert(true);").is_ok());
+    let failure = scarp::c_backend::emit_c(r#"assert(false, "check");"#).unwrap_err();
     assert_eq!(
         failure.kind,
         scarp::diagnostics::DiagnosticKind::NativeUnsupported

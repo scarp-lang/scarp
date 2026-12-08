@@ -108,6 +108,7 @@ pub(super) fn resolve_function(
     Ok(ResolvedFunction {
         statements: resolver.statements,
         retirement: None,
+        mutual_tail_group: None,
         slots: resolver.slot_types.len(),
         slot_types: resolver
             .slot_types
@@ -260,9 +261,24 @@ pub(super) fn build_call_graph(program: &mut ResolvedProgram, instance_origins: 
             component.push(node);
             stack.extend(&reverse[node]);
         }
-        let recursive = component.len() > 1 || graph[root].contains(&root);
+        let mutually_recursive = component.len() > 1;
+        let recursive = mutually_recursive || graph[root].contains(&root);
+        let tail_group = if mutually_recursive {
+            std::num::NonZeroUsize::new(root + 1)
+        } else {
+            None
+        };
         for node in component {
             program.metadata[node].recursive = recursive;
+            program.functions[node].mutual_tail_group = tail_group;
         }
+    }
+
+    // Keep the declaration's SCC for each concrete generic instance. The
+    // runtime still requires an empty forwarding continuation at the actual
+    // call site; grouping by declaration cannot erase a non-tail invocation.
+    for (instance, &declaration) in instance_origins.iter().enumerate() {
+        program.functions[count + instance].mutual_tail_group =
+            program.functions[declaration].mutual_tail_group;
     }
 }

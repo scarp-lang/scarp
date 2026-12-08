@@ -143,6 +143,10 @@ pub enum Builtin {
     TextToInteger,
     TextToFloat,
     TextTrim,
+    TextTrimStart,
+    TextTrimEnd,
+    TextStripPrefix,
+    TextStripSuffix,
     TextReplace,
     TextLower,
     TextUpper,
@@ -159,6 +163,7 @@ pub enum Builtin {
     BigIntToText,
     BigIntGcd,
     BigIntJacobi,
+    BigIntFactorValuation,
     BigIntLcm,
     BigIntSqrt,
     BigIntPowMod,
@@ -194,11 +199,16 @@ pub enum Builtin {
     BigIntIsPrime,
     BigIntIsProbablePrime,
     BigIntFactorial,
+    BigIntFactorialMod,
+    BigIntMulMod,
     BigIntRoot,
     BigIntFibonacci,
     BigIntFibonacciMod,
+    BigIntFibonacciModBig,
     BigIntNextPrime,
     BigIntBinomial,
+    BigIntBinomialBig,
+    BigIntPermutationBig,
     BigIntPermutation,
     BigIntIsPerfectSquare,
     BigIntIsPowerOfTwo,
@@ -254,6 +264,7 @@ impl Builtin {
             "bigint_to_text" => Self::BigIntToText,
             "bigint_gcd" => Self::BigIntGcd,
             "bigint_jacobi" => Self::BigIntJacobi,
+            "bigint_factor_valuation" => Self::BigIntFactorValuation,
             "bigint_lcm" => Self::BigIntLcm,
             "bigint_sqrt" => Self::BigIntSqrt,
             "bigint_pow_mod" => Self::BigIntPowMod,
@@ -279,12 +290,17 @@ impl Builtin {
             "bigint_is_prime" => Self::BigIntIsPrime,
             "bigint_is_probable_prime" => Self::BigIntIsProbablePrime,
             "bigint_factorial" => Self::BigIntFactorial,
+            "bigint_factorial_mod" => Self::BigIntFactorialMod,
+            "bigint_mul_mod" => Self::BigIntMulMod,
             "bigint_root" => Self::BigIntRoot,
             "bigint_fibonacci" => Self::BigIntFibonacci,
             "bigint_fibonacci_mod" => Self::BigIntFibonacciMod,
+            "bigint_fibonacci_mod_big" => Self::BigIntFibonacciModBig,
             "bigint_next_prime" => Self::BigIntNextPrime,
             "bigint_binomial" => Self::BigIntBinomial,
+            "bigint_binomial_big" => Self::BigIntBinomialBig,
             "bigint_permutation" => Self::BigIntPermutation,
+            "bigint_permutation_big" => Self::BigIntPermutationBig,
             "bigint_is_perfect_square" => Self::BigIntIsPerfectSquare,
             "bigint_is_power_of_two" => Self::BigIntIsPowerOfTwo,
             "bigint_reverse" => Self::BigIntReverse,
@@ -298,6 +314,10 @@ impl Builtin {
             "text_to_integer" => Self::TextToInteger,
             "text_to_float" => Self::TextToFloat,
             "text_trim" => Self::TextTrim,
+            "text_trim_start" => Self::TextTrimStart,
+            "text_trim_end" => Self::TextTrimEnd,
+            "text_strip_prefix" => Self::TextStripPrefix,
+            "text_strip_suffix" => Self::TextStripSuffix,
             "text_replace" => Self::TextReplace,
             "text_lower" => Self::TextLower,
             "text_upper" => Self::TextUpper,
@@ -472,8 +492,12 @@ impl Builtin {
             | Self::BigIntIsPrime
             | Self::BigIntIsProbablePrime => &[ValueType::BigInt],
             Self::BigIntFactorial | Self::BigIntFibonacci => &[Integer],
+            Self::BigIntFactorialMod => &[Integer, ValueType::BigInt],
+            Self::BigIntMulMod => &[ValueType::BigInt; 3],
             Self::BigIntFibonacciMod => &[Integer, ValueType::BigInt],
+            Self::BigIntFibonacciModBig => &[ValueType::BigInt, ValueType::BigInt],
             Self::BigIntBinomial | Self::BigIntPermutation => &[Integer, Integer],
+            Self::BigIntBinomialBig | Self::BigIntPermutationBig => &[ValueType::BigInt, Integer],
             Self::BigIntRatioCmp => &[ValueType::BigInt; 4],
             Self::BigIntMin | Self::BigIntMax | Self::BigIntModInverse => {
                 &[ValueType::BigInt, ValueType::BigInt]
@@ -494,15 +518,18 @@ impl Builtin {
             }
             Self::BigIntNot => &[ValueType::BigInt],
             Self::BigIntShl | Self::BigIntShr => &[ValueType::BigInt, Integer],
-            Self::BigIntGcd | Self::BigIntJacobi | Self::BigIntLcm => {
-                &[ValueType::BigInt, ValueType::BigInt]
-            }
+            Self::BigIntGcd
+            | Self::BigIntJacobi
+            | Self::BigIntFactorValuation
+            | Self::BigIntLcm => &[ValueType::BigInt, ValueType::BigInt],
             Self::BigIntSqrt => &[ValueType::BigInt],
             Self::IntegerToText => &[Integer],
             Self::FloatToText => &[Float],
             Self::TextToInteger
             | Self::TextToFloat
             | Self::TextTrim
+            | Self::TextTrimStart
+            | Self::TextTrimEnd
             | Self::TextLower
             | Self::TextUpper
             | Self::TextReverse => &[String],
@@ -541,7 +568,7 @@ impl Builtin {
             Self::TextFromCodepoint => &[Integer],
             Self::TextCodepoint | Self::TextRepeat => &[String, Integer],
             Self::TextSlice => &[String, Integer, Integer],
-            Self::TextConcat => &[String, String],
+            Self::TextConcat | Self::TextStripPrefix | Self::TextStripSuffix => &[String, String],
             Self::TextFind
             | Self::TextRFind
             | Self::TextCount
@@ -626,6 +653,7 @@ impl Builtin {
             | Self::BigIntPopcount
             | Self::BigIntTrailingZeroBits
             | Self::BigIntJacobi
+            | Self::BigIntFactorValuation
             | Self::BigIntDigits
             | Self::BigIntDigitSum
             | Self::BigIntTrailingZeros
@@ -640,11 +668,16 @@ impl Builtin {
             | Self::BigIntIsPrime
             | Self::BigIntIsProbablePrime => ValueType::Boolean,
             Self::BigIntFactorial
+            | Self::BigIntFactorialMod
+            | Self::BigIntMulMod
             | Self::BigIntRoot
             | Self::BigIntFibonacci
             | Self::BigIntFibonacciMod
+            | Self::BigIntFibonacciModBig
             | Self::BigIntNextPrime
             | Self::BigIntBinomial
+            | Self::BigIntBinomialBig
+            | Self::BigIntPermutationBig
             | Self::BigIntPermutation
             | Self::BigIntReverse
             | Self::BigIntMin
@@ -658,6 +691,10 @@ impl Builtin {
             Self::IntegerToText
             | Self::FloatToText
             | Self::TextTrim
+            | Self::TextTrimStart
+            | Self::TextTrimEnd
+            | Self::TextStripPrefix
+            | Self::TextStripSuffix
             | Self::TextReplace
             | Self::TextLower
             | Self::TextUpper
@@ -782,6 +819,7 @@ impl Builtin {
                 | Self::BigIntToText
                 | Self::BigIntGcd
                 | Self::BigIntJacobi
+                | Self::BigIntFactorValuation
                 | Self::BigIntLcm
                 | Self::BigIntSqrt
                 | Self::BigIntPowMod
@@ -807,11 +845,16 @@ impl Builtin {
                 | Self::BigIntIsPrime
                 | Self::BigIntIsProbablePrime
                 | Self::BigIntFactorial
+                | Self::BigIntFactorialMod
+                | Self::BigIntMulMod
                 | Self::BigIntRoot
                 | Self::BigIntFibonacci
                 | Self::BigIntFibonacciMod
+                | Self::BigIntFibonacciModBig
                 | Self::BigIntNextPrime
                 | Self::BigIntBinomial
+                | Self::BigIntBinomialBig
+                | Self::BigIntPermutationBig
                 | Self::BigIntPermutation
                 | Self::BigIntIsPerfectSquare
                 | Self::BigIntIsPowerOfTwo
@@ -1206,6 +1249,10 @@ pub(crate) fn evaluate_with_spans(
             | Builtin::TextSlice
             | Builtin::TextRepeat
             | Builtin::TextTrim
+            | Builtin::TextTrimStart
+            | Builtin::TextTrimEnd
+            | Builtin::TextStripPrefix
+            | Builtin::TextStripSuffix
             | Builtin::TextReplace
             | Builtin::TextLower
             | Builtin::TextUpper
@@ -1605,6 +1652,7 @@ pub(crate) fn evaluate_with_spans(
         | Builtin::BigIntToText
         | Builtin::BigIntGcd
         | Builtin::BigIntJacobi
+        | Builtin::BigIntFactorValuation
         | Builtin::BigIntLcm
         | Builtin::BigIntSqrt
         | Builtin::BigIntPowMod
@@ -1630,11 +1678,16 @@ pub(crate) fn evaluate_with_spans(
         | Builtin::BigIntIsPrime
         | Builtin::BigIntIsProbablePrime
         | Builtin::BigIntFactorial
+        | Builtin::BigIntFactorialMod
+        | Builtin::BigIntMulMod
         | Builtin::BigIntRoot
         | Builtin::BigIntFibonacci
         | Builtin::BigIntFibonacciMod
+        | Builtin::BigIntFibonacciModBig
         | Builtin::BigIntNextPrime
         | Builtin::BigIntBinomial
+        | Builtin::BigIntBinomialBig
+        | Builtin::BigIntPermutationBig
         | Builtin::BigIntPermutation
         | Builtin::BigIntIsPerfectSquare
         | Builtin::BigIntIsPowerOfTwo
@@ -1649,6 +1702,10 @@ pub(crate) fn evaluate_with_spans(
         | Builtin::TextToInteger
         | Builtin::TextToFloat
         | Builtin::TextTrim
+        | Builtin::TextTrimStart
+        | Builtin::TextTrimEnd
+        | Builtin::TextStripPrefix
+        | Builtin::TextStripSuffix
         | Builtin::TextReplace
         | Builtin::Variance
         | Builtin::StdDev

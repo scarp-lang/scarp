@@ -195,9 +195,8 @@ int main(int argc, char **argv) {
         (mixed, 1000, 3, false),
         (mixed, 1000, 0, false),
     ];
-    let invoke = |source: &str, allowance, argument: i64| {
-        let artifact = emit_elf64_bounded_integer_function(source, allowance).unwrap();
-        fs::write(&object, &artifact.object).unwrap();
+    let link_object = |bytes: &[u8]| {
+        fs::write(&object, bytes).unwrap();
         let link = Command::new(&cc)
             .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
             .arg(&harness)
@@ -211,13 +210,15 @@ int main(int argc, char **argv) {
             "{}",
             String::from_utf8_lossy(&link.stderr)
         );
+    };
+    let run_linked = |argument: i64| {
         let result = Command::new(&binary)
             .arg(argument.to_string())
             .output()
             .unwrap();
         assert!(
             result.status.success(),
-            "native harness exited with {} for {source}, argument {argument}, allowance {allowance}",
+            "native harness exited with {} for argument {argument}",
             result.status
         );
         let stdout = std::str::from_utf8(&result.stdout).unwrap();
@@ -230,8 +231,13 @@ int main(int argc, char **argv) {
             values[0].parse::<i64>().unwrap(),
             values[1].parse::<u32>().unwrap(),
             values[2].parse::<usize>().unwrap(),
-            artifact.failure_spans,
         )
+    };
+    let invoke = |source: &str, allowance, argument: i64| {
+        let artifact = emit_elf64_bounded_integer_function(source, allowance).unwrap();
+        link_object(&artifact.object);
+        let (value, status, id) = run_linked(argument);
+        (value, status, id, artifact.failure_spans)
     };
     for (source, allowance, argument, exhausted) in cases {
         let (value, status, id, spans) = invoke(source, allowance, argument);
@@ -329,6 +335,147 @@ int main(int argc, char **argv) {
             (0, expected_status, Span::new(slash, slash + 1))
         );
     }
+    // Keep 20 local lanes alive across the loop to exercise a full-width
+    // RSP displacement for its count/index. Check budgets around repeat
+    // entry, loop backedges, and return.
+    let mut wide = "// गिनती\npure funcra f(n: integer) -> integer { var sum = 0; ".to_string();
+    for i in 1..=20 {
+        wide.push_str(&format!("bind a{i} = n + {i}; "));
+    }
+    wide.push_str("repeat n as outer { repeat 3 as inner { if inner == 1 { continue; } sum += outer + inner; } } return sum");
+    for i in 1..=20 {
+        wide.push_str(&format!(" + a{i}"));
+    }
+    wide.push_str("; }");
+    let compare_interpreter = |source: &str, args: &[i64], allowances: &[u32]| {
+        let max_work = |max_steps| scarp::ExecutionOptions {
+            limits: scarp::ExecutionLimits {
+                max_steps,
+                ..scarp::ExecutionLimits::default()
+            },
+            ..scarp::ExecutionOptions::default()
+        };
+        let scripts: Vec<_> = args
+            .iter()
+            .map(|argument| format!("{source} print(f({argument}));"))
+            .collect();
+        let wrapper_costs: Vec<_> = scripts
+            .iter()
+            .map(|script| {
+                (0..128)
+                    .find(|&steps| {
+                        matches!(
+                            scarp::run_with_options(script, &mut Vec::new(), max_work(steps)),
+                            Err(RunError::Diagnostic(error))
+                                if error.kind == scarp::diagnostics::DiagnosticKind::ExecutionLimit
+                                    && error.span.end <= source.len()
+                        )
+                    })
+                    .expect("find first metered operation inside the function")
+            })
+            .collect();
+        for &allowance in allowances {
+            let artifact = emit_elf64_bounded_integer_function(source, allowance).unwrap();
+            link_object(&artifact.object);
+            for ((argument, script), wrapper) in args.iter().zip(&scripts).zip(&wrapper_costs) {
+                let (value, status, id) = run_linked(*argument);
+                let mut expected = Vec::new();
+                match scarp::run_with_options(
+                    script,
+                    &mut expected,
+                    max_work(wrapper + u64::from(allowance)),
+                ) {
+                    Ok(()) => {
+                        assert_eq!((status, id), (0, 0));
+                        assert_eq!(format!("{value}\n").as_bytes(), expected);
+                    }
+                    Err(RunError::Diagnostic(error)) => {
+                        use scarp::diagnostics::DiagnosticKind;
+                        let expected_status = match error.kind {
+                            DiagnosticKind::ExecutionLimit => CHECKED_KERNEL_WORK_LIMIT,
+                            DiagnosticKind::RepeatCount => CHECKED_KERNEL_REPEAT_COUNT,
+                            DiagnosticKind::DivisionByZero => CHECKED_KERNEL_DIVISION_BY_ZERO,
+                            DiagnosticKind::ArithmeticOverflow => {
+                                scarp::native_object::CHECKED_KERNEL_INTEGER_OVERFLOW
+                            }
+                            DiagnosticKind::InvalidShift => {
+                                scarp::native_object::CHECKED_KERNEL_INVALID_SHIFT
+                            }
+                            _ => panic!("unexpected interpreter failure {error:?}"),
+                        };
+                        assert_eq!(value, 0);
+                        assert_eq!(
+                            status, expected_status,
+                            "n={argument}, allowance={allowance}"
+                        );
+                        assert_eq!(
+                            artifact.failure_spans[id], error.span,
+                            "n={argument}, allowance={allowance}"
+                        );
+                        assert!(expected.is_empty());
+                    }
+                    Err(other) => panic!("unexpected interpreter outcome {other:?}"),
+                }
+            }
+        }
+    };
+
+    let args = [-1, 0, 1, 2];
+    compare_interpreter(
+        &wide,
+        &args,
+        &[
+            0, 1, 79, 80, 81, 82, 83, 84, 85, 92, 106, 125, 153, 175, 224, 512,
+        ],
+    );
+
+    // RHS can read the old LHS. Isolate arithmetic overflow from earlier
+    // division failures, and cover negative operands in every bitwise update.
+    let update_args = [i64::MIN, -100, -4, -1, 0, 1, 5, 63, 64, i64::MAX];
+    let allowances = [0, 2, 3, 4, 5, 6, 7, 8, 9, 15, 23, 64];
+    for body in [
+        "var acc = n; acc += acc; return acc;",
+        "var acc = n; acc -= 7; return acc;",
+        "var acc = n; acc += 4 / n; return acc;",
+        "var acc = n; acc &= -17; acc |= 32; acc ^= -3; return acc;",
+        "var acc = n; acc ^= 123; acc <<= n; acc >>= 1; return acc;",
+    ] {
+        let source = format!("// जोड़\npure funcra f(n: integer) -> integer {{ {body} }}");
+        compare_interpreter(&source, &update_args, &allowances);
+    }
+
+    // Metered binary expressions must read their RHS without reversing
+    // subtraction/ordering, materialize canonical Boolean values, and
+    // keep RHS errors and lazy evaluation ahead of the outer operation.
+    let binary_args = [i64::MIN, -17, -3, -2, -1, 0, 1, 7, 17, i64::MAX];
+    let binary_allowances = [0, 1, 3, 4, 5, 6, 8, 11, 17, 25, 48, 120];
+    for body in [
+        "return (n + 17) - 7;",
+        "return (1 + n) - n;",
+        "return (n & -17) | (n ^ 32);",
+        "if n < -2 { return -2; } if n <= 0 { return 0; } if n != 7 { return 10; } return 7;",
+        "if n > 0 and n >= 7 { return 10; } if n == -2 { return 20; } return 30;",
+        "if (n < -2) == (n < 0) { return 1; } return 0;",
+        "if n == 0 or (9 / n) >= 3 { return 1; } return 0;",
+        "return ((n << 3) ^ 125) + (9 % n);",
+    ] {
+        let source = format!("// क्रम\npure funcra f(n: integer) -> integer {{ {body} }}");
+        compare_interpreter(&source, &binary_args, &binary_allowances);
+    }
+
+    // Branch joins select exactly one payload. Outer values remain live
+    // across the join; a failure in the unselected arm must stay dormant.
+    let join_args = [i64::MIN, -8, -3, -1, 0, 1, 2, 7, 10, i64::MAX];
+    for body in [
+        "return if n == 0 { 30 } else { 90 / n };",
+        "return n - if n < 0 { if n == -3 { n } else { -n } } else { n + 1 };",
+        "bind flag = if n < 0 { n < -3 } else { n == 0 }; if flag { return n; } return -7;",
+        "var total = 0; repeat 3 as i { total += if n == i { n } else { 99 / (n - i) }; } return total;",
+    ] {
+        let source = format!("// चयन\npure funcra f(n: integer) -> integer {{ {body} }}");
+        compare_interpreter(&source, &join_args, &[0, 1, 2, 4, 6, 8, 11, 14, 17, 24, 40, 120]);
+    }
+
     fs::remove_dir_all(directory).unwrap();
 }
 

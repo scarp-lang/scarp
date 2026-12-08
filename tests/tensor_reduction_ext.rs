@@ -467,3 +467,44 @@ fn l2_backward_preserves_binary_exponents_across_the_direction_boundary() {
     }
     assert_eq!(checked, 910);
 }
+
+#[test]
+fn empty_axis_outputs_do_not_require_a_bounded_partial_axis_product() {
+    let high = scarp::value::MAX_VECTOR_LENGTH;
+    let input = t(&[], &[high, high, 0, high, high]);
+    let budget = TensorLimits {
+        max_steps: 0,
+        max_vector_bytes: 0,
+    };
+    for operation in [
+        TensorReduction::Maximum,
+        TensorReduction::Minimum,
+        TensorReduction::L1Norm,
+        TensorReduction::L2Norm,
+    ] {
+        for axis in [0, 1, 3, 4] {
+            for keep_dims in [false, true] {
+                let mut shape = input.shape().to_vec();
+                if keep_dims {
+                    shape[axis] = 1;
+                } else {
+                    shape.remove(axis);
+                }
+                let result = reduce_axis(operation, &input, axis, keep_dims, budget).unwrap();
+                assert_eq!(result.shape(), shape);
+                assert!(result.is_empty());
+                assert_eq!(
+                    reduce_axis_backward(operation, &input, axis, keep_dims, &result, budget)
+                        .unwrap(),
+                    input
+                );
+            }
+        }
+        assert_eq!(
+            reduce_axis(operation, &input, 2, false, LIMITS)
+                .unwrap_err()
+                .kind,
+            Kind::VectorLength
+        );
+    }
+}

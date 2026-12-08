@@ -128,8 +128,24 @@ fn unsupported_scalar_subject_still_requires_a_variant() {
 }
 
 #[test]
-fn boolean_match_is_not_silently_lowered_to_native_scalar_code() {
-    let compiled = scarp::compile("match on true { case true {} case false {} }").unwrap();
-    let err = scarp::c_backend::emit_program(&compiled).unwrap_err();
-    assert_eq!(err.kind, DiagnosticKind::NativeUnsupported);
+fn boolean_matches_are_c11_script_only_and_do_not_admit_variants_or_calls() {
+    let source = "match on true { case true {} case false {} }";
+    let compiled = scarp::compile(source).unwrap();
+    assert!(scarp::c_backend::emit_program(&compiled).is_ok());
+    assert_eq!(
+        scarp::native_object::emit_elf64_integer_kernel(source)
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::NativeUnsupported,
+    );
+    for source in [
+        "variant Switch { true, false } match on new Switch::true() { case true {} case false {} }",
+        "funcra read() -> boolean { return true; } match on read() { case _ {} }",
+    ] {
+        assert_eq!(
+            scarp::c_backend::emit_c(source).unwrap_err().kind,
+            DiagnosticKind::NativeUnsupported,
+            "{source}",
+        );
+    }
 }

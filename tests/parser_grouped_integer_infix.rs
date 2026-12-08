@@ -171,3 +171,67 @@ fn overdepth_right_sibling_reports_byte_span_after_left_group_retires() {
     assert_eq!(error.span.start, offending);
     assert_eq!(error.span.end, offending + 1);
 }
+
+#[test]
+fn grouped_continuations_preserve_exact_postorder_and_original_token_spans() {
+    use scarp::diagnostics::Span;
+
+    fn shifted(span: Span, extra: usize) -> Span {
+        Span::new(span.start + extra, span.end + extra)
+    }
+
+    fn declaration(program: &scarp::ast::Program) -> &scarp::ast::Expression {
+        let Statement::Declaration { initializer, .. } = &program.statements[0] else {
+            panic!("expected declaration");
+        };
+        initializer
+    }
+
+    let operators = ["|", "^", "&", "<<", ">>", ">>>", "+", "-", "*", "/", "%"];
+    for op0 in operators {
+        for op1 in operators {
+            for op2 in operators {
+                let core = format!("17 {op0} (9 {op1} 5) {op2} 2");
+                let shallow_source = format!("// 🪷\r\nbind value={core};");
+                // The outer group has a sibling, so consecutive-openers
+                // compaction cannot skip the iterative grouped-infix path.
+                let grouped_source = format!("// 🪷\r\nbind value=(((({}))) + 0);", core);
+                let shallow = scarp::parse(&shallow_source).unwrap();
+                let grouped = scarp::parse(&grouped_source).unwrap();
+                let shallow = declaration(&shallow);
+                let grouped = declaration(&grouped);
+                assert_eq!(grouped.nodes().len(), shallow.nodes().len() + 6);
+                for (old, new) in shallow.nodes().iter().zip(grouped.nodes()) {
+                    let mut expected = old.clone();
+                    expected.span = shifted(old.span, 4);
+                    if let E::Binary { operator_span, .. } = &mut expected.kind {
+                        *operator_span = shifted(*operator_span, 4);
+                    }
+                    assert_eq!(*new, expected, "{grouped_source}");
+                }
+                let outer = &grouped.nodes()[grouped.root()];
+                let E::Group { expression: plus } = outer.kind else {
+                    panic!("missing outer group");
+                };
+                let E::Binary {
+                    mut left,
+                    right,
+                    operator_span,
+                    ..
+                } = grouped.nodes()[plus].kind
+                else {
+                    panic!("missing outer addition");
+                };
+                assert_eq!(&grouped_source[operator_span.start..operator_span.end], "+");
+                assert_eq!(grouped.nodes()[right].kind, E::Integer(0));
+                for _ in 0..3 {
+                    let E::Group { expression } = grouped.nodes()[left].kind else {
+                        panic!("missing inner group");
+                    };
+                    left = expression;
+                }
+                assert_eq!(left, shallow.root(), "{grouped_source}");
+            }
+        }
+    }
+}

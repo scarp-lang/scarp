@@ -590,7 +590,9 @@ pub(super) fn call_expectations(
         return Ok(calls);
     }
     let mut pending = Vec::new();
+    let mut facts = Vec::with_capacity(syntax.nodes().len());
     for (index, node) in syntax.nodes().iter().enumerate() {
+        facts.push(expression_type_fact(syntax, &node.kind, &facts, resolver));
         match &node.kind {
             ExpressionKind::Conditional { branches, .. } => {
                 pending.extend(
@@ -598,6 +600,43 @@ pub(super) fn call_expectations(
                         .iter()
                         .map(|branch| (branch.condition, ValueType::Boolean.into())),
                 );
+                if let Some(kind) = &facts[index] {
+                    pending.push((index, kind.clone()));
+                }
+            }
+            ExpressionKind::Array { elements, .. } | ExpressionKind::List { elements, .. } => {
+                if let Some(element) = shared_type(elements.iter().map(|&i| facts[i].as_ref())) {
+                    pending.extend(elements.iter().map(|&i| (i, element.clone())));
+                }
+            }
+            ExpressionKind::Map { entries, .. } => {
+                // Keys and values are independent lanes. A known concrete
+                // value type may guide siblings even without a known key.
+                for lane in [MapLane::Key, MapLane::Value] {
+                    let indices = entries.iter().map(|&entry| lane.index(entry));
+                    if let Some(kind) = shared_type(indices.clone().map(|i| facts[i].as_ref())) {
+                        pending.extend(indices.map(|i| (i, kind.clone())));
+                    }
+                }
+            }
+            ExpressionKind::Binary {
+                left,
+                right,
+                operator,
+                ..
+            } => {
+                let (left_hint, right_hint) = binary_operand_expectations(
+                    *operator,
+                    facts[*left].as_ref(),
+                    facts[*right].as_ref(),
+                    None,
+                );
+                if let Some(kind) = left_hint {
+                    pending.push((*left, kind));
+                }
+                if let Some(kind) = right_hint {
+                    pending.push((*right, kind));
+                }
             }
             ExpressionKind::Not { operand, .. } => {
                 pending.push((*operand, ValueType::Boolean.into()));
@@ -655,7 +694,9 @@ pub(super) fn call_expectations(
                 }
             }
             ExpressionKind::UserCall { .. } => {
-                pending.extend(parameter_expectations(syntax, index, None, resolver));
+                pending.extend(parameter_expectations(
+                    syntax, index, None, &facts, resolver,
+                ));
             }
             _ => {}
         }
@@ -663,15 +704,54 @@ pub(super) fn call_expectations(
     if let Some(kind) = expected {
         pending.push((syntax.root(), kind.clone()));
     }
+    // An outer expectation and the local peer facts can both reach the
+    // same subtree. Keep the first (outer contexts are queued last) and
+    // do not revisit a nested chain for every ancestor.
+    let mut propagated = vec![false; syntax.nodes().len()];
     while let Some((index, kind)) = pending.pop() {
+        if std::mem::replace(&mut propagated[index], true) {
+            continue;
+        }
         match (&syntax.nodes()[index].kind, &kind) {
             (ExpressionKind::UserCall { .. }, _) => {
-                calls.entry(index).or_insert_with(|| {
-                    pending.extend(parameter_expectations(syntax, index, Some(&kind), resolver));
-                    kind
-                });
+                pending.extend(parameter_expectations(
+                    syntax,
+                    index,
+                    Some(&kind),
+                    &facts,
+                    resolver,
+                ));
+                calls.insert(index, kind);
             }
             (ExpressionKind::Group { expression }, _) => pending.push((*expression, kind)),
+            (ExpressionKind::Negate { operand, .. }, _) if kind.is_numeric() => {
+                pending.push((*operand, kind));
+            }
+            (ExpressionKind::BitNot { operand, .. }, _) if kind.is_bitwise() => {
+                pending.push((*operand, kind));
+            }
+            (
+                ExpressionKind::Binary {
+                    left,
+                    right,
+                    operator,
+                    ..
+                },
+                _,
+            ) => {
+                let (left_hint, right_hint) = binary_operand_expectations(
+                    *operator,
+                    facts[*left].as_ref(),
+                    facts[*right].as_ref(),
+                    Some(&kind),
+                );
+                if let Some(kind) = left_hint {
+                    pending.push((*left, kind));
+                }
+                if let Some(kind) = right_hint {
+                    pending.push((*right, kind));
+                }
+            }
             (
                 ExpressionKind::Conditional {
                     branches,
@@ -719,6 +799,7 @@ fn parameter_expectations(
     syntax: &Expression,
     index: usize,
     expected: Option<&SourceType>,
+    facts: &[Option<SourceType>],
     resolver: &mut Resolver<'_>,
 ) -> Vec<(usize, SourceType)> {
     let ExpressionKind::UserCall {
@@ -736,19 +817,53 @@ fn parameter_expectations(
         if type_arguments.is_some() || arguments.iter().any(|arg| arg.label.is_some()) {
             return Vec::new();
         }
+        let arity = arguments.len();
+        let exact = if let Some(input) = crate::input::IoBuiltin::from_name(name) {
+            (input.arity() == arity).then_some(ValueType::String)
+        } else if let Some(operation) = BigIntTupleIntrinsic::named(name) {
+            (operation.arity() == arity).then_some(ValueType::BigInt)
+        } else {
+            None
+        };
+        if let Some(kind) = exact {
+            return arguments
+                .iter()
+                .map(|argument| (argument.expression, kind.into()))
+                .collect();
+        }
         if let Some(builtin) = Builtin::from_name(name) {
             return primitive_builtin_expectations(name, builtin, arguments);
         }
-        return expected.map_or_else(Vec::new, |kind| {
+        let mut context = expected.map_or_else(Vec::new, |kind| {
             collection_expectations(name, arguments, kind)
         });
+        let inferred = collection_operand_projections(name, arguments, facts, expected, &context);
+        context.extend(inferred);
+        let receiver = arguments.first().and_then(|argument| {
+            facts[argument.expression].as_ref().or_else(|| {
+                context
+                    .iter()
+                    .find_map(|(index, kind)| (*index == argument.expression).then_some(kind))
+            })
+        });
+        let operands = collection_receiver_expectations(name, arguments, receiver);
+        context.extend(operands);
+        return context;
     };
     let function = &resolver.functions[id];
-    let bindings = if !function.type_parameters.is_empty()
-        && (type_arguments.is_some() || expected.is_some())
-    {
+    let parameter_lookup = CallParameterLookup::new(&function.parameters, arguments);
+    let parameter_for = |index, argument: &crate::ast::CallArgument| {
+        let index = match &argument.label {
+            Some((label, _)) => parameter_lookup.named(label)?,
+            None => index,
+        };
+        function.parameters.get(index)
+    };
+    let bindings = if function.type_parameters.is_empty() {
+        None
+    } else {
         let explicit = type_arguments.as_deref().map_or(&[][..], Vec::as_slice);
-        Inference::new(
+        let inferred = Inference::new(
             function,
             explicit,
             |annotation| {
@@ -761,22 +876,34 @@ fn parameter_expectations(
                 )
             },
             *function_span,
-        )
-        .and_then(|inference| inference.contextual_bindings(expected, *function_span))
-        .ok()
-    } else {
-        None
+        );
+        inferred
+            .and_then(|mut inference| {
+                // Concrete siblings constrain the call before an enclosing result
+                // hint fills any remaining parameters. This does not reorder
+                // argument evaluation; these facts are syntax- and scope-only.
+                if explicit.is_empty() {
+                    for (index, argument) in arguments.iter().enumerate() {
+                        let Some(parameter) = parameter_for(index, argument)
+                            .filter(|parameter| parameter.kind.has_parameter())
+                        else {
+                            continue;
+                        };
+                        if let Some(kind) = &facts[argument.expression] {
+                            let span = syntax.nodes()[argument.expression].span;
+                            inference.infer_argument(parameter, kind, span)?;
+                        }
+                    }
+                }
+                inference.contextual_bindings(expected, *function_span)
+            })
+            .ok()
     };
-    let parameter_lookup = CallParameterLookup::new(&function.parameters, arguments);
     arguments
         .iter()
         .enumerate()
         .filter_map(|(index, argument)| {
-            let index = match &argument.label {
-                Some((label, _)) => parameter_lookup.named(label)?,
-                None => index,
-            };
-            let parameter = function.parameters.get(index)?;
+            let parameter = parameter_for(index, argument)?;
             let kind = if !parameter.kind.has_parameter() {
                 parameter.kind.clone()
             } else {
@@ -794,19 +921,294 @@ fn parameter_expectations(
         .collect()
 }
 
+#[derive(Clone, Copy)]
+enum MapLane {
+    Key,
+    Value,
+}
+
+impl MapLane {
+    fn index(self, (key, value): (usize, usize)) -> usize {
+        match self {
+            Self::Key => key,
+            Self::Value => value,
+        }
+    }
+}
+
+// Record only types already determined by syntax, a lexical declaration, or
+// agreeing conditional peers. No implicit coercions, overload resolution,
+// contextual parameter binding, or expression evaluation happens here.
+fn expression_type_fact(
+    syntax: &Expression,
+    node: &ExpressionKind,
+    facts: &[Option<SourceType>],
+    resolver: &Resolver<'_>,
+) -> Option<SourceType> {
+    let child = |index: usize| facts[index].as_ref();
+    match node {
+        ExpressionKind::Group { expression } => child(*expression).cloned(),
+        ExpressionKind::Name(name) => {
+            lookup(&resolver.scopes, name).map(|value| value.kind.clone())
+        }
+        ExpressionKind::Record { name, .. } => resolver.layouts.get(name).cloned(),
+        ExpressionKind::Field { receiver, name, .. } => {
+            let record = child(*receiver)?.as_record()?;
+            record
+                .fields()
+                .iter()
+                .find(|(field, _)| field == name)
+                .map(|(_, kind)| kind.clone())
+        }
+        ExpressionKind::Index {
+            vector,
+            index,
+            source_literal,
+            ..
+        } => {
+            let receiver = child(*vector)?;
+            if let Some(fields) = receiver.tuple_elements() {
+                let position = source_literal
+                    .then(|| super::integer_literal_under_groups(syntax, *index))
+                    .flatten()
+                    .and_then(|position| usize::try_from(position).ok())?;
+                return fields.get(position).cloned();
+            }
+            if child(*index).is_some_and(|kind| *kind != ValueType::Integer) {
+                return None;
+            }
+            if let Some(array) = receiver.as_array() {
+                return Some(array.element().clone());
+            }
+            if let Some(list) = receiver.as_list() {
+                return Some(list.element().clone());
+            }
+            if let Some(tensor) = receiver.as_tensor() {
+                let (_, rest) = tensor.dimensions().split_first()?;
+                return if rest.is_empty() {
+                    Some(ValueType::Float.into())
+                } else {
+                    SourceType::tensor(rest)
+                };
+            }
+            match receiver.as_primitive() {
+                Some(ValueType::Integers) => Some(ValueType::Integer.into()),
+                Some(ValueType::Vector) => Some(ValueType::Float.into()),
+                _ => None,
+            }
+        }
+        ExpressionKind::Integer(_) => Some(ValueType::Integer.into()),
+        ExpressionKind::Float(_) => Some(ValueType::Float.into()),
+        ExpressionKind::Decimal(_) => Some(ValueType::Decimal.into()),
+        ExpressionKind::Boolean(_) => Some(ValueType::Boolean.into()),
+        ExpressionKind::String(_) => Some(ValueType::String.into()),
+        ExpressionKind::Vector { .. } => Some(ValueType::Vector.into()),
+        ExpressionKind::Integers { .. } => Some(ValueType::Integers.into()),
+        ExpressionKind::Tensor { kind, .. } => Some(kind.clone()),
+        ExpressionKind::Tuple { elements } => SourceType::tuple(
+            elements
+                .iter()
+                .map(|&i| child(i).cloned())
+                .collect::<Option<_>>()?,
+        ),
+        ExpressionKind::Array {
+            elements,
+            empty_element_type,
+        }
+        | ExpressionKind::List {
+            elements,
+            empty_element_type,
+        } => {
+            let element = if let Some(annotation) = empty_element_type {
+                closed_structural_fact(annotation).then_some(annotation)?
+            } else {
+                shared_type(elements.iter().map(|&i| child(i)))?
+            };
+            if matches!(node, ExpressionKind::Array { .. }) {
+                SourceType::array(element.clone(), elements.len())
+            } else {
+                SourceType::list(element.clone())
+            }
+        }
+        ExpressionKind::Map {
+            empty_types: Some((key, value)),
+            ..
+        } => {
+            if closed_structural_fact(key) && closed_structural_fact(value) {
+                SourceType::map(key.clone(), value.clone())
+            } else {
+                None
+            }
+        }
+        ExpressionKind::Map { entries, .. } => {
+            let key = shared_type(entries.iter().map(|&(i, _)| child(i)))?;
+            let value = shared_type(entries.iter().map(|&(_, i)| child(i)))?;
+            SourceType::map(key.clone(), value.clone())
+        }
+        ExpressionKind::Negate { operand, .. } => {
+            child(*operand).filter(|kind| kind.is_numeric()).cloned()
+        }
+        ExpressionKind::BitNot { operand, .. } => {
+            child(*operand).filter(|kind| kind.is_bitwise()).cloned()
+        }
+        ExpressionKind::Binary {
+            left,
+            right,
+            operator,
+            ..
+        } => {
+            let (left_hint, right_hint) =
+                binary_operand_expectations(*operator, child(*left), child(*right), None);
+            // Treat only consistent operand evidence as a type fact.
+            let left_kind = child(*left).or(left_hint.as_ref())?;
+            let right_kind = child(*right).or(right_hint.as_ref())?;
+            if !valid_left_operand(*operator, left_kind)
+                || expected_right_operand(*operator, left_kind) != *right_kind
+            {
+                return None;
+            }
+            Some(if operator.is_comparison() {
+                ValueType::Boolean.into()
+            } else {
+                left_kind.clone()
+            })
+        }
+        ExpressionKind::Conditional {
+            branches,
+            otherwise,
+        } => shared_type(
+            branches
+                .iter()
+                .map(|branch| child(branch.result))
+                .chain(std::iter::once(child(*otherwise))),
+        )
+        .cloned(),
+        ExpressionKind::UserCall {
+            name,
+            arguments,
+            type_arguments: None,
+            ..
+        } => {
+            if let Some(&id) = resolver.names.get(name) {
+                let function = &resolver.functions[id];
+                return function
+                    .type_parameters
+                    .is_empty()
+                    .then(|| function.result.clone());
+            }
+            if arguments.iter().any(|argument| argument.label.is_some()) {
+                return None;
+            }
+            let arity = arguments.len();
+            if let Some(target) = crate::value::fixed_integer::named_cast(name) {
+                return (arity == 1).then_some(target.into());
+            }
+            if let Some(operation) = BigIntTupleIntrinsic::named(name) {
+                return (arity == operation.arity())
+                    .then(|| {
+                        SourceType::tuple(vec![ValueType::BigInt.into(); operation.result_arity()])
+                    })
+                    .flatten();
+            }
+            let builtin = Builtin::from_name(name)?;
+            strict_primitive_builtin(name, builtin, arity).then_some(builtin.result_type().into())
+        }
+        _ => None,
+    }
+}
+
+// Source annotations can be used as facts only if they require neither
+// type substitution nor interning of a nominal or applied variant. Avoid
+// changing registry admission or error ordering in the pre-pass.
+fn closed_structural_fact(kind: &SourceType) -> bool {
+    match kind {
+        SourceType::Primitive(_) | SourceType::Tensor(_) => true,
+        SourceType::Tuple(tuple) => tuple.elements().iter().all(closed_structural_fact),
+        SourceType::Array(array) => closed_structural_fact(array.element()),
+        SourceType::List(list) => closed_structural_fact(list.element()),
+        SourceType::Map(map) => {
+            closed_structural_fact(map.key()) && closed_structural_fact(map.value())
+        }
+        _ => false,
+    }
+}
+
+// Most scalar operators are exact same-type operations. Do not treat a
+// Boolean comparison result as an operand type or infer a tensor's shape
+// from one broadcast operand. For asymmetric operators the left operand
+// determines the right one, but an integer right operand can be ambiguous.
+fn binary_operand_expectations(
+    operator: BinaryOperator,
+    left: Option<&SourceType>,
+    right: Option<&SourceType>,
+    result: Option<&SourceType>,
+) -> (Option<SourceType>, Option<SourceType>) {
+    let result_left =
+        result.filter(|kind| !operator.is_comparison() && valid_left_operand(operator, kind));
+    let right_as_left = right.filter(|kind| {
+        let counts_ambiguous = **kind == ValueType::Integer
+            && (operator == BinaryOperator::Multiply
+                || crate::value::fixed_integer::is_shift(operator));
+        !counts_ambiguous
+            && valid_left_operand(operator, kind)
+            && expected_right_operand(operator, kind) == **kind
+    });
+    let Some(left_kind) = left.or(result_left).or(right_as_left) else {
+        return (None, None);
+    };
+    if !valid_left_operand(operator, left_kind) {
+        return (None, None);
+    }
+    let right_kind = expected_right_operand(operator, left_kind);
+    if right.is_some_and(|actual| actual != &right_kind) {
+        return (None, None);
+    }
+    (Some(left_kind.clone()), Some(right_kind))
+}
+
+fn valid_left_operand(operator: BinaryOperator, kind: &SourceType) -> bool {
+    use BinaryOperator::*;
+    match operator {
+        Equal | NotEqual => *kind != ValueType::Unit,
+        Less | LessEqual | Greater | GreaterEqual => kind.is_ordered(),
+        Remainder => kind.is_integral(),
+        operator if operator.is_integer_only() => kind.is_bitwise(),
+        Add | Multiply if *kind == ValueType::String => true,
+        _ => kind.is_numeric(),
+    }
+}
+
+fn expected_right_operand(operator: BinaryOperator, left: &SourceType) -> SourceType {
+    if (operator == BinaryOperator::Multiply && *left == ValueType::String)
+        || super::uses_integer_count(left, operator)
+    {
+        ValueType::Integer.into()
+    } else {
+        left.clone()
+    }
+}
+
+fn shared_type<'a>(kinds: impl Iterator<Item = Option<&'a SourceType>>) -> Option<&'a SourceType> {
+    let mut known = None;
+    for kind in kinds {
+        let Some(kind) = kind else {
+            continue;
+        };
+        if known.is_some_and(|previous| previous != kind) {
+            return None;
+        }
+        known = Some(kind);
+    }
+    known
+}
+
 // The primitive registry is authoritative only for non-overloaded calls.
 fn primitive_builtin_expectations(
     name: &str,
     builtin: Builtin,
     arguments: &[crate::ast::CallArgument],
 ) -> Vec<(usize, SourceType)> {
-    use crate::{numeric::source_tensor::TensorCall, value::fixed_integer::intrinsics};
-
-    if !builtin.accepts_arity(arguments.len())
-        || matches!(builtin, Builtin::ToInteger)
-        || intrinsics::Intrinsic::named(name).is_some()
-        || TensorCall::overloaded(builtin).is_some()
-    {
+    if !strict_primitive_builtin(name, builtin, arguments.len()) {
         return Vec::new();
     }
     arguments
@@ -817,6 +1219,147 @@ fn primitive_builtin_expectations(
             (argument.expression, expected.into())
         })
         .collect()
+}
+
+fn strict_primitive_builtin(name: &str, builtin: Builtin, arity: usize) -> bool {
+    use crate::{numeric::source_tensor::TensorCall, value::fixed_integer::intrinsics};
+
+    builtin.accepts_arity(arity)
+        && !matches!(builtin, Builtin::ToInteger)
+        && intrinsics::Intrinsic::named(name).is_none()
+        && TensorCall::overloaded(builtin).is_none()
+}
+
+// A receiver whose type is already fixed supplies exact operands where
+// the collection intrinsic's signature determines them. No collection
+// element or fixed array length is guessed; in particular concat has no
+// unique right-hand length. Named and shadowed calls never reach here.
+fn collection_receiver_expectations(
+    name: &str,
+    arguments: &[crate::ast::CallArgument],
+    receiver: Option<&SourceType>,
+) -> Vec<(usize, SourceType)> {
+    let Some(receiver) = receiver else {
+        return Vec::new();
+    };
+    let mut hints = Vec::new();
+    let integer = SourceType::from(ValueType::Integer);
+    let mut add = |position: usize, kind: &SourceType| {
+        hints.push((arguments[position].expression, kind.clone()));
+    };
+    if let Some(operation) = ArrayIntrinsic::from_name(name) {
+        if let Some(array) = receiver
+            .as_array()
+            .filter(|_| arguments.len() == operation.arity())
+        {
+            match operation {
+                ArrayIntrinsic::Get => add(1, &integer),
+                ArrayIntrinsic::GetOr | ArrayIntrinsic::Set => {
+                    add(1, &integer);
+                    add(2, array.element());
+                }
+                ArrayIntrinsic::Swap => {
+                    add(1, &integer);
+                    add(2, &integer);
+                }
+                ArrayIntrinsic::Fill
+                | ArrayIntrinsic::Len
+                | ArrayIntrinsic::Concat
+                | ArrayIntrinsic::Reverse => {}
+            }
+        }
+    } else if let Some(operation) = ListIntrinsic::from_name(name) {
+        if let Some(list) = receiver
+            .as_list()
+            .filter(|_| arguments.len() == operation.arity())
+        {
+            match operation {
+                ListIntrinsic::Push => add(1, list.element()),
+                ListIntrinsic::Set => {
+                    add(1, &integer);
+                    add(2, list.element());
+                }
+                ListIntrinsic::Get | ListIntrinsic::Remove => add(1, &integer),
+                ListIntrinsic::Swap => {
+                    add(1, &integer);
+                    add(2, &integer);
+                }
+                ListIntrinsic::Len | ListIntrinsic::Reverse => {}
+            }
+        }
+    } else if let Some(operation) = MapIntrinsic::from_name(name) {
+        if let Some(map) = receiver
+            .as_map()
+            .filter(|_| arguments.len() == operation.arity())
+        {
+            match operation {
+                MapIntrinsic::Contains | MapIntrinsic::Get | MapIntrinsic::Remove => {
+                    add(1, map.key());
+                }
+                MapIntrinsic::GetOr | MapIntrinsic::Set => {
+                    add(1, map.key());
+                    add(2, map.value());
+                }
+                MapIntrinsic::Len | MapIntrinsic::Keys | MapIntrinsic::Values => {}
+            }
+        }
+    }
+    hints
+}
+
+// Inferring the receiver from siblings is safe only when their known
+// types determine every element or key/value parameter. A fixed array
+// requires its exact length as well, so concat uses both a known operand
+// and the expected output array, never an arbitrary length partition.
+fn collection_operand_projections(
+    name: &str,
+    arguments: &[crate::ast::CallArgument],
+    facts: &[Option<SourceType>],
+    expected: Option<&SourceType>,
+    given: &[(usize, SourceType)],
+) -> Option<(usize, SourceType)> {
+    let fact = |position: usize| facts[arguments[position].expression].as_ref();
+    if matches!(
+        (ArrayIntrinsic::from_name(name), arguments.len()),
+        (Some(ArrayIntrinsic::Concat), 2)
+    ) {
+        let result = expected?.as_array()?;
+        let (missing, known) = match (fact(0), fact(1)) {
+            (None, Some(right)) => (0, right.as_array()?),
+            (Some(left), None) => (1, left.as_array()?),
+            _ => return None,
+        };
+        if known.element() != result.element() {
+            return None;
+        }
+        let missing_len = result.len().checked_sub(known.len())?;
+        let kind = SourceType::array(result.element(), missing_len)?;
+        return Some((arguments[missing].expression, kind));
+    }
+
+    let first = arguments.first()?.expression;
+    if facts[first].is_some() || given.iter().any(|(node, _)| *node == first) {
+        return None;
+    }
+    let kind = match (ListIntrinsic::from_name(name), arguments.len()) {
+        (Some(ListIntrinsic::Push), 2) => SourceType::list(fact(1)?)?,
+        (Some(ListIntrinsic::Set), 3) => SourceType::list(fact(2)?)?,
+        _ => {
+            let (operation, 3) = (MapIntrinsic::from_name(name)?, arguments.len()) else {
+                return None;
+            };
+            let key = match operation {
+                MapIntrinsic::Set | MapIntrinsic::GetOr => fact(1)?.clone(),
+                _ => return None,
+            };
+            let value = fact(2).or(expected.filter(|_| operation == MapIntrinsic::GetOr))?;
+            if !key.is_map_key() || *value == ValueType::Unit {
+                return None;
+            }
+            SourceType::map(key, value.clone())?
+        }
+    };
+    Some((first, kind))
 }
 
 // These intrinsic results uniquely determine the associated input collection

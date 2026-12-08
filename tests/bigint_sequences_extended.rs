@@ -658,3 +658,59 @@ fn fixed_width_perfect_square_predicate_needs_no_output_limb_allocation() {
     ));
     assert!(output.is_empty());
 }
+
+#[test]
+fn next_prime_wide_word_materializes_only_the_result() {
+    // Both literals occupy three decimal limbs; the search must not
+    // allocate BigInts for rejected candidates between them.
+    let source = r#"print(bigint_next_prime(bigint("18446744073709551615")));"#;
+    let mut out = Vec::new();
+    let options = ExecutionOptions {
+        max_bigint_bytes: 24,
+        max_bigint_digits: 20,
+        ..ExecutionOptions::default()
+    };
+    scarp::run_with_options(source, &mut out, options).unwrap();
+    assert_eq!(out, b"18446744073709551629\n");
+    fails(
+        r#"print("pending"); print(bigint_next_prime(bigint("18446744073709551615")));"#,
+        ExecutionOptions {
+            max_bigint_bytes: 23,
+            ..options
+        },
+        Kind::BigIntLimit,
+    );
+}
+
+#[test]
+fn next_prime_wide_word_checks_wheel_wrap_and_proof_limit() {
+    // Exhaust all residues of a block (and continue into the next).
+    const PRIME: u128 = 3_317_044_064_679_887_385_961_753;
+    let start = PRIME - 44;
+    for input in start..PRIME {
+        // The nearest smaller prime is 3317044064679887385961657.
+        let source = format!(r#"print(bigint_next_prime(bigint("{input}")));"#);
+        let mut out = Vec::new();
+        let options = ExecutionOptions {
+            max_bigint_bytes: 24,
+            max_bigint_digits: 25,
+            ..ExecutionOptions::default()
+        };
+        scarp::run_with_options(&source, &mut out, options).unwrap();
+        assert_eq!(out, format!("{PRIME}\n").as_bytes(), "{input}");
+    }
+
+    // The next prime lies beyond the deterministic witness bound. The
+    // scan must fall back to exact proof and honor the configured quota.
+    fails(
+        r#"print("pending"); print(bigint_next_prime(bigint("3317044064679887385961813")));"#,
+        ExecutionOptions {
+            limits: ExecutionLimits {
+                max_steps: 500_000,
+                ..ExecutionLimits::default()
+            },
+            ..ExecutionOptions::default()
+        },
+        Kind::ExecutionLimit,
+    );
+}

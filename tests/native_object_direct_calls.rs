@@ -186,7 +186,9 @@ fn straight_line_entry_uses_r11_and_a_smaller_frame() {
     let code = &bytes[start..start + read(header + 32)];
     assert_eq!(&code[..6], &[0x41, 0xba, 100, 0, 0, 0]); // mov r10d, 100
     assert_eq!(&code[6..13], &[0x48, 0x81, 0xec, 24, 0, 0, 0]); // sub rsp, 24
-    assert!(code.windows(3).any(|bytes| bytes == [0x49, 0x89, 0xc3])); // mov r11, rax
+    assert!(code
+        .windows(4)
+        .any(|bytes| bytes == [0x4c, 0x8b, 0x1c, 0x24])); // mov r11, [rsp]
     assert!(code.windows(3).any(|bytes| bytes == [0x4c, 0x89, 0xd8])); // mov rax, r11
 }
 
@@ -627,6 +629,75 @@ int main(int argc, char **argv) {{
         scarp::run(&format!("{folded}\nprint(f({input}));"), &mut expected).unwrap();
         assert_eq!(format!("{}\n", row.0).as_bytes(), expected);
         assert_eq!((row.1, row.2), (0, 0));
+    }
+
+    // A direct-entry leaf uses R11 for straight-line scalar/aggregate
+    // expression lanes. Branches must not lose snapshots, and a failing
+    // destructuring RHS must stop before any result is published.
+    let copy_source = "// प्रतिलिपि\npure funcra copy_entry(n: integer) -> integer {
+        bind snapshot = n;
+        var total = snapshot;
+        bind [left, right] = [array: snapshot, 99 / snapshot];
+        if left > 1 { total = right; }
+        return total + right;
+    }";
+    let copy_inputs = [i64::MIN, -20, -7, -1, 0, 1, 2, 5, 19, i64::MAX];
+    let limits = |max_steps| scarp::ExecutionOptions {
+        limits: scarp::ExecutionLimits {
+            max_steps,
+            ..scarp::ExecutionLimits::default()
+        },
+        ..scarp::ExecutionOptions::default()
+    };
+    let scripts: Vec<_> = copy_inputs
+        .iter()
+        .map(|value| format!("{copy_source} print(copy_entry({value}));"))
+        .collect();
+    let wrapper_costs: Vec<_> = scripts
+        .iter()
+        .map(|script| {
+            (0..64)
+                .find(|&work| {
+                    matches!(
+                        scarp::run_with_options(script, &mut Vec::new(), limits(work)),
+                        Err(RunError::Diagnostic(diag))
+                            if diag.kind == DiagnosticKind::ExecutionLimit
+                                && diag.span.end <= copy_source.len()
+                    )
+                })
+                .expect("find first interpreter step inside the entry")
+        })
+        .collect();
+    for work in [0, 1, 4, 6, 9, 12, 15, 16, 18, 20, 24, 29, 40, 64] {
+        let object = emit_elf64_bounded_integer_entry(copy_source, "copy_entry", work).unwrap();
+        let rows = invoke(&object, 1, &copy_inputs);
+        for ((script, wrapper), (value, status, span)) in
+            scripts.iter().zip(&wrapper_costs).zip(rows)
+        {
+            let mut interpreted = Vec::new();
+            match scarp::run_with_options(
+                script,
+                &mut interpreted,
+                limits(wrapper + u64::from(work)),
+            ) {
+                Ok(()) => {
+                    assert_eq!((status, span), (0, 0));
+                    assert_eq!(format!("{value}\n").as_bytes(), interpreted);
+                }
+                Err(RunError::Diagnostic(diag)) => {
+                    let expected_status = match diag.kind {
+                        DiagnosticKind::ExecutionLimit => CHECKED_KERNEL_WORK_LIMIT,
+                        DiagnosticKind::DivisionByZero => CHECKED_KERNEL_DIVISION_BY_ZERO,
+                        DiagnosticKind::ArithmeticOverflow => CHECKED_KERNEL_INTEGER_OVERFLOW,
+                        _ => panic!("unexpected diagnostic {diag:?}"),
+                    };
+                    assert_eq!((value, status), (0, expected_status), "budget {work}");
+                    assert_eq!(object.failure_spans[span], diag.span, "budget {work}");
+                    assert!(interpreted.is_empty());
+                }
+                Err(other) => panic!("unexpected interpreter result {other:?}"),
+            }
+        }
     }
 
     check_integer_constraint_specializations(invoke);

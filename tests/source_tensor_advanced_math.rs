@@ -316,3 +316,73 @@ fn bindings_can_reuse_advanced_math_names_without_calling_them() {
     "#;
     assert_eq!(output(source), "1 2 3 4\n");
 }
+
+#[test]
+fn source_activation_tails_do_not_round_away_the_weighted_vjp() {
+    let values = numbers(
+        r#"
+        bind x:tensor<float, 1> = [-746.0];
+        bind g:tensor<float, 1> = [1.7976931348623157e308];
+        print(tensor_swish(x)[0]);
+        print(tensor_swish_backward(x,g)[0]);
+        print(tensor_elu_backward(x,g)[0]);
+        print(tensor_expm1_backward(x,g)[0]);
+        "#,
+    );
+    assert_eq!(values.len(), 4);
+    assert_eq!(values[0].to_bits(), 0x8000_0000_0000_009d);
+    for (actual, expected) in values[1..].iter().zip([
+        0xbd43_9201_1696_2e2f,
+        0x3caa_e63b_e970_9cf1,
+        0x3caa_e63b_e970_9cf1,
+    ]) {
+        assert!(actual.to_bits().abs_diff(expected) <= 4);
+    }
+}
+
+#[test]
+fn logarithm_adjoints_apply_the_cotangent_before_local_range_errors() {
+    let actual = numbers(
+        r#"
+        bind low: tensor<float, 1> = [5e-324];
+        bind negative: tensor<float, 1> = [-5e-324];
+        bind large: tensor<float, 1> = [1.7976931348623157e308];
+        print(tensor_log2_backward(low,low)[0]);
+        print(tensor_log10_backward(low,negative)[0]);
+        print(tensor_ln1p_backward(large,large)[0]);
+        print(tensor_log2_backward(large,large)[0]);
+        print(tensor_log10_backward(large,large)[0]);
+        "#,
+    );
+    let expected = [
+        std::f64::consts::LOG2_E,
+        -std::f64::consts::LOG10_E,
+        1.0,
+        std::f64::consts::LOG2_E,
+        std::f64::consts::LOG10_E,
+    ];
+    assert_eq!(actual.len(), expected.len());
+    for (value, reference) in actual.into_iter().zip(expected) {
+        assert!(
+            value.to_bits().abs_diff(reference.to_bits()) <= 1,
+            "{value} != {reference}",
+        );
+    }
+}
+
+#[test]
+fn logarithm_adjoints_still_reject_true_overflow_without_output() {
+    for operation in ["tensor_log2_backward", "tensor_log10_backward"] {
+        let source = format!(
+            "print(123); bind x:tensor<float,1>=[5e-324]; \
+             bind g:tensor<float,1>=[2.0]; print({operation}(x,g));"
+        );
+        let mut checked = Vec::new();
+        let result = scarp::run(&source, &mut checked).unwrap_err();
+        let RunError::Diagnostic(error) = result else {
+            panic!("expected runtime diagnostic");
+        };
+        assert_eq!(error.kind, Kind::NonFiniteNumber);
+        assert!(checked.is_empty(), "atomic stdout must be empty");
+    }
+}

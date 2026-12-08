@@ -192,15 +192,14 @@ fn pad_can_materialize_an_originally_empty_axis() {
 }
 
 #[test]
-fn pad_is_explicitly_rejected_inside_automatic_graphs_for_now() {
+fn padding_tape_primal_and_adjoint_include_only_original_cells() {
     let source = r#"
         bind x: tensor<float, 2> = [1.0, 2.0];
-        print(tensor_value_grad(x, tensor_sum(tensor_pad_axis(x, 0, 1, 1, 0.0))));
+        bind (value, gradient) = tensor_value_grad(x, tensor_sum(tensor_pad_axis(x, 0, 1, 1, 4.0)));
+        print(value);
+        print(gradient);
     "#;
-    assert_eq!(
-        scarp::compile(source).unwrap_err().kind,
-        Kind::AutoDiffExpression,
-    );
+    assert_eq!(output(source), "11.0\ntensor<float, 2> [1.0, 1.0]\n");
 }
 
 #[test]

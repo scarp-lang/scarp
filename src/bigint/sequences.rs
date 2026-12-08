@@ -100,6 +100,90 @@ impl BigInt {
         finish(result, false, budget, span)
     }
 
+    /// Exact combinations with an arbitrarily wide nonnegative upper argument.
+    pub(crate) fn binomial_big(
+        &self,
+        k: i64,
+        budget: &mut Budget,
+        span: Span,
+        [n_span, k_span]: [Span; 2],
+    ) -> Result<Self, Diagnostic> {
+        if self.is_negative() {
+            return Err(domain(
+                n_span,
+                "bigint_binomial_big requires a nonnegative upper argument",
+            ));
+        }
+        let mut k = u64::try_from(k)
+            .map_err(|_| domain(k_span, "bigint_binomial_big requires 0 <= k <= n"))?;
+        let upper_digits = self.decimal_digits();
+        budget.check_bigint_digits(upper_digits, n_span)?;
+        budget.charge(self.limbs.len() as u64 + 1, n_span)?;
+        if let Some(n) = self.magnitude_u64() {
+            if k > n {
+                return Err(domain(k_span, "bigint_binomial_big requires 0 <= k <= n"));
+            }
+            if let Ok(n) = i64::try_from(n) {
+                return Self::binomial(n, k as i64, budget, span);
+            }
+            k = k.min(n - k);
+        }
+        // If n does not fit in u64, 2k <= 2*i64::MAX < n, so k is
+        // already the smaller wing. Avoid constructing its wide complement.
+        match k {
+            0 => return Self::from_integer(1, budget, span),
+            1 => return Ok(self.clone()),
+            _ => {}
+        }
+
+        // C(n,k) >= (n/k)^k: every factor (n-k+i)/i is at least n/k.
+        // Since n >= 2k, use 2^k as a second bound (log10(2) > 0.3).
+        let gap = upper_digits.saturating_sub(k.ilog10() as usize + 2);
+        let lower = k
+            .saturating_mul(gap as u64)
+            .max((k / 10) * 3 + (k % 10) * 3 / 10)
+            .saturating_add(1);
+        budget.check_bigint_digits(usize::try_from(lower).unwrap_or(usize::MAX), span)?;
+
+        let mut rising = buffer(self.limbs.len(), budget, span)?;
+        let mut scratch = Vec::new();
+        budget.charge(self.limbs.len() as u64, span)?;
+        rising.extend_from_slice(&self.limbs);
+        decrement_to_rising_start(&mut rising, k - 1, budget, span)?;
+        let mut choose = buffer(1, budget, span)?;
+        choose.push(1);
+        for i in 1..=k {
+            let residue = selection_word_remainder(&rising, i, budget, span)?;
+            let common = bounded_word_gcd(i, residue, budget, span)?;
+            let divisor = i / common;
+            // As in the scalar form, choose*factor is integral. Divide
+            // both coprime-reduced operands first, never forming a product
+            // larger than the coefficient (which cannot exceed the answer).
+            if divisor != 1 {
+                divide_selection_limb_buffer(&mut choose, divisor, budget, span)?;
+            }
+            let factor = if common == 1 {
+                rising.as_slice()
+            } else {
+                if scratch.capacity() == 0 {
+                    scratch = buffer(self.limbs.len(), budget, span)?;
+                }
+                budget.charge(rising.len() as u64, span)?;
+                scratch.clear();
+                scratch.extend_from_slice(&rising);
+                divide_selection_limb_buffer(&mut scratch, common, budget, span)?;
+                scratch.as_slice()
+            };
+            budget.check_bigint_digits(digits(&choose) + digits(factor) - 1, span)?;
+            choose = multiply_limbs(&choose, factor, budget, span)?;
+            budget.check_bigint_digits(digits(&choose), span)?;
+            if i != k {
+                advance_rising_factor(&mut rising, budget, span)?;
+            }
+        }
+        finish(choose, false, budget, span)
+    }
+
     pub(crate) fn permutation(
         n: i64,
         k: i64,
@@ -113,6 +197,62 @@ impl BigInt {
         super::utilities::product_range(n - k + 1, n, budget, span)
     }
 
+    /// Ordered selections from an arbitrary nonnegative upper argument.
+    pub(crate) fn permutation_big(
+        &self,
+        k: i64,
+        budget: &mut Budget,
+        span: Span,
+        [n_span, k_span]: [Span; 2],
+    ) -> Result<Self, Diagnostic> {
+        if self.is_negative() {
+            return Err(domain(
+                n_span,
+                "bigint_permutation_big requires a nonnegative upper argument",
+            ));
+        }
+        let bounds_error = || domain(k_span, "bigint_permutation_big requires 0 <= k <= n");
+        let k = u64::try_from(k).map_err(|_| bounds_error())?;
+        budget.check_bigint_digits(self.decimal_digits(), n_span)?;
+        budget.charge(self.limbs.len().min(3) as u64 + 1, n_span)?;
+        let upper_word = if self.limbs.len() <= 3 {
+            self.magnitude_u64()
+        } else {
+            None
+        };
+        if upper_word.is_some_and(|n| k > n) {
+            return Err(bounds_error());
+        }
+        match k {
+            0 => return Self::from_integer(1, budget, span),
+            1 => return Ok(self.clone()),
+            _ => {}
+        }
+        if let Some(n) = upper_word.and_then(|n| i64::try_from(n).ok()) {
+            return Self::permutation(n, k as i64, budget, span);
+        }
+
+        // The arbitrary-width lane has n > i64::MAX >= k, so every
+        // factor is >= 2. Reject provably oversized work before recursing.
+        let two_power_lower = (k / 10) * 3 + (k % 10) * 3 / 10 + 1;
+        budget.check_bigint_digits(usize::try_from(two_power_lower).unwrap_or(usize::MAX), span)?;
+        let mut rising = buffer(self.limbs.len(), budget, span)?;
+        budget.charge(self.limbs.len() as u64, span)?;
+        rising.extend_from_slice(&self.limbs);
+        decrement_to_rising_start(&mut rising, k - 1, budget, span)?;
+        let decimal_lower = k
+            .saturating_mul((digits(&rising) - 1) as u64)
+            .saturating_add(1);
+        budget.check_bigint_digits(usize::try_from(decimal_lower).unwrap_or(usize::MAX), span)?;
+
+        finish(
+            product_rising(&mut rising, k, false, budget, span)?,
+            false,
+            budget,
+            span,
+        )
+    }
+
     pub(crate) fn next_prime(&self, budget: &mut Budget, span: Span) -> Result<Self, Diagnostic> {
         budget.check_bigint_digits(self.decimal_digits(), span)?;
         budget.charge(1, span)?;
@@ -122,15 +262,22 @@ impl BigInt {
         let mut start = self.clone();
         if self.limbs.len() <= 3 {
             budget.charge(self.limbs.len() as u64, span)?;
-            if let Some(word) = self.magnitude_u64() {
-                if let Some(prime) = next_prime_word(word, budget, span)? {
+            let mut word = self.magnitude_u128().expect("three limbs fit in u128");
+            if let Ok(narrow) = u64::try_from(word) {
+                if let Some(prime) = next_prime_word(narrow, budget, span)? {
                     return Self::from_word_magnitude(prime, false, budget, span);
                 }
-                if word < u64::MAX {
-                    // All remaining word candidates have been ruled out.
-                    // Resume after the boundary, not at the original input.
-                    start = Self::from_word_magnitude(u64::MAX, false, budget, span)?;
+                // All remaining u64 candidates have been ruled out.
+                word = u128::from(u64::MAX);
+            }
+            let wide_limit = super::utilities::FIRST_THIRTEEN_BASE_PSEUDOPRIME;
+            if word < wide_limit {
+                if let Some(prime) = next_prime_wide_word(word, budget, span)? {
+                    return prime_search_word_to_bigint(prime, budget, span);
                 }
+                // All candidates below the proven limit were ruled out,
+                // including wheel omissions. The limit itself is composite.
+                start = prime_search_word_to_bigint(wide_limit, budget, span)?;
             }
         }
         let one = Self::from_integer(1, budget, span)?;
@@ -334,35 +481,46 @@ impl BigInt {
                 return self.mod_inverse_word(word, budget, span);
             }
         }
-        let zero = Self::from_integer(0, budget, span)?;
-        let one = Self::from_integer(1, budget, span)?;
         let mut old_r = modulus.clone();
         let mut r = remainder(self, modulus, budget, span)?;
         if r.is_negative() {
             r = add(&r, modulus, budget, span)?;
         }
-        let mut old_t = zero;
-        let mut t = one.clone();
-        while !r.is_zero() {
-            budget.charge(1, span)?;
-            let (q, next_r) = divmod(&old_r, &r, budget, span)?;
-            let product = multiply(&q, &t, budget, span)?;
-            let next_t = add(&old_t, &product.negated(), budget, span)?;
-            old_r = r;
-            r = next_r;
-            old_t = t;
-            t = next_t;
-        }
-        if old_r != one {
+        if r.is_zero() {
             return Err(domain(span, "bigint_mod_inverse requires coprime operands"));
         }
-        let inverse = remainder(&old_t, modulus, budget, span)?;
-        if inverse.is_negative() {
-            add(&inverse, modulus, budget, span)
-        } else {
-            Ok(inverse)
+        if r.limbs.as_slice() == [1] {
+            // The reduced operand is already its own inverse.
+            return Ok(r);
+        }
+        let mut old_t = Self::from_integer(0, budget, span)?;
+        let mut t = Self::from_integer(1, budget, span)?;
+        loop {
+            budget.charge(1, span)?;
+            let (q, next_r) = divmod(&old_r, &r, budget, span)?;
+            if next_r.is_zero() {
+                // We never process a row whose remainder is one; a zero
+                // successor therefore proves the operands are not coprime.
+                return Err(domain(span, "bigint_mod_inverse requires coprime operands"));
+            }
+            let product = multiply(&q, &t, budget, span)?;
+            let next_t = add(&old_t, &product.negated(), budget, span)?;
+            if next_r.limbs.as_slice() == [1] {
+                // Before the zero row, absolute Euclid coefficients are
+                // strictly below m (the zero row has magnitude m when
+                // gcd = 1). The current coefficient is already reduced in
+                // magnitude, so only a negative one needs canonicalizing.
+                return if next_t.is_negative() {
+                    add(&next_t, modulus, budget, span)
+                } else {
+                    Ok(next_t)
+                };
+            }
+            (old_r, r) = (r, next_r);
+            (old_t, t) = (t, next_t);
         }
     }
+
     /// Run Euclid on fixed-width remainders with coefficients modulo m,
     /// avoiding large intermediate coefficients even near the u64 limit.
     fn mod_inverse_word(
@@ -433,6 +591,56 @@ fn next_prime_word(n: u64, budget: &mut Budget, span: Span) -> Result<Option<u64
     }
 }
 
+// All primes in this lane exceed 5 and are therefore in a residue class
+// coprime to 30.
+const MOD_30_PRIME_RESIDUES: [u128; 8] = [1, 7, 11, 13, 17, 19, 23, 29];
+
+fn next_prime_wide_word(
+    n: u128,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Option<u128>, Diagnostic> {
+    use super::utilities::{
+        prime_below_first_thirteen_base_pseudoprime, FIRST_THIRTEEN_BASE_PSEUDOPRIME,
+    };
+    debug_assert!(n >= u128::from(u64::MAX) && n < FIRST_THIRTEEN_BASE_PSEUDOPRIME);
+    let mut block = n - n % 30;
+    let mut residues =
+        &MOD_30_PRIME_RESIDUES[MOD_30_PRIME_RESIDUES.partition_point(|&r| r <= n - block)..];
+    loop {
+        for &residue in residues {
+            let candidate = block + residue;
+            if candidate >= FIRST_THIRTEEN_BASE_PSEUDOPRIME {
+                return Ok(None);
+            }
+            budget.charge(1, span)?;
+            budget.check_bigint_digits(candidate.ilog10() as usize + 1, span)?;
+            if prime_below_first_thirteen_base_pseudoprime(candidate, budget, span)? {
+                return Ok(Some(candidate));
+            }
+        }
+        block += 30;
+        residues = &MOD_30_PRIME_RESIDUES;
+    }
+}
+
+fn prime_search_word_to_bigint(
+    mut n: u128,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<BigInt, Diagnostic> {
+    let digits = n.ilog10() as usize + 1;
+    budget.check_bigint_digits(digits, span)?;
+    let count = digits.div_ceil(9);
+    budget.charge(count as u64, span)?;
+    let mut limbs = buffer(count, budget, span)?;
+    while n != 0 {
+        limbs.push((n % u128::from(BASE)) as u32);
+        n /= u128::from(BASE);
+    }
+    finish(limbs, false, budget, span)
+}
+
 fn reverse_decimal_block(mut limb: u32, width: usize) -> u32 {
     let mut reversed = 0;
     for _ in 0..width {
@@ -500,6 +708,101 @@ fn binomial_prime_factors(
         }
     }
     finish(result, false, budget, span)
+}
+
+/// Subtract a word once to get n-k+1. Carry is the remaining word plus
+/// at most one borrow, and n >= k proves that every requested limb exists.
+// A balanced product tree keeps intermediate multiplications comparable
+// in width and recursion logarithmic in k. Traverse left to right to share
+// one ascending factor buffer, never incrementing past the final factor.
+fn product_rising(
+    rising: &mut Vec<u32>,
+    k: u64,
+    advance_after: bool,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Vec<u32>, Diagnostic> {
+    debug_assert!(k > 0);
+    budget.charge(1, span)?;
+    if k == 1 {
+        budget.charge(rising.len() as u64, span)?;
+        let mut leaf = buffer(rising.len(), budget, span)?;
+        leaf.extend_from_slice(rising);
+        if advance_after {
+            advance_rising_factor(rising, budget, span)?;
+        }
+        return Ok(leaf);
+    }
+    let half = k / 2;
+    let a = product_rising(rising, half, true, budget, span)?;
+    let b = product_rising(rising, k - half, advance_after, budget, span)?;
+    budget.check_bigint_digits(digits(&a) + digits(&b) - 1, span)?;
+    let product = multiply_limbs(&a, &b, budget, span)?;
+    budget.check_bigint_digits(digits(&product), span)?;
+    Ok(product)
+}
+
+fn decrement_to_rising_start(
+    limbs: &mut Vec<u32>,
+    mut amount: u64,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    budget.charge(limbs.len() as u64 + 3, span)?;
+    let mut index = 0;
+    while amount != 0 {
+        let part = amount % BASE;
+        amount /= BASE;
+        let value = u64::from(limbs[index]);
+        limbs[index] = if value < part {
+            amount += 1;
+            (value + BASE - part) as u32
+        } else {
+            (value - part) as u32
+        };
+        index += 1;
+    }
+    normalize(limbs);
+    Ok(())
+}
+
+fn advance_rising_factor(
+    limbs: &mut Vec<u32>,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    for limb in limbs.iter_mut() {
+        budget.charge(1, span)?;
+        if u64::from(*limb) + 1 < BASE {
+            *limb += 1;
+            return Ok(());
+        }
+        *limb = 0;
+    }
+    // The vector reserved n's complete width before the initial decrement,
+    // and no intermediate factor exceeds n.
+    debug_assert!(limbs.len() < limbs.capacity());
+    budget.charge(1, span)?;
+    limbs.push(1);
+    Ok(())
+}
+
+fn selection_word_remainder(
+    limbs: &[u32],
+    modulus: u64,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<u64, Diagnostic> {
+    if modulus == 1 {
+        return Ok(0);
+    }
+    budget.charge(limbs.len() as u64 * 3, span)?;
+    let m = u128::from(modulus);
+    let radix = u128::from(BASE);
+    let residue = limbs.iter().rev().fold(0_u128, |carry, &limb| {
+        (carry * radix + u128::from(limb)) % m
+    });
+    Ok(residue as u64)
 }
 
 fn bounded_word_gcd(

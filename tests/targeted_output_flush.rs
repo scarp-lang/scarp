@@ -180,3 +180,116 @@ fn a_failing_space_write_never_writes_the_following_value() {
     assert_eq!(stdout.0, b"A");
     assert!(stderr.is_empty());
 }
+
+#[test]
+fn suffix_then_interleaved_flushes_keep_every_prefix_byte_and_packed_space() {
+    let source = r#"
+        ewrite("first", "");
+        ewrite("second");
+        write("A", "", "B");
+        flush_stdout();
+        ewrite("third");
+        write("C");
+        ewrite("fourth");
+        write("D");
+        flush_stdout();
+        flush_stderr();
+        write("end");
+    "#;
+    let (result, trace) = execute(source, false);
+    result.unwrap();
+    assert_eq!(
+        *trace.borrow(),
+        [
+            (false, b"A".to_vec()),
+            (false, b" ".to_vec()),
+            (false, b" ".to_vec()),
+            (false, b"B".to_vec()),
+            (false, vec![]),
+            (false, b"C".to_vec()),
+            (false, b"D".to_vec()),
+            (false, vec![]),
+            (true, b"first".to_vec()),
+            (true, b" ".to_vec()),
+            (true, b"second".to_vec()),
+            (true, b"third".to_vec()),
+            (true, b"fourth".to_vec()),
+            (true, vec![]),
+            (false, b"end".to_vec()),
+        ]
+    );
+}
+
+#[test]
+fn each_selected_suffix_preserves_short_write_and_failed_flush_behavior() {
+    struct Injected {
+        budget: usize,
+        bytes: Vec<u8>,
+        flushes: usize,
+        fail_flush: bool,
+    }
+
+    impl Write for Injected {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let count = self.budget.min(bytes.len());
+            if count == 0 && !bytes.is_empty() {
+                return Err(io::Error::other("private writer details"));
+            }
+            self.bytes.extend_from_slice(&bytes[..count]);
+            self.budget -= count;
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            if self.fail_flush {
+                Err(io::Error::other("private flush details"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    for (side, matching, source) in [
+        (
+            false,
+            "flush_stdout()",
+            r#"ewrite("already visible"); flush_stderr();
+               ewrite("held"); write("ABCD", "last"); flush_stdout();"#,
+        ),
+        (
+            true,
+            "flush_stderr()",
+            r#"write("already visible"); flush_stdout();
+               write("held"); ewrite("ABCD", "last"); flush_stderr();"#,
+        ),
+    ] {
+        for (budget, fail_flush, expected, flushes) in [
+            (2, false, b"AB".as_slice(), 0),
+            (20, true, b"ABCD last".as_slice(), 1),
+        ] {
+            let mut injected = Injected {
+                budget,
+                bytes: Vec::new(),
+                flushes: 0,
+                fail_flush,
+            };
+            let mut opposite = Vec::new();
+            let mut input = Cursor::new(b"");
+            let result = if side {
+                scarp::run_with_interactive_input(source, &mut input, &mut opposite, &mut injected)
+            } else {
+                scarp::run_with_interactive_input(source, &mut input, &mut injected, &mut opposite)
+            };
+            let RunError::Diagnostic(error) = result.unwrap_err() else {
+                panic!("expected a flush diagnostic");
+            };
+            assert_eq!(error.kind, DiagnosticKind::StreamFlush);
+            assert_eq!(&source[error.span.start..error.span.end], matching);
+            assert!(!error.message.contains("private"));
+            assert_eq!(injected.bytes, expected);
+            assert_eq!(injected.flushes, flushes);
+            assert_eq!(opposite, b"already visible");
+        }
+    }
+}

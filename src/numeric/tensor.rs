@@ -324,7 +324,9 @@ pub(crate) fn transpose_with_budget(
     let mut axes: [usize; MAX_TENSOR_RANK] = std::array::from_fn(|i| i);
     axes.swap(rank - 2, rank - 1);
     budget.charge(input.len() as u64 * (1 + 2 * rank as u64), span)?;
-    budget.charge_vector_allocation(input.len() * std::mem::size_of::<f64>(), span)?;
+    if !input.permutation_reuses_storage(&axes[..rank]) {
+        budget.charge_vector_allocation(input.len() * std::mem::size_of::<f64>(), span)?;
+    }
     input.permute(&axes[..rank]).ok_or_else(|| {
         Diagnostic::new(
             DiagnosticKind::VectorAllocation,
@@ -1009,12 +1011,74 @@ pub(crate) fn broadcast_to_with_budget(
     }
     let span = Span::default();
     charge(budget, output_count, (1 + rank + input.rank()) as u64)?;
+    if output_count == input.len() {
+        // In a validated broadcast, equal cell counts can only add leading
+        // unit axes (or reshape an empty tensor without exposing any cells).
+        return Ok(input.reshape(target).expect("validated broadcast view"));
+    }
     let mut output = buffer(output_count, budget, span)?;
+    if output_count == 0 {
+        return finish(output, target);
+    }
+    if input.len() == 1 {
+        output.resize(output_count, input.cells()[0]);
+        return finish(output, target);
+    }
+    let source = input.shape();
+    // Equal trailing axes form a contiguous row-major block. Use a mixed-radix
+    // cursor only for the remaining axes, assigning zero stride to expanded
+    // or implicit dimensions.
+    let suffix = source
+        .iter()
+        .rev()
+        .zip(target.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    // A final-axis expansion broadcasts each scalar across an entire
+    // output row. Visit it once per row, rather than advancing a zero-stride
+    // coordinate for every copy.
+    let fill_width = if source.last() == Some(&1) {
+        target[rank - 1]
+    } else {
+        1
+    };
+    let prefix = if fill_width > 1 {
+        rank - 1
+    } else {
+        rank - suffix
+    };
+    let block = if fill_width > 1 {
+        1
+    } else {
+        target[prefix..].iter().product::<usize>()
+    };
+    let leading = rank - source.len();
+    let mut strides = [0; MAX_TENSOR_RANK];
+    let mut stride = block;
+    for axis in (leading..prefix).rev() {
+        let extent = source[axis - leading];
+        if extent != 1 {
+            strides[axis] = stride;
+            stride *= extent;
+        }
+    }
     let mut coordinates = [0; MAX_TENSOR_RANK];
-    let coordinates = &mut coordinates[..rank];
-    for flat in 0..output_count {
-        decode(flat, target, coordinates);
-        output.push(input.cells()[projected_offset(input.shape(), coordinates)]);
+    let mut offset = 0;
+    while output.len() < output_count {
+        if fill_width > 1 {
+            output.resize(output.len() + fill_width, input.cells()[offset]);
+        } else {
+            output.extend_from_slice(&input.cells()[offset..offset + block]);
+        }
+        for axis in (0..prefix).rev() {
+            if coordinates[axis] + 1 < target[axis] {
+                coordinates[axis] += 1;
+                offset += strides[axis];
+                break;
+            }
+            offset -= coordinates[axis] * strides[axis];
+            coordinates[axis] = 0;
+        }
     }
     finish(output, target)
 }

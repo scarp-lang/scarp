@@ -256,3 +256,28 @@ pub fn write_json_message(
     out.write_all(b"null,\"related\":[]")?;
     finish(out, help)
 }
+
+/// Serialize a positioned configuration error using the ordinary diagnostics
+/// schema without inventing a source-language diagnostic code. Callers supply
+/// coordinates according to the configuration format's own newline rules.
+pub fn write_json_positioned_message(
+    message: &str,
+    path: &str,
+    span: Span,
+    start: Location,
+    end: Location,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    header(out, None, message)?;
+    source_location(
+        out,
+        Some(SourceLocation {
+            path,
+            span,
+            start,
+            end,
+        }),
+    )?;
+    out.write_all(br#","related":[]"#)?;
+    finish(out, None)
+}

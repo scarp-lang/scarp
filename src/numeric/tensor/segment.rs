@@ -25,11 +25,11 @@ fn shape_error(message: &str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::VectorLength, Span::default(), message)
 }
 
-fn geometry(
+fn validate_inputs(
     input: &NumericTensor,
     segment_ids: &[usize],
     segments: usize,
-) -> Result<(usize, usize), Diagnostic> {
+) -> Result<usize, Diagnostic> {
     if input.rank() == 0 {
         return Err(shape_error(
             "segment reduction requires a leading tensor axis",
@@ -51,9 +51,7 @@ fn geometry(
             format!("segment id {id} is outside segment count {segments}"),
         ));
     }
-    let row_width = crate::value::tensor_element_count(&input.shape()[1..])
-        .ok_or_else(|| length_error(Span::default()))?;
-    Ok((rows, row_width))
+    Ok(rows)
 }
 
 fn segment_metadata(length: usize) -> Result<Vec<usize>, Diagnostic> {
@@ -134,13 +132,30 @@ impl SegmentRows {
 fn output_shape(
     input: &NumericTensor,
     segments: usize,
-) -> Result<[usize; MAX_TENSOR_RANK], Diagnostic> {
+) -> Result<([usize; MAX_TENSOR_RANK], usize), Diagnostic> {
     let mut shape = [0; MAX_TENSOR_RANK];
     shape[..input.rank()].copy_from_slice(input.shape());
     shape[0] = segments;
-    crate::value::tensor_element_count(&shape[..input.rank()])
+    let count = crate::value::tensor_element_count(&shape[..input.rank()])
         .ok_or_else(|| length_error(Span::default()))?;
-    Ok(shape)
+    Ok((shape, count))
+}
+
+fn maximum_counts(segment_ids: &[usize], segments: usize) -> Result<Vec<usize>, Diagnostic> {
+    let empty_segment = || {
+        domain(
+            Span::default(),
+            "segment maximum requires every output segment to contain at least one row",
+        )
+    };
+    if segment_ids.len() < segments {
+        return Err(empty_segment());
+    }
+    let counts = segment_counts(segment_ids, segments)?;
+    if counts.contains(&0) {
+        return Err(empty_segment());
+    }
+    Ok(counts)
 }
 
 pub fn segment_reduce(
@@ -161,27 +176,35 @@ pub(crate) fn segment_reduce_with_budget(
     segments: usize,
     budget: &mut Budget,
 ) -> Result<NumericTensor, Diagnostic> {
-    let (rows, row_width) = geometry(input, segment_ids, segments)?;
-    let shape = output_shape(input, segments)?;
-    let output_count = segments
-        .checked_mul(row_width)
-        .ok_or_else(|| length_error(Span::default()))?;
-    let counts = segment_counts(segment_ids, segments)?;
-    if operation == SegmentReduction::Maximum && counts.contains(&0) {
-        return Err(domain(
-            Span::default(),
-            "segment maximum requires every output segment to contain at least one row",
-        ));
-    }
+    let rows = validate_inputs(input, segment_ids, segments)?;
+    let (shape, output_count) = output_shape(input, segments)?;
+    // Maximum's domain depends on row membership even if each row is
+    // empty. Sum and mean do not need membership data for empty outputs.
+    let counts = if operation == SegmentReduction::Maximum {
+        Some(maximum_counts(segment_ids, segments)?)
+    } else {
+        None
+    };
     budget.charge(
         input.len() as u64 * 4 + output_count as u64 * 2 + rows as u64,
         Span::default(),
     )?;
-    let zero = finite_number(0.0, Span::default())?;
     let mut output = buffer(output_count, budget, Span::default())?;
     if output_count == 0 {
         return finish(output, &shape[..input.rank()]);
     }
+    let zero = finite_number(0.0, Span::default())?;
+    if rows == 0 {
+        output.resize(output_count, zero);
+        return finish(output, &shape[..input.rank()]);
+    }
+    // The validated nonempty output proves both factors are bounded and
+    // nonzero. A valid zero-segment tensor did not need a row width.
+    let row_width = output_count / segments;
+    let counts = match counts {
+        Some(counts) => counts,
+        None => segment_counts(segment_ids, segments)?,
+    };
     let groups = SegmentRows::from_counts(segment_ids, &counts)?;
     match operation {
         SegmentReduction::Sum | SegmentReduction::Mean => {
@@ -248,48 +271,53 @@ pub(crate) fn segment_reduce_backward_with_budget(
     upstream: &NumericTensor,
     budget: &mut Budget,
 ) -> Result<NumericTensor, Diagnostic> {
-    let (rows, row_width) = geometry(input, segment_ids, segments)?;
-    let expected = output_shape(input, segments)?;
+    let rows = validate_inputs(input, segment_ids, segments)?;
+    let (expected, _) = output_shape(input, segments)?;
     if upstream.shape() != &expected[..input.rank()] {
         return Err(shape_error(
             "segment backward requires exact forward output shape",
         ));
     }
-    let counts = segment_counts(segment_ids, segments)?;
-    if operation == SegmentReduction::Maximum && counts.contains(&0) {
-        return Err(domain(
-            Span::default(),
-            "segment maximum requires every output segment to contain at least one row",
-        ));
-    }
+    let max_counts = if operation == SegmentReduction::Maximum {
+        Some(maximum_counts(segment_ids, segments)?)
+    } else {
+        None
+    };
     budget.charge(
         input.len() as u64 * 6 + upstream.len() as u64 * 2,
         Span::default(),
     )?;
-    let zero = finite_number(0.0, Span::default())?;
     let mut output = buffer(input.len(), budget, Span::default())?;
-    output.resize(input.len(), zero);
+    if input.is_empty() {
+        return finish(output, input.shape());
+    }
+    let row_width = input.len() / rows;
+    let upstream_row = |segment: usize| {
+        let start = segment * row_width;
+        &upstream.cells()[start..start + row_width]
+    };
     match operation {
-        SegmentReduction::Sum | SegmentReduction::Mean => {
-            for row in 0..rows {
-                let segment = segment_ids[row];
-                let factor = if operation == SegmentReduction::Mean && counts[segment] != 0 {
-                    1.0 / counts[segment] as f64
-                } else {
-                    1.0
-                };
-                for cell in 0..row_width {
-                    output[row * row_width + cell] = finite_number(
-                        upstream.cells()[segment * row_width + cell].get() * factor,
-                        Span::default(),
-                    )?;
+        SegmentReduction::Sum => {
+            for &segment in segment_ids {
+                output.extend_from_slice(upstream_row(segment));
+            }
+        }
+        SegmentReduction::Mean => {
+            let counts = segment_counts(segment_ids, segments)?;
+            for &segment in segment_ids {
+                // A visited segment has at least one member and the bounded
+                // population is exactly representable as a binary64 integer.
+                // Divide directly to avoid a rounded reciprocal and a second
+                // rounding, particularly for large or subnormal gradients.
+                let population = counts[segment] as f64;
+                for upstream in upstream_row(segment) {
+                    output.push(finite_number(upstream.get() / population, Span::default())?);
                 }
             }
         }
         SegmentReduction::Maximum => {
-            if input.is_empty() {
-                return finish(output, input.shape());
-            }
+            output.resize(input.len(), finite_number(0.0, Span::default())?);
+            let counts = max_counts.expect("validated maximum segment membership");
             let groups = SegmentRows::from_counts(segment_ids, &counts)?;
             for segment in 0..segments {
                 let mut remaining = groups.members(segment);

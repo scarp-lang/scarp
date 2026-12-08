@@ -290,6 +290,12 @@ impl Workspace {
         self.values.push(value);
     }
 
+    /// A suspended call can forward its result directly when the caller
+    /// has no pending evaluator work or other operands to preserve.
+    pub(crate) fn can_forward_call(&self, argument_count: usize) -> bool {
+        self.tasks.is_empty() && self.values.len() == argument_count
+    }
+
     /// Consume only the completed arguments at the end of the operand stack.
     /// The earlier values belong to the suspended caller expression.
     pub(crate) fn transfer_call_arguments(
@@ -982,13 +988,9 @@ impl Workspace {
                         unreachable!("resolved bigint tuple call")
                     };
                     debug_assert_eq!(arguments.len(), op.arity());
-                    evaluate_bigint_tuple(
-                        op,
-                        values,
-                        budget,
-                        span,
-                        expression.syntax.nodes()[arguments[1].expression].span,
-                    )?;
+                    evaluate_bigint_tuple(op, values, budget, span, |index| {
+                        expression.syntax.nodes()[arguments[index].expression].span
+                    })?;
                 }
                 Task::ArrayIntrinsic(operation, node, span) => {
                     let start = values.len() - operation.arity();
@@ -2064,14 +2066,19 @@ fn evaluate_bigint_tuple(
     values: &mut Vec<Value>,
     budget: &mut Budget,
     span: Span,
-    divisor_span: Span,
+    argument_span: impl Fn(usize) -> Span,
 ) -> Result<(), Diagnostic> {
     let start = values.len() - op.arity();
     let a = values[start].as_bigint().expect("typed bigint");
     let b = values[start + 1].as_bigint().expect("typed bigint");
     match op {
-        BigIntTupleIntrinsic::DivMod => {
-            let (q, r) = crate::bigint::divmod(a, b, budget, divisor_span)?;
+        BigIntTupleIntrinsic::DivMod | BigIntTupleIntrinsic::EuclideanDivMod => {
+            let divisor_span = argument_span(1);
+            let (q, r) = if op == BigIntTupleIntrinsic::EuclideanDivMod {
+                crate::bigint::euclidean_divmod(a, b, budget, divisor_span)?
+            } else {
+                crate::bigint::divmod(a, b, budget, divisor_span)?
+            };
             values.truncate(start);
             values.extend([Value::BigInt(q), Value::BigInt(r)]);
             finish_tuple(values, 2, budget, span)
@@ -2081,6 +2088,82 @@ fn evaluate_bigint_tuple(
             values.truncate(start);
             values.extend([Value::BigInt(g), Value::BigInt(x), Value::BigInt(y)]);
             finish_tuple(values, 3, budget, span)
+        }
+        BigIntTupleIntrinsic::Recurrence2Mod => {
+            let operands =
+                std::array::from_fn(|i| values[start + i].as_bigint().expect("typed bigint"));
+            let (first, next) = crate::bigint::BigInt::recurrence2_mod(
+                operands,
+                budget,
+                span,
+                std::array::from_fn(argument_span),
+            )?;
+            values.truncate(start);
+            values.extend([Value::BigInt(first), Value::BigInt(next)]);
+            finish_tuple(values, 2, budget, span)
+        }
+        BigIntTupleIntrinsic::LogSplit => {
+            let (exponent, power) = crate::bigint::BigInt::log_split(
+                a,
+                b,
+                budget,
+                span,
+                [argument_span(0), argument_span(1)],
+            )?;
+            values.truncate(start);
+            values.extend([Value::BigInt(exponent), Value::BigInt(power)]);
+            finish_tuple(values, 2, budget, span)
+        }
+        BigIntTupleIntrinsic::BestRatio => {
+            let (numerator, denominator) = crate::bigint::BigInt::best_ratio(
+                a,
+                b,
+                values[start + 2].as_bigint().expect("typed bigint"),
+                budget,
+                span,
+                [argument_span(1), argument_span(2)],
+            )?;
+            values.truncate(start);
+            values.extend([Value::BigInt(numerator), Value::BigInt(denominator)]);
+            finish_tuple(values, 2, budget, span)
+        }
+        BigIntTupleIntrinsic::ReconstructRatio => {
+            let (numerator, denominator) = crate::bigint::BigInt::reconstruct_ratio(
+                a,
+                b,
+                values[start + 2].as_bigint().expect("typed bigint"),
+                values[start + 3].as_bigint().expect("typed bigint"),
+                budget,
+                span,
+                [argument_span(1), argument_span(2), argument_span(3)],
+            )?;
+            values.truncate(start);
+            values.extend([Value::BigInt(numerator), Value::BigInt(denominator)]);
+            finish_tuple(values, 2, budget, span)
+        }
+        BigIntTupleIntrinsic::GeometricMod => {
+            let (power, series) = a.geometric_mod(
+                b,
+                values[start + 2].as_bigint().expect("typed bigint"),
+                budget,
+                span,
+                [argument_span(0), argument_span(1), argument_span(2)],
+            )?;
+            values.truncate(start);
+            values.extend([Value::BigInt(power), Value::BigInt(series)]);
+            finish_tuple(values, 2, budget, span)
+        }
+        BigIntTupleIntrinsic::LinearCongruence => {
+            let (solution, period) = a.solve_linear_congruence(
+                b,
+                values[start + 2].as_bigint().expect("typed bigint"),
+                budget,
+                span,
+                argument_span(2),
+            )?;
+            values.truncate(start);
+            values.extend([Value::BigInt(solution), Value::BigInt(period)]);
+            finish_tuple(values, 2, budget, span)
         }
         BigIntTupleIntrinsic::Crt => {
             let (solution, period) = crate::bigint::BigInt::merge_congruences(

@@ -9,6 +9,31 @@ use crate::value::Value;
 
 pub(super) const MAX_SPARE_BUFFER_ITEMS: usize = 128;
 const MAX_SPARE_FRAMES: usize = 4;
+const TAIL_CAPACITY_SLACK: usize = 4;
+
+/// Adapt cleared frame arrays to a different recursive invocation. Keep
+/// moderate slack for similarly sized calls, but do not carry a much wider
+/// allocation indefinitely through a narrower tail chain.
+pub(super) fn resize_tail_buffers(
+    environment: &mut Vec<Value>,
+    supplied: &mut Vec<bool>,
+    slots: usize,
+    parameters: usize,
+) -> bool {
+    let slots_trimmed = resize_tail_buffer(environment, slots, Value::Unit);
+    let flags_trimmed = resize_tail_buffer(supplied, parameters, false);
+    slots_trimmed || flags_trimmed
+}
+
+fn resize_tail_buffer<T: Clone>(storage: &mut Vec<T>, length: usize, fill: T) -> bool {
+    let ceiling = MAX_SPARE_BUFFER_ITEMS.max(length.saturating_mul(TAIL_CAPACITY_SLACK));
+    let trimmed = storage.capacity() > ceiling;
+    if trimmed {
+        *storage = Vec::new();
+    }
+    storage.resize(length, fill);
+    trimmed
+}
 
 #[derive(Default)]
 pub(super) struct FrameStoragePool {
@@ -105,6 +130,31 @@ mod tests {
         let mut flags = Vec::with_capacity(supplied);
         flags.resize(supplied.min(3), false);
         (values, flags, Workspace::default())
+    }
+
+    #[test]
+    fn tail_layout_releases_both_oversized_cleared_allocations() {
+        let (mut slots, mut supplied, _) = storage(1_024, 512);
+        assert!(resize_tail_buffers(&mut slots, &mut supplied, 4, 2));
+        assert_eq!(slots, vec![Value::Unit; 4]);
+        assert_eq!(supplied, [false; 2]);
+        assert!(slots.capacity() <= MAX_SPARE_BUFFER_ITEMS);
+        assert!(supplied.capacity() <= MAX_SPARE_BUFFER_ITEMS);
+    }
+
+    #[test]
+    fn tail_layout_retains_moderate_slack_and_can_expand_again() {
+        let (mut slots, mut supplied, _) = storage(256, 128);
+        let slot_storage = slots.as_ptr();
+        let flag_storage = supplied.as_ptr();
+        assert!(!resize_tail_buffers(&mut slots, &mut supplied, 64, 8));
+        assert_eq!(slots.as_ptr(), slot_storage);
+        assert_eq!(supplied.as_ptr(), flag_storage);
+        assert!(!resize_tail_buffers(&mut slots, &mut supplied, 144, 128));
+        assert_eq!(slots.as_ptr(), slot_storage);
+        assert_eq!(supplied.as_ptr(), flag_storage);
+        assert!(slots.iter().all(|value| matches!(value, Value::Unit)));
+        assert!(supplied.iter().all(|&flag| !flag));
     }
 
     #[test]

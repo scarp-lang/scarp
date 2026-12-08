@@ -129,7 +129,8 @@ pub(crate) fn pad_axis_with_budget(
 ///
 /// The fill value has no gradient because it is a scalar configuration input,
 /// not a tensor parameter in this kernel. The returned tensor matches
-/// `original_shape` exactly.
+/// `original_shape` exactly. A single contiguous nonempty crop shares the
+/// upstream storage; a split crop materializes the retained blocks.
 pub fn pad_axis_backward(
     original_shape: &[usize],
     axis: usize,
@@ -170,18 +171,30 @@ pub(crate) fn pad_axis_backward_with_budget(
         budget.charge(1, span)?;
         return Ok(upstream.clone());
     }
-    charge_work(budget, count, 2)?;
-    let mut output = buffer(count, budget, span)?;
     if count == 0 {
-        return finish(output, original_shape);
+        return finish(Vec::new(), original_shape);
     }
 
+    // The output shape is nonempty, so its prefix and suffix products
+    // are bounded. One prefix block gives one contiguous visible crop.
     let inner = product(&original_shape[axis + 1..]);
     let outer = product(&original_shape[..axis]);
+    let offset = before * inner;
+    if outer == 1 {
+        budget.charge(1, span)?;
+        let view = upstream
+            .as_vector()
+            .window(offset, count)
+            .expect("validated contiguous pad gradient");
+        return Ok(
+            NumericTensor::from_vector(view, original_shape).expect("validated pad gradient shape")
+        );
+    }
+    charge_work(budget, count, 2)?;
+    let mut output = buffer(count, budget, span)?;
     let source_axis = expected[axis];
     let source_block = source_axis * inner;
     let copied_block = original_shape[axis] * inner;
-    let offset = before * inner;
     for group in 0..outer {
         let start = group * source_block + offset;
         output.extend_from_slice(&upstream.cells()[start..start + copied_block]);
@@ -244,14 +257,14 @@ pub(crate) fn repeat_axis_with_budget(
     }
 
     let inner = product(&input.shape()[axis + 1..]);
-    let outer = product(&input.shape()[..axis]);
-    let extent = input.shape()[axis];
-    let source_block = extent * inner;
-    for group in 0..outer {
-        let group_start = group * source_block;
-        for index in 0..extent {
-            let start = group_start + index * inner;
-            let slice = &input.cells()[start..start + inner];
+    if input.len() == 1 {
+        output.resize(count, input.cells()[0]);
+    } else if inner == 1 {
+        for &value in input.cells() {
+            output.resize(output.len() + repeats, value);
+        }
+    } else {
+        for slice in input.cells().chunks_exact(inner) {
             for _ in 0..repeats {
                 output.extend_from_slice(slice);
             }
@@ -365,15 +378,14 @@ fn roll_axis_by_normalized_with_budget(
     charge_work(budget, input.len(), 2)?;
     let mut output = buffer(input.len(), budget, span)?;
     let inner = product(&input.shape()[axis + 1..]);
-    let outer = product(&input.shape()[..axis]);
     let block = extent * inner;
-    for group in 0..outer {
-        let base = group * block;
-        for output_axis in 0..extent {
-            let input_axis = (output_axis + extent - shift) % extent;
-            let start = base + input_axis * inner;
-            output.extend_from_slice(&input.cells()[start..start + inner]);
-        }
+    // Each outer slab consists of whole axis slices. Rotate it as two
+    // contiguous ranges instead of finding the source for every slice.
+    let split = (extent - shift) * inner;
+    for slab in input.cells().chunks_exact(block) {
+        let (before, after) = slab.split_at(split);
+        output.extend_from_slice(after);
+        output.extend_from_slice(before);
     }
     finish(output, input.shape())
 }

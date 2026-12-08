@@ -9,7 +9,7 @@ const LIMITS: TensorLimits = TensorLimits {
     max_vector_bytes: 2_000_000,
 };
 const LARGE: f64 = f64::MAX;
-const TINY: f64 = f64::from_bits(1);
+const TINY: f64 = 5e-324; // Smallest positive binary64 subnormal.
 
 fn tensor(values: &[f64], shape: &[usize]) -> NumericTensor {
     NumericTensor::new(values, shape).unwrap()

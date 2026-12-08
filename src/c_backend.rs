@@ -4,12 +4,12 @@
 //! language features fail before any generated artifact is returned.
 
 use crate::{
-    ast::{BinaryOperator, ExpressionKind, LogicalOperator},
+    ast::{BinaryOperator, ExpressionKind, LogicalOperator, MatchLiteral},
     diagnostics::{Diagnostic, Span},
     resolver::{ResolvedArgument, ResolvedExpression, ResolvedProgram, ResolvedStatement},
     value::ValueType,
 };
-use std::fmt::Write;
+use std::fmt::{Display, Write};
 
 /// Emit a complete C translation unit. This does not invoke a C compiler.
 pub fn emit_c(source: &str) -> Result<String, Diagnostic> {
@@ -31,21 +31,26 @@ pub fn emit_program(program: &ResolvedProgram) -> Result<String, Diagnostic> {
         match &operation.kind {
             ResolvedStatement::Store { value, .. }
             | ResolvedStatement::Update { value, .. }
-            | ResolvedStatement::RepeatInit { count: value, .. } => {
+            | ResolvedStatement::RepeatInit { count: value, .. }
+            | ResolvedStatement::Match { value, .. }
+            | ResolvedStatement::MatchLiteral { value, .. } => {
                 emit_expression(&mut out, index, value)
             }
-            ResolvedStatement::JumpIfFalse { condition, .. } => {
+            ResolvedStatement::JumpIfFalse { condition, .. }
+            | ResolvedStatement::Assert { condition, .. } => {
                 emit_expression(&mut out, index, condition)
             }
             ResolvedStatement::Output { arguments, .. } => {
-                if let ResolvedArgument::Expression(value) = &arguments[0] {
-                    emit_expression(&mut out, index, value);
+                for (argument, value) in arguments.iter().enumerate() {
+                    if let ResolvedArgument::Expression(value) = value {
+                        emit_expression(&mut out, format_args!("{index}_{argument}"), value);
+                    }
                 }
             }
             _ => {}
         }
     }
-    out.push_str("\nstatic int scarp_pass(struct scarp_workspace *w, const struct scarp_host *host, int capture, uint64_t steps, size_t max_prints) {\nsize_t pc=0, i; int64_t value=0; (void)value; (void)host; (void)capture; (void)max_prints;\n(void)scarp_step; (void)scarp_binary; (void)scarp_print;\nw->remaining=steps; w->prints=0; w->error_code=0; w->error_start=0; w->error_end=0;\nfor(i=0;i<SCARP_SLOT_COUNT;++i) w->slots[i]=0;\nfor(;;) switch(pc) {\n");
+    out.push_str("\nstatic int scarp_pass(struct scarp_workspace *w, const struct scarp_host *host, int capture, uint64_t steps, size_t max_prints) {\nsize_t pc=0, i; int64_t value=0; (void)value; (void)host; (void)capture; (void)max_prints;\n(void)scarp_step; (void)scarp_binary; (void)scarp_print; (void)scarp_delimiter;\nw->remaining=steps; w->prints=0; w->error_code=0; w->error_start=0; w->error_end=0;\nfor(i=0;i<SCARP_SLOT_COUNT;++i) w->slots[i]=0;\nfor(;;) switch(pc) {\n");
     for (index, operation) in program.statements.iter().enumerate() {
         writeln!(out, "case {index}: {{").unwrap();
         // Storage retirement is not charged as an execution step.
@@ -112,6 +117,31 @@ pub fn emit_program(program: &ResolvedProgram) -> Result<String, Diagnostic> {
                 )
                 .unwrap();
             }
+            ResolvedStatement::Assert { .. } => {
+                let Span { start, end } = operation.span;
+                writeln!(
+                    out,
+                    "if(!scarp_e{index}(w,&value)) return 0;\nif(!value) return scarp_fail(w,65u,{start},{end});\npc={};",
+                    index + 1,
+                )
+                .unwrap();
+            }
+            ResolvedStatement::Match { dispatch, .. } => {
+                let [on_false, on_true] = dispatch.as_ref() else {
+                    unreachable!("verified boolean dispatch has exactly two targets");
+                };
+                writeln!(
+                    out,
+                    "if(!scarp_e{index}(w,&value)) return 0;\npc=value?{}:{};",
+                    on_true.instruction, on_false.instruction,
+                )
+                .unwrap();
+            }
+            ResolvedStatement::MatchLiteral {
+                cases, otherwise, ..
+            } => {
+                emit_integer_match(&mut out, index, cases, *otherwise, operation.span);
+            }
             ResolvedStatement::Jump { target } | ResolvedStatement::LoopControl { target, .. } => {
                 writeln!(out, "pc={target};").unwrap();
             }
@@ -120,35 +150,10 @@ pub fn emit_program(program: &ResolvedProgram) -> Result<String, Diagnostic> {
                 // without an intervening Store, so no C memory action is needed.
                 writeln!(out, "pc={};", index + 1).unwrap();
             }
-            ResolvedStatement::Output { arguments, .. } => {
-                writeln!(
-                    out,
-                    "if(w->prints>=max_prints) return scarp_fail(w,18u,{},{});\n++w->prints;",
-                    operation.span.start, operation.span.end
-                )
-                .unwrap();
-                match &arguments[0] {
-                    ResolvedArgument::Expression(expression) => {
-                        writeln!(out, "if(!scarp_e{index}(w,&value)) return 0;").unwrap();
-                        writeln!(
-                            out,
-                            "if(capture && !scarp_print(w,host,value,{}, {},{})) return 0;",
-                            usize::from(expression.kind == ValueType::Boolean),
-                            operation.span.start,
-                            operation.span.end
-                        )
-                        .unwrap();
-                    }
-                    ResolvedArgument::String(value) => {
-                        out.push_str("static const uint8_t text[]={");
-                        for byte in value.as_bytes() {
-                            write!(out, "{byte},").unwrap();
-                        }
-                        out.push_str("0}; static const uint8_t lf[]={10};\n");
-                        writeln!(out,"if(capture && (!scarp_write(w,host,text,{}, {},{}) || !scarp_write(w,host,lf,1,{},{}))) return 0;",value.len(),operation.span.start,operation.span.end,operation.span.start,operation.span.end).unwrap();
-                    }
-                }
-                writeln!(out, "pc={};", index + 1).unwrap();
+            ResolvedStatement::Output {
+                arguments, newline, ..
+            } => {
+                emit_output(&mut out, index, arguments, *newline, operation.span);
             }
             _ => unreachable!("unsupported operation rejected before emission"),
         }
@@ -156,6 +161,108 @@ pub fn emit_program(program: &ResolvedProgram) -> Result<String, Diagnostic> {
     }
     out.push_str("default: return 1;\n}\n}\nuint32_t scarp_validate(struct scarp_workspace *w, uint64_t steps, size_t prints) {\nif(!w) return SCARP_OUTPUT_ERROR;\n(void)scarp_pass(w,0,0,steps,prints); return w->error_code;\n}\nuint32_t scarp_run(struct scarp_workspace *w, const struct scarp_host *host, uint64_t steps, size_t prints) {\nif(!w) return SCARP_OUTPUT_ERROR;\nif(!scarp_pass(w,0,0,steps,prints)) return w->error_code;\n(void)scarp_pass(w,host,1,steps,prints); return w->error_code;\n}\n");
     Ok(out)
+}
+
+fn emit_integer_match(
+    out: &mut String,
+    operation: usize,
+    cases: &[(MatchLiteral, usize)],
+    otherwise: usize,
+    span: Span,
+) {
+    let Span { start, end } = span;
+    writeln!(
+        out,
+        "if(!scarp_e{operation}(w,&value)) return 0;\nswitch(value) {{",
+    )
+    .unwrap();
+    // Select using a C switch, but pay for the original prefix of attempted
+    // arms. Every skipped or failing probe belongs to the same match span.
+    for (ordinal, (literal, target)) in cases.iter().enumerate() {
+        let MatchLiteral::Integer(key) = literal else {
+            unreachable!("integer cases verified before C emission");
+        };
+        writeln!(
+            out,
+            "case {}: if(!scarp_charge(w,{}, {start},{end})) return 0; pc={target}; break;",
+            integer(*key),
+            ordinal + 1,
+        )
+        .unwrap();
+    }
+    writeln!(
+        out,
+        "default: if(!scarp_charge(w,{}, {start},{end})) return 0; pc={otherwise}; break;\n}}",
+        cases.len(),
+    )
+    .unwrap();
+}
+
+fn emit_output(
+    out: &mut String,
+    operation: usize,
+    arguments: &[ResolvedArgument],
+    newline: bool,
+    span: Span,
+) {
+    let Span { start, end } = span;
+    writeln!(
+        out,
+        "if(w->prints>=max_prints) return scarp_fail(w,18u,{start},{end});\n++w->prints;"
+    )
+    .unwrap();
+    if newline && arguments.is_empty() {
+        writeln!(
+            out,
+            "if(capture && !scarp_delimiter(w,host,1,{start},{end})) return 0;"
+        )
+        .unwrap();
+    }
+    for (index, argument) in arguments.iter().enumerate() {
+        // The interpreter charges the inter-argument separator before
+        // evaluating the next argument, even if either payload is empty.
+        if index != 0 {
+            step(out, span);
+            writeln!(
+                out,
+                "if(capture && !scarp_delimiter(w,host,0,{start},{end})) return 0;"
+            )
+            .unwrap();
+        }
+        let last_newline = newline && index + 1 == arguments.len();
+        match argument {
+            ResolvedArgument::Expression(expression) => {
+                writeln!(out, "if(!scarp_e{operation}_{index}(w,&value)) return 0;").unwrap();
+                writeln!(
+                    out,
+                    "if(capture && !scarp_print(w,host,value,{},{},{start},{end})) return 0;",
+                    usize::from(expression.kind == ValueType::Boolean),
+                    usize::from(last_newline)
+                )
+                .unwrap();
+            }
+            ResolvedArgument::String(text) => {
+                if !text.is_empty() {
+                    write!(out, "static const uint8_t text{index}[]={{").unwrap();
+                    for byte in text.as_bytes() {
+                        write!(out, "{byte},").unwrap();
+                    }
+                    writeln!(out,
+                        "}};\nif(capture && !scarp_write(w,host,text{index},sizeof text{index},{start},{end})) return 0;"
+                    )
+                    .unwrap();
+                }
+                if last_newline {
+                    writeln!(
+                        out,
+                        "if(capture && !scarp_delimiter(w,host,1,{start},{end})) return 0;"
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+    writeln!(out, "pc={};", operation + 1).unwrap();
 }
 
 fn step(out: &mut String, span: Span) {
@@ -207,7 +314,7 @@ enum Task {
     ConditionalGuard { node: usize, arm: usize },
     ConditionalResult { node: usize, arm: usize },
 }
-fn emit_expression(out: &mut String, id: usize, expression: &ResolvedExpression) {
+fn emit_expression(out: &mut String, id: impl Display, expression: &ResolvedExpression) {
     writeln!(
         out,
         "\nstatic int scarp_e{id}(struct scarp_workspace *w,int64_t *out) {{"

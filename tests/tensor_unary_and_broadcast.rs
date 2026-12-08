@@ -351,3 +351,130 @@ fn windows_and_maximum_size_preserve_bounds() {
         maximum
     );
 }
+
+#[test]
+fn broadcast_reshape_reuses_visible_storage_without_copy_quota() {
+    let original = NumericVector::new(&[9.0, -0.0, f64::MAX, f64::from_bits(1), 7.0]).unwrap();
+    let vector = original.window(1, 3).unwrap();
+    let input = NumericTensor::from_vector(vector, &[3]).unwrap();
+    let limits = TensorLimits {
+        max_steps: 15,
+        max_vector_bytes: 0,
+    };
+    let result = broadcast_to(&input, &[1, 1, 3], limits).unwrap();
+    assert_eq!(result.shape(), &[1, 1, 3]);
+    assert_eq!(result.cells().as_ptr(), input.cells().as_ptr());
+    assert_eq!(result.cells()[0].get().to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(
+        broadcast_to(
+            &input,
+            &[1, 1, 3],
+            TensorLimits {
+                max_steps: 14,
+                ..limits
+            }
+        )
+        .unwrap_err()
+        .kind,
+        Kind::ExecutionLimit,
+    );
+    let gradient = sum_axis_backward(&[3, 1], 1, false, &input, limits).unwrap();
+    assert_eq!(gradient.shape(), [3, 1]);
+    assert_eq!(gradient.cells().as_ptr(), input.cells().as_ptr());
+}
+
+#[test]
+fn broadcast_cursor_matches_coordinate_projection_for_all_small_rank_shapes() {
+    let payload = [f64::MAX, -0.0, f64::from_bits(1), 0.0, -17.5];
+    // Every length-three target over 1..=3, and every subset of axes that
+    // can choose to expand from 1. Dropping leading singleton axes checks
+    // implicit dimensions independently of the materialized shape.
+    for target in (1..=3).flat_map(|a| (1..=3).flat_map(move |b| (1..=3).map(move |c| [a, b, c]))) {
+        for mask in 0_u8..8 {
+            let materialized = std::array::from_fn::<_, 3, _>(|axis| {
+                if mask & (1 << axis) != 0 {
+                    1
+                } else {
+                    target[axis]
+                }
+            });
+            for omitted in 0..=3 {
+                if materialized[..omitted].iter().any(|&extent| extent != 1) {
+                    continue;
+                }
+                let source = &materialized[omitted..];
+                let count = source.iter().product::<usize>();
+                let storage: Vec<_> = (0..count + 4).map(|i| payload[i % payload.len()]).collect();
+                let vector = NumericVector::new(&storage)
+                    .unwrap()
+                    .window(2, count)
+                    .unwrap();
+                let input = NumericTensor::from_vector(vector, source).unwrap();
+                let result = broadcast_to(&input, &target, LIMITS).unwrap();
+                for a in 0..target[0] {
+                    for b in 0..target[1] {
+                        for c in 0..target[2] {
+                            let coordinates = [a, b, c];
+                            let expected = std::array::from_fn::<_, 3, _>(|axis| {
+                                if materialized[axis] == 1 {
+                                    0
+                                } else {
+                                    coordinates[axis]
+                                }
+                            });
+                            let input_bits =
+                                input.get(&expected[omitted..]).unwrap().get().to_bits();
+                            assert_eq!(
+                                result.get(&coordinates).unwrap().get().to_bits(),
+                                input_bits
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn broadcast_mixed_strides_preserve_original_copy_and_execution_limits() {
+    let input = t(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[1, 3, 1, 2]);
+    let target = [2, 3, 7, 2];
+    let output_count = target.iter().product::<usize>();
+    let exact = TensorLimits {
+        max_steps: (output_count * 9) as u64,
+        max_vector_bytes: output_count * 8,
+    };
+    let out = broadcast_to(&input, &target, exact).unwrap();
+    let expected: Vec<_> = (0..2)
+        .flat_map(|_| (0..3).flat_map(|row| (0..7).flat_map(move |_| [2 * row + 1, 2 * row + 2])))
+        .map(|v| v as f64)
+        .collect();
+    assert_eq!(out, t(&expected, &target));
+    assert_eq!(
+        broadcast_to(
+            &input,
+            &target,
+            TensorLimits {
+                max_steps: exact.max_steps - 1,
+                ..exact
+            }
+        )
+        .unwrap_err()
+        .kind,
+        Kind::ExecutionLimit,
+    );
+    assert_eq!(
+        broadcast_to(
+            &input,
+            &target,
+            TensorLimits {
+                max_vector_bytes: exact.max_vector_bytes - 1,
+                ..exact
+            }
+        )
+        .unwrap_err()
+        .kind,
+        Kind::VectorBudget,
+    );
+}

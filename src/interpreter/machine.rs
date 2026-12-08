@@ -19,8 +19,8 @@ use crate::{
     },
     value::{TupleValue, Value},
 };
-use literal_dispatch::{LiteralDispatch, MIN_DENSE_CASES};
-use storage_pool::{FrameStoragePool, MAX_SPARE_BUFFER_ITEMS};
+use literal_dispatch::{comparison_cost, LiteralDispatch};
+use storage_pool::{resize_tail_buffers, FrameStoragePool, MAX_SPARE_BUFFER_ITEMS};
 
 enum Stage {
     Defaults(usize),
@@ -42,6 +42,7 @@ enum Completion<'a> {
     Assert(Span, Option<&'a str>),
     Discard,
     Return,
+    ReturnReleased { postconditions: bool },
     Contract(bool, Span),
     Output,
 }
@@ -240,12 +241,20 @@ impl<'a> OutputValues<'a> {
     }
 }
 
-/// Preserve total event order without scanning the other stream when an
-/// explicit flush selects a stream with no pending events.
+/// Stream-local counts certify when a flush can consume just a suffix of
+/// the global ordered queue. No per-event index or allocation is needed.
+#[derive(Default)]
+struct StreamSummary {
+    // Spacers can share a physical event but still contribute work.
+    logical: usize,
+    physical: usize,
+    first: usize,
+}
+
 #[derive(Default)]
 struct QueuedOutput<'a> {
     entries: Vec<OutputEvent<'a>>,
-    logical_counts: [usize; 2],
+    streams: [StreamSummary; 2],
 }
 
 impl<'a> QueuedOutput<'a> {
@@ -257,12 +266,25 @@ impl<'a> QueuedOutput<'a> {
     }
 
     fn push(&mut self, event: OutputEvent<'a>) {
-        self.logical_counts[Self::stream_index(event.target)] += event.logical_count();
+        let stream = &mut self.streams[Self::stream_index(event.target)];
+        if stream.physical == 0 {
+            stream.first = self.entries.len();
+        }
+        stream.physical += 1;
+        stream.logical += event.logical_count();
         self.entries.push(event);
     }
 
     fn len(&self) -> usize {
-        self.logical_counts[0] + self.logical_counts[1]
+        self.streams[0].logical + self.streams[1].logical
+    }
+
+    fn suffix_start(&self, stream: usize) -> Option<usize> {
+        let summary = &self.streams[stream];
+        // There are exactly physical selected events at or after first.
+        // Equality means that region contains no opposite-stream event.
+        (summary.physical != 0 && self.entries.len() - summary.first == summary.physical)
+            .then_some(summary.first)
     }
 
     fn flush_selected(
@@ -271,22 +293,103 @@ impl<'a> QueuedOutput<'a> {
         writer: &mut dyn std::io::Write,
     ) -> std::io::Result<()> {
         let stream = Self::stream_index(target);
-        if self.logical_counts[stream] == 0 {
+        if self.streams[stream].physical == 0 {
             return writer.flush();
         }
-        let mut kept = 0;
-        for index in 0..self.entries.len() {
-            if self.entries[index].target == target {
-                self.entries[index].write_to(writer)?;
-            } else {
-                self.entries.swap(kept, index);
-                kept += 1;
+        let kept = if let Some(start) = self.suffix_start(stream) {
+            // The opposite-stream prefix is already in its final order. Do
+            // not read/move it, even under repeated small selected flushes.
+            for event in &self.entries[start..] {
+                debug_assert_eq!(event.target, target);
+                event.write_to(writer)?;
             }
-        }
+            start
+        } else {
+            let mut kept = 0;
+            for index in 0..self.entries.len() {
+                if self.entries[index].target == target {
+                    self.entries[index].write_to(writer)?;
+                } else {
+                    self.entries.swap(kept, index);
+                    kept += 1;
+                }
+            }
+            kept
+        };
         writer.flush()?;
         self.entries.truncate(kept);
-        self.logical_counts[stream] = 0;
+        self.streams[stream] = StreamSummary::default();
+        // All retained entries are now from the other stream.
+        self.streams[1 - stream].first = 0;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod output_suffix_tests {
+    use super::*;
+
+    fn append<'a>(queue: &mut QueuedOutput<'a>, target: OutputTarget, text: &'a str, spacer: bool) {
+        queue.push(OutputEvent {
+            target,
+            value: PrintValue::String(text),
+            leading_space: spacer,
+            newline: false,
+        });
+    }
+
+    #[test]
+    fn suffix_certificate_matches_all_short_stream_sequences_and_reuses_after_flush() {
+        const STREAMS: [OutputTarget; 2] = [OutputTarget::Stdout, OutputTarget::Stderr];
+        for count in 0..=8 {
+            for flags in 0usize..(1 << count) {
+                for (selected, target) in STREAMS.into_iter().enumerate() {
+                    let mut queue = QueuedOutput::default();
+                    let mut stream_at = Vec::new();
+                    for ordinal in 0..count {
+                        let stream = (flags >> ordinal) & 1;
+                        stream_at.push(stream);
+                        append(&mut queue, STREAMS[stream], "X", ordinal % 2 == 1);
+                    }
+                    let independent = stream_at
+                        .iter()
+                        .position(|&stream| stream == selected)
+                        .filter(|&first| {
+                            stream_at[first..].iter().all(|&stream| stream == selected)
+                        });
+                    assert_eq!(queue.suffix_start(selected), independent);
+                    assert_eq!(queue.len(), count + count / 2);
+
+                    let expected = |stream: usize| {
+                        let mut bytes = Vec::new();
+                        for (index, &entry) in stream_at.iter().enumerate() {
+                            if entry == stream {
+                                if index % 2 == 1 {
+                                    bytes.push(b' ');
+                                }
+                                bytes.push(b'X');
+                            }
+                        }
+                        bytes
+                    };
+                    let mut actual = Vec::new();
+                    queue.flush_selected(target, &mut actual).unwrap();
+                    assert_eq!(actual, expected(selected));
+                    assert_eq!(queue.len(), expected(1 - selected).len());
+                    append(&mut queue, target, "tail", true);
+                    assert_eq!(queue.suffix_start(selected), Some(queue.entries.len() - 1));
+                    actual.clear();
+                    queue.flush_selected(target, &mut actual).unwrap();
+                    assert_eq!(actual, b" tail");
+                    actual.clear();
+                    queue
+                        .flush_selected(STREAMS[1 - selected], &mut actual)
+                        .unwrap();
+                    assert_eq!(actual, expected(1 - selected));
+                    assert_eq!(queue.len(), 0);
+                }
+            }
+        }
     }
 }
 
@@ -393,8 +496,8 @@ impl<'a> Frame<'a> {
         self.expression = Some(expression);
         self.completion = completion;
     }
-    fn enter_body(&mut self) {
-        self.stage = Stage::Body;
+    fn enter_needs(&mut self) {
+        self.stage = Stage::Needs(0);
         if let Some(plan) = self.retirement {
             self.retire(plan.on_entry());
         }
@@ -412,24 +515,49 @@ impl<'a> Frame<'a> {
         }
     }
 
-    fn retire_after_ensure(&mut self) {
+    fn next_missing_default(&mut self, cursor: usize) -> Option<usize> {
+        let missing = self.supplied[cursor..]
+            .iter()
+            .position(|&supplied| !supplied)
+            .map(|index| cursor + index);
+        let stop = missing.unwrap_or(self.supplied.len());
+        if let Some(plan) = self.retirement {
+            // The preceding cursor slot has just completed evaluation on a
+            // resumed frame. Everything up to the next omission was supplied.
+            // No evaluation or budget charge can occur within that run.
+            for slot in plan.after_defaults(cursor.saturating_sub(1)..stop) {
+                self.environment[slot] = Value::Unit;
+            }
+        }
+        missing
+    }
+
+    fn retire_after_contract(&mut self) {
         // A nested call may suspend the active condition. Its stage
         // already points at the next contract, but retirement waits for
         // the current condition to complete successfully.
-        if let (Stage::Ensures(next), Some(plan)) = (&self.stage, self.retirement) {
+        if let (Stage::Needs(next) | Stage::Ensures(next), Some(plan)) =
+            (&self.stage, self.retirement)
+        {
             debug_assert!(*next > 0);
-            for slot in plan.after_ensure(*next - 1) {
+            for slot in plan.after_contract(*next - 1) {
                 self.environment[slot] = Value::Unit;
             }
         }
     }
 
-    fn finish(&mut self, program: &ResolvedProgram, value: Value) {
-        self.previous_operation = None;
+    /// The returning expression has handed off all remaining work, so its
+    /// outgoing arguments/IO values now own the handles they still need.
+    /// Keep the caller frame and its accounting, but not its dead payloads.
+    fn release_suspended_return(&mut self, program: &ResolvedProgram) {
+        debug_assert!(matches!(self.completion, Completion::Return));
+        let postconditions = self.release_return_body(program);
+        self.completion = Completion::ReturnReleased { postconditions };
+    }
+
+    fn release_return_body(&mut self, program: &ResolvedProgram) -> bool {
         let Some(id) = self.function else {
-            self.result = value;
-            self.stage = Stage::Done;
-            return;
+            return false;
         };
         let function = &program.functions[id];
         let postconditions = function
@@ -441,14 +569,19 @@ impl<'a> Frame<'a> {
         } else {
             0
         };
-        // Contracts can inspect only parameters and the result. In a small
-        // contract, keep only the parameters it can actually read. This also
-        // releases arguments whose last use was inside the return expression:
-        // an explicit return never follows a normal retirement edge.
+        // Use the compiler's complete postcondition read mask when planning
+        // succeeded. It includes inline parameters and remains exact even for
+        // contracts above the interpreter's small fallback scan limit.
         if preserved_parameters != 0 {
-            if let Some(live) =
+            let compiled = self.retirement.and_then(RetirementPlan::postcondition_live);
+            let scanned = if compiled.is_none() {
                 preserved_postcondition_slots(&function.contracts, preserved_parameters)
-            {
+            } else {
+                None
+            };
+            // An explicit return never follows a normal retirement edge,
+            // so release body-only arguments here before running ensures.
+            if let Some(live) = compiled.or(scanned.as_ref().map(|mask| &mask[..])) {
                 for (slot, value) in self.environment[..preserved_parameters]
                     .iter_mut()
                     .enumerate()
@@ -465,6 +598,22 @@ impl<'a> Frame<'a> {
         for slot in &mut self.environment[preserved_parameters..] {
             *slot = Value::Unit;
         }
+        postconditions
+    }
+
+    fn finish(&mut self, program: &ResolvedProgram, value: Value) {
+        let postconditions = self.release_return_body(program);
+        self.publish_return(program, value, postconditions);
+    }
+
+    fn publish_return(&mut self, program: &ResolvedProgram, value: Value, postconditions: bool) {
+        self.previous_operation = None;
+        let Some(id) = self.function else {
+            self.result = value;
+            self.stage = Stage::Done;
+            return;
+        };
+        let function = &program.functions[id];
         if let Some(slot) = function.result_slot {
             self.environment[slot] = value;
         } else {
@@ -688,6 +837,13 @@ fn run_plan<'a>(
                         fallback,
                         span,
                     } => {
+                        if matches!(frame.completion, Completion::Return)
+                            && frame.workspace.can_forward_call(0)
+                        {
+                            // IO removed its prompt/fallback from the value
+                            // stack. They independently own any aliased values.
+                            frame.release_suspended_return(program);
+                        }
                         if let Some(target) = builtin.output_target() {
                             prints = charge_print(prints, options, span)?;
                             charge_capture_bytes(0, &mut captured, options, span)?;
@@ -749,14 +905,19 @@ fn run_plan<'a>(
                             unreachable!("native kernels complete in the expression workspace")
                         };
                         let function = &program.functions[*id];
-                        // A direct self-call in the returned expression is
-                        // terminal only when the suspended frame has no
-                        // postconditions left to evaluate. Needs/defaults on
-                        // the next invocation still execute normally.
-                        let terminal = frame.function == Some(*id)
-                            && matches!(frame.completion, Completion::Return)
-                            && expression.syntax.root() == node
-                            && !function.contracts.iter().any(|c| c.postcondition);
+                        // Preserve ordinary cross-function depth unless this
+                        // edge joins members of the same recursive group.
+                        // No caller postcondition may be left behind.
+                        let forward_result = matches!(frame.completion, Completion::Return)
+                            && frame.workspace.can_forward_call(argument_count);
+                        let terminal = forward_result
+                            && frame.function.is_some_and(|current| {
+                                let caller = &program.functions[current];
+                                (current == *id
+                                    || (caller.mutual_tail_group.is_some()
+                                        && caller.mutual_tail_group == function.mutual_tail_group))
+                                    && !caller.contracts.iter().any(|c| c.postcondition)
+                            });
                         if !terminal && depth > options.max_call_depth {
                             return Err(limit(
                                 span,
@@ -773,9 +934,9 @@ fn run_plan<'a>(
                                 "max_calls",
                             ));
                         }
-                        if !terminal
-                            && function.slots > options.max_live_slots.saturating_sub(live_slots)
-                        {
+                        let remaining_slots =
+                            live_slots - if terminal { frame.environment.len() } else { 0 };
+                        if function.slots > options.max_live_slots.saturating_sub(remaining_slots) {
                             return Err(limit(
                                 span,
                                 "live binding slot",
@@ -786,13 +947,23 @@ fn run_plan<'a>(
                         // Charge frame initialization before allocating its storage.
                         budget.charge(1 + function.slots as u64, span)?;
                         calls += 1;
-                        if !terminal {
-                            live_slots += function.slots;
+                        live_slots = remaining_slots + function.slots;
+                        if forward_result && !terminal {
+                            frame.release_suspended_return(program);
                         }
+                        let mut trim_tail_scratch = false;
                         let (mut environment, mut supplied, mut workspace) = if terminal {
                             // Outgoing values are owned by the workspace. Clear
-                            // the old bindings but move the workspace intact.
-                            frame.take_storage()
+                            // the old frame, then resize both slot arrays to the
+                            // callee's declared layout before placing arguments.
+                            let (mut environment, mut supplied, workspace) = frame.take_storage();
+                            trim_tail_scratch = resize_tail_buffers(
+                                &mut environment,
+                                &mut supplied,
+                                function.slots,
+                                function.defaults.len(),
+                            );
+                            (environment, supplied, workspace)
                         } else if let Some((mut environment, mut supplied, workspace)) =
                             spares.take(function.slots, function.defaults.len())
                         {
@@ -817,8 +988,11 @@ fn run_plan<'a>(
                             &mut environment,
                             &mut supplied,
                         );
-                        if terminal {
-                            // The workspace is now the new invocation's scratch.
+                        if trim_tail_scratch {
+                            // Only after moving outgoing values, trim scratch
+                            // left by the much wider predecessor.
+                            workspace.retire_for_reuse(MAX_SPARE_BUFFER_ITEMS.max(function.slots));
+                        } else if terminal {
                             workspace.clear();
                         }
                         let mut tail_sites = TailSites::default();
@@ -933,32 +1107,20 @@ fn run_plan<'a>(
                                 frame.pc = target.instruction;
                             }
                             Completion::LiteralMatch(cases, otherwise, span) => {
-                                if cases.len() >= MIN_DENSE_CASES {
-                                    if let Value::Integer(actual) = &value {
-                                        if let Some((ordinal, work)) = literal_dispatch.lookup(
-                                            cases,
-                                            *actual,
-                                            budget.remaining_steps(),
-                                        ) {
-                                            budget.charge(work, span)?;
-                                            frame.pc = cases
-                                                .get(ordinal)
-                                                .map_or(otherwise, |(_, target)| *target);
-                                            continue;
-                                        }
-                                    }
+                                if let Some((ordinal, work)) =
+                                    literal_dispatch.lookup(cases, &value, budget.remaining_steps())
+                                {
+                                    budget.charge(work, span)?;
+                                    frame.pc =
+                                        cases.get(ordinal).map_or(otherwise, |(_, target)| *target);
+                                    continue;
                                 }
                                 let mut target = otherwise;
                                 for (case, instruction) in cases {
                                     // The number of cases is statically bounded and
                                     // text comparisons pay for the full candidate bytes
                                     // before performing the comparison.
-                                    let cost = match case {
-                                        MatchLiteral::Integer(_) => 1,
-                                        MatchLiteral::Text(text) => 1_u64.saturating_add(
-                                            (text.len() as u64).saturating_add(63) / 64,
-                                        ),
-                                    };
+                                    let cost = comparison_cost(case);
                                     budget.charge(cost, span)?;
                                     let matched = match (case, &value) {
                                         (MatchLiteral::Integer(want), Value::Integer(actual)) => {
@@ -1016,6 +1178,9 @@ fn run_plan<'a>(
                             }
                             Completion::Discard => {}
                             Completion::Return => frame.finish(program, value),
+                            Completion::ReturnReleased { postconditions } => {
+                                frame.publish_return(program, value, postconditions);
+                            }
                             Completion::Assert(span, message) => {
                                 if !value.require_boolean(span)? {
                                     let description = match message {
@@ -1044,9 +1209,7 @@ fn run_plan<'a>(
                                         ),
                                     ));
                                 }
-                                if post {
-                                    frame.retire_after_ensure();
-                                }
+                                frame.retire_after_contract();
                             }
                             Completion::Output => {
                                 if let Some(number) = value.as_bigint() {
@@ -1142,20 +1305,18 @@ fn run_plan<'a>(
                 continue;
             }
             match frame.stage {
-                Stage::Defaults(index) => {
-                    let function = &program.functions[frame.function.unwrap()];
-                    if index == function.defaults.len() {
-                        frame.stage = Stage::Needs(0);
+                Stage::Defaults(cursor) => {
+                    let Some(index) = frame.next_missing_default(cursor) else {
+                        frame.enter_needs();
                         continue;
-                    }
+                    };
+                    let function = &program.functions[frame.function.unwrap()];
+                    let default = function.defaults[index]
+                        .as_ref()
+                        .expect("checked missing arguments");
                     frame.stage = Stage::Defaults(index + 1);
-                    if !frame.supplied[index] {
-                        let default = function.defaults[index]
-                            .as_ref()
-                            .expect("checked missing arguments");
-                        budget.charge(1, default.syntax.nodes()[default.syntax.root()].span)?;
-                        frame.start(default, Completion::Store(index));
-                    }
+                    budget.charge(1, default.syntax.nodes()[default.syntax.root()].span)?;
+                    frame.start(default, Completion::Store(index));
                 }
                 Stage::Needs(index) | Stage::Ensures(index) => {
                     let post = matches!(frame.stage, Stage::Ensures(_));
@@ -1180,7 +1341,7 @@ fn run_plan<'a>(
                     if post {
                         frame.stage = Stage::Done;
                     } else {
-                        frame.enter_body();
+                        frame.stage = Stage::Body;
                     }
                 }
                 Stage::Body => loop {
@@ -1761,6 +1922,53 @@ mod retirement_runtime_tests {
     }
 
     #[test]
+    fn compiled_large_ensures_release_body_only_handles_and_keep_scalar_inputs() {
+        let clauses = std::iter::repeat("text_len(needed) > threshold")
+            .take(100)
+            .collect::<Vec<_>>()
+            .join("; ensures ");
+        let source = format!(
+            r#"pure funcra large(body: string, needed: string, threshold: integer) -> string
+               ensures {clauses}; {{ return body + "!"; }}"#
+        );
+        let program = crate::compile(&source).unwrap();
+        let function = &program.functions[0];
+        assert!(super::preserved_postcondition_slots(&function.contracts, 3).is_none());
+
+        let body: Arc<str> = Arc::from("last use was the return expression");
+        let needed: Arc<str> = Arc::from("needed by every ensure");
+        let body_ref = Arc::downgrade(&body);
+        let needed_ref = Arc::downgrade(&needed);
+        let mut frame = Frame {
+            function: Some(0),
+            call_span: Span::default(),
+            tail_sites: Default::default(),
+            operations: &function.statements,
+            retirement: function.retirement.as_deref(),
+            previous_operation: None,
+            environment: vec![
+                Value::String(body),
+                Value::String(needed),
+                Value::Integer(3),
+                Value::Unit,
+            ],
+            supplied: vec![true; 3],
+            pc: 0,
+            stage: Stage::Body,
+            expression: None,
+            completion: Completion::Discard,
+            workspace: Workspace::default(),
+            output: None,
+            result: Value::Unit,
+        };
+        frame.finish(&program, Value::from("result"));
+        assert!(body_ref.upgrade().is_none());
+        assert!(needed_ref.upgrade().is_some());
+        assert_eq!(frame.environment[2], Value::Integer(3));
+        assert_eq!(frame.environment[3].as_str(), Some("result"));
+    }
+
+    #[test]
     fn no_postconditions_release_parameters_before_reuse() {
         let program = crate::compile("funcra f(s: string) -> string { return s; }").unwrap();
         let function = &program.functions[0];
@@ -1790,6 +1998,127 @@ mod retirement_runtime_tests {
         let (slots, _, _) = frame.take_spare_storage().unwrap();
         assert_eq!(slots, [Value::Unit, Value::Unit]);
         assert_eq!(result.as_str(), Some(returned.as_ref()));
+    }
+
+    #[test]
+    fn default_only_payloads_retire_after_computed_and_supplied_steps() {
+        let program = crate::compile(
+            r#"pure funcra f(original: string, transient: string = original,
+                            provided: string = transient, body: string = "body") -> string
+                needs text_len(provided) > 0;
+                { return body; }"#,
+        )
+        .unwrap();
+        let function = &program.functions[0];
+        let original: Arc<str> = Arc::from("original");
+        let original_weak = Arc::downgrade(&original);
+        let provided: Arc<str> = Arc::from("provided");
+        let provided_weak = Arc::downgrade(&provided);
+        let mut frame = Frame {
+            function: Some(0),
+            call_span: Span::default(),
+            tail_sites: Default::default(),
+            operations: &function.statements,
+            retirement: function.retirement.as_deref(),
+            previous_operation: None,
+            environment: vec![
+                Value::String(original),
+                Value::Unit,
+                Value::String(provided),
+                Value::Unit,
+                Value::Unit,
+            ],
+            supplied: vec![true, false, true, false],
+            pc: 0,
+            stage: Stage::Defaults(0),
+            expression: None,
+            completion: Completion::Discard,
+            workspace: Workspace::default(),
+            output: None,
+            result: Value::Unit,
+        };
+
+        assert_eq!(frame.next_missing_default(0), Some(1));
+        assert!(original_weak.upgrade().is_some());
+        // Completion of the computed default publishes its independent alias
+        // before advancing the slot-retirement schedule.
+        frame.environment[1] = frame.environment[0].clone();
+        // Completion of the computed default and the following supplied
+        // slot are retired together before evaluating the next omission.
+        assert_eq!(frame.next_missing_default(2), Some(3));
+        assert_eq!(frame.environment[0], Value::Unit);
+        assert_eq!(frame.environment[1], Value::Unit);
+        assert!(original_weak.upgrade().is_none());
+        assert!(provided_weak.upgrade().is_some());
+        frame.environment[3] = Value::from("body");
+        assert_eq!(frame.next_missing_default(4), None);
+
+        frame.enter_needs();
+        frame.stage = Stage::Needs(1);
+        frame.retire_after_contract();
+        assert!(provided_weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn needs_retire_owned_handles_at_their_last_successful_clause() {
+        let program = crate::compile(
+            r#"pure funcra f(unused: string, first: string, repeated: string,
+                            body: string, post: string) -> string
+                ensures post == result;
+                needs text_len(first) + text_len(repeated) > 0;
+                needs text_len(repeated) + text_len(post) > 0;
+                { return body; }"#,
+        )
+        .unwrap();
+        let function = &program.functions[0];
+        let owned: Vec<Arc<str>> = ["unused", "first", "repeated", "body", "body"]
+            .into_iter()
+            .map(Arc::from)
+            .collect();
+        let watched: Vec<_> = owned.iter().map(Arc::downgrade).collect();
+        let mut environment: Vec<_> = owned.into_iter().map(Value::String).collect();
+        environment.resize(function.slots, Value::Unit);
+        let mut frame = Frame {
+            function: Some(0),
+            call_span: Span::default(),
+            tail_sites: Default::default(),
+            operations: &function.statements,
+            retirement: function.retirement.as_deref(),
+            previous_operation: None,
+            environment,
+            supplied: vec![true; 5],
+            pc: 0,
+            stage: Stage::Defaults(5),
+            expression: None,
+            completion: Completion::Discard,
+            workspace: Workspace::default(),
+            output: None,
+            result: Value::Unit,
+        };
+        let alive = || {
+            watched
+                .iter()
+                .map(|reference| reference.upgrade().is_some())
+                .collect::<Vec<_>>()
+        };
+        frame.enter_needs();
+        assert_eq!(alive(), [false, true, true, true, true]);
+
+        // The earlier textual ensure is skipped during the needs phase.
+        frame.stage = Stage::Needs(2);
+        frame.retire_after_contract();
+        assert_eq!(alive(), [false, false, true, true, true]);
+        frame.stage = Stage::Needs(3);
+        frame.retire_after_contract();
+        assert_eq!(alive(), [false, false, false, true, true]);
+
+        let result = frame.environment[3].clone();
+        frame.finish(&program, result);
+        frame.stage = Stage::Ensures(1);
+        frame.retire_after_contract();
+        assert_eq!(alive(), [false, false, false, true, false]);
+        assert_eq!(frame.take_result(&program).as_str(), Some("body"));
+        assert_eq!(alive(), [false; 5]);
     }
 
     #[test]
@@ -1831,15 +2160,15 @@ mod retirement_runtime_tests {
         frame.finish(&program, c_owned);
         assert!(a.upgrade().is_some() && b.upgrade().is_some());
         frame.stage = Stage::Ensures(2);
-        frame.retire_after_ensure();
+        frame.retire_after_contract();
         assert!(a.upgrade().is_none());
         assert!(b.upgrade().is_some() && c.upgrade().is_some());
         frame.stage = Stage::Ensures(3);
-        frame.retire_after_ensure();
+        frame.retire_after_contract();
         assert!(b.upgrade().is_none());
         assert!(c.upgrade().is_some());
         frame.stage = Stage::Ensures(4);
-        frame.retire_after_ensure();
+        frame.retire_after_contract();
         assert!(c.upgrade().is_some(), "the result retains its alias");
         assert_eq!(
             frame.environment[..3],
@@ -1910,7 +2239,7 @@ mod last_use_runtime_tests {
                 ensures result == archived;
             {
                 if selected { assert(text_len(payload) > 0); }
-                return input();
+                return input() + "";
             }
         "#;
         let program = crate::compile(source).unwrap();
@@ -1943,6 +2272,131 @@ mod last_use_runtime_tests {
                 assert!(reader.watched.iter().all(|value| value.upgrade().is_none()));
             }
         }
+    }
+
+    #[test]
+    fn suspended_return_releases_dead_values_before_entering_callee() {
+        let program = crate::compile(
+            r#"
+            funcra child(alias: string) -> string {
+                return text_concat(read_line(), alias);
+            }
+            funcra caller(dead: string, outgoing: string, archived: string) -> string
+                ensures result == archived;
+            {
+                return if text_len(dead) > 0 { ((child(alias: outgoing))) } else { "" };
+            }
+            "#,
+        )
+        .unwrap();
+        for candidate in [&program, &without_plan(&program)] {
+            let dead: Arc<str> = Arc::from("used by return condition");
+            let outgoing: Arc<str> = Arc::from("end");
+            let archived: Arc<str> = Arc::from("startend");
+            let mut reader = Observer {
+                reader: Cursor::new(b"start\n"),
+                watched: vec![
+                    Arc::downgrade(&dead),
+                    Arc::downgrade(&outgoing),
+                    Arc::downgrade(&archived),
+                ],
+                seen: None,
+            };
+            let arguments = vec![
+                Some(Value::String(dead)),
+                Some(Value::String(outgoing)),
+                Some(Value::String(archived)),
+            ];
+            let options = ExecutionOptions {
+                max_call_depth: 2,
+                max_calls: 2,
+                ..ExecutionOptions::default()
+            };
+            let (result, events) = prepare_named_call(
+                candidate,
+                1,
+                arguments,
+                true,
+                options,
+                &mut InputState::new(Some(&mut reader), InputLimits::default()),
+            )
+            .unwrap();
+            assert_eq!(reader.seen.as_deref(), Some([false, true, true].as_slice()));
+            assert_eq!(result.as_str(), Some("startend"));
+            assert!(events.is_empty());
+            assert!(reader.watched.iter().all(|value| value.upgrade().is_none()));
+        }
+    }
+
+    #[test]
+    fn terminal_input_owns_fallback_and_preserves_caller_ensures_at_eof() {
+        let program = crate::compile(
+            r#"
+            funcra f(dead: string, fallback: string, archived: string) -> string
+                ensures result == archived;
+            {
+                return if text_len(dead) > 0 { read_line_or(fallback) } else { "" };
+            }
+            "#,
+        )
+        .unwrap();
+        let dead: Arc<str> = Arc::from("used by input condition");
+        let fallback: Arc<str> = Arc::from("fallback");
+        let archived: Arc<str> = Arc::from("fallback");
+        let mut reader = Observer {
+            reader: Cursor::new(b""),
+            watched: vec![
+                Arc::downgrade(&dead),
+                Arc::downgrade(&fallback),
+                Arc::downgrade(&archived),
+            ],
+            seen: None,
+        };
+        let (result, _) = prepare_named_call(
+            &program,
+            0,
+            vec![
+                Some(Value::String(dead)),
+                Some(Value::String(fallback)),
+                Some(Value::String(archived)),
+            ],
+            true,
+            ExecutionOptions::default(),
+            &mut InputState::new(Some(&mut reader), InputLimits::default()),
+        )
+        .unwrap();
+        assert_eq!(reader.seen.as_deref(), Some([false, true, true].as_slice()));
+        assert_eq!(result.as_str(), Some("fallback"));
+        assert!(reader.watched[0].upgrade().is_none());
+        assert!(reader.watched[1].upgrade().is_some());
+        assert!(reader.watched[2].upgrade().is_none());
+        drop(result);
+        assert!(reader.watched[1].upgrade().is_none());
+    }
+
+    #[test]
+    fn input_with_pending_return_reads_keeps_the_caller_environment() {
+        let program =
+            crate::compile("funcra f(tail: string) -> string { return read_line() + tail; }")
+                .unwrap();
+        let tail: Arc<str> = Arc::from("tail");
+        let mut reader = Observer {
+            reader: Cursor::new(b"head\n"),
+            watched: vec![Arc::downgrade(&tail)],
+            seen: None,
+        };
+        let (result, _) = prepare_named_call(
+            &program,
+            0,
+            vec![Some(Value::String(tail))],
+            true,
+            ExecutionOptions::default(),
+            &mut InputState::new(Some(&mut reader), InputLimits::default()),
+        )
+        .unwrap();
+        assert_eq!(reader.seen.as_deref(), Some([true].as_slice()));
+        assert_eq!(result.as_str(), Some("headtail"));
+        assert!(reader.watched[0].upgrade().is_none());
     }
 
     #[test]

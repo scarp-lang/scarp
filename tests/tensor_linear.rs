@@ -454,3 +454,119 @@ fn determinant_tracks_swap_sign_and_still_rejects_true_final_overflow() {
         Kind::NonFiniteNumber,
     );
 }
+
+#[test]
+fn solve_and_inverse_recover_finite_outputs_after_elimination_growth() {
+    let m = f64::MAX;
+    let a = t(&[m, m, -m, m], &[2, 2]);
+    let rhs = t(&[0.0, m, m, 0.0], &[2, 2]);
+    assert_eq!(
+        matrix_solve(&a, &rhs, LIMITS).unwrap(),
+        t(&[-0.5, 0.5, 0.5, 0.5], &[2, 2]),
+    );
+    assert_eq!(
+        matrix_solve(&a, &t(&[0.0, m], &[2]), LIMITS).unwrap(),
+        t(&[-0.5, 0.5], &[2]),
+    );
+    let half_reciprocal = 0.5 / m;
+    assert!(half_reciprocal.is_subnormal());
+    assert_eq!(
+        matrix_inverse(&a, LIMITS).unwrap(),
+        t(
+            &[
+                half_reciprocal,
+                -half_reciprocal,
+                half_reciprocal,
+                half_reciprocal
+            ],
+            &[2, 2]
+        ),
+    );
+}
+
+#[test]
+fn solve_range_retry_reuses_scratch_and_diagnoses_actual_limits() {
+    let m = f64::MAX;
+    let a = t(&[m, m, -m, m], &[2, 2]);
+    let b = t(&[0.0, m], &[2]);
+    let initial_only = TensorLimits {
+        max_steps: 38,
+        max_vector_bytes: 64,
+    };
+    assert_eq!(
+        matrix_solve(&a, &b, initial_only).unwrap_err().kind,
+        Kind::ExecutionLimit,
+    );
+    assert_eq!(
+        matrix_solve(
+            &a,
+            &b,
+            TensorLimits {
+                max_vector_bytes: 64,
+                ..LIMITS
+            }
+        )
+        .unwrap(),
+        t(&[-0.5, 0.5], &[2]),
+    );
+    // Never erase a small cell to make an exceptional solve appear valid.
+    let b = t(&[f64::from_bits(1), m], &[2]);
+    assert_eq!(
+        matrix_solve(&a, &b, LIMITS).unwrap_err().kind,
+        Kind::NonFiniteNumber,
+    );
+}
+
+#[test]
+fn determinant_recovers_growth_with_an_exact_independent_tiny_pivot() {
+    let large = 2.0_f64.powi(1023);
+    let tiny = f64::from_bits(1);
+    let a = t(
+        &[large, large, 0.0, -large, large, 0.0, 0.0, 0.0, tiny],
+        &[3, 3],
+    );
+    let reference = 2.0_f64.powi(973);
+    assert_eq!(matrix_determinant(&a, LIMITS).unwrap(), reference);
+    let swapped = t(
+        &[0.0, 0.0, tiny, -large, large, 0.0, large, large, 0.0],
+        &[3, 3],
+    );
+    assert_eq!(matrix_determinant(&swapped, LIMITS).unwrap(), -reference);
+    assert_eq!(
+        matrix_determinant(
+            &a,
+            TensorLimits {
+                max_vector_bytes: 72,
+                ..LIMITS
+            }
+        )
+        .unwrap(),
+        reference,
+    );
+    assert_eq!(
+        matrix_determinant(
+            &a,
+            TensorLimits {
+                max_steps: 63,
+                max_vector_bytes: 72
+            }
+        )
+        .unwrap_err()
+        .kind,
+        Kind::ExecutionLimit,
+    );
+}
+
+#[test]
+fn determinant_growth_replay_does_not_discard_a_small_cell_in_a_large_row() {
+    let large = 2.0_f64.powi(1023);
+    let tiny = f64::from_bits(1);
+    let a = t(
+        &[large, large, tiny, -large, large, 0.0, 0.0, 0.0, tiny],
+        &[3, 3],
+    );
+    assert_eq!(
+        matrix_determinant(&a, LIMITS).unwrap_err().kind,
+        Kind::NonFiniteNumber
+    );
+}

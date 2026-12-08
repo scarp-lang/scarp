@@ -239,8 +239,20 @@ Backward statement edges are accepted only in the bounded mode. The
 existing verifier checks definite slot initialization and retirement at
 control-flow joins and rejects reachable fallthrough. Expression branches,
 arithmetic failure branches and unmetered function branches retain the
-forward-only rule. Calls, default arguments, contracts,
-heap-backed values, and general CLI native compilation remain unsupported.
+forward-only rule. Calls, default arguments, heap-backed values, and
+general CLI native compilation remain unsupported.
+
+In a single bounded integer function, scalar `needs predicate;`
+preconditions run in source order before the first body operation. Each
+costs one work unit plus the selected predicate's expression events. A
+false predicate returns status 16 and the contract's UTF-8 byte span.
+An arithmetic failure or work exhaustion reports its own status and
+location first. Scalar `ensures predicate;` postconditions run in source
+order after a successful return expression and may read `result` and the
+immutable parameters. They share the same work rules. False returns
+status 17 and the postcondition's span; the computed result is never
+returned on failure. This does not introduce contracts into the unbounded
+checked or multi-function entry APIs.
 
 ```rust
 let source = "pure funcra sum(n: integer) -> integer {

@@ -8,8 +8,8 @@
 //! never influences the program's memory semantics or execution budget.
 
 use super::{
-    retirement::RetirementPlan, DestructureStep, ResolvedArgument, ResolvedExpression,
-    ResolvedOperation, ResolvedProgram, ResolvedStatement,
+    retirement::RetirementPlan, DestructureStep, ResolvedArgument, ResolvedContract,
+    ResolvedExpression, ResolvedOperation, ResolvedProgram, ResolvedStatement,
 };
 use std::collections::VecDeque;
 
@@ -31,7 +31,15 @@ fn audit_frame(
     parameter_count: usize,
 ) -> Result<(), String> {
     let required = (0..parameter_count).collect::<Vec<_>>();
-    audit_edges(operations, slot_count, parameter_count, &required, None)
+    audit_edges(
+        operations,
+        slot_count,
+        parameter_count,
+        &required,
+        &[],
+        &[],
+        None,
+    )
 }
 
 pub(super) fn audit_edges(
@@ -39,17 +47,44 @@ pub(super) fn audit_edges(
     slot_count: usize,
     parameter_count: usize,
     required: &[usize],
+    defaults: &[Option<ResolvedExpression>],
+    contracts: &[ResolvedContract],
     schedule: Option<&RetirementPlan>,
 ) -> Result<(), String> {
     if parameter_count > slot_count {
         return Err("parameter slots exceed frame slot count".into());
     }
     let mut entry = vec![false; slot_count];
-    for alive in entry.iter_mut().take(parameter_count) {
-        *alive = true;
-    }
     if let Some(schedule) = schedule {
+        if defaults.len() != parameter_count {
+            return Err("default count does not match parameter slots".into());
+        }
+        for (index, default) in defaults.iter().enumerate() {
+            if let Some(default) = default {
+                read_slots(default, &entry)?;
+            }
+            entry[index] = true;
+            for slot in schedule.after_default(index) {
+                let alive = entry
+                    .get_mut(slot)
+                    .ok_or_else(|| format!("default retirement outside frame: slot {slot}"))?;
+                *alive = false;
+            }
+        }
         retire(&mut entry, schedule.on_entry())?;
+        for (index, contract) in contracts.iter().enumerate() {
+            if !contract.postcondition {
+                read_slots(&contract.expression, &entry)?;
+                for slot in schedule.after_contract(index) {
+                    let alive = entry
+                        .get_mut(slot)
+                        .ok_or_else(|| format!("contract retirement outside frame: slot {slot}"))?;
+                    *alive = false;
+                }
+            }
+        }
+    } else {
+        entry[..parameter_count].fill(true);
     }
     let mut at: Vec<Option<Vec<bool>>> = vec![None; operations.len() + 1];
     at[0] = Some(entry);

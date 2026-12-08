@@ -120,6 +120,10 @@ pub const CHECKED_KERNEL_CPU_QUERY: u32 = 13;
 pub const CHECKED_KERNEL_FIXED_INTEGER_CONVERSION: u32 = 14;
 /// A bounded scalar native assertion evaluated to false.
 pub const CHECKED_KERNEL_ASSERTION_FAILURE: u32 = 15;
+/// A supported bounded integer function entry precondition evaluated to false.
+pub const CHECKED_KERNEL_PRECONDITION_FAILURE: u32 = 16;
+/// A supported bounded integer function postcondition evaluated to false.
+pub const CHECKED_KERNEL_POSTCONDITION_FAILURE: u32 = 17;
 
 /// Emit a deterministic ELF64 relocatable object from integer bindings.
 ///
@@ -208,14 +212,21 @@ pub const RECURSIVE_INTEGER_ENTRY_MAX_FRAMES: usize = 64;
 ///
 /// The distinct experimental Linux x86-64 SysV symbol
 /// `scarp_bounded_integer_function` uses the checked integer-function calling
-/// convention and supports while and counted repeat loops, break and
-/// continue. It charges one
+/// convention and supports while and counted repeat loops, break, continue,
+/// and exhaustive Boolean matches without payloads. A Boolean subject is
+/// evaluated once and dispatch adds no literal-probe work. It charges one
 /// unit per visited non-retirement statement and per expression IR Work
 /// event. This is a native IR allowance, not interpreter execution accounting.
 /// A zero allowance is valid and rejects the first charged event. On
 /// exhaustion, status 4 and the event's source span ID are returned.
 /// A negative repeat count returns status 5 and the loop source span ID.
-/// Calls, contracts and heap-backed values remain unsupported.
+/// Scalar `needs` preconditions execute once at entry in source order; a
+/// false predicate returns status 16 and the contract span. Their predicates
+/// use the same checked expressions and native work allowance as the body.
+/// Scalar `ensures` postconditions execute in order after a successful return
+/// expression, with access to `result` and the immutable arguments. A false
+/// postcondition returns status 17 and its contract span.
+/// Calls and heap-backed values remain unsupported.
 pub fn emit_elf64_bounded_integer_function(
     source: &str,
     max_work: u32,

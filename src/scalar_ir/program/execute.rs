@@ -144,9 +144,9 @@ impl ScalarProgramIr {
             pc += 1;
             match &instruction.kind {
                 ProgramOp::Return { .. }
+                | ProgramOp::ReturnThrough { .. }
+                | ProgramOp::ReturnResult { .. }
                 | ProgramOp::NativeStatement(_)
-                | ProgramOp::Assert { .. }
-                | ProgramOp::MatchInteger { .. }
                 | ProgramOp::Destructure { .. }
                 | ProgramOp::TupleSet { .. }
                 | ProgramOp::Evaluate { .. } => return Err(invalid(span)),
@@ -213,6 +213,60 @@ impl ScalarProgramIr {
                         pc = *target;
                     }
                 }
+                ProgramOp::Assert { condition } => {
+                    let value = condition.execute(&storage, &mut budget)?;
+                    if !value.require_boolean(span)? {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::AssertionFailure,
+                            span,
+                            "assertion failed",
+                        )
+                        .with_help("review the tested condition and its inputs"));
+                    }
+                }
+                ProgramOp::Require { condition } | ProgramOp::Ensure { condition } => {
+                    if !condition
+                        .execute(&storage, &mut budget)?
+                        .require_boolean(span)?
+                    {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::ContractViolation,
+                            span,
+                            if matches!(instruction.kind, ProgramOp::Ensure { .. }) {
+                                "ensures contract failed"
+                            } else {
+                                "needs contract failed"
+                            },
+                        ));
+                    }
+                }
+                ProgramOp::MatchBoolean {
+                    value,
+                    on_false,
+                    on_true,
+                } => {
+                    let subject = value
+                        .execute(&storage, &mut budget)?
+                        .require_boolean(span)?;
+                    pc = if subject { *on_true } else { *on_false };
+                }
+                ProgramOp::MatchInteger {
+                    value,
+                    cases,
+                    otherwise,
+                } => {
+                    let subject = value
+                        .execute(&storage, &mut budget)?
+                        .require_integer(span)?;
+                    pc = *otherwise;
+                    for &(key, target) in cases.iter() {
+                        budget.charge(1, span)?;
+                        if key == subject {
+                            pc = target;
+                            break;
+                        }
+                    }
+                }
                 ProgramOp::Jump { target } => pc = *target,
                 ProgramOp::LoopControl { target, retire } => {
                     for &slot in retire {
@@ -234,6 +288,36 @@ impl ScalarProgramIr {
                     charge_snapshot(&mut captured, 8, options, span)?;
                     output.extend_from_slice(value.to_string().as_bytes());
                     output.push(b'\n');
+                }
+                ProgramOp::C11Output { arguments, newline } => {
+                    if prints >= options.limits.max_prints {
+                        return Err(print_limit(span, options.limits.max_prints));
+                    }
+                    prints += 1;
+                    for (index, argument) in arguments.iter().enumerate() {
+                        if index > 0 {
+                            budget.charge(1, span)?;
+                            charge_snapshot(&mut captured, 1, options, span)?;
+                            output.push(b' ');
+                        }
+                        match argument {
+                            super::C11OutputArgument::Scalar(value) => {
+                                let value = value.execute(&storage, &mut budget)?;
+                                charge_snapshot(&mut captured, 8, options, span)?;
+                                output.extend_from_slice(value.to_string().as_bytes());
+                            }
+                            super::C11OutputArgument::Literal(text) => {
+                                charge_snapshot(&mut captured, text.len(), options, span)?;
+                                output.extend_from_slice(text);
+                            }
+                        }
+                    }
+                    if *newline {
+                        if arguments.is_empty() {
+                            charge_snapshot(&mut captured, 0, options, span)?;
+                        }
+                        output.push(b'\n');
+                    }
                 }
                 ProgramOp::PrintLiteral { text } => {
                     if prints >= options.limits.max_prints {

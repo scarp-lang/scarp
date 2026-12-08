@@ -100,3 +100,77 @@ fn missing_entry_and_custom_module_labels_keep_text_locations_on_one_line() {
         .lines()
         .any(|line| line == " --> absent\\nentry.srp"));
 }
+
+#[test]
+fn long_unicode_excerpt_preserves_exact_text_for_primary_and_related_spans() {
+    let before = "é😀\t".repeat(23_000);
+    let selected = "\u{1b}\tख";
+    let source = format!("previous\r\n{before}{selected} end\r\nnext");
+    let offset = "previous\r\n".len() + before.len();
+    let span = Span::new(offset, offset + selected.len());
+    let next = source.find("next").unwrap();
+    let rendered = Diagnostic::new(DiagnosticKind::TypeMismatch, span, "wide unicode")
+        // Begin inside a scalar and end after the line; preserve clamping
+        // and exclude the later line from the highlighted excerpt.
+        .with_related(Span::new(offset + 3, next + 1), "tail")
+        .render("example.srp", &source);
+    let prefix = "é😀    ".repeat(23_000);
+    let padding = " ".repeat(6 * 23_000);
+    assert_eq!(
+        rendered,
+        format!(
+            "error[E0015]: wide unicode\n --> example.srp:2:69001\n  |\n2 | {prefix}\\u{{1b}}    ख end\n  | {padding}^^^^^^^^^^^\n = note: tail\n --> example.srp:2:69003\n  |\n2 | {prefix}\\u{{1b}}    ख end\n  | {padding}          ^^^^^"
+        ),
+    );
+}
+
+#[test]
+fn module_cli_keeps_long_marker_and_byte_offsets_in_both_diagnostic_formats() {
+    use std::{
+        fs,
+        process::Command,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let directory = std::env::temp_dir().join(format!(
+        "scarp-diagnostic-padding-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&directory).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(directory.clone());
+    fs::write(directory.join("main.srp"), "import \"bad.srp\" as bad;").unwrap();
+    let prefix = "// पहले 🌍\r\n";
+    fs::write(
+        directory.join("bad.srp"),
+        format!("{prefix}{}@\r\n", "\t".repeat(20_000)),
+    )
+    .unwrap();
+    let invoke = |options: &[&str]| {
+        let process = Command::new(env!("CARGO_BIN_EXE_scarp"))
+            .current_dir(&directory)
+            .arg("check")
+            .args(options)
+            .arg("main.srp")
+            .output()
+            .unwrap();
+        assert_eq!(process.status.code(), Some(1));
+        assert!(process.stdout.is_empty());
+        String::from_utf8(process.stderr).unwrap()
+    };
+    let text = invoke(&[]);
+    let padding = " ".repeat(80_000);
+    assert!(text.contains("bad.srp:2:20001\n"));
+    assert!(text.contains(&format!("2 | {padding}@\n  | {padding}^\n")));
+    let json = invoke(&["--diagnostic-format=json"]);
+    let byte = prefix.len() + 20_000;
+    assert!(json.contains(&format!("\"span\":[{byte},{}]", byte + 1)));
+    assert!(json.contains("\"column\":20001"));
+    assert!(!json.contains(&padding));
+}

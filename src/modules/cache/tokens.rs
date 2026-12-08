@@ -8,7 +8,11 @@ use crate::{
     diagnostics::Diagnostic,
     lexer::{self, Token},
 };
-use std::{borrow::Cow, collections::VecDeque};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 /// Logical resource limits; neither source bytes nor token counts measure
 /// allocator overhead or decoded token-string capacity.
@@ -44,7 +48,7 @@ pub struct TokenCacheStats {
 
 #[derive(Debug)]
 struct TokenEntry {
-    identity: String,
+    identity: Arc<str>,
     source: String,
     tokens: Vec<Token>,
 }
@@ -60,7 +64,10 @@ struct TokenEntry {
 #[derive(Debug)]
 pub struct TokenCache {
     limits: TokenCacheLimits,
-    entries: VecDeque<TokenEntry>,
+    entries: VecDeque<Arc<TokenEntry>>,
+    // Separate hit lookup from FIFO policy. Source comparison stays exact,
+    // but only retained versions of the same canonical identity participate.
+    versions: HashMap<Arc<str>, VecDeque<Arc<TokenEntry>>>,
     bytes: usize,
     identity_bytes: usize,
     tokens: usize,
@@ -74,6 +81,7 @@ impl TokenCache {
         Self {
             limits,
             entries: VecDeque::new(),
+            versions: HashMap::new(),
             bytes: 0,
             identity_bytes: 0,
             tokens: 0,
@@ -88,7 +96,7 @@ impl TokenCache {
     /// Historical hit/miss counters and previously returned snapshots are preserved.
     pub fn set_limits(&mut self, limits: TokenCacheLimits) {
         self.limits = limits;
-        self.trim_to(limits);
+        self.trim_to(limits, None);
     }
 
     /// Current limits on cached source-relative tokens.
@@ -96,7 +104,7 @@ impl TokenCache {
         self.limits
     }
 
-    fn trim_to(&mut self, limits: TokenCacheLimits) {
+    fn trim_to(&mut self, limits: TokenCacheLimits, preserve: Option<&str>) {
         while self.entries.len() > limits.max_entries
             || self.bytes > limits.max_source_bytes
             || self.identity_bytes > limits.max_identity_bytes
@@ -106,11 +114,39 @@ impl TokenCache {
                 .entries
                 .pop_front()
                 .expect("excess retention implies a nonempty cache");
-            self.bytes -= old.source.len();
-            self.identity_bytes -= old.identity.len();
-            self.tokens -= old.tokens.len();
-            self.evictions = self.evictions.saturating_add(1);
+            let identity = old.identity.as_ref();
+            let versions = self.versions.get_mut(identity).expect("indexed entry");
+            let first = versions.pop_front().expect("indexed oldest version");
+            debug_assert!(Arc::ptr_eq(&old, &first));
+            if versions.is_empty() && preserve != Some(identity) {
+                self.versions.remove(identity);
+            }
+            self.account_eviction(&old);
         }
+    }
+
+    fn account_eviction(&mut self, entry: &TokenEntry) {
+        self.bytes -= entry.source.len();
+        self.identity_bytes -= entry.identity.len();
+        self.tokens -= entry.tokens.len();
+        self.evictions = self.evictions.saturating_add(1);
+    }
+
+    // Reserve before evicting anything to retain previous snapshots when
+    // either index cannot admit the new entry.
+    fn reserve_admission(&mut self, identity: &str) -> Option<Arc<str>> {
+        self.entries.try_reserve(1).ok()?;
+        if let Some((key, _)) = self.versions.get_key_value(identity) {
+            let key = key.clone();
+            self.versions.get_mut(identity)?.try_reserve(1).ok()?;
+            return Some(key);
+        }
+        let mut versions = VecDeque::new();
+        versions.try_reserve(1).ok()?;
+        self.versions.try_reserve(1).ok()?;
+        let key: Arc<str> = Arc::from(identity);
+        self.versions.insert(key.clone(), versions);
+        Some(key)
     }
 
     pub fn stats(&self) -> TokenCacheStats {
@@ -129,6 +165,7 @@ impl TokenCache {
     pub fn clear(&mut self) {
         self.evictions = self.evictions.saturating_add(self.entries.len() as u64);
         self.entries.clear();
+        self.versions.clear();
         self.bytes = 0;
         self.identity_bytes = 0;
         self.tokens = 0;
@@ -140,25 +177,15 @@ impl TokenCache {
     ///
     /// This is not secure erasure, nor proof the current source has changed.
     pub fn evict_identity(&mut self, identity: &str) -> usize {
-        let mut removed = 0usize;
-        let mut source_bytes = 0usize;
-        let mut identity_bytes = 0usize;
-        let mut tokens = 0usize;
-        self.entries.retain(|entry| {
-            if entry.identity == identity {
-                removed += 1;
-                source_bytes += entry.source.len();
-                identity_bytes += entry.identity.len();
-                tokens += entry.tokens.len();
-                false
-            } else {
-                true
-            }
-        });
-        self.bytes -= source_bytes;
-        self.identity_bytes -= identity_bytes;
-        self.tokens -= tokens;
-        self.evictions = self.evictions.saturating_add(removed as u64);
+        let Some(versions) = self.versions.remove(identity) else {
+            return 0;
+        };
+        self.entries
+            .retain(|entry| entry.identity.as_ref() != identity);
+        let removed = versions.len();
+        for old in versions {
+            self.account_eviction(&old);
+        }
         removed
     }
 
@@ -174,12 +201,12 @@ impl TokenCache {
         source: &str,
     ) -> Result<Cow<'_, [Token]>, Diagnostic> {
         if let Some(hit) = self
-            .entries
-            .iter()
-            .position(|entry| entry.identity == identity && entry.source == source)
+            .versions
+            .get(identity)
+            .and_then(|versions| versions.iter().position(|entry| entry.source == source))
         {
             self.hits = self.hits.saturating_add(1);
-            return Ok(Cow::Borrowed(&self.entries[hit].tokens));
+            return Ok(Cow::Borrowed(&self.versions[identity][hit].tokens));
         }
 
         // No result is cached on lex errors; every invocation gets its own
@@ -196,28 +223,36 @@ impl TokenCache {
             return Ok(Cow::Owned(tokens));
         }
 
-        // Failure to reserve a cache entry must not invalidate good source.
-        if self.entries.try_reserve(1).is_err() {
+        let Some(key) = self.reserve_admission(identity) else {
             self.bypasses = self.bypasses.saturating_add(1);
             return Ok(Cow::Owned(tokens));
-        }
+        };
 
-        // An individually admissible entry leaves this much room for older snapshots.
-        self.trim_to(TokenCacheLimits {
-            max_entries: self.limits.max_entries - 1,
-            max_source_bytes: self.limits.max_source_bytes - source.len(),
-            max_identity_bytes: self.limits.max_identity_bytes - identity.len(),
-            max_tokens: self.limits.max_tokens - tokens.len(),
-        });
+        // An individually admissible entry leaves this much room for older
+        // snapshots. Preserve its reserved bucket if its last version retires.
+        self.trim_to(
+            TokenCacheLimits {
+                max_entries: self.limits.max_entries - 1,
+                max_source_bytes: self.limits.max_source_bytes - source.len(),
+                max_identity_bytes: self.limits.max_identity_bytes - identity.len(),
+                max_tokens: self.limits.max_tokens - tokens.len(),
+            },
+            Some(identity),
+        );
 
         self.bytes += source.len();
         self.identity_bytes += identity.len();
         self.tokens += tokens.len();
-        self.entries.push_back(TokenEntry {
-            identity: identity.to_owned(),
+        let entry = Arc::new(TokenEntry {
+            identity: key,
             source: source.to_owned(),
             tokens,
         });
+        self.versions
+            .get_mut(identity)
+            .expect("reserved version bucket")
+            .push_back(entry.clone());
+        self.entries.push_back(entry);
         Ok(Cow::Borrowed(&self.entries.back().unwrap().tokens))
     }
 }
@@ -265,5 +300,154 @@ mod tests {
             ),
             (0, 1, 1)
         );
+    }
+
+    #[derive(Default)]
+    struct FifoModel {
+        entries: Vec<(String, String, usize)>,
+        hits: u64,
+        misses: u64,
+        bypasses: u64,
+        evictions: u64,
+    }
+
+    impl FifoModel {
+        fn stats(&self) -> TokenCacheStats {
+            TokenCacheStats {
+                entries: self.entries.len(),
+                retained_source_bytes: self.entries.iter().map(|entry| entry.1.len()).sum(),
+                retained_identity_bytes: self.entries.iter().map(|entry| entry.0.len()).sum(),
+                retained_tokens: self.entries.iter().map(|entry| entry.2).sum(),
+                hits: self.hits,
+                misses: self.misses,
+                bypasses: self.bypasses,
+                evictions: self.evictions,
+            }
+        }
+
+        fn trim(&mut self, limits: TokenCacheLimits) {
+            loop {
+                let stats = self.stats();
+                if stats.entries <= limits.max_entries
+                    && stats.retained_source_bytes <= limits.max_source_bytes
+                    && stats.retained_identity_bytes <= limits.max_identity_bytes
+                    && stats.retained_tokens <= limits.max_tokens
+                {
+                    break;
+                }
+                self.entries.remove(0);
+                self.evictions += 1;
+            }
+        }
+
+        fn request(
+            &mut self,
+            identity: &str,
+            source: &str,
+            limits: TokenCacheLimits,
+        ) -> Result<(bool, Vec<Token>), Diagnostic> {
+            // This oracle recomputes tokens rather than copying cache-owned
+            // storage. Its plain linear sequence owns the only eviction order.
+            let expected = lexer::lex(source)?;
+            if self
+                .entries
+                .iter()
+                .any(|entry| entry.0 == identity && entry.1 == source)
+            {
+                self.hits += 1;
+                return Ok((true, expected));
+            }
+            self.misses += 1;
+            let count = expected.len();
+            let fits = limits.max_entries > 0
+                && source.len() <= limits.max_source_bytes
+                && identity.len() <= limits.max_identity_bytes
+                && count <= limits.max_tokens;
+            if fits {
+                self.entries
+                    .push((identity.to_owned(), source.to_owned(), count));
+                self.trim(limits);
+            } else {
+                self.bypasses += 1;
+            }
+            Ok((fits, expected))
+        }
+    }
+
+    #[test]
+    fn mixed_versions_purges_tightening_and_lex_errors_match_fifo_model() {
+        let mut active = TokenCacheLimits::default();
+        let mut cache = TokenCache::new(active);
+        let mut model = FifoModel::default();
+        let names = ["a.srp", "b.srp", "nested/a.srp", "x", ""];
+        let texts = ["", "print(1);", "print(2);", "// 😀", "bind λ", r#""""#];
+        let mut state: u64 = 0x746f_6b65_6e73;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as usize
+        };
+        for step in 0..8192 {
+            let identity = names[next() % names.len()];
+            match next() % 23 {
+                0 => {
+                    active = TokenCacheLimits {
+                        max_entries: next() % 13,
+                        max_source_bytes: next() % 70,
+                        max_identity_bytes: next() % 95,
+                        max_tokens: next() % 70,
+                    };
+                    cache.set_limits(active);
+                    model.trim(active);
+                }
+                1..=3 => {
+                    let old = model.entries.len();
+                    model.entries.retain(|entry| entry.0 != identity);
+                    model.evictions += (old - model.entries.len()) as u64;
+                    assert_eq!(cache.evict_identity(identity), old - model.entries.len());
+                }
+                4 => {
+                    cache.clear();
+                    model.evictions += model.entries.len() as u64;
+                    model.entries.clear();
+                }
+                _ => {
+                    let source = texts[next() % texts.len()];
+                    let expected = model.request(identity, source, active);
+                    match (cache.lex(identity, source), expected) {
+                        (Ok(found), Ok((borrowed, expected))) => {
+                            assert_eq!(matches!(found, Cow::Borrowed(_)), borrowed);
+                            assert_eq!(found.as_ref(), expected);
+                        }
+                        (Err(found), Err(expected)) => {
+                            assert_eq!(found.span, expected.span);
+                            assert_eq!(found.kind, expected.kind);
+                        }
+                        (actual, expected) => panic!("{step}: {actual:?} vs {expected:?}"),
+                    }
+                }
+            }
+            assert_eq!(cache.stats(), model.stats(), "step {step}");
+            assert!(cache.versions.values().all(|versions| !versions.is_empty()));
+        }
+    }
+
+    #[test]
+    fn replacing_the_only_version_does_not_lose_its_reserved_bucket() {
+        let mut cache = TokenCache::new(TokenCacheLimits {
+            max_entries: 1,
+            ..TokenCacheLimits::default()
+        });
+        cache.lex("entry.srp", "1").unwrap();
+        cache.lex("entry.srp", "2").unwrap();
+        assert_eq!(cache.stats().evictions, 1);
+        let address = cache.lex("entry.srp", "2").unwrap().as_ptr();
+        assert_eq!(cache.lex("entry.srp", "2").unwrap().as_ptr(), address);
+        assert_eq!(cache.stats().hits, 2);
+        assert_eq!(cache.evict_identity("entry.srp"), 1);
+        assert!(cache.versions.is_empty());
+        cache.lex("entry.srp", "1").unwrap();
+        assert_eq!(cache.stats().misses, 3);
     }
 }

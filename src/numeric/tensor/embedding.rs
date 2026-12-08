@@ -313,6 +313,35 @@ pub(crate) fn embedding_bag_with_budget(
     finish(output, &shape[..table.rank()])
 }
 
+fn has_single_embedding_destination(indices: &[usize]) -> bool {
+    indices
+        .split_first()
+        .is_some_and(|(first, rest)| rest.iter().all(|index| index == first))
+}
+
+fn single_destination_bags(
+    indices: &[usize],
+    offsets: &[usize],
+    budget: &mut Budget,
+) -> Result<Vec<bool>, Diagnostic> {
+    let bags = offsets.len() - 1;
+    budget.charge(indices.len() as u64 + bags as u64, Span::default())?;
+    let mut result = Vec::new();
+    result.try_reserve_exact(bags).map_err(|_| {
+        Diagnostic::new(
+            DiagnosticKind::VectorAllocation,
+            Span::default(),
+            "cannot reserve bounded embedding bag routing metadata",
+        )
+    })?;
+    result.extend(
+        offsets
+            .windows(2)
+            .map(|range| has_single_embedding_destination(&indices[range[0]..range[1]])),
+    );
+    Ok(result)
+}
+
 pub fn embedding_bag_backward(
     table_shape: &[usize],
     indices: &[usize],
@@ -361,17 +390,28 @@ pub(crate) fn embedding_bag_backward_with_budget(
     let zero = finite_number(0.0, Span::default())?;
     let mut output = buffer(table_count, budget, Span::default())?;
     output.resize(table_count, zero);
+    if output.is_empty() {
+        return finish(output, table_shape);
+    }
+    if mode == EmbeddingBagMode::Mean {
+        budget.charge(indices.len() as u64, Span::default())?;
+    }
     let mut retry = false;
     'scatter: for bag in 0..bags {
-        let start = offsets[bag];
-        let end = offsets[bag + 1];
-        let members = end - start;
-        let factor = if mode == EmbeddingBagMode::Mean && members != 0 {
-            1.0 / members as f64
+        let positions = &indices[offsets[bag]..offsets[bag + 1]];
+        let (positions, factor) = if mode == EmbeddingBagMode::Mean && !positions.is_empty() {
+            if has_single_embedding_destination(positions) {
+                // Mean lookup of only one row is the identity on that row.
+                // Routing once avoids rounding tiny cotangents to zero or
+                // accumulating multiple rounded fractions of the same cell.
+                (&positions[..1], 1.0)
+            } else {
+                (positions, 1.0 / positions.len() as f64)
+            }
         } else {
-            1.0
+            (positions, 1.0)
         };
-        for &index in &indices[start..end] {
+        for &index in positions {
             for cell in 0..row {
                 let destination = index * row + cell;
                 let contribution = upstream.cells()[bag * row + cell].get() * factor;
@@ -390,6 +430,13 @@ pub(crate) fn embedding_bag_backward_with_budget(
         // The position belongs to the last preceding offset; partition
         // point skips all zero-length bags at the same offset.
         let lookup_steps = u64::from(offsets.len().ilog2()) + 2;
+        let single_destinations = if mode == EmbeddingBagMode::Mean {
+            // Cache the classification only on the exceptional path so
+            // each source occurrence has constant-time routing after lookup.
+            single_destination_bags(indices, offsets, budget)?
+        } else {
+            Vec::new()
+        };
         replay_embedding_scatter(
             indices,
             vocabulary,
@@ -401,7 +448,11 @@ pub(crate) fn embedding_bag_backward_with_budget(
                 let bag = offsets.partition_point(|&offset| offset <= selection) - 1;
                 let members = offsets[bag + 1] - offsets[bag];
                 let factor = if mode == EmbeddingBagMode::Mean {
-                    1.0 / members as f64
+                    if single_destinations[bag] {
+                        f64::from(u8::from(selection == offsets[bag]))
+                    } else {
+                        1.0 / members as f64
+                    }
                 } else {
                     1.0
                 };

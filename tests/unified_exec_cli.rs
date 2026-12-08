@@ -372,3 +372,101 @@ fn implicit_entry_accepts_a_file_symlink_but_not_a_dangling_one() {
     assert!(fallback.status.success(), "{fallback:?}");
     assert_eq!(fallback.stdout, b"root\n");
 }
+
+#[test]
+fn manifest_invocations_share_the_project_root_for_module_imports() {
+    let ws = Workspace::new();
+    ws.write(
+        "scarp.project",
+        r#"project "shared" { version: "0.1.0" entry: "src/app/main.srp" type: "application" dependencies {} }"#,
+    );
+    ws.write(
+        "src/app/main.srp",
+        "import \"../../shared/lib.srp\" as lib; print(lib.answer());",
+    );
+    ws.write(
+        "shared/lib.srp",
+        "pub pure funcra answer()->integer {return 42;}",
+    );
+
+    for args in [vec!["exec"], vec!["run", "."], vec!["launch", "."]] {
+        let output = cli(&ws.0, &args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(output.stdout, b"42\n");
+        assert!(output.stderr.is_empty());
+    }
+    let verify = cli(&ws.0, &["verify", "."]);
+    assert!(verify.status.success(), "{verify:?}");
+    assert!(verify.stdout.is_empty() && verify.stderr.is_empty());
+    for topic in ["modules", "symbols", "references"] {
+        let inspected = cli(&ws.0, &["inspect", topic, "--json", "."]);
+        assert!(inspected.status.success(), "{topic}: {inspected:?}");
+        assert!(inspected.stderr.is_empty());
+        let json = std::str::from_utf8(&inspected.stdout).unwrap();
+        assert!(json.contains("lib.srp"), "{topic}: {json}");
+    }
+
+    // A direct source-file invocation does not adopt an ambient project.
+    let explicit = cli(
+        &ws.0,
+        &["exec", "--diagnostic-format=json", "src/app/main.srp"],
+    );
+    assert_eq!(explicit.status.code(), Some(1));
+    assert!(explicit.stdout.is_empty());
+    assert!(std::str::from_utf8(&explicit.stderr)
+        .unwrap()
+        .contains("escapes the trusted source root"));
+
+    // Parent components may cross directories inside the project, never beyond it.
+    ws.write(
+        "src/app/main.srp",
+        "import \"../../../outside.srp\" as outside;",
+    );
+    let escaped = cli(&ws.0, &["exec", "--diagnostic-format=json"]);
+    assert_eq!(escaped.status.code(), Some(1));
+    assert!(escaped.stdout.is_empty());
+    assert!(std::str::from_utf8(&escaped.stderr)
+        .unwrap()
+        .contains("escapes the trusted source root"));
+}
+
+#[cfg(unix)]
+#[test]
+fn manifest_imports_canonicalize_symlinks_without_trusting_outside_targets() {
+    use std::os::unix::fs::symlink;
+
+    let project = Workspace::new();
+    let outside = Workspace::new();
+    outside.write("lib.srp", "pub pure funcra answer()->integer {return 99;}");
+    project.write(
+        "scarp.project",
+        r#"project "links" { version: "0.1.0" entry: "src/start.srp" type: "application" dependencies {} }"#,
+    );
+    project.write(
+        "src/main.srp",
+        "import \"../lib.srp\" as lib; print(lib.answer());",
+    );
+    project.write(
+        "shared/lib.srp",
+        "pub pure funcra answer()->integer {return 42;}",
+    );
+    symlink("main.srp", project.0.join("src/start.srp")).unwrap();
+    symlink("shared/lib.srp", project.0.join("lib.srp")).unwrap();
+
+    let output = cli(&project.0, &["exec", "."]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"42\n");
+    assert!(output.stderr.is_empty());
+
+    fs::remove_file(project.0.join("lib.srp")).unwrap();
+    symlink(outside.0.join("lib.srp"), project.0.join("lib.srp")).unwrap();
+    let escaped = cli(&project.0, &["verify", "--diagnostic-format=json", "."]);
+    assert_eq!(escaped.status.code(), Some(1));
+    assert!(escaped.stdout.is_empty());
+    let stderr = std::str::from_utf8(&escaped.stderr).unwrap();
+    assert!(
+        stderr.contains("canonical module path escapes the trusted source root"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(outside.0.to_str().unwrap()), "{stderr}");
+}

@@ -121,3 +121,32 @@ pub(super) fn sum_with_overflow_fallback(
     let (limbs, sign) = magnitude(&positive, &negative);
     finite_number(rounded_float(&limbs, sign), span)
 }
+
+/// Recover a cumulative scan at the first failed floating-point step. Replay
+/// the preceding terms once to recover their exact residual, then keep the
+/// same bounded bins for subsequent outputs in either traversal direction.
+pub(super) fn replay_scan_from(
+    terms: impl Iterator<Item = (usize, f64)>,
+    first_failed: usize,
+    output: &mut [FiniteFloat],
+    budget: &mut Budget,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    // Two bounded carry chains per value and eight word passes to initialize
+    // and round. Charge the replay plus the first repaired result up front.
+    let replay_work = WORDS as u64 * (2 * (first_failed as u64 + 1) + 8);
+    budget.charge(replay_work, span)?;
+    let mut positive = [0; WORDS];
+    let mut negative = [0; WORDS];
+    for (step, (index, value)) in terms.enumerate() {
+        if step > first_failed {
+            budget.charge(WORDS as u64 * (2 + 8), span)?;
+        }
+        accumulate(&mut positive, &mut negative, value);
+        if step >= first_failed {
+            let (limbs, sign) = magnitude(&positive, &negative);
+            output[index] = finite_number(rounded_float(&limbs, sign), span)?;
+        }
+    }
+    Ok(())
+}

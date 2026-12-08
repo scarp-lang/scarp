@@ -243,3 +243,108 @@ fn maximum_u128_modulus_needs_only_input_and_output_magnitude_bytes() {
         Kind::ExecutionLimit,
     );
 }
+
+#[test]
+fn bigint_index_matches_integer_type_entry_point_without_changing_old_signature() {
+    let source = r#"
+        pure funcra fib(n: bigint, m: bigint) -> bigint {
+            return bigint_fibonacci_mod_big(n,m);
+        }
+        bind w = bigint("18446744073709551557");
+        bind u = bigint("340282366920938463463374607431768211423");
+        bind m = bigint("1361129467683753853853498429727072845837");
+        print(fib(bigint("0"),w), fib(bigint("1"),bigint("1")));
+        print(fib(bigint("9223372036854775807"),w)==bigint_fibonacci_mod(9223372036854775807,w));
+        print(fib(bigint("9223372036854775807"),u)==bigint_fibonacci_mod(9223372036854775807,u));
+        print(fib(bigint("64"),m)==bigint_fibonacci_mod(64,m));
+    "#;
+    assert_eq!(
+        run(source, ExecutionOptions::default()),
+        "0 0\ntrue\ntrue\ntrue\n"
+    );
+    for expression in [
+        "bigint_fibonacci_mod_big(5,bigint(\"97\"))",
+        "bigint_fibonacci_mod_big(bigint(\"5\"),97)",
+        "bigint_fibonacci_mod_big(bigint(\"5\"))",
+        "bigint_fibonacci_mod(bigint(\"5\"),bigint(\"97\"))",
+    ] {
+        assert!(scarp::compile(&format!("print({expression});")).is_err());
+    }
+}
+
+#[test]
+fn bigint_index_boundaries_match_matrix_power_values() {
+    // Values are independently computed by powers of the matrix [[1,1],[1,0]].
+    // They cross the bit-conversion paths for both index and modulus.
+    let source = r#"
+        bind mod_w = bigint("18446744073709551557");
+        bind mod_u = bigint("340282366920938463463374607431768211423");
+        bind mod_b = bigint("1361129467683753853853498429727072845837");
+        bind before = bigint("340282366920938463463374607431768211455");
+        bind boundary = bigint("340282366920938463463374607431768211456");
+        bind after = bigint("340282366920938463463374607431768211457");
+        bind sparse = bigint("3138550867693340381917894711603833208060401094268872032261");
+        print(bigint_fibonacci_mod_big(bigint("9223372036854775808"),mod_w));
+        print(bigint_fibonacci_mod_big(before,mod_w),bigint_fibonacci_mod_big(before,mod_u));
+        print(bigint_fibonacci_mod_big(boundary,mod_w),bigint_fibonacci_mod_big(boundary,mod_b));
+        print(bigint_fibonacci_mod_big(after,mod_u),bigint_fibonacci_mod_big(after,mod_b));
+        print(bigint_fibonacci_mod_big(sparse,mod_w),bigint_fibonacci_mod_big(sparse,mod_b));
+        print(sparse == bigint("3138550867693340381917894711603833208060401094268872032261"));
+    "#;
+    let options = ExecutionOptions {
+        limits: ExecutionLimits {
+            max_steps: 10_000_000,
+            ..ExecutionLimits::default()
+        },
+        ..ExecutionOptions::default()
+    };
+    assert_eq!(
+        run(source, options),
+        concat!(
+            "15619440304087233861\n",
+            "431181406252422258 121842903226772379058175795349321492637\n",
+            "14791395611390392161 1323195648342950051309059328457162068743\n",
+            "167062753029521699255064452035440357574 1289332097335590305600281876491831918565\n",
+            "8777831912989339763 146226368624989850731825315257077933959\n",
+            "true\n"
+        )
+    );
+}
+
+#[test]
+fn bigint_index_validates_args_and_avoids_conversion_for_modulus_one() {
+    for (index, modulus, highlight) in [("-2", "1", "-2"), ("0", "0", "0"), ("2", "-17", "-17")] {
+        let source = format!(
+            r#"print("सीमा"); print(bigint_fibonacci_mod_big(bigint("{index}"),bigint("{modulus}")));"#
+        );
+        let diagnostic = reject(&source, ExecutionOptions::default(), Kind::NumericDomain);
+        let span = diagnostic.span;
+        assert_eq!(
+            &source[span.start..span.end],
+            format!(r#"bigint("{highlight}")"#)
+        );
+    }
+    let value = "340282366920938463463374607431768211456";
+    let source = format!(r#"print(bigint_fibonacci_mod_big(bigint("{value}"),bigint("1")));"#);
+    let options = ExecutionOptions {
+        max_bigint_bytes: 24,
+        max_bigint_digits: 39,
+        ..ExecutionOptions::default()
+    };
+    assert_eq!(run(&source, options), "0\n");
+    let source = format!(
+        r#"print("pending"); print(bigint_fibonacci_mod_big(bigint("{value}"),bigint("17")));"#
+    );
+    reject(&source, options, Kind::BigIntLimit);
+    reject(
+        &source,
+        ExecutionOptions {
+            limits: ExecutionLimits {
+                max_steps: 100,
+                ..ExecutionLimits::default()
+            },
+            ..ExecutionOptions::default()
+        },
+        Kind::ExecutionLimit,
+    );
+}

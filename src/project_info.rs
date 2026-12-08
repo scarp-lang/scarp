@@ -6,46 +6,31 @@
 use std::io::{self, Write};
 
 use super::project::ProjectInfo;
-
-pub(crate) fn quote_json(value: &str) -> String {
-    let mut quoted = String::with_capacity(value.len() + 2);
-    quoted.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => quoted.push_str("\\\""),
-            '\\' => quoted.push_str("\\\\"),
-            '\n' => quoted.push_str("\\n"),
-            '\r' => quoted.push_str("\\r"),
-            '\t' => quoted.push_str("\\t"),
-            ch if ch.is_control() => {
-                quoted.push_str(&format!("\\u{:04x}", ch as u32));
-            }
-            ch => quoted.push(ch),
-        }
-    }
-    quoted.push('"');
-    quoted
-}
+use crate::json::string;
 
 /// Stable schema 1 for tooling, or a readable summary for interactive use.
 /// Output includes only validated manifest fields and contained entry labels,
 /// never source code, absolute host paths or an inferred dependency graph.
 pub fn write(info: &ProjectInfo, stdout: &mut impl Write, json: bool) -> io::Result<()> {
     if json {
-        let version = info
-            .version
-            .as_deref()
-            .map(quote_json)
-            .unwrap_or_else(|| "null".to_owned());
-        writeln!(
-            stdout,
-            "{{\"schema_version\":1,\"name\":{},\"version\":{version},\"type\":{},\"entry\":{},\"manifest\":{},\"format\":{}}}",
-            quote_json(&info.name),
-            quote_json(&info.kind),
-            quote_json(&info.entry),
-            quote_json(info.manifest_filename),
-            quote_json(info.format),
-        )
+        stdout.write_all(b"{\"schema_version\":1,\"name\":")?;
+        string(stdout, &info.name)?;
+        stdout.write_all(b",\"version\":")?;
+        if let Some(version) = &info.version {
+            string(stdout, version)?;
+        } else {
+            stdout.write_all(b"null")?;
+        }
+        for (name, value) in [
+            ("type", info.kind.as_str()),
+            ("entry", info.entry.as_str()),
+            ("manifest", info.manifest_filename),
+            ("format", info.format),
+        ] {
+            write!(stdout, ",\"{name}\":")?;
+            string(stdout, value)?;
+        }
+        stdout.write_all(b"}\n")
     } else {
         writeln!(stdout, "Name: {}", info.name)?;
         writeln!(
@@ -90,7 +75,6 @@ mod tests {
         assert!(text.contains("\"name\":\"unicode हिंदी \\\"quoted\\\"\""));
         assert!(text.starts_with("{\"schema_version\":1,"));
         assert!(text.ends_with("}\n"));
-        assert_eq!(quote_json("a\nb\t\r\u{0001}"), "\"a\\nb\\t\\r\\u0001\"");
     }
 
     #[test]

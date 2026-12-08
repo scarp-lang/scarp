@@ -36,6 +36,34 @@ pub(super) fn evaluate(
             [argument_span(0), argument_span(1)],
         )
         .map(Value::BigInt),
+        Builtin::BigIntFibonacciModBig => BigInt::fibonacci_mod_big(
+            args[0].as_bigint().expect("typed bigint"),
+            args[1].as_bigint().expect("typed bigint"),
+            budget,
+            span,
+            [argument_span(0), argument_span(1)],
+        )
+        .map(Value::BigInt),
+        Builtin::BigIntBinomialBig => args[0]
+            .as_bigint()
+            .expect("typed bigint")
+            .binomial_big(
+                args[1].as_integer().expect("typed integer"),
+                budget,
+                span,
+                [argument_span(0), argument_span(1)],
+            )
+            .map(Value::BigInt),
+        Builtin::BigIntPermutationBig => args[0]
+            .as_bigint()
+            .expect("typed bigint")
+            .permutation_big(
+                args[1].as_integer().expect("typed integer"),
+                budget,
+                span,
+                [argument_span(0), argument_span(1)],
+            )
+            .map(Value::BigInt),
         Builtin::BigIntBinomial | Builtin::BigIntPermutation => {
             let n = args[0].as_integer().expect("typed integer");
             let k = args[1].as_integer().expect("typed integer");
@@ -80,6 +108,25 @@ pub(super) fn evaluate(
             .expect("typed bigint")
             .mod_inverse(args[1].as_bigint().expect("typed bigint"), budget, span)
             .map(Value::BigInt),
+        Builtin::BigIntMulMod => args[0]
+            .as_bigint()
+            .expect("typed bigint")
+            .multiply_mod(
+                args[1].as_bigint().expect("typed bigint"),
+                args[2].as_bigint().expect("typed bigint"),
+                budget,
+                span,
+                [argument_span(0), argument_span(1), argument_span(2)],
+            )
+            .map(Value::BigInt),
+        Builtin::BigIntFactorialMod => BigInt::factorial_mod(
+            args[0].as_integer().expect("typed integer"),
+            args[1].as_bigint().expect("typed bigint"),
+            budget,
+            span,
+            [argument_span(0), argument_span(1)],
+        )
+        .map(Value::BigInt),
         Builtin::BigIntFactorial => BigInt::factorial(
             args[0].as_integer().expect("typed integer"),
             budget,
@@ -121,6 +168,17 @@ pub(super) fn evaluate(
                 args[1].as_bigint().expect("typed bigint"),
                 budget,
                 span,
+                argument_span(1),
+            )
+            .map(Value::Integer),
+        Builtin::BigIntFactorValuation => args[0]
+            .as_bigint()
+            .expect("typed bigint")
+            .factor_valuation(
+                args[1].as_bigint().expect("typed bigint"),
+                budget,
+                span,
+                argument_span(0),
                 argument_span(1),
             )
             .map(Value::Integer),

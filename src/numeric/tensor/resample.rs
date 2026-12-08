@@ -8,10 +8,10 @@ use crate::{
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     limits::Budget,
     numeric::{buffer, domain, length_error},
-    value::{finite_number, NumericTensor, MAX_VECTOR_LENGTH},
+    value::{finite_number, FiniteFloat, NumericTensor, MAX_VECTOR_LENGTH},
 };
 
-use super::{finish, TensorLimits};
+use super::{exact_sum::sum_with_overflow_fallback, finish, linear::exact_products, TensorLimits};
 
 fn shape_error(message: &str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::VectorLength, Span::default(), message)
@@ -179,21 +179,116 @@ pub(crate) fn resize_linear_backward_with_budget(
     let zero = finite_number(0.0, Span::default())?;
     let mut output = buffer(input_count, budget, Span::default())?;
     output.resize(input_count, zero);
-    for plane in 0..planes {
-        let source_base = plane * output_length;
-        let destination_base = plane * input_length;
-        for index in 0..output_length {
-            let p = interpolation(input_length, output_length, index, align_corners);
-            let g = upstream.cells()[source_base + index].get();
-            let low = g * (1.0 - p.high_weight);
-            let high = g * p.high_weight;
-            let low_index = destination_base + p.low;
-            let high_index = destination_base + p.high;
-            output[low_index] = finite_number(output[low_index].get() + low, Span::default())?;
-            output[high_index] = finite_number(output[high_index].get() + high, Span::default())?;
+    if upstream.is_empty() {
+        return finish(output, original_shape);
+    }
+    for (source, destination) in upstream
+        .cells()
+        .chunks_exact(output_length)
+        .zip(output.chunks_exact_mut(input_length))
+    {
+        if !scatter_linear_adjoint(source, destination, align_corners) {
+            replay_linear_adjoint(source, destination, align_corners, budget)?;
         }
     }
     finish(output, original_shape)
+}
+
+// Preserve the existing accumulation order and rounding for normal inputs.
+fn scatter_linear_adjoint(
+    source: &[FiniteFloat],
+    destination: &mut [FiniteFloat],
+    align_corners: bool,
+) -> bool {
+    let width = destination.len();
+    for (index, gradient) in source.iter().enumerate() {
+        let p = interpolation(width, source.len(), index, align_corners);
+        let g = gradient.get();
+        for (cell, weight) in [(p.low, 1.0 - p.high_weight), (p.high, p.high_weight)] {
+            let Some(value) = FiniteFloat::new(destination[cell].get() + g * weight) else {
+                return false;
+            };
+            destination[cell] = value;
+        }
+    }
+    true
+}
+
+fn first_matching_index(length: usize, mut predicate: impl FnMut(usize) -> bool) -> usize {
+    let mut low = 0;
+    let mut high = length;
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if predicate(middle) {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    low
+}
+
+fn replay_linear_adjoint(
+    source: &[FiniteFloat],
+    destination: &mut [FiniteFloat],
+    align_corners: bool,
+    budget: &mut Budget,
+) -> Result<(), Diagnostic> {
+    let span = Span::default();
+    let width = destination.len();
+    // Monotonic adjacent neighbors bound every cell's contributing outputs to
+    // one interval. Two binary searches per input cell and at most twice the
+    // number of output cells keep the exceptional path bounded without a
+    // gradient-sized temporary or a dense matrix.
+    let search_steps = 2 * (u64::from(source.len().ilog2()) + 1);
+    budget.charge(
+        width as u64 * (8 * search_steps + 4) + 24 * source.len() as u64,
+        span,
+    )?;
+    for (cell, destination) in destination.iter_mut().enumerate() {
+        let range = axis_cover(width, source.len(), cell, align_corners);
+        let terms = || {
+            range.clone().map(|index| {
+                let p = interpolation(width, source.len(), index, align_corners);
+                (source[index].get(), stencil_weight(p, cell))
+            })
+        };
+        let mut sum = Some(0.0_f64);
+        for (gradient, weight) in terms() {
+            let result = sum.expect("stop at first overflowing prefix") + gradient * weight;
+            sum = result.is_finite().then_some(result);
+            if sum.is_none() {
+                break;
+            }
+        }
+        let value = match sum {
+            Some(value) => value,
+            None => exact_products::bounded_dot_terms(terms(), range.len(), budget)?,
+        };
+        *destination = finite_number(value, span)?;
+    }
+    Ok(())
+}
+
+fn axis_cover(
+    input: usize,
+    output: usize,
+    cell: usize,
+    align_corners: bool,
+) -> std::ops::Range<usize> {
+    let position = |i| interpolation(input, output, i, align_corners);
+    let start = first_matching_index(output, |i| position(i).high >= cell);
+    let end = first_matching_index(output, |i| position(i).low > cell);
+    start..end
+}
+
+fn stencil_weight(position: Interpolation, input_cell: usize) -> f64 {
+    if input_cell == position.low {
+        1.0 - position.high_weight
+    } else {
+        debug_assert_eq!(input_cell, position.high);
+        position.high_weight
+    }
 }
 
 pub fn resize_bilinear(
@@ -319,32 +414,117 @@ pub(crate) fn resize_bilinear_backward_with_budget(
     let zero = finite_number(0.0, Span::default())?;
     let mut output = buffer(input_count, budget, Span::default())?;
     output.resize(input_count, zero);
+    if upstream.is_empty() {
+        return finish(output, original_shape);
+    }
     let input_plane = input_height * input_width;
     let output_plane = output_height * output_width;
-    for plane in 0..planes {
-        let destination_base = plane * input_plane;
-        let source_base = plane * output_plane;
-        for y in 0..output_height {
-            let py = interpolation(input_height, output_height, y, align_corners);
-            let wy = [1.0 - py.high_weight, py.high_weight];
-            let ys = [py.low, py.high];
-            for x in 0..output_width {
-                let px = interpolation(input_width, output_width, x, align_corners);
-                let wx = [1.0 - px.high_weight, px.high_weight];
-                let xs = [px.low, px.high];
-                let g = upstream.cells()[source_base + y * output_width + x].get();
-                for yi in 0..2 {
-                    for xi in 0..2 {
-                        let destination = destination_base + ys[yi] * input_width + xs[xi];
-                        let contribution = g * wy[yi] * wx[xi];
-                        output[destination] = finite_number(
-                            output[destination].get() + contribution,
-                            Span::default(),
-                        )?;
+    let geometry = BilinearAdjoint {
+        input: [input_height, input_width],
+        output: [output_height, output_width],
+        align_corners,
+    };
+    for (source, destination) in upstream
+        .cells()
+        .chunks_exact(output_plane)
+        .zip(output.chunks_exact_mut(input_plane))
+    {
+        if !geometry.scatter(source, destination) {
+            geometry.replay(source, destination, budget)?;
+        }
+    }
+    finish(output, original_shape)
+}
+
+struct BilinearAdjoint {
+    input: [usize; 2],
+    output: [usize; 2],
+    align_corners: bool,
+}
+
+impl BilinearAdjoint {
+    fn position(&self, axis: usize, index: usize) -> Interpolation {
+        interpolation(
+            self.input[axis],
+            self.output[axis],
+            index,
+            self.align_corners,
+        )
+    }
+
+    fn scatter(&self, source: &[FiniteFloat], destination: &mut [FiniteFloat]) -> bool {
+        for (y, row) in source.chunks_exact(self.output[1]).enumerate() {
+            let py = self.position(0, y);
+            for (x, gradient) in row.iter().enumerate() {
+                let px = self.position(1, x);
+                for (iy, wy) in [(py.low, 1.0 - py.high_weight), (py.high, py.high_weight)] {
+                    let vertical = gradient.get() * wy;
+                    for (ix, wx) in [(px.low, 1.0 - px.high_weight), (px.high, px.high_weight)] {
+                        let index = iy * self.input[1] + ix;
+                        let Some(value) =
+                            FiniteFloat::new(destination[index].get() + vertical * wx)
+                        else {
+                            return false;
+                        };
+                        destination[index] = value;
                     }
                 }
             }
         }
+        true
     }
-    finish(output, original_shape)
+
+    fn replay(
+        &self,
+        source: &[FiniteFloat],
+        destination: &mut [FiniteFloat],
+        budget: &mut Budget,
+    ) -> Result<(), Diagnostic> {
+        let span = Span::default();
+        let coverage = |axis, cell| {
+            axis_cover(
+                self.input[axis],
+                self.output[axis],
+                cell,
+                self.align_corners,
+            )
+        };
+        let searches = 2 * (u64::from(self.output[0].ilog2() + self.output[1].ilog2()) + 2);
+        // The Cartesian product of two monotone axis covers visits at
+        // most four destinations per output sample. Charge every search,
+        // walk and potential sum before retrying; no dense stencil table
+        // or additional tensor payload is needed.
+        budget.charge(
+            destination.len() as u64 * (8 * searches + 6) + source.len() as u64 * 64,
+            span,
+        )?;
+        for (index, destination) in destination.iter_mut().enumerate() {
+            let (iy, ix) = (index / self.input[1], index % self.input[1]);
+            let rows = coverage(0, iy);
+            let columns = coverage(1, ix);
+            let width = columns.len();
+            let terms = || {
+                (0..rows.len() * width).map(|offset| {
+                    let y = rows.start + offset / width;
+                    let x = columns.start + offset % width;
+                    let wy = stencil_weight(self.position(0, y), iy);
+                    let wx = stencil_weight(self.position(1, x), ix);
+                    let gradient = source[y * self.output[1] + x].get();
+                    (gradient * wy) * wx
+                })
+            };
+            // Reproduce ordinary source-order arithmetic when it was
+            // already finite. Otherwise sum the same finite stencil terms
+            // without a transient overflow in their running accumulator.
+            let ordinary = terms().try_fold(0.0, |sum, term| {
+                let value = sum + term;
+                value.is_finite().then_some(value)
+            });
+            *destination = match ordinary {
+                Some(value) => finite_number(value, span)?,
+                None => sum_with_overflow_fallback(terms(), budget, span)?,
+            };
+        }
+        Ok(())
+    }
 }

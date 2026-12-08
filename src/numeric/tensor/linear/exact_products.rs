@@ -2,7 +2,8 @@
 //!
 //! Every finite binary64 is an integer significand times at least 2^-1074.
 //! Products therefore share a 2^-2148 unit and have at most 4,196 bits.
-//! At most 65,536 products add at most 16 bits, fitting in 66 limbs.
+//! A pairwise difference may contribute two products for each of 65,536
+//! terms. The extra 17 bits of carry room fit in the same 66 limbs.
 
 use std::cmp::Ordering;
 
@@ -146,8 +147,19 @@ pub(in crate::numeric::tensor) fn scaled_dot_terms(
     exact_dot(terms, count, PostScale::Binary(scale), budget)
 }
 
+/// Compute twice the exact dot of expanded (g*x, -g*y) terms.
+/// One output cell may have at most two terms per bounded tensor cell.
+pub(in crate::numeric::tensor) fn doubled_dot_terms(
+    terms: impl Iterator<Item = (f64, f64)>,
+    upper_bound: usize,
+    budget: &mut Budget,
+) -> Result<f64, Diagnostic> {
+    exact_dot(terms, upper_bound, PostScale::Doubled, budget)
+}
+
 enum PostScale {
     Unscaled,
+    Doubled,
     Binary(f64),
     IntegerDivisor(usize),
 }
@@ -238,7 +250,12 @@ fn exact_dot(
     scale: PostScale,
     budget: &mut Budget,
 ) -> Result<f64, Diagnostic> {
-    debug_assert!(upper_bound <= MAX_VECTOR_LENGTH);
+    let terms_per_cell = if matches!(scale, PostScale::Doubled) {
+        2
+    } else {
+        1
+    };
+    debug_assert!(upper_bound <= terms_per_cell * MAX_VECTOR_LENGTH);
     // Charge the bounded carry walks, accumulator initialization and final
     // comparison/subtraction/rounding before starting the exceptional replay.
     budget.charge(
@@ -273,6 +290,9 @@ fn exact_dot(
     };
     let scale = match scale {
         PostScale::Unscaled => return Ok(round(&magnitude, negative, 1074, false)),
+        // Doubling changes the smallest representable unit by one bit in
+        // this fixed-scale accumulator, without rounding at the old scale.
+        PostScale::Doubled => return Ok(round(&magnitude, negative, 1073, false)),
         PostScale::Binary(scale) => scale,
         PostScale::IntegerDivisor(divisor) => {
             let divisor = divisor as u128;
@@ -329,6 +349,37 @@ mod tests {
         assert_eq!(run(&[large, tiny, -large], &[2.0, 1.0, 2.0]), tiny);
         assert_eq!(run(&[-tiny], &[0.5]).to_bits(), (-0.0_f64).to_bits());
         assert_eq!(run(&[-tiny, -tiny], &[0.5, 0.5]), -tiny);
+    }
+
+    #[test]
+    fn doubled_replay_handles_maximum_product_count_and_rounds_once() {
+        let count = 2 * MAX_VECTOR_LENGTH;
+        let half = count / 2;
+        let tiny = f64::from_bits(1);
+        let terms = || {
+            (0..count).map(|index| match index {
+                i if i < half - 1 => (f64::MAX, f64::MAX),
+                i if i < count - 2 => (-f64::MAX, f64::MAX),
+                _ => (tiny, 0.25),
+            })
+        };
+        let steps = (count as u64 + 3) * (3 * LIMBS as u64 + 20);
+        for max_steps in [steps, steps - 1] {
+            let mut budget = crate::numeric::tensor::TensorLimits {
+                max_steps,
+                max_vector_bytes: 0,
+            }
+            .budget();
+            let result = doubled_dot_terms(terms(), count, &mut budget);
+            if max_steps == steps {
+                assert_eq!(result.unwrap().to_bits(), tiny.to_bits());
+            } else {
+                assert_eq!(
+                    result.unwrap_err().kind,
+                    crate::diagnostics::DiagnosticKind::ExecutionLimit,
+                );
+            }
+        }
     }
 
     #[test]

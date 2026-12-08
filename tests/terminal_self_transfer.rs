@@ -97,7 +97,11 @@ fn postconditions_keep_independent_frames_and_run_on_each_return() {
 
 #[test]
 fn expressions_with_work_after_self_call_are_not_terminal() {
-    for recursive_return in ["return 1 + walk(n - 1);", "return (walk(n - 1));"] {
+    for recursive_return in [
+        "return 1 + walk(n - 1);",
+        "return 2 * (walk(n - 1));",
+        "return -walk(n - 1);",
+    ] {
         let source = format!("pure funcra walk(n: integer) -> integer {{ if n == 0 {{ return 0; }} {recursive_return} }} print(walk(2));");
         failure(
             &source,
@@ -108,6 +112,22 @@ fn expressions_with_work_after_self_call_are_not_terminal() {
             DiagnosticKind::CallLimit,
         );
     }
+}
+
+#[test]
+fn parenthesized_self_call_forwards_without_a_pending_operation() {
+    let source = "pure funcra walk(n: integer, total: integer = 0) -> integer { if n == 0 { return total; } return ((walk(n - 1, total + 1))); } print(walk(400));";
+    assert_eq!(
+        evaluate(
+            source,
+            ExecutionOptions {
+                max_call_depth: 1,
+                max_calls: 401,
+                ..ExecutionOptions::default()
+            },
+        ),
+        b"400\n"
+    );
 }
 
 #[test]

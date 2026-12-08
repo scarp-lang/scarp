@@ -83,8 +83,12 @@ runtime binding, not a folded library constant.
 | `bigint_pow_mod(x, exponent, modulus)` | Nonnegative residue for a nonnegative integer exponent and strictly positive BigInt modulus. Uses variable-time arithmetic. |
 | `bigint_pow_mod_big(x, exponent, modulus)` | Nonnegative residue for a nonnegative BigInt exponent and strictly positive BigInt modulus. Uses variable-time arithmetic. |
 | `bigint_divmod(a,b)` | `tuple<bigint,bigint>` with truncating quotient and dividend-signed remainder. Divisor must be nonzero. |
+| `bigint_divmod_euclidean(a,b)` | `tuple<bigint,bigint>` with `a=b*q+r` and `0 <= r < abs(b)`, including for a negative divisor. The divisor must be nonzero; ordinary `bigint_divmod` remains truncating. |
 | `bigint_extended_gcd(a,b)` | `tuple<bigint,bigint,bigint>` holding `(g,x,y)` with `g >= 0` and `a*x+b*y == g`. Both zero returns `(0,0,0)`. |
 | `bigint_crt(a,m,b,n)` | `tuple<bigint,bigint>` holding the least nonnegative value congruent to `a` modulo `m` and to `b` modulo `n`, and the positive period `lcm(m,n)`. Moduli must be positive, and inconsistent pairs report a numeric domain diagnostic. |
+| `bigint_solve_linear_congruence(a,b,m)` | `tuple<bigint,bigint>` containing the least nonnegative solution and its positive period for `a*x ≡ b (mod m)`. The modulus must be positive. No solution unless `gcd(a,m)` divides `b`; otherwise the period is `m/gcd(a,m)`. If every integer solves the congruence, returns `(0, 1)`. |
+| `bigint_geometric_mod(base,count,m)` | `tuple<bigint,bigint>` holding the canonical residues of `base^count` and the sum of powers from exponent zero through `count-1`. `count` is a nonnegative bigint, `m` is positive, and the zero-term sum is zero. Works with composite moduli and does not require an inverse of `base-1`. |
+| `bigint_recurrence2_mod(n,f0,f1,a,b,m)` | `tuple<bigint,bigint>` holding the canonical residues of `F(n)` and `F(n+1)`, for `F(0)=f0`, `F(1)=f1`, and `F(k+2)=a*F(k+1)+b*F(k)`. All inputs are bigint; the index is nonnegative, modulus positive, and seeds and coefficients may be signed. Works with composite moduli. |
 
 Radix parsing checks both the original digit count and the result’s decimal
 digit count against `--max-bigint-digits`. Radix formatting pays text allocation
@@ -103,6 +107,23 @@ The algorithm uses quadratic reciprocity and bounded remainder operations,
 not factorization. For an odd prime denominator it gives the Legendre symbol.
 For a composite denominator, a result of `1` alone does **not** establish
 that the numerator is a quadratic residue. The operation is variable-time.
+
+### Factor valuation (development)
+
+`bigint_factor_valuation(n, factor) -> integer` returns the largest
+nonnegative exponent `e` for which `factor^e` divides `abs(n)`.
+The signed input must be nonzero, and the factor must be at least 2.
+Composite factors are supported without factoring either argument.
+
+```scarp
+print(bigint_factor_valuation(bigint("-216"), bigint("6"))); // 3
+print(bigint_factor_valuation(bigint("216"), bigint("12"))); // 1
+print(bigint_factor_valuation(bigint("7"), bigint("2"))); // 0
+```
+
+The implementation uses exact division and no floating-point estimates.
+Large operands use powers of the factor to remove blocks of divisibility.
+All intermediate limbs and arithmetic work count against the usual limits.
 
 ### Powers with BigInt exponents
 
@@ -157,16 +178,29 @@ print(bigint_is_prime(bigint("97"))); // true
 ```
 
 Primality up to 2^64-1 uses deterministic Miller–Rabin with seven
-established witnesses. Above this bound, exact primality first uses
-the probable-prime screen and then performs budgeted trial division if
-necessary. A true probable-prime result above the unsigned 64-bit range
+established witnesses. For larger inputs below
+`3317044064679887385961981`, exact primality uses the first thirteen
+prime witnesses, with the deterministic bound proved by
+[Sorenson and Webster](https://doi.org/10.1090/mcom/3134). The bound
+itself is composite. Above it, exact primality first uses the
+probable-prime screen and then budgeted trial division if necessary. A true probable-prime result above the unsigned 64-bit range
 is not a primality proof or a cryptographic assurance; bases are fixed,
 not randomly selected. Exact primality may report a resource diagnostic
 rather than completing a very large proof. All intermediate products,
 scratch and work obey existing quotas. These algorithms are not
 constant-time.
 
-Factorial uses a balanced product tree. The nth root uses binary search
+For signed products, `bigint_mul_mod(a, b, m)` takes three `bigint`
+values and returns the canonical residue in `[0, m)` for positive `m`.
+It can operate under a digit limit that does not admit the full product.
+The operation is bounded and variable-time; it is not a constant-time
+cryptographic primitive.
+
+Factorial uses a balanced product tree. For a remainder without constructing
+the full factorial, `bigint_factorial_mod(n, m)` takes a nonnegative
+`integer` index and a positive `bigint` modulus. It returns the canonical
+residue in `[0, m)` and remains subject to work and allocation limits.
+The nth root uses binary search
 with bounded exponentiation comparisons and the existing square-root
 kernel for degree two. Zero is outside the domain of log2 and trailing
 zeros; negative radicands are rejected. Digit count and sign/parity
@@ -182,8 +216,11 @@ cargo test --locked --offline --test bigint_utilities
 | --- | --- | --- |
 | `bigint_fibonacci(n)` | integer → bigint | F(0)=0, F(1)=1; nonnegative index. |
 | `bigint_fibonacci_mod(n, m)` | integer, bigint → bigint | Exact F(n) modulo positive m; 0 ≤ result < m. |
+| `bigint_fibonacci_mod_big(n, m)` | bigint, bigint → bigint | Same residue with a nonnegative BigInt index beyond the integer range. |
 | `bigint_binomial(n,k)` | integer, integer → bigint | Exact combinations for 0 <= k <= n. |
+| `bigint_binomial_big(n,k)` | bigint, integer → bigint | Same exact combinations with a wide nonnegative upper argument. The result must fit the configured BigInt digit, work and allocation limits. |
 | `bigint_permutation(n,k)` | integer, integer → bigint | Ordered selections for 0 <= k <= n. |
+| `bigint_permutation_big(n,k)` | bigint, integer → bigint | Ordered selections with an arbitrarily wide nonnegative `n`; requires `0 <= k <= n` and budgets the exact product. |
 | `bigint_next_prime(n)` | bigint → bigint | Smallest proven prime strictly greater than n. |
 | `bigint_is_perfect_square(n)` | bigint → boolean | True for zero and nonnegative perfect squares; false for negatives. |
 | `bigint_is_power_of_two(n)` | bigint → boolean | True only for positive integer powers of two, including 1. |
@@ -192,10 +229,14 @@ cargo test --locked --offline --test bigint_utilities
 | `bigint_min(a,b)`, `bigint_max(a,b)` | bigint, bigint → bigint | Signed ordering, returning a shared immutable operand. |
 | `bigint_mod_inverse(a,m)` | bigint, bigint → bigint | Least nonnegative inverse; m > 1 and gcd(a,m)=1 required. |
 | `bigint_ratio_cmp(a,b,c,d)` | bigint, bigint, bigint, bigint → integer | Exact ordering of `a/b` and `c/d` as -1, 0 or 1. Denominators may be negative but not zero. The continued-fraction comparison never forms a cross product. |
+| `bigint_best_ratio(n,d,cap)` | bigint, bigint, bigint → tuple<bigint,bigint> | Closest reduced rational to `n/d` with a positive denominator no larger than `cap`. Ties favor the smaller denominator, then the smaller magnitude. Requires `d != 0` and `cap > 0`. No floating-point arithmetic is used. |
+| `bigint_log_split(x,base)` | bigint, bigint → tuple<bigint,bigint> | Exact integer logarithm and fitting power `(e,p)`: `p = base^e <= x < base^(e+1)`. Requires `x > 0` and `base >= 2`. Does not use floating point or construct an oversized threshold power. |
+| `bigint_reconstruct_ratio(x,m,a,b)` | bigint, bigint, bigint, bigint → tuple<bigint,bigint> | Unique reduced `(n,d)` satisfying `n ≡ x*d (mod m)`, `abs(n) <= a` and `1 <= d <= b`. Requires positive `m,a,b` and `2*a*b < m`. A missing reconstruction or invalid bounds raise E0034. The residue may be signed and the modulus need not be prime. |
 
 ```scarp
 print(bigint_fibonacci(100)); // 354224848179261915075
 print(bigint_fibonacci_mod(9223372036854775807, bigint("17"))); // 13
+print(bigint_fibonacci_mod_big(bigint("340282366920938463463374607431768211456"), bigint("97"))); // 3
 print(bigint_binomial(10, 3)); // 120
 print(bigint_permutation(10, 3)); // 720
 print(bigint_next_prime(bigint("100"))); // 101

@@ -39,7 +39,7 @@ fn multiple_bare_tensor_axes_propagate_float_context_in_row_major_order() {
 }
 
 #[test]
-fn scalar_cell_inference_honors_imports_and_does_not_invent_a_list_element_type() {
+fn scalar_cell_inference_honors_imports() {
     let mut loader = MemorySourceLoader::new();
     loader.insert("cells.srp", format!("pub {INFER}")).unwrap();
     loader
@@ -60,13 +60,27 @@ fn scalar_cell_inference_honors_imports_and_does_not_invent_a_list_element_type(
         .unwrap();
     assert_eq!(out, b"6.0\n");
     assert!(err.is_empty());
+}
+
+#[test]
+fn list_cells_use_concrete_conditional_peers_but_do_not_invent_a_type() {
+    // Unlike infer_cell, empty_cells is safe to execute when the false
+    // result is selected. Check both results, not just static acceptance.
+    let source = r#"
+        pure funcra empty_cells<T>() -> list<T> { return [list: <T>]; }
+        pure funcra cell_count(use_value: boolean) -> integer {
+            bind values = [list: if use_value { [list: 4] } else { empty_cells() }];
+            return list_len(values[0]);
+        }
+        print(cell_count(true), cell_count(false));
+    "#;
+    assert_eq!(run(source), b"1 0\n");
 
     let unconstrained =
-        format!("{INFER}bind values = [list: if true {{ 4 }} else {{ infer_cell() }}];");
-    assert_eq!(
-        scarp::compile(&unconstrained).unwrap_err().kind,
-        DiagnosticKind::GenericArguments
-    );
+        format!("{INFER}bind values = [list: if true {{ infer_cell() }} else {{ infer_cell() }}];");
+    let error = scarp::compile(&unconstrained).unwrap_err();
+    assert_eq!(error.kind, DiagnosticKind::GenericArguments);
+    assert!(error.message.contains("cannot infer type parameter T"));
 }
 
 #[test]

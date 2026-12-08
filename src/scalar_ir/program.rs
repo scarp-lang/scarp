@@ -14,7 +14,8 @@ use crate::{
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     native_platform::{NativeIntrinsic, NativeProfile, NativeStatement},
     resolver::{
-        DestructureStep, ResolvedArgument, ResolvedCall, ResolvedProgram, ResolvedStatement,
+        DestructureStep, ResolvedArgument, ResolvedCall, ResolvedContract, ResolvedProgram,
+        ResolvedStatement,
     },
     types::{TypeId, TypeKind, TypeRegistry},
     value::ValueType,
@@ -65,6 +66,11 @@ fn discardable_user_call(
 }
 
 type FunctionFrame<'a> = (&'a [Range<usize>], &'a TypeRegistry, &'a [TypeId]);
+
+struct FunctionContracts<'a> {
+    clauses: &'a [ResolvedContract],
+    result_slot: Option<usize>,
+}
 
 const MAX_PATTERN_WORK: u8 = 127;
 
@@ -162,6 +168,14 @@ pub(in crate::scalar_ir) enum ProgramOp {
     Return {
         value: ScalarExpressionIr,
     },
+    ReturnThrough {
+        value: ScalarExpressionIr,
+        slot: usize,
+        target: usize,
+    },
+    ReturnResult {
+        slot: usize,
+    },
     Store {
         slot: usize,
         value: ScalarExpressionIr,
@@ -204,8 +218,19 @@ pub(in crate::scalar_ir) enum ProgramOp {
     Assert {
         condition: ScalarExpressionIr,
     },
+    Require {
+        condition: ScalarExpressionIr,
+    },
+    Ensure {
+        condition: ScalarExpressionIr,
+    },
     Jump {
         target: usize,
+    },
+    MatchBoolean {
+        value: ScalarExpressionIr,
+        on_false: usize,
+        on_true: usize,
     },
     MatchInteger {
         value: ScalarExpressionIr,
@@ -225,21 +250,38 @@ pub(in crate::scalar_ir) enum ProgramOp {
     PrintLiteral {
         text: Vec<u8>,
     },
+    // Only the C11 script verifier admits this output shape. ELF/UEFI
+    // emitters keep their existing target-specific output limits.
+    C11Output {
+        arguments: Vec<C11OutputArgument>,
+        newline: bool,
+    },
     NativeStatement(NativeStatement),
     Evaluate {
         value: ScalarExpressionIr,
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::scalar_ir) enum C11OutputArgument {
+    Scalar(ScalarExpressionIr),
+    Literal(Vec<u8>),
+}
+
 impl ProgramOp {
     fn successors(&self, pc: usize) -> impl Iterator<Item = usize> + '_ {
         let mut cases: &[(i64, usize)] = &[];
         let ordinary = match self {
-            Self::Return { .. } => [None, None],
-            Self::Jump { target } | Self::LoopControl { target, .. } => [Some(*target), None],
+            Self::Return { .. } | Self::ReturnResult { .. } => [None, None],
+            Self::Jump { target }
+            | Self::LoopControl { target, .. }
+            | Self::ReturnThrough { target, .. } => [Some(*target), None],
             Self::JumpIfFalse { target, .. } | Self::RepeatGuard { target, .. } => {
                 [Some(pc + 1), Some(*target)]
             }
+            Self::MatchBoolean {
+                on_false, on_true, ..
+            } => [Some(*on_false), Some(*on_true)],
             Self::MatchInteger {
                 cases: arms,
                 otherwise,
@@ -259,6 +301,7 @@ impl ProgramOp {
     pub(super) fn expression(&self) -> Option<&ScalarExpressionIr> {
         match self {
             Self::Return { value }
+            | Self::ReturnThrough { value, .. }
             | Self::Store { value, .. }
             | Self::Destructure { value, .. }
             | Self::TupleSet { value, .. }
@@ -268,6 +311,9 @@ impl ProgramOp {
                 condition: value, ..
             }
             | Self::Assert { condition: value }
+            | Self::Require { condition: value }
+            | Self::Ensure { condition: value }
+            | Self::MatchBoolean { value, .. }
             | Self::MatchInteger { value, .. }
             | Self::PrintValue { value }
             | Self::Evaluate { value } => Some(value),
@@ -294,7 +340,7 @@ impl ScalarProgramIr {
             .iter()
             .map(|kind| kind.as_primitive().ok_or_else(|| invalid(Span::default())))
             .collect::<Result<Vec<_>, _>>()?;
-        Self::lower_operations(slots, &program.statements, None, false, None, None)
+        Self::lower_operations(slots, &program.statements, None, false, None, None, None)
     }
 
     pub(super) fn lower_integer_function(
@@ -364,8 +410,12 @@ impl ScalarProgramIr {
                 return Err(unsupported(parameter.span));
             }
         }
-        if let Some(contract) = signature.contracts.first() {
-            return Err(unsupported(contract.span));
+        for contract in &function.contracts {
+            // Contracts are limited to the opt-in single-function backend;
+            // call graph discovery does not support contract calls.
+            if !bounded || profile != NativeProfile::Scalar || call_targets.is_some() {
+                return Err(unsupported(contract.span));
+            }
         }
         let len = function.statements.len();
         for (pc, step) in function.statements.iter().enumerate() {
@@ -381,6 +431,10 @@ impl ScalarProgramIr {
                 ResolvedStatement::RepeatInit { .. } | ResolvedStatement::RepeatNext { .. }
                     if bounded => {}
                 ResolvedStatement::RepeatGuard { target, .. } if bounded && *target <= len => {}
+                ResolvedStatement::Match { value, .. }
+                    if bounded
+                        && profile == NativeProfile::Scalar
+                        && value.kind == ValueType::Boolean => {}
                 ResolvedStatement::MatchLiteral { value, .. }
                     if bounded
                         && profile == NativeProfile::Scalar
@@ -428,6 +482,10 @@ impl ScalarProgramIr {
             bounded,
             call_targets,
             bounded.then_some((&ranges, registry, &function.slot_types)),
+            Some(FunctionContracts {
+                clauses: &function.contracts,
+                result_slot: function.result_slot,
+            }),
         )
     }
 
@@ -438,17 +496,78 @@ impl ScalarProgramIr {
         bounded: bool,
         call_targets: Option<&super::CallTargets>,
         frame: Option<FunctionFrame<'_>>,
+        contracts: Option<FunctionContracts<'_>>,
     ) -> Result<Self, Diagnostic> {
-        if slots.len() > MAX_PROGRAM_SLOTS || operations.len() > MAX_PROGRAM_STEPS {
+        let clauses = contracts.as_ref().map_or(&[][..], |plan| plan.clauses);
+        let requirements = clauses
+            .iter()
+            .filter(|clause| !clause.postcondition)
+            .count();
+        let has_ensures = requirements < clauses.len();
+        let operation_count = operations
+            .len()
+            .saturating_add(clauses.len())
+            .saturating_add(if has_ensures { 2 } else { 0 });
+        if slots.len() > MAX_PROGRAM_SLOTS || operation_count > MAX_PROGRAM_STEPS {
             return Err(invalid(Span::default()));
         }
-        let mut steps = Vec::with_capacity(operations.len());
+        let mut steps = Vec::with_capacity(operation_count);
         let mut total_nodes = 0usize;
         let mut literal_bytes = 0usize;
         let profile = call_targets.map_or(NativeProfile::Scalar, |targets| targets.profile);
         let expression_frame = frame.map(|(ranges, registry, _)| (ranges, registry));
         let lower_expression =
             |value| ScalarExpressionIr::lower(value, &slots, call_targets, expression_frame);
+        fn lower_contract(
+            condition: ScalarExpressionIr,
+            clause: &ResolvedContract,
+            total_nodes: &mut usize,
+        ) -> Result<ProgramStep, Diagnostic> {
+            *total_nodes = total_nodes
+                .checked_add(condition.registers.len())
+                .filter(|&total| total <= MAX_EXPRESSION_NODES)
+                .ok_or_else(|| invalid(clause.span))?;
+            let kind = if clause.postcondition {
+                ProgramOp::Ensure { condition }
+            } else {
+                ProgramOp::Require { condition }
+            };
+            Ok(ProgramStep {
+                span: clause.span,
+                charge_work: true,
+                kind,
+            })
+        }
+        for requirement in clauses.iter().filter(|clause| !clause.postcondition) {
+            steps.push(lower_contract(
+                lower_expression(&requirement.expression)?,
+                requirement,
+                &mut total_nodes,
+            )?);
+        }
+        let ensure_entry = requirements + operations.len() + 1;
+        let result = if has_ensures {
+            let logical = contracts
+                .and_then(|plan| plan.result_slot)
+                .ok_or_else(|| invalid(Span::default()))?;
+            let (ranges, _, _) = frame.ok_or_else(|| invalid(Span::default()))?;
+            let lane = ranges
+                .get(logical)
+                .filter(|range| range.len() == 1)
+                .ok_or_else(|| invalid(Span::default()))?;
+            Some(lane.start)
+        } else {
+            None
+        };
+        // End-of-body sentinels still denote unreachable fallthrough, not a
+        // path that can bypass materializing a checked return value.
+        let body_target = |target: usize| {
+            if has_ensures && target == operations.len() {
+                operation_count
+            } else {
+                target.saturating_add(requirements)
+            }
+        };
         for statement in operations {
             let local = |slot| -> Result<Range<usize>, Diagnostic> {
                 match frame {
@@ -477,8 +596,15 @@ impl ScalarProgramIr {
                 ResolvedStatement::Return { value: Some(value) }
                     if function_parameters.is_some() =>
                 {
-                    ProgramOp::Return {
-                        value: lower_expression(value)?,
+                    let value = lower_expression(value)?;
+                    if let Some(slot) = result {
+                        ProgramOp::ReturnThrough {
+                            value,
+                            slot,
+                            target: ensure_entry,
+                        }
+                    } else {
+                        ProgramOp::Return { value }
                     }
                 }
                 ResolvedStatement::Store { slot, value } => ProgramOp::Store {
@@ -547,40 +673,58 @@ impl ScalarProgramIr {
                 } => ProgramOp::RepeatGuard {
                     count_slot: scalar_local(*count_slot)?,
                     index_slot: scalar_local(*index_slot)?,
-                    target: *target,
+                    target: body_target(*target),
                 },
                 ResolvedStatement::RepeatNext { index_slot } => ProgramOp::RepeatNext {
                     index_slot: scalar_local(*index_slot)?,
                 },
                 ResolvedStatement::JumpIfFalse { condition, target } => ProgramOp::JumpIfFalse {
                     condition: lower_expression(condition)?,
-                    target: *target,
+                    target: body_target(*target),
                 },
-                ResolvedStatement::Jump { target } => ProgramOp::Jump { target: *target },
+                ResolvedStatement::Jump { target } => ProgramOp::Jump {
+                    target: body_target(*target),
+                },
+                ResolvedStatement::Match { value, dispatch }
+                    if (function_parameters.is_none()
+                        || (bounded && profile == NativeProfile::Scalar))
+                        && value.kind == ValueType::Boolean =>
+                {
+                    let [on_false, on_true] = dispatch.as_ref() else {
+                        return Err(invalid(statement.span));
+                    };
+                    if on_false.payload.is_some() || on_true.payload.is_some() {
+                        return Err(invalid(statement.span));
+                    }
+                    ProgramOp::MatchBoolean {
+                        value: lower_expression(value)?,
+                        on_false: body_target(on_false.instruction),
+                        on_true: body_target(on_true.instruction),
+                    }
+                }
                 ResolvedStatement::MatchLiteral {
                     value,
                     cases,
                     otherwise,
-                } if function_parameters.is_some()
-                    && bounded
-                    && profile == NativeProfile::Scalar
+                } if (function_parameters.is_none()
+                    || (bounded && profile == NativeProfile::Scalar))
                     && value.kind == ValueType::Integer =>
                 {
                     let cases = cases
                         .iter()
                         .map(|(literal, target)| match literal {
-                            MatchLiteral::Integer(number) => Ok((*number, *target)),
+                            MatchLiteral::Integer(number) => Ok((*number, body_target(*target))),
                             MatchLiteral::Text(_) => Err(invalid(statement.span)),
                         })
                         .collect::<Result<Box<[_]>, Diagnostic>>()?;
                     ProgramOp::MatchInteger {
                         value: lower_expression(value)?,
                         cases,
-                        otherwise: *otherwise,
+                        otherwise: body_target(*otherwise),
                     }
                 }
                 ResolvedStatement::LoopControl { target, retire } => ProgramOp::LoopControl {
-                    target: *target,
+                    target: body_target(*target),
                     retire: retired(retire)?,
                 },
                 ResolvedStatement::Retire { slots } => ProgramOp::Retire {
@@ -589,9 +733,8 @@ impl ScalarProgramIr {
                 ResolvedStatement::Assert {
                     condition,
                     message: None,
-                } if function_parameters.is_some()
-                    && bounded
-                    && profile == NativeProfile::Scalar =>
+                } if function_parameters.is_none()
+                    || (bounded && profile == NativeProfile::Scalar) =>
                 {
                     ProgramOp::Assert {
                         condition: lower_expression(condition)?,
@@ -621,6 +764,36 @@ impl ScalarProgramIr {
                         }
                     }
                 },
+                ResolvedStatement::Output {
+                    arguments,
+                    target: OutputTarget::Stdout,
+                    newline,
+                } if function_parameters.is_none() => {
+                    let mut outputs = Vec::with_capacity(arguments.len());
+                    for argument in arguments {
+                        match argument {
+                            ResolvedArgument::Expression(value) => {
+                                let value = lower_expression(value)?;
+                                total_nodes = total_nodes
+                                    .checked_add(value.registers.len())
+                                    .filter(|&total| total <= MAX_EXPRESSION_NODES)
+                                    .ok_or_else(|| invalid(statement.span))?;
+                                outputs.push(C11OutputArgument::Scalar(value));
+                            }
+                            ResolvedArgument::String(text) => {
+                                literal_bytes = literal_bytes
+                                    .checked_add(text.len())
+                                    .filter(|&total| total <= MAX_LITERAL_BYTES)
+                                    .ok_or_else(|| invalid(statement.span))?;
+                                outputs.push(C11OutputArgument::Literal(text.as_bytes().to_vec()));
+                            }
+                        }
+                    }
+                    ProgramOp::C11Output {
+                        arguments: outputs,
+                        newline: *newline,
+                    }
+                }
                 ResolvedStatement::Call { expression } => match native_call(expression) {
                     Some(NativeIntrinsic::Statement(op)) => ProgramOp::NativeStatement(op),
                     Some(NativeIntrinsic::Value(_)) => ProgramOp::Evaluate {
@@ -647,6 +820,29 @@ impl ScalarProgramIr {
                 span: statement.span,
                 charge_work,
                 kind,
+            });
+        }
+        if let Some(slot) = result {
+            // The source plan may end with an unreachable Retire after
+            // a return. Keep that fallthrough outside the epilogue too.
+            steps.push(ProgramStep {
+                span: Span::default(),
+                charge_work: true,
+                kind: ProgramOp::Jump {
+                    target: operation_count,
+                },
+            });
+            for clause in clauses.iter().filter(|clause| clause.postcondition) {
+                steps.push(lower_contract(
+                    lower_expression(&clause.expression)?,
+                    clause,
+                    &mut total_nodes,
+                )?);
+            }
+            steps.push(ProgramStep {
+                span: Span::default(),
+                charge_work: false,
+                kind: ProgramOp::ReturnResult { slot },
             });
         }
         let mut slot_widths = vec![1; slots.len()];
@@ -786,14 +982,69 @@ impl ScalarProgramIr {
             }
             local += width;
         }
+        let requirements = self
+            .steps
+            .iter()
+            .take_while(|step| matches!(step.kind, ProgramOp::Require { .. }))
+            .count();
+        let epilogue = self
+            .steps
+            .iter()
+            .position(|step| matches!(step.kind, ProgramOp::Ensure { .. }));
+        let post_result = match (epilogue, self.steps.last().map(|step| &step.kind)) {
+            (Some(entry), Some(ProgramOp::ReturnResult { slot })) if entry + 1 < len => {
+                if !function
+                    || !self.bounded
+                    || self.profile != NativeProfile::Scalar
+                    || call_arities.is_some()
+                    || *slot < parameters
+                {
+                    return Err(invalid(Span::default()));
+                }
+                self.check_slot(*slot, ValueType::Integer, Span::default())?;
+                Some((entry, *slot))
+            }
+            (None, _) => None,
+            _ => return Err(invalid(Span::default())),
+        };
         let mut literal_bytes = 0usize;
         let mut total_nodes = 0usize;
         for (pc, instruction) in self.steps.iter().enumerate() {
             let span = instruction.span;
             if span.start > span.end
-                || instruction.charge_work == matches!(instruction.kind, ProgramOp::Retire { .. })
+                || instruction.charge_work
+                    == matches!(
+                        instruction.kind,
+                        ProgramOp::Retire { .. } | ProgramOp::ReturnResult { .. }
+                    )
             {
                 return Err(invalid(span));
+            }
+            if pc >= requirements
+                && instruction
+                    .kind
+                    .successors(pc)
+                    .any(|target| target < requirements)
+            {
+                return Err(invalid(span));
+            }
+            if let Some((entry, _)) = post_result {
+                let in_epilogue = (entry..len - 1).contains(&pc);
+                let last = pc == len - 1;
+                if in_epilogue != matches!(instruction.kind, ProgramOp::Ensure { .. })
+                    || last != matches!(instruction.kind, ProgramOp::ReturnResult { .. })
+                {
+                    return Err(invalid(span));
+                }
+                if pc < entry
+                    && !matches!(instruction.kind, ProgramOp::ReturnThrough { .. })
+                    && instruction
+                        .kind
+                        .successors(pc)
+                        .any(|target| (entry..len).contains(&target))
+                {
+                    return Err(invalid(span));
+                }
             }
             if function {
                 match &instruction.kind {
@@ -819,11 +1070,20 @@ impl ScalarProgramIr {
                     ProgramOp::Retire { slots } if slots.iter().all(|s| *s >= parameters) => {}
                     ProgramOp::Destructure { .. } | ProgramOp::TupleSet { .. }
                         if self.bounded && self.profile == NativeProfile::Scalar => {}
-                    ProgramOp::Return { .. } => {}
-                    ProgramOp::MatchInteger { .. }
+                    ProgramOp::Return { .. } if post_result.is_none() => {}
+                    ProgramOp::ReturnThrough { target, slot, .. }
+                        if post_result == Some((*target, *slot)) => {}
+                    ProgramOp::Ensure { .. } | ProgramOp::ReturnResult { .. }
+                        if post_result.is_some() => {}
+                    ProgramOp::MatchBoolean { .. } | ProgramOp::MatchInteger { .. }
                         if self.bounded && self.profile == NativeProfile::Scalar => {}
                     ProgramOp::Assert { .. }
                         if self.bounded && self.profile == NativeProfile::Scalar => {}
+                    ProgramOp::Require { .. }
+                        if pc < requirements
+                            && self.bounded
+                            && self.profile == NativeProfile::Scalar
+                            && call_arities.is_none() => {}
                     ProgramOp::PrintLiteral { .. } if self.profile == NativeProfile::Firmware => {}
                     ProgramOp::NativeStatement(op)
                         if NativeIntrinsic::Statement(*op).available(self.profile) => {}
@@ -844,7 +1104,19 @@ impl ScalarProgramIr {
                     self.check_expression(value, Some(ValueType::Integer), span, call_arities)?;
                     Some(value)
                 }
-                ProgramOp::Return { .. } => return Err(invalid(span)),
+                ProgramOp::ReturnThrough { value, .. } if post_result.is_some() => {
+                    self.check_expression(value, Some(ValueType::Integer), span, None)?;
+                    Some(value)
+                }
+                ProgramOp::Ensure { condition } if post_result.is_some() => {
+                    self.check_expression(condition, Some(ValueType::Boolean), span, None)?;
+                    Some(condition)
+                }
+                ProgramOp::ReturnResult { .. } if post_result.is_some() => None,
+                ProgramOp::Return { .. }
+                | ProgramOp::ReturnThrough { .. }
+                | ProgramOp::ReturnResult { .. }
+                | ProgramOp::Ensure { .. } => return Err(invalid(span)),
                 ProgramOp::Store { slot, value } => {
                     self.check_expression(value, None, span, call_arities)?;
                     let range = *slot..slot.saturating_add(value.result_width);
@@ -971,11 +1243,26 @@ impl ScalarProgramIr {
                     }
                     Some(condition)
                 }
+                ProgramOp::MatchBoolean {
+                    value,
+                    on_false,
+                    on_true,
+                } if !function || (self.bounded && self.profile == NativeProfile::Scalar) => {
+                    self.check_expression(value, Some(ValueType::Boolean), span, call_arities)?;
+                    if ![on_false, on_true]
+                        .iter()
+                        .all(|&&target| (pc + 1..=len).contains(&target))
+                    {
+                        return Err(invalid(span));
+                    }
+                    Some(value)
+                }
+                ProgramOp::MatchBoolean { .. } => return Err(invalid(span)),
                 ProgramOp::MatchInteger {
                     value,
                     cases,
                     otherwise,
-                } if function && self.bounded && self.profile == NativeProfile::Scalar => {
+                } if !function || (self.bounded && self.profile == NativeProfile::Scalar) => {
                     self.check_expression(value, Some(ValueType::Integer), span, call_arities)?;
                     let valid_target = |target| (pc + 1..=len).contains(&target);
                     if cases.len() > MAX_INTEGER_MATCH_CASES
@@ -991,12 +1278,17 @@ impl ScalarProgramIr {
                 }
                 ProgramOp::MatchInteger { .. } => return Err(invalid(span)),
                 ProgramOp::Assert { condition }
-                    if function && self.bounded && self.profile == NativeProfile::Scalar =>
+                    if !function || (self.bounded && self.profile == NativeProfile::Scalar) =>
                 {
                     self.check_expression(condition, Some(ValueType::Boolean), span, call_arities)?;
                     Some(condition)
                 }
                 ProgramOp::Assert { .. } => return Err(invalid(span)),
+                ProgramOp::Require { condition } if function && pc < requirements => {
+                    self.check_expression(condition, Some(ValueType::Boolean), span, None)?;
+                    Some(condition)
+                }
+                ProgramOp::Require { .. } => return Err(invalid(span)),
                 ProgramOp::Jump { target } => {
                     if *target > len {
                         return Err(invalid(span));
@@ -1032,6 +1324,31 @@ impl ScalarProgramIr {
                     }
                     None
                 }
+                ProgramOp::C11Output { arguments, .. } if !function => {
+                    for argument in arguments {
+                        match argument {
+                            C11OutputArgument::Scalar(value) => {
+                                self.check_expression(value, None, span, call_arities)?;
+                                if value.result_width != 1 {
+                                    return Err(invalid(span));
+                                }
+                                total_nodes = total_nodes
+                                    .checked_add(value.registers.len())
+                                    .filter(|&total| total <= MAX_EXPRESSION_NODES)
+                                    .ok_or_else(|| invalid(span))?;
+                            }
+                            C11OutputArgument::Literal(text) => {
+                                std::str::from_utf8(text).map_err(|_| invalid(span))?;
+                                literal_bytes = literal_bytes
+                                    .checked_add(text.len())
+                                    .filter(|&total| total <= MAX_LITERAL_BYTES)
+                                    .ok_or_else(|| invalid(span))?;
+                            }
+                        }
+                    }
+                    None
+                }
+                ProgramOp::C11Output { .. } => return Err(invalid(span)),
                 ProgramOp::NativeStatement(_) if function => None,
                 ProgramOp::Evaluate { value } if function && value.result_width == 1 => {
                     let expected =
@@ -1080,6 +1397,79 @@ mod tests {
 
     fn function_ir(source: &str) -> ScalarProgramIr {
         ScalarProgramIr::lower_integer_function(&compile(source).unwrap(), 6).unwrap()
+    }
+
+    #[test]
+    fn precondition_prefix_cannot_be_reentered_or_moved_into_the_body() {
+        let resolved = compile(
+            "pure funcra f(n: integer) -> integer needs n >= 0; {\
+             var i = n; while i > 0 { i -= 1; } return i; }",
+        )
+        .unwrap();
+        let ir = ScalarProgramIr::lower_bounded_integer_function(&resolved, 16).unwrap();
+        assert!(matches!(ir.steps[0].kind, ProgramOp::Require { .. }));
+
+        let mut reentered = ir.clone();
+        let (jump, pc) = reentered
+            .steps
+            .iter_mut()
+            .enumerate()
+            .find_map(|(pc, step)| match &mut step.kind {
+                ProgramOp::Jump { target } => Some((target, pc)),
+                _ => None,
+            })
+            .unwrap();
+        assert!(*jump <= pc);
+        *jump = 0;
+        assert!(reentered.verify().is_err());
+
+        let mut moved = ir;
+        moved.steps.swap(0, 1);
+        assert!(moved.verify().is_err());
+    }
+
+    #[test]
+    fn postcondition_epilogue_requires_the_real_return_slot_and_entry() {
+        let source =
+            "pure funcra f(n: integer) -> integer ensures result > 0; ensures result >= n; {\
+                      if n > 0 { return n; } return 1; }";
+        let resolved = compile(source).unwrap();
+        let ir = ScalarProgramIr::lower_bounded_integer_function(&resolved, 16).unwrap();
+        let index = ir
+            .steps
+            .iter()
+            .position(|step| matches!(step.kind, ProgramOp::ReturnThrough { .. }))
+            .unwrap();
+        let ProgramOp::ReturnThrough { target, slot, .. } = ir.steps[index].kind else {
+            unreachable!();
+        };
+        assert!(matches!(ir.steps[target].kind, ProgramOp::Ensure { .. }));
+        assert!(
+            matches!(ir.steps.last().unwrap().kind, ProgramOp::ReturnResult { slot: actual } if actual == slot)
+        );
+
+        let mut skipped = ir.clone();
+        let ProgramOp::ReturnThrough {
+            target: skipped_target,
+            ..
+        } = &mut skipped.steps[index].kind
+        else {
+            unreachable!();
+        };
+        *skipped_target += 1;
+        assert!(skipped.verify().is_err());
+
+        let mut uninitialized = ir.clone();
+        uninitialized.steps[index].kind = ProgramOp::Jump { target };
+        assert!(uninitialized.verify().is_err());
+
+        let mut wrong_return = ir;
+        let ProgramOp::ReturnResult { slot } = &mut wrong_return.steps.last_mut().unwrap().kind
+        else {
+            unreachable!();
+        };
+        *slot = 0;
+        assert!(wrong_return.verify().is_err());
     }
 
     #[test]

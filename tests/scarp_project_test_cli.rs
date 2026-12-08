@@ -308,3 +308,58 @@ fn bounded_selection_distinguishes_overfull_suite_from_overfull_scan() {
         b"error: too many entries in project tests/ (scan limit 4096)\n"
     );
 }
+
+#[test]
+fn malformed_filter_keeps_later_options_and_diagnostic_format() {
+    let ws = Workspace::new();
+    let root = project(&ws, "filter-usage");
+    fs::write(root.join("tests/target.srp"), "assert(true);").unwrap();
+
+    let before = command(
+        &["test", "--diagnostic-format=json", "--filter", "--list"],
+        &root,
+    );
+    let after = command(
+        &["test", "--filter", "--diagnostic-format=json", "--list"],
+        &root,
+    );
+    for error in [&before, &after] {
+        assert_eq!(error.status.code(), Some(2), "{error:?}");
+        assert!(error.stdout.is_empty());
+        assert!(error.stderr.starts_with(b"{"), "{error:?}");
+        assert_eq!(error.stderr.iter().filter(|&&b| b == b'\n').count(), 1);
+    }
+    assert_eq!(before.stderr, after.stderr);
+    assert!(String::from_utf8(before.stderr)
+        .unwrap()
+        .contains("--filter requires a literal test filename substring"));
+
+    let bad_value = command(&["test", "--filter", "parent/file"], &root);
+    let repeated = command(&["test", "--filter", "target", "--filter", "target"], &root);
+    for (error, message) in [
+        (
+            bad_value,
+            "--filter requires a literal test filename substring",
+        ),
+        (repeated, "--filter cannot be repeated"),
+    ] {
+        assert_eq!(error.status.code(), Some(2), "{error:?}");
+        assert!(error.stdout.is_empty());
+        assert!(String::from_utf8(error.stderr).unwrap().contains(message));
+    }
+
+    let separator = command(
+        &["test", "--filter", "--", "--diagnostic-format=json"],
+        &root,
+    );
+    assert_eq!(separator.status.code(), Some(2), "{separator:?}");
+    assert!(separator.stdout.is_empty());
+    assert!(separator.stderr.starts_with(b"error: "));
+
+    let filtered = command(&["test", "--filter", "target", "--list", "--json"], &root);
+    assert!(filtered.status.success(), "{filtered:?}");
+    assert!(filtered.stderr.is_empty());
+    assert!(String::from_utf8(filtered.stdout)
+        .unwrap()
+        .contains("\"path\":\"tests/target.srp\""));
+}

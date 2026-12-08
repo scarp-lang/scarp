@@ -758,3 +758,237 @@ fn repeated_transform_calls_leave_all_input_snapshots_unchanged() {
     }
     assert_eq!(input, snapshot);
 }
+
+#[test]
+fn pad_backward_contiguous_crops_share_only_visible_storage() {
+    let zero_payload = TensorLimits {
+        max_steps: 1,
+        max_vector_bytes: 0,
+    };
+    let storage = scarp::value::NumericVector::new(&[
+        100.0, 101.0, 90.0, 91.0, -0.0, 40.0, 50.0, 60.0, 92.0, 93.0, 102.0,
+    ])
+    .unwrap();
+    let upstream = NumericTensor::from_vector(storage.window(2, 8).unwrap(), &[1, 4, 2]).unwrap();
+    let gradient = pad_axis_backward(&[1, 2, 2], 1, 1, 1, &upstream, zero_payload).unwrap();
+    assert_eq!(gradient.shape(), &[1, 2, 2]);
+    assert_eq!(gradient.cells().as_ptr(), upstream.cells()[2..].as_ptr());
+    let bits: Vec<_> = gradient
+        .cells()
+        .iter()
+        .map(|cell| cell.get().to_bits())
+        .collect();
+    assert_eq!(bits, [-0.0_f64, 40.0, 50.0, 60.0].map(f64::to_bits));
+    assert_eq!(
+        pad_axis_backward(
+            &[1, 2, 2],
+            1,
+            1,
+            1,
+            &upstream,
+            TensorLimits {
+                max_steps: 0,
+                ..zero_payload
+            },
+        )
+        .unwrap_err()
+        .kind,
+        Kind::ExecutionLimit,
+    );
+}
+
+#[test]
+fn pad_backward_strided_crop_keeps_copy_budget_and_group_order() {
+    let upstream = t(&[70.0, 1.0, 2.0, 80.0, 3.0, 4.0], &[2, 3]);
+    let limits = TensorLimits {
+        max_steps: 8,
+        max_vector_bytes: 32,
+    };
+    let output = pad_axis_backward(&[2, 2], 1, 1, 0, &upstream, limits).unwrap();
+    assert_eq!(output, t(&[1.0, 2.0, 3.0, 4.0], &[2, 2]));
+    assert_ne!(output.cells().as_ptr(), upstream.cells()[1..].as_ptr());
+    assert_eq!(
+        pad_axis_backward(
+            &[2, 2],
+            1,
+            1,
+            0,
+            &upstream,
+            TensorLimits {
+                max_vector_bytes: 31,
+                ..limits
+            },
+        )
+        .unwrap_err()
+        .kind,
+        Kind::VectorBudget,
+    );
+}
+
+#[test]
+fn wide_roll_uses_full_slices_for_nonleading_axes_and_extreme_signed_shifts() {
+    // Take a visible subwindow so accidentally using the backing origin
+    // cannot look like a correct rolling result.
+    let width = 256;
+    let shape = [4, 32, width];
+    let count = shape.iter().product();
+    let values: Vec<_> = (0..count + 11).map(|i| i as f64).collect();
+    let backing = NumericVector::new(&values).unwrap();
+    let source = NumericTensor::from_vector(backing.window(3, count).unwrap(), &shape).unwrap();
+    let exact = TensorLimits {
+        max_steps: (count * 2) as u64,
+        max_vector_bytes: count * 8,
+    };
+
+    for axis in 0..shape.len() {
+        for shift in [i64::MIN, i64::MIN + 1, -97, -1, 0, 1, 47, i64::MAX] {
+            let result = roll_axis(&source, axis, shift, exact).unwrap();
+            assert_eq!(result.shape(), shape);
+            let modulus = shape[axis] as i128;
+            for first in 0..shape[0] {
+                for middle in 0..shape[1] {
+                    for last in 0..shape[2] {
+                        let dst = [first, middle, last];
+                        let mut src = dst;
+                        src[axis] =
+                            (dst[axis] as i128 - i128::from(shift)).rem_euclid(modulus) as usize;
+                        let expected = source.get(&src).unwrap();
+                        assert_eq!(result.get(&dst), Some(expected));
+                    }
+                }
+            }
+            assert_eq!(
+                roll_axis_backward(&shape, axis, shift, &result, exact).unwrap(),
+                source
+            );
+        }
+    }
+    assert_eq!(
+        roll_axis(
+            &source,
+            1,
+            -1,
+            TensorLimits {
+                max_steps: exact.max_steps - 1,
+                ..exact
+            }
+        )
+        .unwrap_err()
+        .kind,
+        Kind::ExecutionLimit
+    );
+    assert_eq!(
+        roll_axis(
+            &source,
+            1,
+            -1,
+            TensorLimits {
+                max_vector_bytes: exact.max_vector_bytes - 1,
+                ..exact
+            }
+        )
+        .unwrap_err()
+        .kind,
+        Kind::VectorBudget
+    );
+}
+
+#[test]
+fn repeat_axis_fill_preserves_binary_cells_and_slice_boundaries() {
+    let payload = [
+        f64::MAX,
+        f64::MIN,
+        f64::from_bits(1),
+        -f64::from_bits(1),
+        0.0,
+        -0.0,
+        2.75,
+        -4.25,
+        17.0,
+        -37.0,
+    ];
+    for shape in [[1, 2, 1], [2, 2, 4], [3, 1, 6], [2, 3, 1]] {
+        let count = shape.iter().product();
+        let storage: Vec<_> = (0..count + 7).map(|i| payload[i % payload.len()]).collect();
+        let vector = NumericVector::new(&storage)
+            .unwrap()
+            .window(4, count)
+            .unwrap();
+        let input = NumericTensor::from_vector(vector, &shape).unwrap();
+        for axis in 0..shape.len() {
+            for repeats in [2, 3, 4, 5, 7, 15, 16, 17, 63, 64, 65] {
+                let result = repeat_axis(&input, axis, repeats, LIMITS).unwrap();
+                let mut expected_shape = shape;
+                expected_shape[axis] *= repeats;
+                assert_eq!(result.shape(), expected_shape);
+                for first in 0..expected_shape[0] {
+                    for middle in 0..expected_shape[1] {
+                        for last in 0..expected_shape[2] {
+                            let dst = [first, middle, last];
+                            let mut src = dst;
+                            src[axis] /= repeats;
+                            assert_eq!(
+                                result.get(&dst).unwrap().get().to_bits(),
+                                input.get(&src).unwrap().get().to_bits(),
+                                "{shape:?}, axis={axis}, repeats={repeats}, dst={dst:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn repeat_exact_limit_uses_only_the_reserved_output_payload_and_budget() {
+    let count = MAX_VECTOR_LENGTH;
+    let budget = TensorLimits {
+        max_steps: (count * 2) as u64,
+        max_vector_bytes: count * 8,
+    };
+    let scalar_rows = t(&[f64::MAX, -0.0], &[2, 1]);
+    let wide_rows = t(&[-0.0, 1.0, 2.0, 3.0], &[1, 4]);
+    let filled = repeat_axis(&scalar_rows, 0, count / 2, budget).unwrap();
+    assert_eq!(filled.shape(), &[count, 1]);
+    assert!(filled.cells()[..count / 2]
+        .iter()
+        .all(|value| value.get() == f64::MAX));
+    assert!(filled.cells()[count / 2..]
+        .iter()
+        .all(|value| value.get().to_bits() == (-0.0_f64).to_bits()));
+    let tiled = repeat_axis(&wide_rows, 0, count / 4, budget).unwrap();
+    assert_eq!(tiled.shape(), &[count / 4, 4]);
+    assert!(tiled.cells().chunks_exact(4).all(|row| row
+        .iter()
+        .zip(wide_rows.cells())
+        .all(|(a, b)| a.get().to_bits() == b.get().to_bits())));
+    assert_eq!(
+        repeat_axis(
+            &wide_rows,
+            0,
+            count / 4,
+            TensorLimits {
+                max_vector_bytes: count * 8 - 1,
+                ..budget
+            }
+        )
+        .unwrap_err()
+        .kind,
+        Kind::VectorBudget,
+    );
+    assert_eq!(
+        repeat_axis(
+            &wide_rows,
+            0,
+            count / 4,
+            TensorLimits {
+                max_steps: budget.max_steps - 1,
+                ..budget
+            }
+        )
+        .unwrap_err()
+        .kind,
+        Kind::ExecutionLimit,
+    );
+}

@@ -1384,3 +1384,468 @@ fn rms_backward_meters_range_rescue_without_an_intermediate_tensor() {
         Kind::VectorBudget
     );
 }
+
+#[test]
+fn axis_softmax_adjoint_weights_underflowed_probabilities_before_rounding() {
+    let input = t(&[0.0, 0.0, -800.0], &[3]);
+    let upstream = t(&[0.0, 0.0, f64::MAX], &[3]);
+    let values = values(&softmax_axis_backward(&input, 0, &upstream, LIMITS).unwrap());
+    // Reference: MAX * exp(-800) / 2, evaluated before binary64 rounding.
+    let tail = 3.2968564797560997e-40;
+    assert!((values[2] / tail - 1.0).abs() < 1e-14);
+    assert_eq!(values[0], -0.5 * values[2]);
+    assert_eq!(values[1], values[0]);
+}
+
+#[test]
+fn axis_softmax_tail_recovers_opposing_endpoint_cotangents() {
+    let input = t(&[0.0, -800.0], &[2]);
+    let upstream = t(&[f64::MAX, -f64::MAX], &[2]);
+    let result = values(&softmax_axis_backward(&input, 0, &upstream, LIMITS).unwrap());
+    assert!((result[0] / 1.3187425919024399e-39 - 1.0).abs() < 1e-14);
+    assert_eq!(result[1], -result[0]);
+    assert_eq!(
+        softmax_axis_backward(
+            &input,
+            0,
+            &upstream,
+            TensorLimits {
+                max_steps: 64,
+                max_vector_bytes: 32,
+            },
+        )
+        .unwrap_err()
+        .kind,
+        Kind::ExecutionLimit,
+    );
+}
+
+#[test]
+fn axis_log_softmax_tail_uses_unrounded_probability_with_scaled_gradient_total() {
+    let x = t(&[0.0, 0.0, -800.0], &[3]);
+    let g = t(&[f64::MAX, f64::MAX, 0.0], &[3]);
+    let result = values(&log_softmax_axis_backward(&x, 0, &g, LIMITS).unwrap());
+    assert_eq!(&result[..2], &[0.0, 0.0]);
+    assert!((result[2] / -6.593712959512199e-40 - 1.0).abs() < 1e-14);
+}
+
+#[test]
+fn axis_softmax_tail_combines_two_half_subnormals_before_rounding() {
+    let input = t(&[0.0, -1455.0], &[2]);
+    let tiny = f64::from_bits(1);
+    for sign in [1.0, -1.0] {
+        let upstream = t(&[-sign * f64::MAX, sign * f64::MAX], &[2]);
+        assert_eq!(
+            softmax_axis_backward(&input, 0, &upstream, LIMITS).unwrap(),
+            t(&[-sign * tiny, sign * tiny], &[2]),
+        );
+    }
+}
+
+#[test]
+fn log_softmax_adjoint_recovers_a_tiny_exact_sum_after_mixed_overflow() {
+    let input = t(&[0.0; 6], &[6]);
+    let large = f64::MAX;
+    let tiny = f64::from_bits(1);
+    for sign in [1.0, -1.0] {
+        let g = t(
+            &[
+                sign * large,
+                sign * large,
+                -sign * large,
+                -sign * large,
+                sign * 6.0 * tiny,
+                0.0,
+            ],
+            &[6],
+        );
+        let actual = values(&log_softmax_axis_backward(&input, 0, &g, LIMITS).unwrap());
+        assert_eq!(
+            actual,
+            [
+                sign * large,
+                sign * large,
+                -sign * large,
+                -sign * large,
+                sign * 5.0 * tiny,
+                -sign * tiny
+            ]
+        );
+    }
+}
+
+#[test]
+fn log_softmax_adjoint_still_normalizes_a_truly_oversized_mixed_finite_total() {
+    let input = t(&[0.0, 0.0, -40.0], &[3]);
+    let large = f64::MAX;
+    let g = t(&[large, large, -large * 0.25], &[3]);
+    let actual = values(&log_softmax_axis_backward(&input, 0, &g, LIMITS).unwrap());
+    close(actual[0] / large, 0.125, 8e-16);
+    close(actual[1] / large, 0.125, 8e-16);
+    close(actual[2] / large, -0.25, 8e-16);
+}
+
+#[test]
+fn axis_geometry_accepts_empty_shapes_with_unrepresentable_prefix_and_suffix_products() {
+    let high = MAX_VECTOR_LENGTH;
+    let zero = TensorLimits {
+        max_steps: 0,
+        max_vector_bytes: 0,
+    };
+    let cases = [
+        ([high, high, high, high, 0, 3], 5),
+        ([1, high, high, high, high, 0], 0),
+        ([high, high, high, 0, high, high], 1),
+        ([0, high, high, high, high, 1], 5),
+    ];
+    for (shape, axis) in cases {
+        let empty = t(&[], &shape);
+        let mut reduced_shape = shape.to_vec();
+        reduced_shape.remove(axis);
+        let reduced = t(&[], &reduced_shape);
+        assert_eq!(
+            mean_axis_backward(&shape, axis, false, &reduced, zero).unwrap(),
+            empty
+        );
+        for result in [
+            mean_axis(&empty, axis, false, zero),
+            variance_axis(&empty, axis, false, zero),
+            rms_axis(&empty, axis, false, zero),
+            logsumexp_axis(&empty, axis, false, zero),
+        ] {
+            assert_eq!(result.unwrap(), reduced);
+        }
+        for result in [
+            variance_axis_backward(&empty, axis, false, &reduced, zero),
+            rms_axis_backward(&empty, axis, false, &reduced, zero),
+            logsumexp_axis_backward(&empty, axis, false, &reduced, zero),
+            softmax_axis(&empty, axis, zero),
+            log_softmax_axis(&empty, axis, zero),
+            normalize_axis(&empty, axis, zero),
+            reverse_axis(&empty, axis, zero),
+            cumulative_sum_axis(&empty, axis, zero),
+            softmax_axis_backward(&empty, axis, &empty, zero),
+            log_softmax_axis_backward(&empty, axis, &empty, zero),
+            normalize_axis_backward(&empty, axis, &empty, zero),
+            cumulative_sum_axis_backward(&shape, axis, &empty, zero),
+        ] {
+            assert_eq!(result.unwrap(), empty, "shape={shape:?} axis={axis}");
+        }
+        let mut sliced_shape = shape;
+        sliced_shape[axis] = 1;
+        let slice = slice_axis(&empty, axis, 0, 1, zero).unwrap();
+        assert_eq!(slice.shape(), sliced_shape);
+        assert!(slice.is_empty());
+        assert_eq!(
+            slice_axis_backward(&shape, axis, 0, 1, &slice, zero).unwrap(),
+            empty
+        );
+    }
+}
+
+#[test]
+fn selected_empty_axis_does_no_scan_or_slice_work_and_preserves_reduction_errors() {
+    let zero = TensorLimits {
+        max_steps: 0,
+        max_vector_bytes: 0,
+    };
+    let input = t(&[], &[4096, 4096, 0, 4096]);
+    for result in [
+        reverse_axis(&input, 2, zero),
+        cumulative_sum_axis(&input, 2, zero),
+        cumulative_sum_axis_backward(input.shape(), 2, &input, zero),
+        slice_axis(&input, 2, 0, 0, zero),
+        slice_axis_backward(input.shape(), 2, 0, 0, &input, zero),
+    ] {
+        assert_eq!(result.unwrap(), input);
+    }
+    // Operations whose selected axis needs at least one observation still
+    // reject it, even though the geometry no longer computes any products.
+    for result in [
+        mean_axis(&input, 2, false, zero),
+        variance_axis(&input, 2, false, zero),
+        rms_axis(&input, 2, false, zero),
+        logsumexp_axis(&input, 2, false, zero),
+        softmax_axis(&input, 2, zero),
+        log_softmax_axis(&input, 2, zero),
+        normalize_axis(&input, 2, zero),
+    ] {
+        assert_eq!(result.unwrap_err().kind, Kind::NumericDomain);
+    }
+    assert_eq!(
+        slice_axis(&input, 2, 0, 1, zero).unwrap_err().kind,
+        Kind::VectorLength
+    );
+}
+
+#[test]
+fn strided_slice_slabs_match_an_independent_bitwise_coordinates_oracle() {
+    use scarp::value::NumericVector;
+    let shape = [4, 19, 32];
+    let length = shape.iter().product::<usize>();
+    let binary = [f64::MAX, -0.0, f64::from_bits(1), -17.0, 0.0, 49.0];
+    let storage: Vec<_> = (0..length + 7).map(|i| binary[i % binary.len()]).collect();
+    let input = NumericTensor::from_vector(
+        NumericVector::new(&storage)
+            .unwrap()
+            .window(3, length)
+            .unwrap(),
+        &shape,
+    )
+    .unwrap();
+
+    for axis in 0..shape.len() {
+        for (start, end) in [
+            (0, 0),
+            (1, 1),
+            (1, 2),
+            (1, shape[axis] - 1),
+            (0, shape[axis]),
+        ] {
+            let mut sliced_shape = shape;
+            sliced_shape[axis] = end - start;
+            let out_len = sliced_shape.iter().product::<usize>();
+            let max_steps = (out_len * 6) as u64;
+            let limits = TensorLimits {
+                max_steps,
+                max_vector_bytes: out_len * 8,
+            };
+            let output = slice_axis(&input, axis, start, end, limits).unwrap();
+            assert_eq!(output.shape(), sliced_shape);
+            let grad = slice_axis_backward(&shape, axis, start, end, &output, LIMITS).unwrap();
+            if out_len > 0 {
+                assert_eq!(
+                    slice_axis(
+                        &input,
+                        axis,
+                        start,
+                        end,
+                        TensorLimits {
+                            max_steps: max_steps - 1,
+                            ..limits
+                        }
+                    )
+                    .unwrap_err()
+                    .kind,
+                    Kind::ExecutionLimit
+                );
+            }
+
+            for a in 0..shape[0] {
+                for b in 0..shape[1] {
+                    for c in 0..shape[2] {
+                        let position = [a, b, c];
+                        let actual = grad.get(&position).unwrap().get().to_bits();
+                        if (start..end).contains(&position[axis]) {
+                            let expected = input.get(&position).unwrap().get().to_bits();
+                            let mut target = position;
+                            target[axis] -= start;
+                            assert_eq!(output.get(&target).unwrap().get().to_bits(), expected);
+                            assert_eq!(actual, expected);
+                        } else {
+                            assert_eq!(actual, 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cumulative_scans_use_exact_replay_when_compensation_temporarily_overflows() {
+    let max = f64::MAX;
+    let quarter = f64::from_bits(((969 + 1023) as u64) << 52);
+    let half = quarter * 2.0;
+    let tiny = f64::from_bits(1);
+    let sequence = [-quarter, max, half, -max, tiny, -quarter];
+    let prefixes = [-quarter, max, max, quarter, quarter, tiny];
+    // Set up independent lanes, using both signs in rows before the axis
+    // and preserving the exact minimum-subnormal tail.
+    let mut source = Vec::new();
+    let mut desired = Vec::new();
+    for sign in [1.0, -1.0] {
+        for (&number, &prefix) in sequence.iter().zip(&prefixes) {
+            source.extend([sign * number, -sign * number]);
+            desired.extend([sign * prefix, -sign * prefix]);
+        }
+    }
+    let shape = [2, sequence.len(), 2];
+    let forward = cumulative_sum_axis(&t(&source, &shape), 1, LIMITS).unwrap();
+    assert!(forward
+        .cells()
+        .iter()
+        .zip(&desired)
+        .all(|(a, b)| a.get().to_bits() == b.to_bits()));
+    for (source, expected) in source
+        .chunks_exact_mut(12)
+        .zip(desired.chunks_exact_mut(12))
+    {
+        for i in 0..3 {
+            for lane in 0..2 {
+                source.swap(i * 2 + lane, (5 - i) * 2 + lane);
+                expected.swap(i * 2 + lane, (5 - i) * 2 + lane);
+            }
+        }
+    }
+    let backward = cumulative_sum_axis_backward(&shape, 1, &t(&source, &shape), LIMITS).unwrap();
+    assert!(backward
+        .cells()
+        .iter()
+        .zip(&desired)
+        .all(|(a, b)| a.get().to_bits() == b.to_bits()));
+}
+
+#[test]
+fn cumulative_scan_fallback_distinguishes_true_range_errors_from_rare_case_work() {
+    let max = f64::MAX;
+    let quarter = f64::from_bits(((969 + 1023) as u64) << 52);
+    let half = quarter * 2.0;
+    let ordinary_meter = TensorLimits {
+        max_steps: 18,
+        max_vector_bytes: 24,
+    };
+    let ordinary = t(&[quarter, half, -half], &[3]);
+    assert_eq!(
+        cumulative_sum_axis(&ordinary, 0, ordinary_meter).unwrap(),
+        t(&[quarter, 3.0 * quarter, quarter], &[3])
+    );
+    let rescued = t(&[-quarter, max, half], &[3]);
+    assert_eq!(
+        cumulative_sum_axis(&rescued, 0, ordinary_meter)
+            .unwrap_err()
+            .kind,
+        Kind::ExecutionLimit
+    );
+    assert_eq!(
+        cumulative_sum_axis(&rescued, 0, LIMITS).unwrap(),
+        t(&[-quarter, max, max], &[3])
+    );
+    // f64::MAX plus exactly half an ulp rounds out of range. A later
+    // cancellation cannot repair an earlier unrepresentable output prefix.
+    let invalid = t(&[max, half, -max], &[3]);
+    assert_eq!(
+        cumulative_sum_axis(&invalid, 0, LIMITS).unwrap_err().kind,
+        Kind::NonFiniteNumber
+    );
+    let invalid = t(&[-max, half, max], &[3]);
+    assert_eq!(
+        cumulative_sum_axis_backward(&[3], 0, &invalid, LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber
+    );
+}
+
+#[test]
+fn singleton_only_permutations_share_visible_storage_under_exact_work_budget() {
+    use scarp::value::NumericVector;
+    let backing = NumericVector::new(&[8.0, -0.0, 3.0, 4.0, 5.0, 6.0, 7.0, 9.0]).unwrap();
+    let input = NumericTensor::from_vector(backing.window(1, 6).unwrap(), &[2, 1, 3, 1]).unwrap();
+    let options = TensorLimits {
+        max_steps: 54,
+        max_vector_bytes: 0,
+    };
+    for axes in [[1, 0, 3, 2], [0, 2, 1, 3], [1, 3, 0, 2]] {
+        let permuted = permute_axes(&input, &axes, options).unwrap();
+        let direct = input.permute(&axes).unwrap();
+        let expected_shape = axes.map(|axis| input.shape()[axis]);
+        assert_eq!(permuted.shape(), expected_shape);
+        assert_eq!(permuted.cells().as_ptr(), input.cells().as_ptr());
+        assert_eq!(direct.cells().as_ptr(), input.cells().as_ptr());
+        assert_eq!(permuted.cells()[0].get().to_bits(), (-0.0_f64).to_bits());
+        let restored = permute_axes_backward(input.shape(), &axes, &permuted, options).unwrap();
+        assert_eq!(restored, input);
+        assert_eq!(restored.cells().as_ptr(), input.cells().as_ptr());
+        assert_eq!(
+            permute_axes(
+                &input,
+                &axes,
+                TensorLimits {
+                    max_steps: 53,
+                    ..options
+                }
+            )
+            .unwrap_err()
+            .kind,
+            Kind::ExecutionLimit,
+        );
+    }
+    assert_eq!(
+        permute_axes(&input, &[2, 3, 0, 1], options)
+            .unwrap_err()
+            .kind,
+        Kind::VectorBudget
+    );
+    assert_eq!(
+        permute_axes(&input, &[0, 1, 1, 3], options)
+            .unwrap_err()
+            .kind,
+        Kind::VectorLength
+    );
+}
+
+#[test]
+fn permutation_cursor_matches_independent_coordinates_for_every_rank_four_reorder() {
+    use scarp::value::NumericVector;
+    let samples = [
+        f64::MAX,
+        -f64::MAX,
+        0.0,
+        -0.0,
+        f64::from_bits(1),
+        -23.75,
+        42.0,
+    ];
+    for input_shape in [[2, 1, 3, 4], [1, 3, 4, 1], [2, 3, 2, 4], [3, 2, 2, 1]] {
+        let count = input_shape.iter().product();
+        let storage: Vec<_> = (0..count + 5).map(|i| samples[i % samples.len()]).collect();
+        let cells = NumericVector::new(&storage)
+            .unwrap()
+            .window(2, count)
+            .unwrap();
+        let input = NumericTensor::from_vector(cells, &input_shape).unwrap();
+        for a in 0..4 {
+            for b in 0..4 {
+                for c in 0..4 {
+                    for d in 0..4 {
+                        let axes = [a, b, c, d];
+                        let mut seen = axes;
+                        seen.sort_unstable();
+                        if seen != [0, 1, 2, 3] {
+                            continue;
+                        }
+                        let output = permute_axes(&input, &axes, LIMITS).unwrap();
+                        let shape = axes.map(|axis| input_shape[axis]);
+                        assert_eq!(output.shape(), shape);
+                        for i in 0..shape[0] {
+                            for j in 0..shape[1] {
+                                for k in 0..shape[2] {
+                                    for l in 0..shape[3] {
+                                        let position = [i, j, k, l];
+                                        let mut source = [0; 4];
+                                        for (axis, &input_axis) in axes.iter().enumerate() {
+                                            source[input_axis] = position[axis];
+                                        }
+                                        assert_eq!(
+                    output.get(&position).unwrap().get().to_bits(),
+                    input.get(&source).unwrap().get().to_bits(),
+                    "shape={input_shape:?} permutation={axes:?} position={position:?}"
+                );
+                                    }
+                                }
+                            }
+                        }
+                        let recovered =
+                            permute_axes_backward(&input_shape, &axes, &output, LIMITS).unwrap();
+                        assert!(recovered
+                            .cells()
+                            .iter()
+                            .zip(input.cells())
+                            .all(|(a, b)| a.get().to_bits() == b.get().to_bits()));
+                    }
+                }
+            }
+        }
+    }
+}

@@ -181,3 +181,119 @@ fn digit_count_does_not_materialize_decimal_text() {
     scarp::run_with_options(source, &mut out, options).unwrap();
     assert_eq!(out, b"100000 true 1\n");
 }
+
+#[test]
+fn exact_wide_primality_covers_the_first_thirteen_prime_witnesses() {
+    let cases = [
+        // First prime above u64 and its preceding composite.
+        ("18446744073709551627", false),
+        ("18446744073709551629", true),
+        ("1208925819614629174706189", true),
+        // This composite passes the first twelve witnesses, but not 41.
+        ("318665857834031151167461", false),
+        // Prime below the proven range boundary and the boundary itself.
+        ("3317044064679887385961813", true),
+        ("3317044064679887385961981", false),
+        ("-3317044064679887385961813", false),
+    ];
+    for (number, expected) in cases {
+        let source = format!(r#"print(bigint_is_prime(bigint("{number}")));"#);
+        let options = ExecutionOptions {
+            max_bigint_digits: 25,
+            ..ExecutionOptions::default()
+        };
+        let mut out = Vec::new();
+        scarp::run_with_options(&source, &mut out, options).unwrap();
+        assert_eq!(out, format!("{expected}\n").as_bytes(), "{number}");
+        scarp::check_with_options(&source, options).unwrap();
+    }
+}
+
+#[test]
+fn exact_wide_primality_does_not_accept_probable_primes_outside_the_bound() {
+    // The first 13-base pseudoprime is also a 12-base pseudoprime.
+    assert_eq!(
+        run(r#"print(bigint_is_probable_prime(bigint("3317044064679887385961981")));"#),
+        "true\n"
+    );
+    // This known prime above the cutoff remains outside the fixed-witness
+    // proof range. Its trial division must respect the quota, not return true.
+    fails(
+        r#"print("pending"); print(bigint_is_prime(bigint("3317044064679887385962123")));"#,
+        ExecutionOptions {
+            limits: ExecutionLimits {
+                max_steps: 500_000,
+                ..ExecutionLimits::default()
+            },
+            ..ExecutionOptions::default()
+        },
+        Kind::ExecutionLimit,
+    );
+}
+
+#[test]
+fn exact_wide_primality_enables_next_prime_across_u64_boundary() {
+    assert_eq!(
+        run(r#"print(bigint_next_prime(bigint("18446744073709551615")));"#),
+        "18446744073709551629\n"
+    );
+    fails(
+        r#"print("pending"); print(bigint_is_prime(bigint("18446744073709551629")));"#,
+        ExecutionOptions {
+            limits: ExecutionLimits {
+                max_steps: 100,
+                ..ExecutionLimits::default()
+            },
+            ..ExecutionOptions::default()
+        },
+        Kind::ExecutionLimit,
+    );
+}
+
+#[test]
+fn probable_prime_word_screen_needs_only_operand_limbs() {
+    // 2^89-1 is a Mersenne prime. Both it and its neighboring composite
+    // occupy four decimal limbs; no intermediate BigInt can be afforded.
+    let cases = [
+        ("618970019642690137449562111", true),
+        ("618970019642690137449562113", false),
+        ("3317044064679887385961981", true),
+        ("318665857834031151167461", true),
+        ("39614081257132168796771975167", false),
+    ];
+    for (number, expected) in cases {
+        let source = format!(r#"print(bigint_is_probable_prime(bigint("{number}")));"#);
+        let options = ExecutionOptions {
+            max_bigint_bytes: number.len().div_ceil(9) * 4,
+            max_bigint_digits: number.len(),
+            ..ExecutionOptions::default()
+        };
+        let mut out = Vec::new();
+        scarp::run_with_options(&source, &mut out, options).unwrap();
+        assert_eq!(out, format!("{expected}\n").as_bytes(), "{number}");
+    }
+}
+
+#[test]
+fn probable_prime_screen_preserves_general_limb_fallback() {
+    // Neither side of the word limit may be treated as a primality proof.
+    // 2^95 is even; 2^96+1 is divisible by 2^32+1.
+    assert_eq!(
+        run(r#"
+            print(bigint_is_probable_prime(bigint("39614081257132168796771975168")));
+            print(bigint_is_probable_prime(bigint("79228162514264337593543950337")));
+        "#),
+        "false\nfalse\n"
+    );
+    fails(
+        r#"print("pending"); print(bigint_is_probable_prime(bigint("618970019642690137449562111")));"#,
+        ExecutionOptions {
+            limits: ExecutionLimits {
+                max_steps: 100,
+                ..ExecutionLimits::default()
+            },
+            ..ExecutionOptions::default()
+        },
+        Kind::ExecutionLimit,
+    );
+}

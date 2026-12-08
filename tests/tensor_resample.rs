@@ -413,3 +413,117 @@ fn bilinear_checkerboards_match_exact_dyadic_stencils_across_planes() {
         }
     }
 }
+
+#[test]
+fn linear_resize_adjoint_recovers_finite_cancellation_after_scatter_overflow() {
+    let max = f64::MAX;
+    let tiny = f64::from_bits(1);
+    for align in [true, false] {
+        let g = t(
+            &[max, max, -max, -max, tiny, 1.0, -2.0, 3.0, 5.0, -7.0],
+            &[2, 5],
+        );
+        let result = resize_linear_backward(&[2, 1], 5, align, &g, LIMITS).unwrap();
+        assert_eq!(result, t(&[tiny, 0.0], &[2, 1]));
+    }
+}
+
+#[test]
+fn linear_resize_adjoint_replay_keeps_both_axis_weights_and_other_lanes() {
+    let max = f64::MAX;
+    // With two input cells and nine output cells, align-corners has
+    // exact binary weights in eighths. The left sum crosses MAX after
+    // the first two writes but both final destination sums are finite.
+    let g = t(&[max, max, -max, -max, 2.0, 0.0, 0.0, 0.0, -1.0], &[9]);
+    let result = resize_linear_backward(&[2], 9, true, &g, LIMITS).unwrap();
+    assert_eq!(result, t(&[max / 2.0, -max / 2.0], &[2]));
+}
+
+#[test]
+fn linear_resize_adjoint_retry_is_metered_and_rejects_actual_overflow() {
+    let g = t(&[f64::MAX, f64::MAX, -f64::MAX], &[3]);
+    assert_eq!(
+        resize_linear_backward(&[1], 3, false, &g, LIMITS).unwrap(),
+        t(&[f64::MAX], &[1])
+    );
+    assert_eq!(
+        resize_linear_backward(
+            &[1],
+            3,
+            false,
+            &g,
+            TensorLimits {
+                max_steps: 31,
+                max_vector_bytes: 8,
+            },
+        )
+        .unwrap_err()
+        .kind,
+        Kind::ExecutionLimit,
+    );
+    let overflow = t(&[f64::MAX, f64::MAX], &[2]);
+    assert_eq!(
+        resize_linear_backward(&[1], 2, false, &overflow, LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber,
+    );
+}
+
+#[test]
+fn bilinear_resize_adjoint_recovers_plane_local_finite_cancellation() {
+    let max = f64::MAX;
+    let tiny = f64::from_bits(1);
+    let g = t(
+        &[
+            max, max, -max, -max, tiny, 0.0, 3.0, -3.0, 2.0, -1.0, 0.0, 1.0,
+        ],
+        &[2, 2, 3],
+    );
+    for align in [true, false] {
+        let recovered = resize_bilinear_backward(&[2, 1, 1], 2, 3, align, &g, LIMITS).unwrap();
+        assert_eq!(recovered, t(&[tiny, 2.0], &[2, 1, 1]));
+    }
+}
+
+#[test]
+fn bilinear_retry_retains_overlapping_dyadic_stencils() {
+    let max = f64::MAX;
+    let mut cells = [0.0; 25];
+    // Two neighboring horizontal samples overrun the upper-left
+    // accumulator; the next row cancels just those weighted terms.
+    cells[0] = max;
+    cells[1] = max;
+    cells[5] = -max;
+    cells[6] = -max;
+    let g = t(&cells, &[5, 5]);
+    let recovered = resize_bilinear_backward(&[2, 2], 5, 5, true, &g, LIMITS).unwrap();
+    let scaled = |n: f64| (max / 16.0) * n;
+    let expected = [scaled(7.0), scaled(1.0), scaled(-7.0), scaled(-1.0)];
+    for (value, expected) in recovered.cells().iter().zip(expected) {
+        assert!(value.get().to_bits().abs_diff(expected.to_bits()) <= 1);
+    }
+}
+
+#[test]
+fn bilinear_adjoint_retry_keeps_budget_and_nonfinite_error_distinct() {
+    let m = f64::MAX;
+    let g = t(&[m, m, -m, -m], &[2, 2]);
+    let exact_initial_budget = TensorLimits {
+        max_steps: 97,
+        max_vector_bytes: 8,
+    };
+    assert_eq!(
+        resize_bilinear_backward(&[1, 1], 2, 2, true, &g, exact_initial_budget)
+            .unwrap_err()
+            .kind,
+        Kind::ExecutionLimit,
+    );
+    let overflow = t(&[m, m], &[2, 1]);
+    assert_eq!(
+        resize_bilinear_backward(&[1, 1], 2, 1, true, &overflow, LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber,
+    );
+}

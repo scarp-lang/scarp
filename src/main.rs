@@ -1,4 +1,5 @@
 mod bigint_cli;
+mod json;
 mod object_cli;
 mod project;
 mod project_info;
@@ -17,7 +18,7 @@ use std::{
 use scarp::{
     diagnostics::{Diagnostic, LocationTracker},
     lexer,
-    modules::{self, ModuleLimits, ModuleRunError},
+    modules::{self, FileSourceLoader, ModuleLimits, ModuleRunError, SourceLoader},
     ExecutionOptions, InputLimits,
 };
 
@@ -30,7 +31,7 @@ Commands:
   inspect symbols|references [--json] <file.srp|project-directory>  Source navigation
   exec [file.srp|project-directory]  Execute current project or selected source
   verify [file.srp|directory]      Perform static source or project validation
-  inspect tokens <file.srp>        Inspect lexer tokens and source locations
+  inspect tokens <file.srp|project-directory>  Inspect tokens and source locations
   create <directory>               Create a new scarp.project app (same as init)
   init <directory>                 Initialize a new scarp.project app
   project info [options] [directory] Display validated project metadata
@@ -41,7 +42,7 @@ Commands:
   bigint encode|decode [options] <input> <new-output>  Convert a BigInt file
   native-exe <target> ... -o <file>  Emit bounded x86-64 Linux, UEFI or kernel images
   native-object [--json] <target> <mode> ... -o <file>  Emit an experimental relocatable object
-  inspect ast <file.srp>           Show the parsed syntax tree (development)
+  inspect ast <file.srp|project-directory>     Show parsed syntax (development)
   inspect modules [--why=ID] [--json] <file.srp|directory>  Inspect statically checked modules
   explain E####                   Explain a real diagnostic code
   guide [command]                 Show contextual CLI guidance
@@ -94,8 +95,8 @@ Runtime arithmetic, contracts, dynamic paths and budgets are not evaluated.
 const INSPECT_HELP: &str = "Usage:
   scarp inspect symbols [--json] <file.srp|project-directory>
   scarp inspect references [--json] <file.srp|project-directory>
-  scarp inspect tokens [--] <file.srp>
-  scarp inspect ast [--] <file.srp>
+  scarp inspect tokens [--] <file.srp|project-directory>
+  scarp inspect ast [--] <file.srp|project-directory>
   scarp inspect modules [--why=ID] [--json] [--] <file.srp|project-directory>
 
 Read-only frontend or module inspection. Tokens only lexes the entry file; AST
@@ -104,11 +105,12 @@ performs static loading and linking, including scalar constants.
 Use inspect modules --why=ID with a source ID from the module inventory.
 ";
 
-const INSPECT_TOKENS_HELP: &str = "Usage: scarp inspect tokens [--] <file.srp>
+const INSPECT_TOKENS_HELP: &str = "Usage: scarp inspect tokens [--] <file.srp|project-directory>
 
 List lexer tokens and UTF-8 source locations without parsing or executing code.
+A project directory selects only the manifest entry; imports are not loaded.
 Runtime execution-limit options and --json are not accepted.
---diagnostic-format=json is available for lexer errors.
+--diagnostic-format=json reports manifest, source-read and lexer errors.
 ";
 
 const SYMBOLS_HELP: &str = "Usage: scarp inspect symbols [--json] [--diagnostic-format=json] [--] <file.srp|project-directory>
@@ -128,13 +130,13 @@ IDs belong to one snapshot. Invalid graphs fail before any inventory is written.
 ";
 
 const INSPECT_AST_HELP: &str =
-    "Usage: scarp inspect ast [--diagnostic-format=json|text] [--] <file.srp>
+    "Usage: scarp inspect ast [--diagnostic-format=json|text] [--] <file.srp|project-directory>
 
 Parse one source file and print its actual syntax tree in development debug
-format. This does not resolve imported modules, type-check or execute code.
-The debug layout is not a stable machine-readable interface. --json is
-unsupported for successful AST output; --diagnostic-format=json serializes
-only source/parser errors with the existing diagnostic schema.
+format. A project directory selects only the manifest entry. This does not
+resolve imported modules, type-check or execute code. The debug layout is
+not a stable machine-readable interface. --json is unsupported for successful
+AST output; --diagnostic-format=json reports errors with the existing schema.
 ";
 
 const INSPECT_MODULES_HELP: &str =
@@ -179,20 +181,22 @@ and flush_stderr() calls publish the selected stream immediately with
 --interactive. Otherwise, output and flushes replay after successful evaluation.
 ";
 
-const CREATE_HELP: &str = "Usage: scarp create [--] <new-directory>
+const CREATE_HELP: &str = "Usage: scarp create [--diagnostic-format=text|json] [--] <new-directory>
 
 Create one new project with the lowercase scarp.project v2 manifest.
 Equivalent to init: scaffold src/main.srp, tests/, examples/, README.md and .gitignore.
 Reject existing directories (even empty ones); never overwrite existing files.
 No network access, package installation, or native build occurs.
+--diagnostic-format=json emits structured errors on stderr.
 ";
 
-const INIT_HELP: &str = "Usage: scarp init [--] <new-directory>
+const INIT_HELP: &str = "Usage: scarp init [--diagnostic-format=text|json] [--] <new-directory>
 
 Initialize a new standalone application using the declarative scarp.project
 manifest, src/main.srp, README.md, .gitignore, tests/ and examples/.
 Reject existing paths and do not install packages or run any source.
 Use scarp verify DIRECTORY and scarp run DIRECTORY afterwards.
+--diagnostic-format=json emits structured errors on stderr.
 ";
 
 const TEST_HELP: &str =
@@ -590,8 +594,18 @@ fn dispatch(
     }
     if args.first().is_some_and(|command| command == "project") {
         if args.get(1).map_or(true, |topic| topic != "info") {
-            let _ = writeln!(errors, "error: expected 'project info'\n\n{PROJECT_HELP}");
-            return 2;
+            let json_diagnostics = args
+                .iter()
+                .skip(1)
+                .take_while(|arg| *arg != "--")
+                .any(|arg| arg == "--diagnostic-format=json");
+            *output_json_diagnostics = json_diagnostics;
+            return file_usage_error(
+                "expected 'project info'",
+                PROJECT_HELP,
+                errors,
+                json_diagnostics,
+            );
         }
         let mut json = false;
         let mut directory = None;
@@ -633,14 +647,7 @@ fn dispatch(
                 errors,
                 diagnostic_format.json,
             ),
-            Err(message) => {
-                if diagnostic_format.json {
-                    let _ = scarp::diagnostics::write_json_message(&message, None, errors);
-                } else {
-                    let _ = writeln!(errors, "error: {message}");
-                }
-                1
-            }
+            Err(error) => error.report(errors, diagnostic_format.json),
         };
     }
     if args.first().is_some_and(|command| command == "test") {
@@ -684,13 +691,19 @@ fn dispatch(
                 require_tests = true;
             } else if !separator && arg == "--filter" {
                 if filter.is_some() {
-                    invalid = true;
+                    selection_error.get_or_insert("--filter cannot be repeated");
                 }
-                match arguments.next().and_then(|value| value.to_str()) {
-                    Some(value) if project_tests::valid_filter(value) => {
-                        filter = Some(value);
+                // A valid filter never starts with a hyphen. Leave any later
+                // option (including the diagnostic format or --) unconsumed.
+                let value = arguments
+                    .next_if(|arg| !arg.to_string_lossy().starts_with('-'))
+                    .and_then(|value| value.to_str());
+                match value {
+                    Some(value) if project_tests::valid_filter(value) => filter = Some(value),
+                    _ => {
+                        selection_error
+                            .get_or_insert("--filter requires a literal test filename substring");
                     }
-                    _ => invalid = true,
                 }
             } else if !separator && arg == "--case" {
                 if case.is_some() {
@@ -749,31 +762,53 @@ fn dispatch(
     {
         let modern = args[0] == "init";
         let command_help = if modern { INIT_HELP } else { CREATE_HELP };
-        let destination = match args.as_slice() {
-            [_, path] if !path.to_string_lossy().starts_with('-') => Some(path),
-            [_, separator, path] if separator == "--" => Some(path),
-            _ => None,
+        let mut destination = None;
+        let mut separator = false;
+        let mut invalid = false;
+        let mut diagnostic_format = ProjectDiagnosticFormat::default();
+        let mut format_error = None;
+        for arg in args.iter().skip(1) {
+            if !separator && arg == "--" {
+                separator = true;
+            } else if !separator && diagnostic_format.read(arg, &mut format_error) {
+                continue;
+            } else if (!separator && arg.to_string_lossy().starts_with('-'))
+                || destination.is_some()
+            {
+                invalid = true;
+            } else {
+                destination = Some(Path::new(arg));
+            }
+        }
+        *output_json_diagnostics = diagnostic_format.json;
+        let destination = match (destination, invalid, format_error) {
+            (Some(destination), false, None) => destination,
+            _ => {
+                return file_usage_error(
+                    format_error.unwrap_or("expected a new project directory"),
+                    command_help,
+                    errors,
+                    diagnostic_format.json,
+                );
+            }
         };
-        let Some(destination) = destination else {
-            let _ = writeln!(
-                errors,
-                "error: expected a new project directory\n\n{command_help}"
-            );
-            return 2;
-        };
-        let destination = Path::new(destination);
         let created = if modern {
             project::init(destination)
         } else {
             project::create(destination)
         };
         return match created {
-            Ok(()) => write_output(
+            Ok(()) => write_formatted_output(
                 writeln!(output, "Created Scarp project: {}", destination.display()),
                 errors,
+                diagnostic_format.json,
             ),
             Err(message) => {
-                let _ = writeln!(errors, "error: {message}");
+                if diagnostic_format.json {
+                    let _ = scarp::diagnostics::write_json_message(&message, None, errors);
+                } else {
+                    let _ = writeln!(errors, "error: {message}");
+                }
                 1
             }
         };
@@ -789,11 +824,14 @@ fn dispatch(
             .get(1)
             .and_then(|topic| inspect_topic_help(topic).map(|help| (topic, help)))
         else {
-            let _ = writeln!(
+            let json = diagnostic_format_hint(&args);
+            *output_json_diagnostics = json;
+            return file_usage_error(
+                "expected inspect tokens, inspect ast, inspect modules, inspect symbols or inspect references",
+                INSPECT_HELP,
                 errors,
-                "error: expected inspect tokens, inspect ast, inspect modules, inspect symbols or inspect references\n\n{INSPECT_HELP}"
+                json,
             );
-            return 2;
         };
         inspect_help = Some(help);
         navigation = match topic.to_str() {
@@ -876,7 +914,10 @@ fn dispatch(
         json_diagnostics,
     } = match invocation(&args) {
         Ok(invocation) => invocation,
-        Err(message) => return file_usage_error(message, usage_help, errors, format_hint),
+        Err(message) => {
+            *output_json_diagnostics = format_hint;
+            return file_usage_error(message, usage_help, errors, format_hint);
+        }
     };
     *output_json_diagnostics = json_diagnostics;
     let filename = match filename {
@@ -936,32 +977,30 @@ fn dispatch(
     let use_manifest = match command.to_str() {
         Some("launch") => true,
         Some("exec" | "verify" | "modules") => path.is_dir(),
+        Some("tokens") if inspect_help.is_some() => path.is_dir(),
         // Historical run treats a manifest-free directory as a source path.
         Some("run") => path.is_dir() && project::has_manifest_candidate(path),
         _ => false,
     };
-    let project_entry = if use_manifest {
-        match project::entry_file(path) {
-            Ok(entry) => Some(entry),
-            Err(message) => {
-                if json_diagnostics {
-                    let _ = scarp::diagnostics::write_json_message(&message, None, errors);
-                } else {
-                    let _ = writeln!(errors, "error: {message}");
-                }
-                return 1;
-            }
+    let project_source = if use_manifest {
+        match project::info(path) {
+            Ok(project) => Some(project),
+            Err(error) => return error.report(errors, json_diagnostics),
         }
     } else {
         None
     };
-    let path = project_entry.as_deref().unwrap_or(path);
+    // A manifest selects the trust boundary as well as the entry. Explicit
+    // source paths still use the standalone file's parent as their boundary.
+    let limits = ModuleLimits::default();
     if let Some(references) = navigation {
-        let indexed = match modules::compile_indexed_file(
-            path,
-            ModuleLimits::default(),
-            modules::symbols::IndexLimits::default(),
-        ) {
+        let index = modules::symbols::IndexLimits::default();
+        let compiled = match project_source {
+            Some(project) => modules::load_file_in_root(&project.entry_path, &project.root, limits)
+                .and_then(|graph| modules::resolve_indexed(graph, index)),
+            None => modules::compile_indexed_file(path, limits, index),
+        };
+        let indexed = match compiled {
             Ok(p) => p,
             Err(error) => return report_module_diagnostic(&error, errors, json_diagnostics),
         };
@@ -977,7 +1016,12 @@ fn dispatch(
         );
     }
     if command != "tokens" {
-        let program = match modules::compile_file(path, ModuleLimits::default()) {
+        let compiled = match project_source {
+            Some(project) => modules::load_file_in_root(&project.entry_path, &project.root, limits)
+                .and_then(modules::resolve),
+            None => modules::compile_file(path, limits),
+        };
+        let program = match compiled {
             Ok(program) => program,
             Err(error) => {
                 return report_module_diagnostic(&error, errors, json_diagnostics);
@@ -1079,10 +1123,17 @@ fn dispatch(
             }
         };
     }
-    let source = match read_frontend_source(path) {
+    let source_path = project_source
+        .as_ref()
+        .map_or(path, |project| project.entry_path.as_path());
+    let source = match project_source.as_ref() {
+        Some(project) => read_project_frontend_source(project, limits.max_file_bytes),
+        None => read_frontend_source(path)
+            .map_err(|error| format!("could not read '{}': {error}", path.display())),
+    };
+    let source = match source {
         Ok(source) => source,
-        Err(error) => {
-            let message = format!("could not read '{}': {error}", path.display());
+        Err(message) => {
             if json_diagnostics {
                 let _ = scarp::diagnostics::write_json_message(&message, None, errors);
             } else {
@@ -1098,7 +1149,7 @@ fn dispatch(
             Ok(program) => {
                 write_formatted_output(writeln!(output, "{program:#?}"), errors, json_diagnostics)
             }
-            Err(error) => report_diagnostic(&error, path, &source, errors, json_diagnostics),
+            Err(error) => report_diagnostic(&error, source_path, &source, errors, json_diagnostics),
         }
     } else if command == "tokens" {
         match lexer::lex(&source) {
@@ -1123,7 +1174,7 @@ fn dispatch(
                 }
                 0
             }
-            Err(error) => report_diagnostic(&error, path, &source, errors, json_diagnostics),
+            Err(error) => report_diagnostic(&error, source_path, &source, errors, json_diagnostics),
         }
     } else {
         unreachable!("run/check handled by the module compiler")
@@ -1149,6 +1200,22 @@ fn open_program_input_file(path: &Path) -> io::Result<fs::File> {
     let file = fs::File::open(path)?;
     require_regular(file.metadata()?)?;
     Ok(file)
+}
+
+fn read_project_frontend_source(
+    project: &project::ProjectInfo,
+    max_bytes: usize,
+) -> Result<String, String> {
+    // Use the same containment and checked-handle reads as the module loader,
+    // but read exactly the entry rather than constructing a module graph.
+    let loader = FileSourceLoader::new(&project.root)
+        .map_err(|error| format!("could not open trusted project loader: {error}"))?;
+    let identity = loader
+        .resolve(None, &project.entry)
+        .map_err(|error| error.to_string())?;
+    loader
+        .load(&identity, max_bytes)
+        .map_err(|error| error.to_string())
 }
 
 fn read_frontend_source(path: &Path) -> io::Result<String> {
@@ -1283,26 +1350,28 @@ impl ProjectDiagnosticFormat {
 // Usage errors can occur before a complete invocation exists. Respect a JSON
 // request only in the option prefix; filenames and arguments after -- are opaque.
 fn diagnostic_format_hint(args: &[OsString]) -> bool {
-    let mut args = args.iter();
+    let mut args = args.iter().peekable();
     let first = args.next();
-    // Nested inspection routes use a second command word before option parsing.
+    // A nested inspection topic occupies one word. If it is missing, keep
+    // the first option available so this usage error can still use JSON.
     if first.is_some_and(|command| command == "inspect") {
-        args.next();
+        args.next_if(|topic| !topic.to_string_lossy().starts_with('-'));
     }
     let mut json = false;
-    while let Some(argument) = args.next() {
-        let Some(argument) = argument.to_str() else {
-            break;
-        };
-        if let Some(value) = argument.strip_prefix("--diagnostic-format=") {
-            json |= value == "json";
-        } else if argument == "--interactive" {
-            continue;
-        } else if argument == "--input-file" || execution_limit_flag(argument) {
-            args.next();
-        } else if argument != "--json" && !argument.starts_with("--why=") {
+    while let Some(argument) = args.next().and_then(|arg| arg.to_str()) {
+        if argument == "--" || argument == "-" || !argument.starts_with('-') {
             break;
         }
+        if let Some(value) = argument.strip_prefix("--diagnostic-format=") {
+            json |= value == "json";
+        } else if argument == "--input-file" || execution_limit_flag(argument) {
+            // An option's missing value must not swallow a following flag
+            // (most importantly the requested diagnostics transport or --).
+            // Native/single-dash input filenames still occupy the value slot.
+            args.next_if(|value| !value.to_string_lossy().starts_with("--"));
+        }
+        // Unknown options still belong to the option prefix; their presence
+        // does not make a later transport flag or separator into a filename.
     }
     json
 }

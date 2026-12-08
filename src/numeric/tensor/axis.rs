@@ -5,18 +5,20 @@
 //! all result payloads are charged through the caller's shared execution budget.
 
 use crate::{
-    diagnostics::{Diagnostic, Span},
+    diagnostics::{Diagnostic, DiagnosticKind, Span},
     limits::Budget,
     numeric::{buffer, compensated, domain, log_shifted_partition, CompensatedSum},
     value::{finite_number, FiniteFloat, NumericTensor, MAX_TENSOR_RANK},
 };
 
 use super::{
-    checked_shape, finish,
+    checked_shape,
+    exact_sum::{replay_scan_from, sum_with_overflow_fallback},
+    finish,
     linear::exact_products,
     reduction_ext::l2_gradient_cell,
     shape_error,
-    variance::{weighted_exponential_tail, VarianceGroup, MIN_WEIGHTED_SHIFT},
+    variance::{exponent_product, weighted_exponential_tail, VarianceGroup, MIN_WEIGHTED_SHIFT},
     TensorLimits,
 };
 
@@ -26,31 +28,34 @@ struct AxisPlan {
     rank: usize,
     axis: usize,
     extent: usize,
-    outer: usize,
+    count: usize,
     inner: usize,
     groups: usize,
 }
 
 impl AxisPlan {
     fn new(shape: &[usize], axis: usize) -> Result<Self, Diagnostic> {
-        checked_shape(shape)?;
+        let count = checked_shape(shape)?;
         if axis >= shape.len() {
             return Err(shape_error("tensor axis is outside the input rank"));
         }
         let mut stored = [0; MAX_TENSOR_RANK];
         stored[..shape.len()].copy_from_slice(shape);
-        let outer = shape[..axis].iter().product::<usize>();
         let extent = shape[axis];
-        let inner = shape[axis + 1..].iter().product::<usize>();
-        let groups = outer.checked_mul(inner).ok_or_else(|| {
-            shape_error("tensor axis group count exceeds its bounded representation")
-        })?;
+        // A valid zero-cell shape may contain enormous products of unused
+        // axes. There is then no input group or stride to compute, even if
+        // the selected axis has nonzero extent.
+        let (inner, groups) = if count == 0 {
+            (0, 0)
+        } else {
+            (shape[axis + 1..].iter().product::<usize>(), count / extent)
+        };
         Ok(Self {
             shape: stored,
             rank: shape.len(),
             axis,
             extent,
-            outer,
+            count,
             inner,
             groups,
         })
@@ -265,16 +270,11 @@ pub(crate) fn mean_axis_backward_with_budget(
         upstream,
         "tensor mean backward requires the exact reduced shape",
     )?;
-    charge_work(
-        budget,
-        original_shape.iter().product(),
-        (3 + plan.rank) as u64,
-    )?;
+    charge_work(budget, plan.count, (3 + plan.rank) as u64)?;
     let span = Span::default();
-    let count = original_shape.iter().product();
-    let mut output = buffer(count, budget, span)?;
+    let mut output = buffer(plan.count, budget, span)?;
     let denominator = plan.extent as f64;
-    for flat in 0..count {
+    for flat in 0..plan.count {
         let reduced = plan.reduced_offset_from_input(flat);
         output.push(finite_number(
             upstream.cells()[reduced].get() / denominator,
@@ -590,6 +590,35 @@ pub(crate) fn softmax_axis_with_budget(
     finish(output, input.shape())
 }
 
+/// Apply a softmax probability before it is rounded into the binary64 tail.
+fn softmax_cotangent_weight(
+    probability: f64,
+    logit: f64,
+    partition: Option<(f64, f64)>,
+    weight: f64,
+) -> f64 {
+    if probability.is_normal() || weight == 0.0 {
+        return probability * weight;
+    }
+    if let Some((maximum, normalization)) = partition {
+        let shift = logit - maximum;
+        if shift >= MIN_WEIGHTED_SHIFT {
+            return weighted_exponential_tail(shift, normalization, weight);
+        }
+    }
+    probability * weight
+}
+
+/// Apply a log-probability to a bounded normalized sum and its original scale.
+/// At this cutoff, even MAX times the tensor element cap times exp(shift)
+/// rounds below half the least subnormal.
+const MIN_SCALED_LOG_PROBABILITY: f64 = -1500.0;
+
+fn scale_log_probability_tail(shift: f64, denominator: f64, sum: f64, scale: f64) -> f64 {
+    let factor = (shift * 0.25).exp();
+    exponent_product([sum / denominator, scale, factor, factor, factor, factor])
+}
+
 /// Vector-Jacobian product for axis softmax.
 pub fn softmax_axis_backward(
     input: &NumericTensor,
@@ -623,7 +652,32 @@ pub(crate) fn softmax_axis_backward_with_budget(
         if indices().all(|i| upstream.cells()[i].get() == first) {
             continue;
         }
-        let center = match dot_group(softmax.cells(), upstream.cells(), plan, group, span) {
+        let tail_partition = if indices().any(|i| !softmax.cells()[i].get().is_normal()) {
+            // No additional tensor buffer: reconstruct the shifted partition
+            // only for groups where a stored probability lost precision.
+            charge_work(budget, plan.extent, 12)?;
+            let (maximum, log_sum) = log_partition_group(input.cells(), plan, group, span)?;
+            Some((maximum, log_sum.exp()))
+        } else {
+            None
+        };
+        let weight = |index: usize, value: f64| {
+            softmax_cotangent_weight(
+                softmax.cells()[index].get(),
+                input.cells()[index].get(),
+                tail_partition,
+                value,
+            )
+        };
+        let center = if tail_partition.is_some() {
+            compensated(
+                indices().map(|i| Ok(weight(i, upstream.cells()[i].get()))),
+                span,
+            )
+        } else {
+            dot_group(softmax.cells(), upstream.cells(), plan, group, span)
+        };
+        let center = match center {
             Ok(value) => value,
             Err(_) => {
                 // A convex average of finite gradients stays in their
@@ -643,13 +697,25 @@ pub(crate) fn softmax_axis_backward_with_budget(
                 // Restore this coordinate by ordered conservation below.
                 continue;
             }
-            let probability = softmax.cells()[index].get();
             let gradient = upstream.cells()[index].get();
             let difference = gradient - center;
             let value = if difference.is_finite() {
-                probability * difference
+                weight(index, difference)
+            } else if let Some((maximum, denominator)) =
+                tail_partition.filter(|_| !softmax.cells()[index].get().is_normal())
+            {
+                let shift = input.cells()[index].get() - maximum;
+                if shift < MIN_SCALED_LOG_PROBABILITY {
+                    0.0
+                } else {
+                    // Range beyond MAX can only come from opposing
+                    // signs. Combine half the difference before weighting;
+                    // separately rounded tails could both round to zero.
+                    let half_difference = gradient * 0.5 - center * 0.5;
+                    scale_log_probability_tail(shift, denominator, half_difference, 2.0)
+                }
             } else {
-                probability * gradient - probability * center
+                weight(index, gradient) - weight(index, center)
             };
             let value = finite_number(value, span)?;
             if dominant.is_some() {
@@ -745,22 +811,74 @@ pub(crate) fn log_softmax_axis_backward_with_budget(
                     // cancel exactly; avoid amplifying probability rounding.
                     continue;
                 }
-                let scale = indices()
-                    .map(|i| upstream.cells()[i].get().abs())
-                    .fold(0.0, f64::max);
-                let normalized = compensated(
-                    indices().map(|i| Ok(upstream.cells()[i].get() / scale)),
-                    span,
-                )?;
-                (normalized, Some(scale))
+                let mut positive = false;
+                let mut negative = false;
+                for index in indices() {
+                    let value = upstream.cells()[index].get();
+                    positive |= value > 0.0;
+                    negative |= value < 0.0;
+                }
+                let recovered = if positive && negative {
+                    // Opposing signs can make a transient overflow finite.
+                    // Try a bounded exact sum before scaling away small terms.
+                    match sum_with_overflow_fallback(
+                        indices().map(|i| upstream.cells()[i].get()),
+                        budget,
+                        span,
+                    ) {
+                        Ok(value) => Some(value.get()),
+                        Err(error) if error.kind == DiagnosticKind::NonFiniteNumber => None,
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    None
+                };
+                if let Some(exact) = recovered {
+                    (exact, None)
+                } else {
+                    // A truly unrepresentable total can still yield finite
+                    // individual adjoints when kept in scaled coordinates.
+                    let scale = indices()
+                        .map(|i| upstream.cells()[i].get().abs())
+                        .fold(0.0, f64::max);
+                    let normalized = compensated(
+                        indices().map(|i| Ok(upstream.cells()[i].get() / scale)),
+                        span,
+                    )?;
+                    (normalized, Some(scale))
+                }
             }
+        };
+        let tail_partition = if sum != 0.0
+            && indices().any(|i| {
+                let log_probability = log_softmax.cells()[i].get();
+                log_probability >= MIN_SCALED_LOG_PROBABILITY && !log_probability.exp().is_normal()
+            }) {
+            charge_work(budget, plan.extent, 12)?;
+            let (maximum, log_sum) = log_partition_group(input.cells(), plan, group, span)?;
+            Some((maximum, log_sum.exp()))
+        } else {
+            None
         };
         for index in indices() {
             let probability = log_softmax.cells()[index].get().exp();
             let gradient = upstream.cells()[index].get();
-            let value = match scale {
-                Some(scale) => probability.mul_add(-sum, gradient / scale) * scale,
-                None => gradient - probability * sum,
+            let tail = tail_partition.filter(|(maximum, _)| {
+                !probability.is_normal()
+                    && input.cells()[index].get() - maximum >= MIN_SCALED_LOG_PROBABILITY
+            });
+            let value = if let Some((maximum, denominator)) = tail {
+                // Reconstruct exp(logit-max) and the denominator separately
+                // so subtracting log(denominator) from a large negative logit
+                // does not discard low bits before exponentiation.
+                budget.charge(8, span)?;
+                let shift = input.cells()[index].get() - maximum;
+                gradient - scale_log_probability_tail(shift, denominator, sum, scale.unwrap_or(1.0))
+            } else {
+                match scale {
+                    Some(scale) => probability.mul_add(-sum, gradient / scale) * scale,
+                    None => gradient - probability * sum,
+                }
             };
             output[index] = finite_number(value, span)?;
         }
@@ -917,10 +1035,11 @@ pub(crate) fn slice_axis_with_budget(
     let span = Span::default();
     charge_work(budget, output_count, (3 + plan.rank) as u64)?;
     let mut output = buffer(output_count, budget, span)?;
-    for outer in 0..plan.outer {
-        for selected in start..end {
-            let base = (outer * plan.extent + selected) * plan.inner;
-            output.extend_from_slice(&input.cells()[base..base + plan.inner]);
+    if output_count != 0 {
+        let slab_width = plan.extent * plan.inner;
+        let selected = start * plan.inner..end * plan.inner;
+        for slab in input.cells().chunks_exact(slab_width) {
+            output.extend_from_slice(&slab[selected.clone()]);
         }
     }
     finish(output, target)
@@ -965,18 +1084,19 @@ pub(crate) fn slice_axis_backward_with_budget(
             "tensor slice backward requires the exact forward slice shape",
         ));
     }
-    let count = checked_shape(original_shape)?;
     let span = Span::default();
-    charge_work(budget, count, (3 + plan.rank) as u64)?;
-    let mut output = buffer(count, budget, span)?;
-    output.resize(count, finite_number(0.0, span)?);
-    let width = end - start;
-    for outer in 0..plan.outer {
-        for selected in 0..width {
-            let destination = (outer * plan.extent + start + selected) * plan.inner;
-            let source = (outer * width + selected) * plan.inner;
-            output[destination..destination + plan.inner]
-                .copy_from_slice(&upstream.cells()[source..source + plan.inner]);
+    charge_work(budget, plan.count, (3 + plan.rank) as u64)?;
+    let mut output = buffer(plan.count, budget, span)?;
+    output.resize(plan.count, finite_number(0.0, span)?);
+    if !upstream.is_empty() {
+        let output_width = plan.extent * plan.inner;
+        let upstream_width = (end - start) * plan.inner;
+        let selected = start * plan.inner..end * plan.inner;
+        for (output, upstream) in output
+            .chunks_exact_mut(output_width)
+            .zip(upstream.cells().chunks_exact(upstream_width))
+        {
+            output[selected.clone()].copy_from_slice(upstream);
         }
     }
     finish(output, original_shape)
@@ -1050,10 +1170,10 @@ pub(crate) fn permute_axes_with_budget(
     validate_permutation(input.rank(), axes)?;
     let span = Span::default();
     charge_work(budget, input.len(), (1 + 2 * input.rank()) as u64)?;
-    if input.is_empty() || axes.iter().copied().eq(0..input.rank()) {
+    if input.permutation_reuses_storage(axes) {
         return Ok(input
             .permute(axes)
-            .expect("validated tensor identity/empty permutation"));
+            .expect("validated tensor view permutation"));
     }
     budget.charge_vector_allocation(input.len() * std::mem::size_of::<FiniteFloat>(), span)?;
     input.permute(axes).ok_or_else(|| {
@@ -1114,28 +1234,7 @@ pub(crate) fn cumulative_sum_axis_with_budget(
     budget: &mut Budget,
 ) -> Result<NumericTensor, Diagnostic> {
     let plan = AxisPlan::new(input.shape(), axis)?;
-    let span = Span::default();
-    charge_work(budget, input.len(), (5 + plan.rank) as u64)?;
-    let mut output = buffer(input.len(), budget, span)?;
-    output.resize(input.len(), finite_number(0.0, span)?);
-    for group in 0..plan.groups {
-        let mut sum = 0.0_f64;
-        let mut correction = 0.0_f64;
-        for axis_index in 0..plan.extent {
-            let index = plan.input_index(group, axis_index);
-            let value = input.cells()[index].get();
-            let next = finite_number(sum + value, span)?.get();
-            let delta = if sum.abs() >= value.abs() {
-                (sum - next) + value
-            } else {
-                (value - next) + sum
-            };
-            correction = finite_number(correction + delta, span)?.get();
-            sum = next;
-            output[index] = finite_number(sum + correction, span)?;
-        }
-    }
-    finish(output, input.shape())
+    cumulative_scan_with_budget::<false>(input, plan, budget)
 }
 
 /// Reverse-mode derivative of an inclusive prefix sum is an inclusive suffix
@@ -1160,26 +1259,46 @@ pub(crate) fn cumulative_sum_axis_backward_with_budget(
         upstream,
         "tensor cumulative-sum backward requires upstream to match the input shape",
     )?;
+    cumulative_scan_with_budget::<true>(upstream, plan, budget)
+}
+
+fn cumulative_scan_with_budget<const REVERSE: bool>(
+    input: &NumericTensor,
+    plan: AxisPlan,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
     let span = Span::default();
-    charge_work(budget, upstream.len(), (5 + plan.rank) as u64)?;
-    let mut output = buffer(upstream.len(), budget, span)?;
-    output.resize(upstream.len(), finite_number(0.0, span)?);
+    charge_work(budget, input.len(), (5 + plan.rank) as u64)?;
+    let mut output = buffer(input.len(), budget, span)?;
+    output.resize(input.len(), finite_number(0.0, span)?);
     for group in 0..plan.groups {
-        let mut sum = 0.0_f64;
-        let mut correction = 0.0_f64;
-        for axis_index in (0..plan.extent).rev() {
-            let index = plan.input_index(group, axis_index);
-            let value = upstream.cells()[index].get();
-            let next = finite_number(sum + value, span)?.get();
-            let delta = if sum.abs() >= value.abs() {
-                (sum - next) + value
-            } else {
-                (value - next) + sum
-            };
-            correction = finite_number(correction + delta, span)?.get();
-            sum = next;
-            output[index] = finite_number(sum + correction, span)?;
+        let base = plan.group_base(group);
+        let terms = || {
+            (0..plan.extent).map(|step| {
+                let axis_index = if REVERSE {
+                    plan.extent - 1 - step
+                } else {
+                    step
+                };
+                let index = base + axis_index * plan.inner;
+                (index, input.cells()[index].get())
+            })
+        };
+        let mut sum = CompensatedSum::default();
+        for (step, (index, value)) in terms().enumerate() {
+            let result = sum
+                .add::<true>(value, span)
+                .and_then(|()| finite_number(sum.sum + sum.correction, span));
+            match result {
+                Ok(value) => output[index] = value,
+                Err(_) => {
+                    // The running estimate can overflow even when the true
+                    // current prefix and every preceding result are finite.
+                    replay_scan_from(terms(), step, &mut output, budget, span)?;
+                    break;
+                }
+            }
         }
     }
-    finish(output, original_shape)
+    finish(output, input.shape())
 }

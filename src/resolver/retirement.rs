@@ -6,7 +6,7 @@
 mod flow;
 
 use self::flow::{for_pattern_slot, Flow, FlowEdge};
-use super::{ResolvedOperation, ResolvedProgram};
+use super::{ResolvedExpression, ResolvedOperation, ResolvedProgram};
 use crate::value::ValueType;
 use std::{collections::VecDeque, ops::Range, sync::Arc};
 
@@ -18,14 +18,17 @@ const MAX_ANALYSIS_WORK: usize = 8_000_000;
 const MAX_RETAINED_ITEMS: usize = 131_072;
 const WORD_BITS: usize = u64::BITS as usize;
 const UNTRACKED: usize = usize::MAX;
+const CONTRACT_KEY_OFFSET: usize = crate::ast::MAX_FUNCTION_PARAMETERS;
 
 #[derive(Debug)]
 pub(crate) struct RetirementPlan {
     entry: Box<[usize]>,
     edges: Box<[RetirementEdge]>,
     slots: Box<[usize]>,
-    // Sorted (completed contract index, parameter slot) pairs.
-    after_ensures: Box<[(usize, usize)]>,
+    // Sorted (completed phase-step key, parameter slot) pairs.
+    after_steps: Box<[(usize, usize)]>,
+    // Absolute parameter-slot bits, including inline values used by ensures.
+    postcondition_live: Box<[u64]>,
 }
 
 #[derive(Debug)]
@@ -36,6 +39,7 @@ struct RetirementEdge {
 }
 
 impl RetirementPlan {
+    /// Handles unused after default argument evaluation.
     pub(crate) fn on_entry(&self) -> &[usize] {
         &self.entry
     }
@@ -47,11 +51,53 @@ impl RetirementPlan {
             .map_or(&[], |index| &self.slots[self.edges[index].slots.clone()])
     }
 
-    pub(crate) fn after_ensure(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
-        let start = self.after_ensures.partition_point(|&(i, _)| i < index);
-        let end = self.after_ensures.partition_point(|&(i, _)| i <= index);
-        self.after_ensures[start..end].iter().map(|&(_, slot)| slot)
+    fn after_step(&self, key: usize) -> &[(usize, usize)] {
+        let start = self.after_steps.partition_point(|&(i, _)| i < key);
+        let end = self.after_steps.partition_point(|&(i, _)| i <= key);
+        &self.after_steps[start..end]
     }
+
+    pub(crate) fn after_defaults(&self, range: Range<usize>) -> impl Iterator<Item = usize> + '_ {
+        debug_assert!(range.end <= CONTRACT_KEY_OFFSET);
+        // Defaults share packed storage with contracts, but their keys sort
+        // first. A run of supplied defaults needs at most one range lookup.
+        let steps = if !range.is_empty()
+            && self
+                .after_steps
+                .first()
+                .is_some_and(|&(key, _)| key < range.end)
+        {
+            let start = self
+                .after_steps
+                .partition_point(|&(key, _)| key < range.start);
+            let tail = &self.after_steps[start..];
+            &tail[..tail.partition_point(|&(key, _)| key < range.end)]
+        } else {
+            &[]
+        };
+        steps.iter().map(|&(_, slot)| slot)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn after_default(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        self.after_defaults(index..index + 1)
+    }
+
+    pub(crate) fn postcondition_live(&self) -> Option<&[u64]> {
+        (!self.postcondition_live.is_empty()).then_some(&self.postcondition_live)
+    }
+
+    pub(crate) fn after_contract(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        self.after_step(contract_key(index))
+            .iter()
+            .map(|&(_, slot)| slot)
+    }
+}
+
+// Default indices are strictly below the function parameter cap; disjoint
+// keys let both phases share storage without enlarging any retirement entry.
+fn contract_key(index: usize) -> usize {
+    CONTRACT_KEY_OFFSET + index
 }
 
 struct AnalysisBudget {
@@ -75,7 +121,7 @@ pub(super) fn plan(program: &mut ResolvedProgram) {
     program.retirement = plan_frame(
         &program.statements,
         program.slot_types.iter().map(|kind| kind.as_primitive()),
-        0,
+        &[],
         &[],
         &mut budget,
     );
@@ -83,7 +129,7 @@ pub(super) fn plan(program: &mut ResolvedProgram) {
         function.retirement = plan_frame(
             &function.statements,
             function.slot_types.iter().map(|kind| kind.primitive()),
-            function.defaults.len(),
+            &function.defaults,
             &function.contracts,
             &mut budget,
         );
@@ -133,6 +179,11 @@ impl Tracked {
         }
     }
 
+    fn contains(&self, words: &[u64], slot: usize) -> bool {
+        let bit = self.by_slot[slot];
+        bit != UNTRACKED && words[bit / WORD_BITS] & (1 << (bit % WORD_BITS)) != 0
+    }
+
     fn remove(&self, words: &mut [u64], slot: usize) {
         let bit = self.by_slot[slot];
         if bit != UNTRACKED {
@@ -165,7 +216,7 @@ impl Tracked {
 fn plan_frame(
     operations: &[ResolvedOperation],
     kinds: impl ExactSizeIterator<Item = Option<ValueType>>,
-    parameters: usize,
+    defaults: &[Option<ResolvedExpression>],
     contracts: &[super::ResolvedContract],
     budget: &mut AnalysisBudget,
 ) -> Option<Arc<RetirementPlan>> {
@@ -184,25 +235,35 @@ fn plan_frame(
         return None;
     }
     budget.consume(matrix_len)?;
+    let parameters = defaults.len();
     let mut pinned = vec![0; words];
+    let mut postcondition_live = Vec::new();
     budget.consume(contracts.len())?;
-    let mut last_ensure = Vec::new();
-    for (index, contract) in contracts
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.postcondition)
-    {
-        if last_ensure.is_empty() && parameters != 0 {
-            budget.consume(parameters)?;
-            last_ensure.resize(parameters, None);
+    let mut last_contract = Vec::new();
+    if !contracts.is_empty() && parameters != 0 {
+        budget.consume(parameters)?;
+        last_contract.resize(parameters, None);
+    }
+    for (index, contract) in contracts.iter().enumerate() {
+        if contract.postcondition && parameters != 0 && postcondition_live.is_empty() {
+            let mask_words = parameters.div_ceil(WORD_BITS);
+            budget.consume(mask_words)?;
+            postcondition_live.resize(mask_words, 0);
         }
-        // The result is published into its own slot on completion. Only
-        // parameters are read from the pre-return environment by ensures.
         budget.consume(contract.expression.slots.len())?;
         for &slot in contract.expression.slots.iter().flatten() {
-            if slot < parameters && tracked.by_slot[slot] != UNTRACKED {
+            if slot >= parameters {
+                continue;
+            }
+            if contract.postcondition {
+                postcondition_live[slot / WORD_BITS] |= 1 << (slot % WORD_BITS);
                 tracked.insert(&mut pinned, slot);
-                last_ensure[slot] = Some(index);
+            }
+            if tracked.by_slot[slot] != UNTRACKED {
+                // All needs execute before the body; all ensures execute
+                // after it, even when their source clauses are interleaved.
+                let use_site = Some((contract.postcondition, index));
+                last_contract[slot] = last_contract[slot].max(use_site);
             }
         }
     }
@@ -268,9 +329,36 @@ fn plan_frame(
     for slot in 0..parameters {
         tracked.insert(&mut incoming, slot);
     }
-    difference(&mut incoming, row(&live, words, 0));
-    for slot in tracked.slots_in(&incoming) {
-        plan.push_entry(slot)?;
+    let body_entry = row(&live, words, 0);
+    difference(&mut incoming, body_entry);
+    budget.consume(parameters)?;
+    let mut after_steps = Vec::new();
+    let mut unused = tracked
+        .slots_in(&incoming)
+        .filter(|&slot| last_contract.get(slot).copied().flatten().is_none())
+        .peekable();
+    if unused.peek().is_some() && defaults.iter().any(Option::is_some) {
+        budget.consume(parameters)?;
+        // An omitted argument does not own its default value until the
+        // corresponding slot executes. Its retirement can be no earlier
+        // than that step, even when the default is supplied at runtime.
+        let mut last_default: Vec<_> = (0..parameters).collect();
+        for (index, default) in defaults.iter().enumerate() {
+            if let Some(default) = default {
+                budget.consume(default.slots.len())?;
+                for &slot in default.slots.iter().flatten() {
+                    last_default[slot] = index;
+                }
+            }
+        }
+        for slot in unused {
+            plan.spend(2)?;
+            after_steps.push((last_default[slot], slot));
+        }
+    } else {
+        for slot in unused {
+            plan.push_entry(slot)?;
+        }
     }
     for (pc, flow) in flows.iter().enumerate() {
         // Each successful edge owns the live incoming handles plus the
@@ -299,20 +387,21 @@ fn plan_frame(
             plan.push_edge(pc, target, tracked.slots_in(&incoming))?;
         }
     }
-    let mut after_ensures = Vec::new();
-    for (slot, index) in last_ensure.into_iter().enumerate() {
-        if let Some(index) = index {
-            plan.spend(2)?;
-            after_ensures.push((index, slot));
+    for (slot, use_site) in last_contract.into_iter().enumerate() {
+        if let Some((postcondition, index)) = use_site {
+            if postcondition || !tracked.contains(body_entry, slot) {
+                plan.spend(2)?;
+                after_steps.push((contract_key(index), slot));
+            }
         }
     }
     budget.consume(
-        after_ensures
+        after_steps
             .len()
-            .saturating_mul(usize::BITS as usize - after_ensures.len().leading_zeros() as usize),
+            .saturating_mul(usize::BITS as usize - after_steps.len().leading_zeros() as usize),
     )?;
-    after_ensures.sort_unstable();
-    let result = plan.finish(budget, after_ensures)?;
+    after_steps.sort_unstable();
+    let result = plan.finish(budget, after_steps, postcondition_live)?;
     #[cfg(test)]
     {
         let required = tracked.slots_in(&pinned).collect::<Vec<_>>();
@@ -321,6 +410,8 @@ fn plan_frame(
             tracked.by_slot.len(),
             parameters,
             &required,
+            defaults,
+            contracts,
             Some(&result),
         )
         .unwrap_or_else(|error| panic!("invalid last-use retirement: {error}"));
@@ -400,19 +491,26 @@ impl PlanBuilder {
     }
 
     fn finish(
-        self,
+        mut self,
         budget: &mut AnalysisBudget,
-        after_ensures: Vec<(usize, usize)>,
+        after_steps: Vec<(usize, usize)>,
+        postcondition_live: Vec<u64>,
     ) -> Option<RetirementPlan> {
-        if self.entry.is_empty() && self.edges.is_empty() && after_ensures.is_empty() {
+        if self.entry.is_empty()
+            && self.edges.is_empty()
+            && after_steps.is_empty()
+            && postcondition_live.is_empty()
+        {
             return None;
         }
+        self.spend(postcondition_live.len())?;
         budget.retained = self.remaining;
         Some(RetirementPlan {
             entry: self.entry.into_boxed_slice(),
             edges: self.edges.into_boxed_slice(),
             slots: self.slots.into_boxed_slice(),
-            after_ensures: after_ensures.into_boxed_slice(),
+            after_steps: after_steps.into_boxed_slice(),
+            postcondition_live: postcondition_live.into_boxed_slice(),
         })
     }
 }
@@ -456,7 +554,7 @@ mod tests {
             plan_frame(
                 &program.statements,
                 program.slot_types.iter().map(|kind| kind.as_primitive()),
-                0,
+                &[],
                 &[],
                 budget,
             )
@@ -554,7 +652,7 @@ mod tests {
         let plan = plan_frame(
             &operations,
             (0..130).map(|_| Some(ValueType::String)),
-            1,
+            &[None],
             &[],
             &mut budget,
         )
@@ -594,7 +692,7 @@ mod tests {
         let plan = plan_frame(
             &operations,
             (0..3).map(|_| Some(ValueType::String)),
-            1,
+            &[None],
             &[],
             &mut budget,
         )

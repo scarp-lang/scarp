@@ -11,6 +11,32 @@ fn coverage_error(span: Span, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::MatchCoverage, span, message)
 }
 
+/// Exact integer and text patterns identify a unique scalar subject type.
+/// Named tags are not evidence: they may refer to a nominal variant whose
+/// identity must originate from the subject, not from case spelling.
+fn scalar_subject_context(arms: &[MatchArm]) -> Option<SourceType> {
+    if arms.len() > MAX_VARIANT_CASES + 1 {
+        return None;
+    }
+    let mut expected = None;
+    for arm in arms {
+        if arm.payload.is_some() {
+            return None;
+        }
+        let kind = match &arm.literal {
+            Some(MatchLiteral::Integer(_)) => ValueType::Integer,
+            Some(MatchLiteral::Text(_)) => ValueType::String,
+            None if arm.tag == "_" => continue,
+            None => return None,
+        };
+        if expected.is_some_and(|previous| previous != kind) {
+            return None;
+        }
+        expected = Some(kind);
+    }
+    expected.map(SourceType::from)
+}
+
 fn forbidden_arm_payload(arm: &MatchArm, message: &str) -> Option<Diagnostic> {
     let pattern = arm.payload.as_ref()?;
     let Some(root) = pattern.nodes().first() else {
@@ -76,7 +102,8 @@ impl Resolver<'_> {
         arms: &[MatchArm],
         span: Span,
     ) -> Result<(usize, SourceType, Vec<Option<usize>>), Diagnostic> {
-        let subject = self.expression(subject)?;
+        let expected = scalar_subject_context(arms);
+        let subject = self.expression_with_expected(subject, expected.as_ref())?;
         if subject.kind == ValueType::Boolean {
             return self.plan_boolean_match(subject, arms, span);
         }

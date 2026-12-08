@@ -489,3 +489,60 @@ fn cosine_vjp_validates_only_pairs_with_nonzero_upstream() {
         );
     }
 }
+
+#[test]
+fn squared_pairwise_adjoint_recovers_both_sides_after_wide_cancellation() {
+    let tiny = f64::from_bits(1);
+    for magnitude in [f64::MAX / 2.0, f64::MAX] {
+        let left = t(&[1.0; 5], &[5, 1]);
+        let right = t(&[0.0; 5], &[5, 1]);
+        let signs = [1.0, 1.0, -1.0, -1.0];
+        let mut gradients = [0.0; 25];
+        for (row, &a) in signs.iter().enumerate() {
+            for (column, &b) in signs.iter().enumerate() {
+                gradients[row * 5 + column] = magnitude * a * b;
+            }
+        }
+        gradients[24] = tiny;
+        let upstream = t(&gradients, &[5, 5]);
+        let (dl, dr) = pairwise_backward(
+            PairwiseMetric::SquaredEuclidean,
+            &left,
+            &right,
+            &upstream,
+            LIMITS,
+        )
+        .unwrap();
+        assert_eq!(dl, t(&[0.0, 0.0, 0.0, 0.0, 2.0 * tiny], &[5, 1]));
+        assert_eq!(dr, t(&[0.0, 0.0, 0.0, 0.0, -2.0 * tiny], &[5, 1]));
+    }
+}
+
+#[test]
+fn squared_pairwise_adjoint_replays_exact_products_when_differences_overflow() {
+    let left = t(&[f64::MAX; 2], &[2, 1]);
+    let right = t(&[-f64::MAX; 2], &[2, 1]);
+    let upstream = t(&[1.0, -1.0, -1.0, 1.0], &[2, 2]);
+    let zero = t(&[0.0; 2], &[2, 1]);
+    let metric = PairwiseMetric::SquaredEuclidean;
+    assert_eq!(
+        pairwise_backward(metric, &left, &right, &upstream, LIMITS).unwrap(),
+        (zero.clone(), zero),
+    );
+    let limits = TensorLimits {
+        max_steps: 108,
+        max_vector_bytes: 32,
+    };
+    assert_eq!(
+        pairwise_backward(metric, &left, &right, &upstream, limits)
+            .unwrap_err()
+            .kind,
+        Kind::ExecutionLimit,
+    );
+    assert_eq!(
+        pairwise_backward(metric, &left, &right, &t(&[1.0; 4], &[2, 2]), LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber,
+    );
+}

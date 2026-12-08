@@ -18,12 +18,15 @@ pub mod encoding;
 mod fibonacci_mod;
 /// Experimental file-backed decimal addition and subtraction for Rust hosts.
 pub mod file;
+mod logarithm;
 mod modular;
 mod number_theory;
 mod radix;
 mod ratios;
+mod recurrence;
 mod sequences;
 mod utilities;
+mod valuation;
 
 const BASE: u64 = 1_000_000_000;
 /// Opt-in implementation ceiling; hosts may select a smaller per-value limit.
@@ -108,6 +111,31 @@ impl BigInt {
         span: Span,
     ) -> Result<Self, Diagnostic> {
         Self::from_word_magnitude(value.unsigned_abs(), value < 0, budget, span)
+    }
+
+    fn from_u128_magnitude(
+        mut magnitude: u128,
+        budget: &mut Budget,
+        span: Span,
+    ) -> Result<Self, Diagnostic> {
+        if let Ok(word) = u64::try_from(magnitude) {
+            return Self::from_word_magnitude(word, false, budget, span);
+        }
+        // A u128 requires at most five base-10^9 limbs. Use stack scratch and
+        // charge allocation only for the exact canonical output limb count.
+        budget.charge(5, span)?;
+        let mut stack = [0_u32; 5];
+        let mut count = 0;
+        while magnitude != 0 {
+            stack[count] = (magnitude % u128::from(BASE)) as u32;
+            magnitude /= u128::from(BASE);
+            count += 1;
+        }
+        let used = &stack[..count];
+        budget.check_bigint_digits(digits(used), span)?;
+        let mut limbs = buffer(count, budget, span)?;
+        limbs.extend_from_slice(used);
+        finish(limbs, false, budget, span)
     }
 
     fn from_word_magnitude(
@@ -602,6 +630,97 @@ pub(crate) fn divmod(
         quotient.expect("requested quotient"),
         remainder.expect("requested remainder"),
     ))
+}
+
+/// Exact Euclidean division, with a remainder in [0, |divisor|).
+/// Reuse owned quotient/remainder vectors from truncating division when
+/// their capacity suffices; never mutate aliases to the original inputs.
+pub(crate) fn euclidean_divmod(
+    left: &BigInt,
+    right: &BigInt,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<(BigInt, BigInt), Diagnostic> {
+    let (quotient, remainder) = divmod(left, right, budget, span)?;
+    if !remainder.is_negative() {
+        return Ok((quotient, remainder));
+    }
+
+    let width = right.limbs.len();
+    budget.charge(
+        (width as u64)
+            .saturating_mul(3)
+            .saturating_add(quotient.limbs.len() as u64 + 1),
+        span,
+    )?;
+    // With a negative truncating remainder, increase |q| by one
+    // (negative q for positive divisor) and set R = |divisor| - |r|.
+    let quotient_width = quotient.limbs.len();
+    let mut q = reuse_division_magnitude(quotient.limbs, quotient_width, budget, span)?;
+    let mut carry = true;
+    for digit in &mut q {
+        if u64::from(*digit) + 1 < BASE {
+            *digit += 1;
+            carry = false;
+            break;
+        }
+        *digit = 0;
+    }
+    if carry {
+        let need = q.len().checked_add(1).ok_or_else(|| allocation(span))?;
+        if need > q.capacity() {
+            // Count the complete replacement allocation, not just the
+            // additional limb: the old vector may not grow in place.
+            let mut grown = buffer(need, budget, span)?;
+            grown.extend_from_slice(&q);
+            q = grown;
+        }
+        q.push(1);
+    }
+
+    let mut r = reuse_division_magnitude(remainder.limbs, width, budget, span)?;
+    r.resize(width, 0);
+    let mut borrow = 0_i64;
+    for (output, &divisor_digit) in r.iter_mut().zip(right.limbs.iter()) {
+        let difference = i64::from(divisor_digit) - i64::from(*output) - borrow;
+        borrow = i64::from(difference < 0);
+        *output = (difference + borrow * BASE as i64) as u32;
+    }
+    debug_assert_eq!(borrow, 0);
+    Ok((
+        finish(q, !right.is_negative(), budget, span)?,
+        finish(r, false, budget, span)?,
+    ))
+}
+
+fn reuse_division_magnitude(
+    magnitude: Arc<Vec<u32>>,
+    required_capacity: usize,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Vec<u32>, Diagnostic> {
+    if magnitude.capacity() >= required_capacity {
+        match Arc::try_unwrap(magnitude) {
+            Ok(owned) => return Ok(owned),
+            Err(shared) => {
+                return copy_division_magnitude(&shared, required_capacity, budget, span)
+            }
+        }
+    }
+    copy_division_magnitude(&magnitude, required_capacity, budget, span)
+}
+
+fn copy_division_magnitude(
+    magnitude: &[u32],
+    capacity: usize,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Vec<u32>, Diagnostic> {
+    debug_assert!(capacity >= magnitude.len());
+    budget.charge(magnitude.len() as u64, span)?;
+    let mut copy = buffer(capacity, budget, span)?;
+    copy.extend_from_slice(magnitude);
+    Ok(copy)
 }
 
 fn quotient(
