@@ -1096,3 +1096,42 @@ fn strided_partitions_keep_confident_tails_independently() {
     let log_probs = values(&log_softmax_axis(&input, 0, LIMITS).unwrap());
     assert_eq!(log_probs, [-46.0, -b, -a, -50.0, -1000.0, -51.0]);
 }
+
+#[test]
+fn overflowing_tensor_means_round_once_after_exact_cancellation() {
+    let unit = f64::from_bits(1);
+    let max = f64::MAX;
+    let cases = [
+        (
+            vec![max, max, -max, -max, unit, unit, unit, unit, unit],
+            unit,
+        ),
+        (
+            vec![-max, -max, max, max, -unit, -unit, -unit, -unit, -unit],
+            -unit,
+        ),
+        (vec![max, max, -max, -max, 3.0 * unit, 0.0], 0.0),
+        (vec![max, max, -max, -max, 9.0 * unit, 0.0], 2.0 * unit),
+        (vec![max, max, -max, -max, 0.0], 0.0),
+        (vec![max; 7], max),
+        (vec![-max; 7], -max),
+    ];
+    for (input, expected) in cases {
+        let data = t(&input, &[input.len()]);
+        let actual = mean_axis(&data, 0, false, LIMITS).unwrap();
+        assert_eq!(actual.cells()[0].get().to_bits(), expected.to_bits());
+    }
+}
+
+#[test]
+fn strided_overflowing_means_do_not_mix_reduction_groups() {
+    let max = f64::MAX;
+    let tiny = f64::from_bits(8);
+    let input = t(
+        &[max, -max, max, -max, -max, max, -max, max, tiny, -tiny],
+        &[5, 2],
+    );
+    let actual = mean_axis(&input, 0, true, LIMITS).unwrap();
+    assert_eq!(actual.shape(), &[1, 2]);
+    assert_eq!(values(&actual), vec![f64::from_bits(2), -f64::from_bits(2)]);
+}
