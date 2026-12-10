@@ -110,6 +110,22 @@ fn extreme_finite_data_preserves_subnormal_areas_and_finite_large_slopes() {
             .as_float(),
         Some((f64::MAX * tiny) * 0.5)
     );
+    // Below the exact-halving cutoff, halving an odd subnormal width
+    // would also round prematurely. Retain the large-reading fallback.
+    let narrow = f64::from_bits(3);
+    assert_eq!(
+        call(Builtin::SampleArea, &[0.0, narrow], &[f64::MAX, 0.0])
+            .unwrap()
+            .as_float(),
+        Some(narrow * (f64::MAX * 0.5))
+    );
+    // A finite result is required even if adding the ordinates would overflow.
+    assert_eq!(
+        call(Builtin::SampleArea, &[0.0, 0.75], &[f64::MAX, f64::MAX])
+            .unwrap()
+            .as_float(),
+        Some(0.75 * f64::MAX)
+    );
     let slope = call(
         Builtin::SampleSlopes,
         &[0.0, 1.0e308],
@@ -126,6 +142,40 @@ fn extreme_finite_data_preserves_subnormal_areas_and_finite_large_slopes() {
             .as_float(),
         Some(0.0)
     );
+}
+
+#[test]
+fn trapezoids_round_subnormal_areas_once() {
+    // The ordinates sum to an exact number of minimum-subnormal units.
+    // At width k/16 the exact area is k*units/32, rounded to nearest even.
+    for k in 1..=32_u64 {
+        for units in 1..=255_u64 {
+            let numerator = k * units;
+            let quotient = numerator / 32;
+            let remainder = numerator % 32;
+            let result_bits =
+                quotient + u64::from(remainder > 16 || (remainder == 16 && quotient % 2 != 0));
+            for negative in [false, true] {
+                let total = f64::from_bits(units) * if negative { -1.0 } else { 1.0 };
+                let x = [0.0, k as f64 / 16.0];
+                let y = [total, 0.0];
+                // Scalar and prefix reductions may canonicalize signed zero.
+                let expected_bits = result_bits | (u64::from(negative && result_bits != 0) << 63);
+                let scalar = call(Builtin::SampleArea, &x, &y)
+                    .unwrap()
+                    .as_float()
+                    .unwrap();
+                let prefix = call(Builtin::SampleCumulativeArea, &x, &y).unwrap();
+                let last = prefix.as_vector().unwrap().as_slice()[1].get();
+                assert_eq!(
+                    scalar.to_bits(),
+                    expected_bits,
+                    "width={k}/16, units={units}"
+                );
+                assert_eq!(last.to_bits(), expected_bits, "width={k}/16, units={units}");
+            }
+        }
+    }
 }
 
 #[test]
