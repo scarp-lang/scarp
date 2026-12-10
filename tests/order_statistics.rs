@@ -108,6 +108,50 @@ fn extreme_values_interpolate_without_overflow() {
 }
 
 #[test]
+fn midpoint_ranks_round_subnormal_pairs_to_nearest_even() {
+    let unit = f64::from_bits(1);
+    assert_eq!(result(&[unit, 2.0 * unit], 0.5).to_bits(), 2);
+
+    for left in -64..=64_i64 {
+        for right in -64..=64_i64 {
+            // One signed binary64 subnormal unit is the common denominator.
+            let numerator = left + right;
+            let half = numerator.unsigned_abs() / 2;
+            let odd_tie = numerator % 2 != 0 && half % 2 != 0;
+            let expected = (u64::from(numerator < 0) << 63) | (half + u64::from(odd_tie));
+            let pair = [left as f64 * unit, right as f64 * unit];
+            let median = numeric::evaluate(Builtin::Median, &arguments(&pair, None), 20)
+                .unwrap()
+                .as_float()
+                .unwrap();
+            assert_eq!(median.to_bits(), expected, "median of {left}, {right}");
+            assert_eq!(
+                result(&pair, 0.5).to_bits(),
+                expected,
+                "quantile of {left}, {right}"
+            );
+        }
+    }
+
+    // A half-rank can occur even when the requested quantile is not 0.5.
+    assert_eq!(result(&[unit, 2.0 * unit, 3.0 * unit], 0.25).to_bits(), 2);
+    assert_eq!(
+        output("print(median([5e-324,1e-323]) == 1e-323); print(quantile([5e-324,1e-323,1.5e-323],0.25) == 1e-323);"),
+        "true\ntrue\n"
+    );
+}
+
+#[test]
+fn oversized_midpoint_sum_still_rounds_to_a_finite_result() {
+    let maximum = f64::MAX;
+    let even_neighbor = f64::from_bits(maximum.to_bits() - 1);
+    let odd_neighbor = f64::from_bits(maximum.to_bits() - 2);
+    assert_eq!(result(&[maximum, even_neighbor], 0.5), even_neighbor);
+    assert_eq!(result(&[-maximum, -even_neighbor], 0.5), -even_neighbor);
+    assert_eq!(result(&[maximum, odd_neighbor], 0.5), even_neighbor);
+}
+
+#[test]
 fn quantiles_respect_visible_windows_and_keep_backing_vectors_unchanged() {
     assert_eq!(
         output("bind all=[100.0,7.0,1.0,3.0,5.0,-100.0]; bind middle=window(all,1,4); print(median(middle)); print(quantile(middle,0.75)); print(all);"),

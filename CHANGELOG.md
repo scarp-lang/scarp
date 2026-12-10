@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.8-alpha.2 - candidate under validation
+
+- Preserve actionable project-manifest lookup errors instead of silently falling back.
+- Improve exact integer and tensor operations, syntax, and text matching.
+- Preserve tiny nonzero areas when integrating sampled data, including cumulative integration ([#456](https://github.com/scarp-lang/scarp/pull/456)).
+- Round median and quantile midpoints correctly for very small floating-point values ([#457](https://github.com/scarp-lang/scarp/pull/457)).
+- Report the complexity limit when a nominal type annotation expands beyond the compiler's supported budget ([#458](https://github.com/scarp-lang/scarp/pull/458)).
+
 ## 0.0.8-alpha.1 — candidate under validation
 
 - Add constrained generic map keys and contextual key/value inference.

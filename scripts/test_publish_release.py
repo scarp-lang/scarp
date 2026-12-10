@@ -19,6 +19,41 @@ COMMIT = "a" * 40
 
 
 class PublicationGates(unittest.TestCase):
+    def test_old_request_cannot_publish_a_successor_source(self):
+        current = "1" * 40
+        source = "2" * 40
+        request = {
+            "version": "0.0.8-alpha.1",
+            "source_commit": source,
+            "tagger_name": "Release Maintainer",
+            "tagger_email": "maintainer@example.invalid",
+        }
+
+        def read_only_api(path, **kwargs):
+            if path.endswith("/releases?per_page=100"):
+                return []
+            if path.endswith("/git/ref/tags/v0.0.8-alpha.1") and kwargs.get("optional"):
+                return None
+            self.fail(f"unexpected API call: {path}")
+
+        with (
+            patch.dict(os.environ, {"SCARP_SOURCE_SHA": current, "GITHUB_REPOSITORY": "example/scarp"}),
+            patch.object(publisher.Path, "exists", return_value=True),
+            patch.object(publisher.Path, "read_text", return_value=json.dumps(request)),
+            patch.object(publisher, "api", side_effect=read_only_api),
+            patch.object(publisher.subprocess, "run") as run,
+            patch.object(publisher.subprocess, "check_output",
+                         side_effect=(current + "\n", '[package]\nversion = "0.0.8-alpha.2"\n')) as read,
+            patch.object(publisher.verifier, "release_notes_at") as notes,
+            patch.object(publisher, "gh") as gh,
+            self.assertRaisesRegex(ValueError, "release source version differs from the explicit request"),
+        ):
+            publisher.main()
+        self.assertEqual(read.call_args.args[0], ["git", "show", f"{source}:Cargo.toml"])
+        run.assert_called_once_with(["git", "merge-base", "--is-ancestor", source, current], check=True)
+        notes.assert_not_called()
+        gh.assert_not_called()
+
     def test_releases_require_independent_source_and_archive_preflight(self):
         jobs = publisher.WORKFLOWS[".github/workflows/packages.yml"]
         self.assertIn("Release candidate / archives and source", jobs)

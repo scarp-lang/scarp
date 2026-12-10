@@ -22,6 +22,18 @@ fn interpolate(lower: f64, upper: f64, fraction: f64) -> f64 {
         lower
     } else if fraction == 1.0 {
         upper
+    } else if fraction == 0.5 {
+        // Add before halving to preserve the half-unit tie at subnormal
+        // magnitudes. In that range the sum is exact; at normal magnitudes
+        // halving a finite sum commutes with nearest-even rounding.
+        let sum = lower + upper;
+        if sum.is_finite() {
+            sum * 0.5
+        } else {
+            // An overflowing sum requires large like-signed operands;
+            // both halves are exact and their sum is a finite midpoint.
+            lower * 0.5 + upper * 0.5
+        }
     } else if lower.is_sign_negative() == upper.is_sign_negative() {
         lower + (upper - lower) * fraction
     } else {
