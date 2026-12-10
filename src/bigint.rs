@@ -13,16 +13,22 @@ use crate::{
 };
 
 mod advanced;
+mod bell;
+mod binomial_valuation;
 pub(crate) mod bitwise;
 pub mod encoding;
+mod factorial_valuation;
 mod fibonacci_mod;
 /// Experimental file-backed decimal addition and subtraction for Rust hosts.
 pub mod file;
+mod inversions;
 mod modular;
 mod number_theory;
+mod partitions;
 mod radix;
 mod ratios;
 mod sequences;
+mod stirling;
 mod utilities;
 
 const BASE: u64 = 1_000_000_000;
@@ -480,6 +486,7 @@ enum DivisionOutputs {
     Quotient,
     Remainder,
     Both,
+    FloorBoth,
 }
 
 pub(crate) fn divmod(
@@ -490,6 +497,22 @@ pub(crate) fn divmod(
 ) -> Result<(BigInt, BigInt), Diagnostic> {
     budget.check_bigint_digits(left.decimal_digits().max(right.decimal_digits()), span)?;
     let (quotient, remainder) = divide(left, right, DivisionOutputs::Both, budget, span)?;
+    Ok((
+        quotient.expect("requested quotient"),
+        remainder.expect("requested remainder"),
+    ))
+}
+
+/// Round the quotient toward negative infinity. The residual has the
+/// divisor's sign when nonzero, and the two outputs share one division.
+pub(crate) fn floor_divmod(
+    left: &BigInt,
+    right: &BigInt,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<(BigInt, BigInt), Diagnostic> {
+    budget.check_bigint_digits(left.decimal_digits().max(right.decimal_digits()), span)?;
+    let (quotient, remainder) = divide(left, right, DivisionOutputs::FloorBoth, budget, span)?;
     Ok((
         quotient.expect("requested quotient"),
         remainder.expect("requested remainder"),
@@ -517,8 +540,8 @@ fn remainder(
 }
 
 /// Long division brackets each base-10^9 quotient digit using a two-limb
-/// divisor prefix. Every mode pays the same work and materializes only its
-/// requested results.
+/// divisor prefix. All modes pay the same core work and materialize only
+/// their requested results. Floor division also meters any sign correction.
 fn divide(
     left: &BigInt,
     right: &BigInt,
@@ -534,9 +557,21 @@ fn divide(
                 .with_help("the bigint divisor must be nonzero"),
         );
     }
+    let opposite_signs = left.negative != right.negative;
+    let floor_crossing = matches!(outputs, DivisionOutputs::FloorBoth) && opposite_signs;
     let (n, m) = (left.limbs.len(), right.limbs.len());
     budget.charge(n.max(m).max(1) as u64, span)?;
     if magnitude_cmp(&left.limbs, &right.limbs) == Ordering::Less {
+        if floor_crossing && n != 0 {
+            // Truncation would alias the original numerator as remainder.
+            // Leave it untouched and build only the actual floor outputs.
+            let q = BigInt::from_integer(-1, budget, span)?;
+            budget.charge(n as u64, span)?;
+            let mut r = buffer(m, budget, span)?;
+            r.extend_from_slice(&left.limbs);
+            complement_remainder(&mut r, &right.limbs, budget, span)?;
+            return Ok((Some(q), Some(finish(r, right.negative, budget, span)?)));
+        }
         let quotient = keep_quotient
             .then(|| finish(Vec::new(), false, budget, span))
             .transpose()?;
@@ -562,7 +597,7 @@ fn divide(
         None
     };
 
-    let remainder = if m == 1 {
+    let mut remainder = if m == 1 {
         let mut remainder = 0_u64;
         let divisor = u64::from(right.limbs[0]);
         for i in (0..n).rev() {
@@ -572,8 +607,13 @@ fn divide(
             }
             remainder = current % divisor;
         }
+        let correction = floor_crossing && remainder != 0;
+        if correction {
+            increment_quotient(quotient.as_mut().expect("floor quotient"), budget, span)?;
+            remainder = divisor - remainder;
+        }
         let quotient = quotient
-            .map(|limbs| finish(limbs, left.negative != right.negative, budget, span))
+            .map(|limbs| finish(limbs, opposite_signs, budget, span))
             .transpose()?;
         let remainder = keep_remainder
             .then(|| {
@@ -581,7 +621,12 @@ fn divide(
                 if remainder != 0 {
                     limbs.push(remainder as u32);
                 }
-                finish(limbs, left.negative, budget, span)
+                let negative = if correction {
+                    right.negative
+                } else {
+                    left.negative
+                };
+                finish(limbs, negative, budget, span)
             })
             .transpose()?;
         return Ok((quotient, remainder));
@@ -620,13 +665,75 @@ fn divide(
         }
         remainder
     };
+    let correction = floor_crossing && !remainder.is_empty();
+    if correction {
+        increment_quotient(quotient.as_mut().expect("floor quotient"), budget, span)?;
+        complement_remainder(&mut remainder, &right.limbs, budget, span)?;
+    }
     let quotient = quotient
-        .map(|limbs| finish(limbs, left.negative != right.negative, budget, span))
+        .map(|limbs| finish(limbs, opposite_signs, budget, span))
         .transpose()?;
+    let negative = if correction {
+        right.negative
+    } else {
+        left.negative
+    };
     let remainder = keep_remainder
-        .then(|| finish(remainder, left.negative, budget, span))
+        .then(|| finish(remainder, negative, budget, span))
         .transpose()?;
     Ok((quotient, remainder))
+}
+
+/// For opposite signs, q=floor(a/b) uses magnitude one greater than
+/// truncation. The allocated leading zero slot can usually absorb a carry.
+fn increment_quotient(
+    limbs: &mut Vec<u32>,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    budget.charge(limbs.len() as u64 + 1, span)?;
+    for limb in limbs.iter_mut() {
+        if u64::from(*limb) + 1 < BASE {
+            *limb += 1;
+            return Ok(());
+        }
+        *limb = 0;
+    }
+    // For example, -(BASE^2-1)/BASE needs an extra quotient limb.
+    let length = limbs.len().checked_add(1).ok_or_else(|| allocation(span))?;
+    if length > limbs.capacity() {
+        let bytes = length
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| allocation(span))?;
+        budget.charge_bigint_allocation(bytes, span)?;
+        limbs.try_reserve_exact(1).map_err(|_| allocation(span))?;
+    }
+    limbs.push(1);
+    Ok(())
+}
+
+/// Compute |b|-|r_trunc| in the remainder buffer. The long-division
+/// invariant ensures the result is positive and needs at most m limbs.
+fn complement_remainder(
+    remainder: &mut Vec<u32>,
+    divisor: &[u32],
+    budget: &mut Budget,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    let count = divisor.len();
+    debug_assert!(remainder.capacity() >= count);
+    budget.charge(count as u64 * 2, span)?;
+    remainder.resize(count, 0);
+    let mut borrow = 0_u64;
+    for (slot, &limb) in remainder.iter_mut().zip(divisor) {
+        let sub = u64::from(*slot) + borrow;
+        let limb = u64::from(limb);
+        borrow = u64::from(limb < sub);
+        *slot = (limb + BASE * borrow - sub) as u32;
+    }
+    debug_assert_eq!(borrow, 0);
+    normalize(remainder);
+    Ok(())
 }
 /// Let T = BASE^(m-2), D = a*T + d and R = b*T + r, with 0 <= d,r < T.
 /// D has m limbs and the long-division invariant is 0 <= R < BASE*D.

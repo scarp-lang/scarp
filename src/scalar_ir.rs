@@ -405,7 +405,9 @@ impl ScalarExpressionIr {
                             tasks.push(Task::Finish(index));
                             tasks.extend(elements.iter().rev().copied().map(Task::Visit));
                         }
-                        ExpressionKind::Record { fields, .. } if registry.is_some() => {
+                        ExpressionKind::Record {
+                            base: None, fields, ..
+                        } if registry.is_some() => {
                             tasks.push(Task::Finish(index));
                             tasks.extend(
                                 fields

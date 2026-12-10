@@ -34,24 +34,7 @@ impl RecordValue {
     }
 
     pub(crate) fn from_checked(kind: SourceType, fields: Vec<Value>) -> Self {
-        let layout = kind.as_record().expect("resolved layout");
-        debug_assert_eq!(layout.fields().len(), fields.len());
-        let syntax_bytes = layout
-            .fields()
-            .iter()
-            .fold(layout.name().len() + "new  {}".len(), |total, (name, _)| {
-                total + name.len() + 4
-            });
-        let mut work = syntax_bytes as u64;
-        let mut capture_bytes = syntax_bytes;
-        let mut utf8_bytes = 0usize;
-        for value in &fields {
-            work = work.saturating_add(value_work(value));
-            capture_bytes = capture_bytes
-                .saturating_add(value_capture(value))
-                .saturating_add(size_of::<Value>());
-            utf8_bytes = utf8_bytes.saturating_add(value.host_utf8_bytes());
-        }
+        let (work, capture_bytes, utf8_bytes) = field_metrics(&kind, &fields);
         Self(Arc::new(Storage {
             kind,
             fields,
@@ -59,6 +42,26 @@ impl RecordValue {
             capture_bytes,
             utf8_bytes,
         }))
+    }
+
+    /// Preserve the exact target layout spelling and recompute cached
+    /// metrics from the actual fields, including any saturated totals.
+    /// The update iterator is consumed only when the backing is unique.
+    pub(crate) fn try_update_unique(
+        &mut self,
+        kind: &SourceType,
+        changes: impl Iterator<Item = (usize, Value)>,
+    ) -> bool {
+        let Some(storage) = Arc::get_mut(&mut self.0) else {
+            return false;
+        };
+        for (index, value) in changes {
+            storage.fields[index] = value;
+        }
+        storage.kind = kind.clone();
+        (storage.work, storage.capture_bytes, storage.utf8_bytes) =
+            field_metrics(kind, &storage.fields);
+        true
     }
 
     pub(crate) fn allocation_bytes(fields: usize) -> usize {
@@ -77,6 +80,28 @@ impl RecordValue {
     pub(crate) fn capture_bytes(&self) -> usize {
         self.0.capture_bytes
     }
+}
+
+fn field_metrics(kind: &SourceType, fields: &[Value]) -> (u64, usize, usize) {
+    let layout = kind.as_record().expect("resolved layout");
+    debug_assert_eq!(layout.fields().len(), fields.len());
+    let syntax_bytes = layout
+        .fields()
+        .iter()
+        .fold(layout.name().len() + "new  {}".len(), |total, (name, _)| {
+            total + name.len() + 4
+        });
+    let mut work = syntax_bytes as u64;
+    let mut capture_bytes = syntax_bytes;
+    let mut utf8_bytes = 0usize;
+    for value in fields {
+        work = work.saturating_add(value_work(value));
+        capture_bytes = capture_bytes
+            .saturating_add(value_capture(value))
+            .saturating_add(size_of::<Value>());
+        utf8_bytes = utf8_bytes.saturating_add(value.host_utf8_bytes());
+    }
+    (work, capture_bytes, utf8_bytes)
 }
 
 impl PartialEq for RecordValue {

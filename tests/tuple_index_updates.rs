@@ -103,7 +103,7 @@ fn member_types_and_target_collections_are_validated() {
         Kind::TypeMismatch,
     );
     failed(
-        "var t=[array: 1, 2]; t[0]=3;",
+        "var t=[list: 1, 2]; t[0]=3;",
         ExecutionOptions::default(),
         Kind::TypeMismatch,
     );

@@ -16,6 +16,10 @@ use crate::{
     value::{FiniteFloat, NumericTensor, Value, ValueType},
 };
 
+use super::tensor::{embedding::EmbeddingBagMode, pairwise::PairwiseMetric};
+
+use super::tensor::segment::SegmentReduction;
+
 const MAX_GRAPH_NODES: usize = 1024;
 
 #[derive(Clone, Copy)]
@@ -78,6 +82,12 @@ enum Operation {
     Alias(usize),
     Binary(TensorBinary, usize, usize),
     Matmul(usize, usize),
+    Pairwise(PairwiseMetric, usize, usize),
+    EmbeddingLookup(usize, usize),
+    EmbeddingBag(usize, usize, usize, EmbeddingBagMode),
+    Attention([usize; 3], BooleanConfig),
+    Classification(usize, ClassifierConfig),
+    MaskedSoftmax(usize, usize),
     Unary(TensorUnary, usize),
     MathUnary(TensorMathUnary, usize),
     Loss(TensorLoss, usize, usize),
@@ -85,6 +95,8 @@ enum Operation {
     Broadcast(usize),
     Transpose(usize),
     Concatenate(usize, usize, usize),
+    StackPair(usize, usize, usize),
+    Segment(SegmentReduction, usize, usize, usize),
     SumAxis(usize, usize),
     MeanAxis(usize, usize),
     VarianceAxis(usize, usize),
@@ -100,11 +112,124 @@ enum Operation {
     RepeatAxis(usize, usize, usize),
     RollAxis(usize, usize, i64),
     Conv1d(usize, usize, [usize; 4]),
+    ConvTranspose1d(usize, usize, [usize; 5]),
+    Resize(usize, ResizeGeometry, BooleanConfig),
     Conv2d(usize, usize, [usize; 8]),
     AveragePool1d(usize, [usize; 4]),
     MaxPool1d(usize, [usize; 2]),
     AveragePool2d(usize, [usize; 8]),
     MaxPool2d(usize, [usize; 4]),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum BooleanConfig {
+    Literal(bool),
+    Binding(usize),
+}
+
+impl BooleanConfig {
+    fn compile(
+        syntax: &Expression,
+        index: usize,
+        slots: &[Option<usize>],
+        description: &str,
+    ) -> Result<Self, Diagnostic> {
+        let index = ungrouped(syntax, index);
+        let node = &syntax.nodes()[index];
+        match node.kind {
+            ExpressionKind::Boolean(value) => Ok(Self::Literal(value)),
+            ExpressionKind::Name(_) => slots[index].map(Self::Binding).ok_or_else(|| {
+                error(node.span, &format!("{description} requires a named Boolean binding"))
+            }),
+            _ => Err(error(node.span, &format!("{description} in a tensor gradient must be a Boolean literal or named Boolean binding"))),
+        }
+    }
+
+    fn read(self, environment: &[Value]) -> bool {
+        match self {
+            Self::Literal(value) => value,
+            Self::Binding(slot) => environment[slot]
+                .as_boolean()
+                .expect("typed tensor Boolean configuration"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ClassifierConfig {
+    labels: usize,
+    smoothing: Smoothing,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Smoothing {
+    Literal(f64),
+    Binding(usize),
+}
+
+impl ClassifierConfig {
+    fn compile(
+        syntax: &Expression,
+        labels: usize,
+        smoothing: usize,
+        slots: &[Option<usize>],
+    ) -> Result<Self, Diagnostic> {
+        let labels = ungrouped(syntax, labels);
+        let label_node = &syntax.nodes()[labels];
+        let label_slot = slots[labels]
+            .filter(|_| matches!(label_node.kind, ExpressionKind::Name(_)))
+            .ok_or_else(|| {
+                error(
+                    label_node.span,
+                    "classification labels in a tensor gradient must be a named integer vector",
+                )
+            })?;
+        let smoothing = ungrouped(syntax, smoothing);
+        let node = &syntax.nodes()[smoothing];
+        let invalid = || {
+            error(node.span, "label smoothing in a tensor gradient must be a float literal or named float binding")
+        };
+        let smoothing = match node.kind {
+            ExpressionKind::Float(value) => Smoothing::Literal(value.get()),
+            ExpressionKind::Name(_) => slots[smoothing]
+                .map(Smoothing::Binding)
+                .ok_or_else(invalid)?,
+            ExpressionKind::Negate { operand, .. } => {
+                let operand = ungrouped(syntax, operand);
+                let ExpressionKind::Float(value) = syntax.nodes()[operand].kind else {
+                    return Err(invalid());
+                };
+                Smoothing::Literal(-value.get())
+            }
+            _ => return Err(invalid()),
+        };
+        Ok(Self {
+            labels: label_slot,
+            smoothing,
+        })
+    }
+
+    fn read(self, environment: &[Value]) -> (tensor::classification::Labels<'_>, f64) {
+        let labels = environment[self.labels]
+            .as_integers()
+            .expect("typed classification labels");
+        let smoothing = match self.smoothing {
+            Smoothing::Literal(value) => value,
+            Smoothing::Binding(slot) => {
+                environment[slot].as_float().expect("typed label smoothing")
+            }
+        };
+        (
+            tensor::classification::Labels::Source(labels.as_slice()),
+            smoothing,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ResizeGeometry {
+    Linear(usize),
+    Bilinear(usize, usize),
 }
 
 impl Operation {
@@ -114,6 +239,14 @@ impl Operation {
             Self::Alias(a) => Self::Alias(index(a)),
             Self::Binary(op, a, b) => Self::Binary(op, index(a), index(b)),
             Self::Matmul(a, b) => Self::Matmul(index(a), index(b)),
+            Self::Pairwise(metric, a, b) => Self::Pairwise(metric, index(a), index(b)),
+            Self::EmbeddingLookup(table, indices) => Self::EmbeddingLookup(index(table), indices),
+            Self::EmbeddingBag(table, indices, offsets, mode) => {
+                Self::EmbeddingBag(index(table), indices, offsets, mode)
+            }
+            Self::Attention(operands, mask) => Self::Attention(operands.map(index), mask),
+            Self::Classification(a, config) => Self::Classification(index(a), config),
+            Self::MaskedSoftmax(a, mask) => Self::MaskedSoftmax(index(a), mask),
             Self::Unary(op, a) => Self::Unary(op, index(a)),
             Self::MathUnary(op, a) => Self::MathUnary(op, index(a)),
             Self::Loss(op, a, b) => Self::Loss(op, index(a), index(b)),
@@ -121,6 +254,8 @@ impl Operation {
             Self::Broadcast(a) => Self::Broadcast(index(a)),
             Self::Transpose(a) => Self::Transpose(index(a)),
             Self::Concatenate(a, b, axis) => Self::Concatenate(index(a), index(b), axis),
+            Self::Segment(kind, a, ids, amount) => Self::Segment(kind, index(a), ids, amount),
+            Self::StackPair(a, b, axis) => Self::StackPair(index(a), index(b), axis),
             Self::SumAxis(a, axis) => Self::SumAxis(index(a), axis),
             Self::MeanAxis(a, axis) => Self::MeanAxis(index(a), axis),
             Self::VarianceAxis(a, axis) => Self::VarianceAxis(index(a), axis),
@@ -136,6 +271,10 @@ impl Operation {
             Self::RepeatAxis(a, axis, repeats) => Self::RepeatAxis(index(a), axis, repeats),
             Self::RollAxis(a, axis, shift) => Self::RollAxis(index(a), axis, shift),
             Self::Conv1d(a, b, geometry) => Self::Conv1d(index(a), index(b), geometry),
+            Self::Resize(a, geometry, align) => Self::Resize(index(a), geometry, align),
+            Self::ConvTranspose1d(a, b, geometry) => {
+                Self::ConvTranspose1d(index(a), index(b), geometry)
+            }
             Self::Conv2d(a, b, geometry) => Self::Conv2d(index(a), index(b), geometry),
             Self::AveragePool1d(a, geometry) => Self::AveragePool1d(index(a), geometry),
             Self::MaxPool1d(a, geometry) => Self::MaxPool1d(index(a), geometry),
@@ -271,12 +410,67 @@ impl TensorGraph {
                     let first = arguments[0].expression;
                     match operation {
                         TensorCall::Matmul => Operation::Matmul(first, arguments[1].expression),
+                        TensorCall::EmbeddingLookup => Operation::EmbeddingLookup(
+                            first,
+                            embedding_index_slot(syntax, arguments[1].expression, slots)?,
+                        ),
+                        TensorCall::EmbeddingBag(mode) => Operation::EmbeddingBag(
+                            first,
+                            embedding_index_slot(syntax, arguments[1].expression, slots)?,
+                            embedding_index_slot(syntax, arguments[2].expression, slots)?,
+                            mode,
+                        ),
+                        TensorCall::Pairwise(metric) => {
+                            Operation::Pairwise(metric, first, arguments[1].expression)
+                        }
+                        TensorCall::MaskedSoftmax => {
+                            let at = ungrouped(syntax, arguments[1].expression);
+                            let node = &syntax.nodes()[at];
+                            let mask=slots[at].filter(|_|matches!(node.kind,ExpressionKind::Name(_)))
+                                .ok_or_else(||error(node.span,"softmax mask in a tensor gradient must be a named Boolean array"))?;
+                            Operation::MaskedSoftmax(first, mask)
+                        }
+                        TensorCall::SoftmaxCrossEntropy => Operation::Classification(
+                            first,
+                            ClassifierConfig::compile(
+                                syntax,
+                                arguments[1].expression,
+                                arguments[2].expression,
+                                slots,
+                            )?,
+                        ),
+                        TensorCall::Attention => Operation::Attention(
+                            [first, arguments[1].expression, arguments[2].expression],
+                            BooleanConfig::compile(
+                                syntax,
+                                arguments[3].expression,
+                                slots,
+                                "attention mask",
+                            )?,
+                        ),
                         TensorCall::Unary(op) => Operation::Unary(op, first),
                         TensorCall::MathUnary(op) => Operation::MathUnary(op, first),
                         TensorCall::Loss(op) => Operation::Loss(op, first, arguments[1].expression),
                         TensorCall::Reshape => Operation::Reshape(first),
                         TensorCall::Broadcast => Operation::Broadcast(first),
                         TensorCall::Transpose => Operation::Transpose(first),
+                        TensorCall::Segment(kind) => {
+                            let at = ungrouped(syntax, arguments[1].expression);
+                            let node = &syntax.nodes()[at];
+                            let ids=slots[at].filter(|_|matches!(node.kind,ExpressionKind::Name(_)))
+                                .ok_or_else(||error(node.span,"segment ids in a tensor gradient must be a named integer array"))?;
+                            Operation::Segment(
+                                kind,
+                                first,
+                                ids,
+                                source_tensor::static_axis(syntax, arguments[2].expression)?,
+                            )
+                        }
+                        TensorCall::StackPair => Operation::StackPair(
+                            first,
+                            arguments[1].expression,
+                            source_tensor::static_axis(syntax, arguments[2].expression)?,
+                        ),
                         TensorCall::Concatenate => Operation::Concatenate(
                             first,
                             arguments[1].expression,
@@ -356,6 +550,36 @@ impl TensorGraph {
                                 source_tensor::static_axis(syntax, arguments[5].expression)?,
                             ],
                         ),
+                        TensorCall::ResizeLinear | TensorCall::ResizeBilinear => {
+                            let axis = source_tensor::static_axis(syntax, arguments[1].expression)?;
+                            let (geometry, flag) =
+                                if matches!(operation, TensorCall::ResizeBilinear) {
+                                    let width = source_tensor::static_axis(
+                                        syntax,
+                                        arguments[2].expression,
+                                    )?;
+                                    (ResizeGeometry::Bilinear(axis, width), 3)
+                                } else {
+                                    (ResizeGeometry::Linear(axis), 2)
+                                };
+                            Operation::Resize(
+                                first,
+                                geometry,
+                                BooleanConfig::compile(
+                                    syntax,
+                                    arguments[flag].expression,
+                                    slots,
+                                    "resize coordinate flag",
+                                )?,
+                            )
+                        }
+                        TensorCall::ConvTranspose1d => {
+                            let mut geometry = [0; 5];
+                            for (axis, literal) in geometry.iter_mut().zip(&arguments[2..]) {
+                                *axis = source_tensor::static_axis(syntax, literal.expression)?;
+                            }
+                            Operation::ConvTranspose1d(first, arguments[1].expression, geometry)
+                        }
                         TensorCall::Conv2d => Operation::Conv2d(
                             first,
                             arguments[1].expression,
@@ -513,6 +737,25 @@ impl TensorGraph {
                     tensor::binary_with_budget(op, input(a), input(b), budget)
                 }
                 Operation::Matmul(a, b) => tensor::matmul_with_budget(input(a), input(b), budget),
+                Operation::EmbeddingLookup(table, indices) =>
+                    tensor::embedding::embedding_lookup_with_budget(input(table), embedding_indices(environment, indices), budget),
+                Operation::EmbeddingBag(table, indices, offsets, mode) => tensor::embedding::embedding_bag_with_budget(
+                    input(table), embedding_indices(environment, indices), embedding_indices(environment, offsets), mode, budget,
+                ),
+                Operation::Pairwise(metric, a, b) => tensor::pairwise::pairwise_with_budget(metric, input(a), input(b), budget),
+                Operation::MaskedSoftmax(a, mask) => {
+                    let enabled = environment[mask].as_array().expect("typed Boolean mask").elements();
+                    tensor::masked_softmax::masked_softmax_with_budget(
+                        input(a),tensor::masked_softmax::Mask::Source(enabled),budget,
+                    )
+                }
+                Operation::Classification(a, config) => {
+                    let (labels, smoothing) = config.read(environment);
+                    tensor::classification::softmax_cross_entropy_with_budget(input(a), labels, smoothing, budget)
+                }
+                Operation::Attention([q,k,v], mask) => tensor::attention::scaled_dot_product_attention_with_budget(
+                    input(q), input(k), input(v), mask.read(environment), budget,
+                ),
                 Operation::Unary(op, a) => tensor::unary_with_budget(op, input(a), budget),
                 Operation::MathUnary(op, a) => tensor::math_unary_with_budget(op, input(a), budget),
                 Operation::Loss(op, a, b) => {
@@ -525,6 +768,11 @@ impl TensorGraph {
                 Operation::Transpose(a) => {
                     tensor::transpose_with_budget(input(a), budget, node.span)
                 }
+                Operation::Segment(kind,a,ids,amount) => tensor::segment::segment_reduce_with_budget(
+                    kind,input(a),embedding_indices(environment,ids),amount,budget,
+                ),
+                Operation::StackPair(a,b,axis) =>
+                    tensor::stack_pair_with_budget(input(a),input(b),axis,budget),
                 Operation::Concatenate(a, b, axis) => {
                     tensor::concatenate_with_budget(input(a), input(b), axis, budget)
                 }
@@ -570,6 +818,15 @@ impl TensorGraph {
                 Operation::RollAxis(a, axis, shift) => {
                     tensor::roll_axis_with_budget(input(a), axis, shift, budget)
                 }
+                Operation::Resize(a, geometry, align) => {
+                    let align = align.read(environment);
+                    match geometry {
+                        ResizeGeometry::Linear(size) => tensor::resample::resize_linear_with_budget(input(a),size,align,budget),
+                        ResizeGeometry::Bilinear(height,width) => tensor::resample::resize_bilinear_with_budget(input(a),height,width,align,budget),
+                    }
+                }
+                Operation::ConvTranspose1d(a, b, [size, stride, dilation, left, right]) =>
+                    tensor::conv_transpose1d_with_budget(input(a), input(b), size, stride, dilation, left, right, budget),
                 Operation::Conv1d(a, b, [stride, dilation, pad_left, pad_right]) => {
                     tensor::conv1d_with_budget(
                         input(a), input(b), stride, dilation, pad_left, pad_right, budget,
@@ -647,7 +904,7 @@ impl TensorGraph {
             .rev()
         {
             if let Some(upstream) = gradients[id].take() {
-                self.backward(node, &upstream, values, gradients, budget)
+                self.backward(id, &upstream, values, gradients, budget, environment)
                     .map_err(|err| at(err, node.span))?;
             }
             // All consumers are later in the topological order and have run.
@@ -686,11 +943,12 @@ impl TensorGraph {
 
     fn backward(
         &self,
-        node: &Node,
+        id: usize,
         upstream: &NumericTensor,
         values: &[Option<NumericTensor>],
         gradients: &mut [Option<NumericTensor>],
         budget: &mut Budget,
+        environment: &[Value],
     ) -> Result<(), Diagnostic> {
         let input = |id: usize| values[id].as_ref().expect("retained graph operand");
         let add = |gradients: &mut [Option<NumericTensor>],
@@ -710,12 +968,103 @@ impl TensorGraph {
             }
             Ok::<(), Diagnostic>(())
         };
+        let node = &self.nodes[id];
         match node.op {
             Operation::Input(_) => Ok(()),
+            Operation::Resize(a, geometry, align) => {
+                let align = align.read(environment);
+                let original = input(a).shape();
+                let grad = match geometry {
+                    ResizeGeometry::Linear(size) => {
+                        tensor::resample::resize_linear_backward_with_budget(
+                            original, size, align, upstream, budget,
+                        )
+                    }
+                    ResizeGeometry::Bilinear(height, width) => {
+                        tensor::resample::resize_bilinear_backward_with_budget(
+                            original, height, width, align, upstream, budget,
+                        )
+                    }
+                }?;
+                add(gradients, a, grad, budget)
+            }
+            Operation::Segment(kind, a, ids, amount) => {
+                let derivative = tensor::segment::segment_reduce_backward_with_budget(
+                    kind,
+                    input(a),
+                    embedding_indices(environment, ids),
+                    amount,
+                    upstream,
+                    budget,
+                )?;
+                add(gradients, a, derivative, budget)
+            }
+            Operation::EmbeddingLookup(table, indices) => {
+                let derivative = tensor::embedding::embedding_lookup_backward_with_budget(
+                    input(table).shape(),
+                    embedding_indices(environment, indices),
+                    upstream,
+                    budget,
+                )?;
+                add(gradients, table, derivative, budget)
+            }
+            Operation::EmbeddingBag(table, indices, offsets, mode) => {
+                let derivative = tensor::embedding::embedding_bag_backward_with_budget(
+                    input(table).shape(),
+                    embedding_indices(environment, indices),
+                    embedding_indices(environment, offsets),
+                    mode,
+                    upstream,
+                    budget,
+                )?;
+                add(gradients, table, derivative, budget)
+            }
+            Operation::MaskedSoftmax(a, _) => {
+                let gradient = tensor::masked_softmax::masked_softmax_from_primal(
+                    input(id),
+                    upstream,
+                    budget,
+                )?;
+                add(gradients, a, gradient, budget)
+            }
+            Operation::Classification(a, config) => {
+                let (labels, smoothing) = config.read(environment);
+                let gradient = tensor::classification::softmax_cross_entropy_backward_with_budget(
+                    input(a),
+                    labels,
+                    smoothing,
+                    upstream,
+                    budget,
+                )?;
+                add(gradients, a, gradient, budget)
+            }
+            Operation::Attention(operands @ [q, k, v], mask) => {
+                let needed = operands.map(|id| self.nodes[id].active);
+                let adjoints = tensor::attention::selected_attention_adjoints_with_budget(
+                    input(q),
+                    input(k),
+                    input(v),
+                    mask.read(environment),
+                    upstream,
+                    needed,
+                    budget,
+                )?;
+                // A tensor binding may occupy more than one role. Keep their
+                // addition order when the graph accumulates these adjoints.
+                for (id, contribution) in operands.into_iter().zip(adjoints) {
+                    if let Some(contribution) = contribution {
+                        add(gradients, id, contribution, budget)?;
+                    }
+                }
+                Ok(())
+            }
             Operation::Binary(_, a, b)
             | Operation::Matmul(a, b)
+            | Operation::Pairwise(_, a, b)
             | Operation::Concatenate(a, b, _)
+            | Operation::StackPair(a, b, _)
             | Operation::Conv1d(a, b, _)
+            | Operation::ConvTranspose1d(a, b, _)
             | Operation::Conv2d(a, b, _)
             | Operation::Loss(_, a, b) => {
                 let (left, right) = match node.op {
@@ -726,9 +1075,24 @@ impl TensorGraph {
                         upstream,
                         budget,
                     )?,
+                    Operation::Pairwise(metric, _, _) => {
+                        tensor::pairwise::pairwise_backward_with_budget(
+                            metric,
+                            input(a),
+                            input(b),
+                            upstream,
+                            budget,
+                        )?
+                    }
                     Operation::Matmul(_, _) => {
                         tensor::matmul_backward_with_budget(input(a), input(b), upstream, budget)?
                     }
+                    Operation::StackPair(_, _, axis) => tensor::stack_pair_backward_with_budget(
+                        input(a).shape(),
+                        axis,
+                        upstream,
+                        budget,
+                    )?,
                     Operation::Concatenate(_, _, axis) => tensor::concatenate_backward_with_budget(
                         input(a).shape(),
                         input(b).shape(),
@@ -736,6 +1100,19 @@ impl TensorGraph {
                         upstream,
                         budget,
                     )?,
+                    Operation::ConvTranspose1d(_, _, [size, stride, dilation, left, right]) => {
+                        tensor::conv_transpose1d_backward_with_budget(
+                            input(a),
+                            input(b),
+                            size,
+                            stride,
+                            dilation,
+                            left,
+                            right,
+                            upstream,
+                            budget,
+                        )?
+                    }
                     Operation::Conv1d(_, _, [stride, dilation, pad_left, pad_right]) => {
                         tensor::conv1d_backward_with_budget(
                             input(a),
@@ -990,6 +1367,32 @@ fn fill(
         FiniteFloat::new(value).expect("finite gradient seed"),
     );
     tensor::finish(cells, input.shape()).map_err(|err| at(err, span))
+}
+
+fn embedding_index_slot(
+    syntax: &Expression,
+    index: usize,
+    slots: &[Option<usize>],
+) -> Result<usize, Diagnostic> {
+    let index = ungrouped(syntax, index);
+    let node = &syntax.nodes()[index];
+    slots[index]
+        .filter(|_| matches!(node.kind, ExpressionKind::Name(_)))
+        .ok_or_else(|| {
+            error(
+                node.span,
+                "embedding indices and offsets in a tensor gradient must be named integer arrays",
+            )
+        })
+}
+
+fn embedding_indices(environment: &[Value], slot: usize) -> tensor::embedding::LookupIndices<'_> {
+    tensor::embedding::LookupIndices::Source(
+        environment[slot]
+            .as_array()
+            .expect("typed embedding lookup indices")
+            .elements(),
+    )
 }
 
 fn ungrouped(syntax: &Expression, mut index: usize) -> usize {

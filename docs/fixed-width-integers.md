@@ -62,3 +62,13 @@ Widths 8, 16, 32, 64 and 128 use 1, 2, 4, 8 and 16 bytes, respectively.
 The x86-64 layout query reports natural alignment. The type registry
 predefines 22 primitives. Embedders should include those entries when
 setting `TypeLimits.max_types`.
+
+### Checked callable metadata
+
+Rust hosts inspecting a compiled program's `typed_expressions()` can read
+the pure `call_signature` of checked width casts and fixed-width arithmetic
+or bit intrinsics. This is the concrete signature for the resolved argument
+types; for example a rotation has an ordinary `integer` count, while
+overflow-reporting arithmetic returns a tuple of the operand width and a
+Boolean. Repeated calls with the same signature share a type ID within the
+program. These retained signatures obey the existing semantic type limits.

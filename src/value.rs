@@ -28,6 +28,137 @@ pub use tensor::{NumericTensor, TensorValue, MAX_TENSOR_RANK};
 pub use tuple::TupleValue;
 pub use variant::VariantValue;
 
+/// Reorders existing sequence values without changing cached aggregate sizes.
+#[derive(Clone, Copy)]
+pub(crate) enum SequencePermutation {
+    Reverse,
+    Swap(usize, usize),
+}
+
+impl SequencePermutation {
+    pub(crate) fn apply(self, items: &mut [Value]) {
+        match self {
+            Self::Reverse => items.reverse(),
+            Self::Swap(first, second) => items.swap(first, second),
+        }
+    }
+}
+
+#[cfg(test)]
+mod sequence_permutation_tests {
+    use super::*;
+
+    macro_rules! assert_unique_permutations {
+        ($name:ident, $collection:ident) => {
+            #[test]
+            fn $name() {
+                let words = vec![Value::from("α"), Value::from("inside"), Value::from("世界")];
+                let mut value = $collection::new(ValueType::String, words.clone()).unwrap();
+                let allocation = value.elements().as_ptr();
+                let measures = (value.work(), value.capture_bytes(), value.host_utf8_bytes());
+
+                let alias = value.clone();
+                assert!(!value.try_permute(SequencePermutation::Reverse));
+                assert_eq!(alias.elements(), words);
+                assert_eq!(value.elements(), words);
+                drop(alias);
+                assert!(value.try_permute(SequencePermutation::Reverse));
+                assert!(value.try_permute(SequencePermutation::Swap(0, 1)));
+                assert!(value.try_permute(SequencePermutation::Swap(1, 1)));
+                let permuted = vec![words[1].clone(), words[2].clone(), words[0].clone()];
+                let expected = $collection::new(ValueType::String, permuted).unwrap();
+                assert_eq!(expected, value);
+                assert_eq!(allocation, value.elements().as_ptr());
+                assert_eq!(
+                    measures,
+                    (
+                        expected.work(),
+                        expected.capture_bytes(),
+                        expected.host_utf8_bytes()
+                    )
+                );
+                assert_eq!(
+                    measures,
+                    (value.work(), value.capture_bytes(), value.host_utf8_bytes())
+                );
+
+                let mut empty = $collection::new(ValueType::String, Vec::new()).unwrap();
+                let declared = empty.kind().clone();
+                assert!(empty.try_permute(SequencePermutation::Reverse));
+                assert_eq!(empty.kind(), &declared);
+                assert!(empty.elements().is_empty());
+            }
+        };
+    }
+
+    assert_unique_permutations!(array_permutation_preserves_the_unique_buffer, ArrayValue);
+    assert_unique_permutations!(list_permutation_preserves_the_unique_buffer, ListValue);
+}
+
+#[cfg(test)]
+mod sequence_replacement_tests {
+    use super::*;
+
+    macro_rules! assert_unique_replacement {
+        ($name:ident, $collection:ident) => {
+            #[test]
+            fn $name() {
+                let nested = |a: &str, b: Option<&str>| {
+                    Value::List(
+                        ListValue::new(
+                            ValueType::String,
+                            std::iter::once(a).chain(b).map(Value::from).collect(),
+                        )
+                        .unwrap(),
+                    )
+                };
+                let elements = vec![nested("Α", None), nested("old 世界", Some("Ω"))];
+                let ty = elements[0].kind();
+                let mut sequence = $collection::new(ty.clone(), elements.clone()).unwrap();
+                let backing = sequence.elements().as_ptr();
+                let alias = sequence.clone();
+                let large = nested("Καλημέρα", Some("東京🎼"));
+                assert_eq!(sequence.try_replace(1, large.clone()), Err(large.clone()));
+                assert_eq!(alias.elements(), elements);
+                assert_eq!(sequence.elements(), elements);
+                drop(alias);
+
+                for (index, replacement) in
+                    [(0, large), (1, nested("", None)), (0, nested("é", None))]
+                {
+                    let mut expected_elements = sequence.elements().to_vec();
+                    expected_elements[index] = replacement.clone();
+                    let expected = $collection::new(ty.clone(), expected_elements).unwrap();
+                    sequence.try_replace(index, replacement).unwrap();
+                    assert_eq!(sequence, expected);
+                    assert_eq!(backing, sequence.elements().as_ptr());
+                    assert_eq!(sequence.work(), expected.work());
+                    assert_eq!(sequence.capture_bytes(), expected.capture_bytes());
+                    assert_eq!(sequence.host_utf8_bytes(), expected.host_utf8_bytes());
+                }
+            }
+        };
+    }
+
+    assert_unique_replacement!(
+        unique_array_replacement_reports_exact_nested_metrics,
+        ArrayValue
+    );
+    assert_unique_replacement!(
+        unique_list_replacement_reports_exact_nested_metrics,
+        ListValue
+    );
+
+    #[test]
+    fn ambiguous_saturated_metrics_require_reconstruction() {
+        let former = Value::from("large");
+        let new = Value::from("");
+        assert!(tuple::replacement_metrics((u64::MAX, 99, 6), &former, &new).is_none());
+        assert!(tuple::replacement_metrics((99, usize::MAX, 6), &former, &new).is_none());
+        assert!(tuple::replacement_metrics((99, 99, usize::MAX), &former, &new).is_none());
+    }
+}
+
 pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
 /// A finite IEEE-754 binary64 scalar. Private storage excludes NaN and infinity.
@@ -134,6 +265,12 @@ impl NumericVector {
             offset: self.offset.checked_add(start)?,
             length,
         })
+    }
+
+    /// A kernel may use this to avoid making a small output window pin
+    /// a much larger buffer, including through an already-windowed input.
+    pub(crate) fn backing_capacity(&self) -> usize {
+        self.storage.capacity()
     }
 
     pub fn as_slice(&self) -> &[FiniteFloat] {

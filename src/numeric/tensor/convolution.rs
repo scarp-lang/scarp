@@ -227,6 +227,17 @@ pub(crate) fn conv1d_with_budget(
         6 + plan.rank as u64,
     )?;
     let mut output = buffer(plan.output_count(), budget, span)?;
+    accumulate_conv1d(&plan, input, kernel, &mut output)?;
+    finish(output, &shape[..rank])
+}
+
+fn accumulate_conv1d(
+    plan: &Conv1dPlan,
+    input: &NumericTensor,
+    kernel: &NumericTensor,
+    output: &mut Vec<FiniteFloat>,
+) -> Result<(), Diagnostic> {
+    let span = Span::default();
     for batch in 0..plan.batches {
         let input_base = batch * plan.input_len;
         for out in 0..plan.output_len {
@@ -243,7 +254,7 @@ pub(crate) fn conv1d_with_budget(
             output.push(finite_number(compensated(terms, span)?, span)?);
         }
     }
-    finish(output, &shape[..rank])
+    Ok(())
 }
 
 /// Reverse-mode derivatives for `conv1d`.
@@ -338,6 +349,20 @@ pub(crate) fn conv1d_backward_with_budget(
         debug_assert_eq!(input_gradient.len(), input_base + plan.input_len);
     }
 
+    accumulate_conv1d_kernel_vjp(&plan, input, upstream, &mut kernel_gradient)?;
+    Ok((
+        finish(input_gradient, plan.input_shape())?,
+        finish(kernel_gradient, kernel.shape())?,
+    ))
+}
+
+fn accumulate_conv1d_kernel_vjp(
+    plan: &Conv1dPlan,
+    input: &NumericTensor,
+    upstream: &NumericTensor,
+    kernel_gradient: &mut Vec<FiniteFloat>,
+) -> Result<(), Diagnostic> {
+    let span = Span::default();
     for k in 0..plan.kernel_len {
         let terms = (0..plan.batches).flat_map(|batch| {
             let input_base = batch * plan.input_len;
@@ -357,10 +382,7 @@ pub(crate) fn conv1d_backward_with_budget(
         kernel_gradient.push(finite_number(compensated(terms, span)?, span)?);
     }
 
-    Ok((
-        finish(input_gradient, plan.input_shape())?,
-        finish(kernel_gradient, kernel.shape())?,
-    ))
+    Ok(())
 }
 
 /// Transposed convolution with an explicitly requested final output length.
@@ -404,32 +426,17 @@ pub(crate) fn conv_transpose1d_with_budget(
     pad_right: usize,
     budget: &mut Budget,
 ) -> Result<NumericTensor, Diagnostic> {
-    if input.rank() == 0 {
-        return Err(shape_error(
-            "tensor transposed conv1d requires input rank at least one",
-        ));
-    }
-    let mut original_shape = [0; MAX_TENSOR_RANK];
-    original_shape[..input.rank()].copy_from_slice(input.shape());
-    original_shape[input.rank() - 1] = output_len;
-    checked_shape(&original_shape[..input.rank()])?;
-    let plan = Conv1dPlan::new(
-        &original_shape[..input.rank()],
+    let plan = transposed_conv1d_plan(
+        input.shape(),
         kernel.shape(),
+        output_len,
         stride,
         dilation,
         pad_left,
         pad_right,
     )?;
-    if plan.output_len != input.shape()[input.rank() - 1]
-        || input.shape()[..input.rank() - 1] != original_shape[..input.rank() - 1]
-    {
-        return Err(shape_error(
-            "tensor transposed conv1d output length is inconsistent with the forward geometry",
-        ));
-    }
     let span = Span::default();
-    let count = checked_shape(&original_shape[..input.rank()])?;
+    let count = checked_shape(plan.input_shape())?;
     charge_product(budget, &[count, plan.kernel_len], 5 + plan.rank as u64)?;
     let mut output = buffer(count, budget, span)?;
     for batch in 0..plan.batches {
@@ -448,7 +455,111 @@ pub(crate) fn conv_transpose1d_with_budget(
             output.push(finite_number(compensated(terms, span)?, span)?);
         }
     }
-    finish(output, &original_shape[..input.rank()])
+    finish(output, plan.input_shape())
+}
+
+fn transposed_conv1d_plan(
+    input: &[usize],
+    kernel: &[usize],
+    output_len: usize,
+    stride: usize,
+    dilation: usize,
+    pad_left: usize,
+    pad_right: usize,
+) -> Result<Conv1dPlan, Diagnostic> {
+    let Some((&actual_len, leading)) = input.split_last() else {
+        return Err(shape_error(
+            "tensor transposed conv1d requires input rank at least one",
+        ));
+    };
+    let mut original = [0; MAX_TENSOR_RANK];
+    original[..leading.len()].copy_from_slice(leading);
+    original[leading.len()] = output_len;
+    let plan = Conv1dPlan::new(
+        &original[..input.len()],
+        kernel,
+        stride,
+        dilation,
+        pad_left,
+        pad_right,
+    )?;
+    if plan.output_len != actual_len {
+        return Err(shape_error(
+            "tensor transposed conv1d output length is inconsistent with the forward geometry",
+        ));
+    }
+    Ok(plan)
+}
+
+/// Reverse the transposed convolution with respect to both inputs. Its
+/// input gradient is ordinary convolution of the seed. Its kernel gradient
+/// is the contraction used by the ordinary convolution's kernel derivative
+/// with primal and seed roles exchanged.
+#[allow(clippy::too_many_arguments)]
+pub fn conv_transpose1d_backward(
+    input: &NumericTensor,
+    kernel: &NumericTensor,
+    output_len: usize,
+    stride: usize,
+    dilation: usize,
+    pad_left: usize,
+    pad_right: usize,
+    upstream: &NumericTensor,
+    limits: TensorLimits,
+) -> Result<(NumericTensor, NumericTensor), Diagnostic> {
+    conv_transpose1d_backward_with_budget(
+        input,
+        kernel,
+        output_len,
+        stride,
+        dilation,
+        pad_left,
+        pad_right,
+        upstream,
+        &mut limits.budget(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn conv_transpose1d_backward_with_budget(
+    input: &NumericTensor,
+    kernel: &NumericTensor,
+    output_len: usize,
+    stride: usize,
+    dilation: usize,
+    pad_left: usize,
+    pad_right: usize,
+    upstream: &NumericTensor,
+    budget: &mut Budget,
+) -> Result<(NumericTensor, NumericTensor), Diagnostic> {
+    let plan = transposed_conv1d_plan(
+        input.shape(),
+        kernel.shape(),
+        output_len,
+        stride,
+        dilation,
+        pad_left,
+        pad_right,
+    )?;
+    if upstream.shape() != plan.input_shape() {
+        return Err(shape_error(
+            "tensor transposed conv1d backward requires the exact output shape",
+        ));
+    }
+    let span = Span::default();
+    charge_product(
+        budget,
+        &[plan.output_count(), plan.kernel_len],
+        12 + 2 * plan.rank as u64,
+    )?;
+    let mut input_gradient = buffer(input.len(), budget, span)?;
+    let mut kernel_gradient = buffer(kernel.len(), budget, span)?;
+    accumulate_conv1d(&plan, upstream, kernel, &mut input_gradient)?;
+    accumulate_conv1d_kernel_vjp(&plan, upstream, input, &mut kernel_gradient)?;
+    Ok((
+        finish(input_gradient, input.shape())?,
+        finish(kernel_gradient, kernel.shape())?,
+    ))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

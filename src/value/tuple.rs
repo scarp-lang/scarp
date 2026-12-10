@@ -81,6 +81,36 @@ impl TupleValue {
     pub(crate) fn capture_bytes(&self) -> usize {
         self.0.capture
     }
+    /// Exact primitive replacements cannot change the tuple's type shape.
+    /// Non-primitive members take the generic reconstruction path so any
+    /// type rendering metadata is rebuilt from the new runtime member.
+    pub(crate) fn try_replace_primitive(
+        &mut self,
+        index: usize,
+        replacement: Value,
+    ) -> Result<(), Value> {
+        let Some(storage) = Arc::get_mut(&mut self.0) else {
+            return Err(replacement);
+        };
+        let Some(old) = storage.elements.get_mut(index) else {
+            return Err(replacement);
+        };
+        let old_kind = old.kind().as_primitive();
+        if old_kind.is_none() || old_kind != replacement.kind().as_primitive() {
+            return Err(replacement);
+        }
+        let Some((work, capture, utf8)) = replacement_metrics(
+            (storage.work, storage.capture, storage.utf8_bytes),
+            old,
+            &replacement,
+        ) else {
+            return Err(replacement);
+        };
+        *old = replacement;
+        (storage.work, storage.capture, storage.utf8_bytes) = (work, capture, utf8);
+        Ok(())
+    }
+
     pub(crate) fn allocation_bytes(elements: &[Value]) -> Option<usize> {
         Self::allocation_bytes_for_nodes(elements.iter().map(|element| element.kind().node_count()))
     }
@@ -96,6 +126,27 @@ impl TupleValue {
             .checked_add(std::mem::size_of::<TupleStorage>())
     }
 }
+// A saturated aggregate cannot be reversed by subtraction: its
+// unobserved excess might still exceed the limit after the edit.
+pub(super) fn replacement_metrics(
+    (work, capture, utf8): (u64, usize, usize),
+    old: &Value,
+    replacement: &Value,
+) -> Option<(u64, usize, usize)> {
+    if work == u64::MAX || capture == usize::MAX || utf8 == usize::MAX {
+        return None;
+    }
+    Some((
+        work.checked_sub(value_work(old))?
+            .saturating_add(value_work(replacement)),
+        capture
+            .checked_sub(value_capture(old))?
+            .saturating_add(value_capture(replacement)),
+        utf8.checked_sub(old.host_utf8_bytes())?
+            .saturating_add(replacement.host_utf8_bytes()),
+    ))
+}
+
 pub(super) fn value_work(value: &Value) -> u64 {
     match value {
         Value::Tuple(t) => t.work(),

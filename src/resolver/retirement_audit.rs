@@ -180,6 +180,18 @@ pub(super) fn audit_edges(
                 read_slots(value, &state)?;
                 successors.push(pc + 1);
             }
+            ResolvedStatement::ArraySet {
+                slot, index, value, ..
+            } => {
+                if !state.get(*slot).copied().unwrap_or(false) {
+                    return Err(format!(
+                        "array replacement reads uninitialized or retired slot {slot}"
+                    ));
+                }
+                read_slots(index, &state)?;
+                read_slots(value, &state)?;
+                successors.push(pc + 1);
+            }
             ResolvedStatement::Output { arguments, .. } => {
                 for argument in arguments {
                     if let ResolvedArgument::Expression(expression) = argument {

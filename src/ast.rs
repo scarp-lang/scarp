@@ -108,9 +108,10 @@ pub enum Statement {
     Assign {
         name: String,
         name_span: Span,
-        /// A source index expression for persistent tuple element replacement.
-        /// Only compile-time nonnegative integer literals are currently accepted.
+        /// A source index expression for persistent tuple or fixed-array writes.
         index: Option<Expression>,
+        /// Preserve literal provenance before module constants can be folded.
+        index_is_literal: bool,
         operator: AssignmentOperator,
         operator_span: Span,
         value: Expression,
@@ -227,7 +228,77 @@ pub struct MatchStatement {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MatchLiteral {
     Integer(i64),
+    /// A signed magnitude outside the ordinary integer range. Only a fixed
+    /// integer subject may select this case.
+    WideInteger {
+        negative: bool,
+        magnitude: u128,
+    },
+    IntegerRange(Box<MatchIntegerRange>),
+    Decimal(crate::decimal::Decimal),
+    DecimalRange(Box<MatchDecimalRange>),
     Text(String),
+}
+
+/// The signed-magnitude endpoints and individual source spans of a closed case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchIntegerRange {
+    pub lower: MatchIntegerEndpoint,
+    pub upper: MatchIntegerEndpoint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchIntegerEndpoint {
+    pub negative: bool,
+    pub magnitude: u128,
+    pub span: Span,
+}
+
+impl MatchIntegerEndpoint {
+    pub(crate) fn parts(&self) -> (bool, u128) {
+        (self.negative, self.magnitude)
+    }
+}
+
+/// Canonical decimal bounds and their individual source spans.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchDecimalRange {
+    pub lower: (crate::decimal::Decimal, Span),
+    pub upper: (crate::decimal::Decimal, Span),
+}
+
+/// Exact signed comparison without narrowing u128 or negating i128::MIN.
+pub(crate) fn compare_match_integers(
+    (left_negative, left): (bool, u128),
+    (right_negative, right): (bool, u128),
+) -> std::cmp::Ordering {
+    match (left_negative, right_negative) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (true, true) => right.cmp(&left),
+        (false, false) => left.cmp(&right),
+    }
+}
+
+impl MatchLiteral {
+    pub(crate) fn is_range(&self) -> bool {
+        matches!(self, Self::IntegerRange(_) | Self::DecimalRange(_))
+    }
+
+    pub(crate) fn integer_parts(&self) -> Option<(bool, u128)> {
+        match self {
+            Self::Integer(number) => {
+                Some((number.is_negative(), u128::from(number.unsigned_abs())))
+            }
+            Self::WideInteger {
+                negative,
+                magnitude,
+            } => Some((*negative, *magnitude)),
+            Self::IntegerRange(_) | Self::Decimal(_) | Self::DecimalRange(_) | Self::Text(_) => {
+                None
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -359,6 +430,8 @@ pub enum ExpressionKind {
     Record {
         name: String,
         name_span: Span,
+        /// Optional same-nominal source, evaluated before explicitly supplied fields.
+        base: Option<usize>,
         fields: Vec<CallArgument>,
     },
     Field {

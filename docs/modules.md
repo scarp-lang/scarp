@@ -91,6 +91,9 @@ Canonicalization rejects symlinks resolving outside the root and deduplicates
 aliases of the same canonical path. Distinct hard-link paths are distinct
 identities. File case follows the host filesystem's canonicalization behavior.
 The entry path uses native OS encoding and need not have a `.srp` extension.
+When an in-root alias reaches an importing file, its canonical parent stays
+a native path. On Unix, a literal backslash or a non-Unicode byte in that
+directory name is not treated as portable import syntax.
 
 The filesystem loader assumes a trusted source tree. Its path checks are not a
 race-proof sandbox against someone concurrently replacing directories or
@@ -107,6 +110,11 @@ in-memory loader. There are no network imports, package downloads or search path
 | `max_total_bytes` | 8,388,608 | UTF-8 bytes across unique sources |
 | `max_imports` | 1,024 | Import declarations, including repeated aliases |
 | `max_expansion_bytes` | 8,388,608 | New symbol names and substituted string text |
+
+A depth failure points to an import edge that crosses the limit on a real
+entry-to-source path, including when an already-discovered dependency makes
+a later path deeper. The diagnostic includes up to eight preceding imports
+from that path in traversal order.
 
 Filesystem reads are bounded; custom loaders receive a byte allowance and their
 returned source lengths are checked again. Cached diamond dependencies still
@@ -140,6 +148,10 @@ does not include these tooling changes.
 | E0041 | Private member | Mark the intended function/constant `pub`, or call a public wrapper |
 | E0042 | Unknown alias/member or wrong symbol use | Check alias spelling, the member's declaration and whether it is callable |
 | E0043 | Path policy violation | Use a relative `/`-separated `.srp` path inside the root |
+
+When an opened dependency fails to tokenize, parse, or validate its imports,
+the original error stays in that dependency. A related location points to
+the immediate importing declaration; any original related sites come first.
 
 Duplicate functions retain E0020; alias/constant collisions use E0011 with a
 related declaration. Cross-file type errors include the parameter declaration;

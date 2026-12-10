@@ -25,6 +25,11 @@ run in order and may read earlier parameters. Recursive invocations have isolate
 frames. Eligible terminal self-calls replace their invocation state only after
 outgoing arguments have been evaluated; defaults, preconditions and budgets
 apply again to the next invocation. Postconditions prevent this optimization.
+After the call passes its resource checks, the evaluator moves its completed
+argument suffix directly into the callee's parameter slots. It needs no
+separate argument buffer and leaves any earlier expression values in the
+caller. During a terminal transfer outgoing values keep their ownership
+while the old bindings are cleared, including when the values share storage.
 
 The interpreter can also reuse one completed ordinary function frame's
 buffers within an execution. It removes values, supplied-argument flags and
@@ -43,6 +48,10 @@ Clones, returned values, immutable vector windows, tiles and queued output event
 retain their own references to shared backing storage. Retiring a source slot
 does not change those values. Shared storage is released when its final holder
 is dropped. A small window can retain a much larger original buffer.
+A single-argument output statement can move its completed, charged value
+directly into the event queue instead of retaining a temporary argument
+buffer. Multi-argument statements still keep their partial values private
+until the last argument completes.
 
 ## Last-use retirement
 
@@ -57,6 +66,19 @@ The interpreter applies the plan when it reaches the next resolved operation
 after finishing the previous operation and any pending output. Calls and
 expression evaluation keep their temporaries until that point. The function
 body can release an unused parameter after defaults and preconditions finish.
+When the bounded retirement plan has room for a precondition schedule, a
+parameter that neither the body nor ensures can read may be retired sooner:
+after all defaults finish if no needs reads it, or after its last successful
+needs completes. A suspended call keeps the clause's inputs until it returns,
+and other aliases retain their own storage handles.
+Defaults themselves can also retire a dead owned parameter before a later
+default runs. That parameter's own default must have completed (or been
+skipped), and no remaining default, precondition, body operation or
+postcondition may read the binding. A nested default must return before
+any of its inputs can be retired; aliases stored in other bindings survive.
+After evaluating a return value, the interpreter clears frame-owned
+parameters that no postcondition can read, even on the lexical fallback
+path. The result keeps its own handle if it aliases a cleared parameter.
 Parameters read by multiple postconditions stay live through their final
 possible read. The interpreter releases the frame's handle only after that
 condition succeeds, even if it suspended for a nested call. Returned values
@@ -64,7 +86,11 @@ and output snapshots keep their references when a frame releases its own.
 
 Analysis and retained plan size have per-compilation bounds. A frame that
 exceeds them uses lexical retirement, which is also the schedule used by native
-targets. Path-sensitive retirement preserves the frame's slot count and
+targets. Once all ordinary frame plans are selected, a dense interval of
+retirement edges may use a bounded per-instruction directory to accelerate
+dispatch. Sparse plans and plans without enough leftover budget still use the
+original lookup; the directory itself does not select different values to
+retire. Path-sensitive retirement preserves the frame's slot count and
 all existing execution and payload charges. Regression tests observe storage
 release during a nested call and check output, diagnostics and execution
 charges across budget boundaries.
@@ -104,13 +130,31 @@ visible ranges; tuples, arrays, lists, maps, records, and variants share
 immutable composite allocations. Returning a value or placing it in an
 immutable composite can extend its storage lifetime beyond its original
 binding's lexical scope. Destructuring produces independent value handles
-where the currently implemented type rules allow it.
+where the currently implemented type rules allow it. When visiting a nested
+pattern, the interpreter borrows the source with a small local cursor stack.
+Common shallow patterns need no cursor heap allocation; deeper patterns can
+spill the excess without changing binding order or payload/work charges.
 
 On normal scope exits, returns, breaks and continues, resolved retirement
 operations drop the corresponding frame-slot handles. Rust's reference-counted
 payloads are released at their final strong-reference drop. The machine does
 not scan arbitrary object graphs; the supported immutable source values do
 not expose mutable references or user-constructed cycles.
+
+Array and list reversal or swap may reorder an evaluator-owned temporary
+in place only when its immutable backing has no other owners. Shared values
+still produce a copied snapshot. Both paths spend the same logical snapshot
+bytes and work; existing aliases and captured output cannot observe mutation.
+A single-element array or list replacement can likewise reuse a unique
+backing. Its cached display work, capture size and UTF-8 count are adjusted
+for the replaced value; if a saturated total cannot be adjusted exactly,
+the interpreter reconstructs a snapshot instead.
+Indexed mutable array assignments and primitive tuple-slot replacements can
+reuse unique backing under the same snapshot accounting. Tuple members with
+composite type metadata still use full reconstruction.
+Functional record updates can likewise edit unique temporary backing after
+charging the full logical record snapshot. The evaluator still constructs a
+separate snapshot whenever another handle retains the input.
 
 **Lifetime alpha.18 source candidate:** an empty numerical window is detached
 from its source buffer and uses a canonical immutable empty allocation.

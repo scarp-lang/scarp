@@ -26,6 +26,14 @@ impl Code {
         span: Span,
     ) -> Result<(), Diagnostic> {
         use BinaryOperator::{Add, Multiply, Subtract};
+        if self.compact_fixed_lanes()
+            && width.bits < 64
+            && matches!(op, Add | Subtract)
+            && !(width.bits == 16 && width.signed && mode == OverflowMode::Wrap)
+        {
+            return self.subword_arithmetic_mode(op, mode, width, span);
+        }
+
         let instruction: &[u8] = match op {
             Add => &[0x48, 0x01, 0xc8],      // add rax, rcx
             Subtract => &[0x48, 0x29, 0xc8], // sub rax, rcx
@@ -65,6 +73,48 @@ impl Code {
         Ok(())
     }
 
+    /// Narrow ADD/SUB's native flags are the exact source-width flags.
+    /// Compact lane extension preserves flags, so overflow reporting and
+    /// saturation can consume them directly, without a 64-bit round trip.
+    fn subword_arithmetic_mode(
+        &mut self,
+        op: BinaryOperator,
+        mode: OverflowMode,
+        width: IntegerWidth,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let (byte, word) = match op {
+            BinaryOperator::Add => (0x00, 0x01),
+            BinaryOperator::Subtract => (0x28, 0x29),
+            _ => return Err(invalid(span)),
+        };
+        if mode == OverflowMode::Saturate {
+            self.saturation_endpoint(op, width)?;
+        }
+        match width.bits {
+            8 => self.push(&[byte, 0xc8])?,
+            16 => self.push(&[0x66, word, 0xc8])?,
+            32 => self.push(&[word, 0xc8])?,
+            _ => return Err(invalid(span)),
+        }
+        if width.signed {
+            self.normalize_width(width)?;
+        }
+        // Unsigned 8/16-bit operations preserve canonical upper zeros;
+        // a 32-bit operation on EAX clears the upper half by definition.
+        match mode {
+            OverflowMode::Wrap => Ok(()),
+            OverflowMode::Report => {
+                let condition = if width.signed { 0x90 } else { 0x92 }; // seto/setb dl
+                self.push(&[0x0f, condition, 0xc2, 0x0f, 0xb6, 0xd2])
+            }
+            OverflowMode::Saturate => {
+                let condition = if width.signed { 0x40 } else { 0x42 }; // cmovo/cmovb rax, r8
+                self.push(&[0x49, 0x0f, condition, 0xc0])
+            }
+        }
+    }
+
     /// Prepare the endpoint in R8 before arithmetic clobbers the left operand.
     fn saturation_endpoint(
         &mut self,
@@ -90,6 +140,36 @@ impl Code {
         }
     }
 
+    pub(super) fn rotate_immediate(
+        &mut self,
+        width: IntegerWidth,
+        count: u8,
+        left: bool,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        if count >= width.bits {
+            return Err(invalid(span));
+        }
+        // The source work is unchanged and the original guard keeps its
+        // place in the failure table even when known to be unreachable.
+        self.record_failure_span(span)?;
+        if count == 0 {
+            return Ok(());
+        }
+        let rotation = if left { 0xc0 } else { 0xc8 };
+        match width.bits {
+            8 => self.push(&[0xc0, rotation, count])?,
+            16 => self.push(&[0x66, 0xc1, rotation, count])?,
+            32 => self.push(&[0xc1, rotation, count])?,
+            64 => self.push(&[0x48, 0xc1, rotation, count])?,
+            _ => return Err(invalid(span)),
+        }
+        if width.signed {
+            self.normalize_width(width)?;
+        }
+        Ok(())
+    }
+
     fn fixed_bits(&mut self, op: Bits, width: IntegerWidth, span: Span) -> Result<(), Diagnostic> {
         let padding = 64 - width.bits;
         if matches!(op, Bits::RotateLeft | Bits::RotateRight) {
@@ -103,6 +183,34 @@ impl Code {
                 _ => return Err(invalid(span)),
             }
             return self.normalize_width(width);
+        }
+
+        if self.compact_fixed_lanes()
+            && width.bits < 64
+            && matches!(op, Bits::Reverse | Bits::SwapBytes)
+        {
+            // Reversing bits within each byte never crosses a byte boundary.
+            // Only the low-width bytes are then reordered. Unsigned inputs
+            // and these operations preserve zeros above the selected width.
+            if op == Bits::Reverse {
+                self.reverse_bits_in_bytes()?;
+            }
+            match width.bits {
+                8 => {
+                    // Byte swapping one canonical byte is exactly identity.
+                    if op == Bits::SwapBytes {
+                        return Ok(());
+                    }
+                }
+                16 => self.push(&[0x66, 0xc1, 0xc8, 8])?, // ror ax, 8
+                32 => self.push(&[0x0f, 0xc8])?,          // bswap eax
+                _ => return Err(invalid(span)),
+            }
+            return if width.signed {
+                self.normalize_width(width)
+            } else {
+                Ok(())
+            };
         }
 
         self.normalize_width(IntegerWidth {

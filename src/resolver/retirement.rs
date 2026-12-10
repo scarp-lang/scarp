@@ -3,6 +3,7 @@
 //! The lexical schedule remains authoritative for the native backends and for
 //! interpreter frames exceeding the optional pass's work or retention budget.
 
+mod defaults;
 mod flow;
 
 use self::flow::{for_pattern_slot, Flow, FlowEdge};
@@ -18,14 +19,24 @@ const MAX_ANALYSIS_WORK: usize = 8_000_000;
 const MAX_RETAINED_ITEMS: usize = 131_072;
 const WORD_BITS: usize = u64::BITS as usize;
 const UNTRACKED: usize = usize::MAX;
+// A short, dense interval of program counters can use a compact row directory.
+// Wide sparse schedules and small plans retain the original binary search.
+const MIN_INDEXED_EDGES: usize = 32;
 
 #[derive(Debug)]
 pub(crate) struct RetirementPlan {
     entry: Box<[usize]>,
     edges: Box<[RetirementEdge]>,
+    directory: Option<EdgeDirectory>,
     slots: Box<[usize]>,
     // Sorted (completed contract index, parameter slot) pairs.
     after_ensures: Box<[(usize, usize)]>,
+    // Sorted (next precondition index, parameter slot) pairs. Index zero
+    // is immediately after all supplied arguments and defaults are available.
+    before_needs: Box<[(usize, usize)]>,
+    // Sorted (next default index, slot) pairs. The preceding default (if
+    // any) has completed or was skipped before this schedule runs.
+    before_defaults: Box<[(usize, usize)]>,
 }
 
 #[derive(Debug)]
@@ -35,16 +46,83 @@ struct RetirementEdge {
     slots: Range<usize>,
 }
 
+/// For an indexed source row, the adjacent positions delimit all retirement
+/// edges dispatched by that instruction. A gap has two identical positions.
+#[derive(Debug)]
+struct EdgeDirectory {
+    first_pc: usize,
+    positions: Box<[u32]>,
+}
+
+impl EdgeDirectory {
+    fn build(edges: &[RetirementEdge], budget: &mut AnalysisBudget) -> Option<Self> {
+        if edges.len() < MIN_INDEXED_EDGES {
+            return None;
+        }
+        let first_pc = edges.first()?.from;
+        let len = edges.last()?.from.checked_sub(first_pc)?.checked_add(2)?;
+        let size = u32::try_from(edges.len()).ok()?;
+        let work = len.checked_add(edges.len())?;
+        if len > edges.len().saturating_mul(2) || len > budget.retained || work > budget.work {
+            return None;
+        }
+
+        // This index is optional too. Do not consume any budget on a failed
+        // attempt, and account for each stored offset against the frame plan.
+        budget.consume(work)?;
+        budget.retained -= len;
+        let mut positions = vec![size; len];
+        let mut filled = 0;
+        for (index, edge) in edges.iter().enumerate() {
+            let limit = edge.from - first_pc + 1;
+            positions[filled..limit].fill(index as u32);
+            filled = limit;
+        }
+        Some(Self {
+            first_pc,
+            positions: positions.into_boxed_slice(),
+        })
+    }
+
+    fn row(&self, pc: usize) -> Option<Range<usize>> {
+        let offset = pc.checked_sub(self.first_pc)?;
+        let [start, end, ..] = self.positions.get(offset..)? else {
+            return None;
+        };
+        Some(*start as usize..*end as usize)
+    }
+}
+
 impl RetirementPlan {
     pub(crate) fn on_entry(&self) -> &[usize] {
         &self.entry
     }
 
     pub(crate) fn on_edge(&self, from: usize, target: usize) -> &[usize] {
-        self.edges
-            .binary_search_by_key(&(from, target), |edge| (edge.from, edge.target))
-            .ok()
-            .map_or(&[], |index| &self.slots[self.edges[index].slots.clone()])
+        let edge = if let Some(directory) = &self.directory {
+            directory.row(from).and_then(|row| match &self.edges[row] {
+                [] => None,
+                [single] => (single.target == target).then_some(single),
+                edges => edges
+                    .binary_search_by_key(&target, |edge| edge.target)
+                    .ok()
+                    .map(|offset| &edges[offset]),
+            })
+        } else {
+            self.edges
+                .binary_search_by_key(&(from, target), |edge| (edge.from, edge.target))
+                .ok()
+                .map(|index| &self.edges[index])
+        };
+        edge.map_or(&[], |edge| &self.slots[edge.slots.clone()])
+    }
+
+    pub(crate) fn before_default(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        slots_at(&self.before_defaults, index)
+    }
+
+    pub(crate) fn before_need(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        slots_at(&self.before_needs, index)
     }
 
     pub(crate) fn after_ensure(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
@@ -52,6 +130,14 @@ impl RetirementPlan {
         let end = self.after_ensures.partition_point(|&(i, _)| i <= index);
         self.after_ensures[start..end].iter().map(|&(_, slot)| slot)
     }
+}
+
+fn slots_at(schedule: &[(usize, usize)], index: usize) -> impl Iterator<Item = usize> + '_ {
+    let start = schedule.partition_point(|&(i, _)| i < index);
+    schedule[start..]
+        .iter()
+        .take_while(move |&&(i, _)| i == index)
+        .map(|&(_, slot)| slot)
 }
 
 struct AnalysisBudget {
@@ -88,6 +174,104 @@ pub(super) fn plan(program: &mut ResolvedProgram) {
             &mut budget,
         );
     }
+    // A directory must never compete with another frame's actual retirement
+    // plan. Spend only the optional budget left after planning every frame.
+    for plan in std::iter::once(&mut program.retirement)
+        .chain(
+            program
+                .functions
+                .iter_mut()
+                .map(|function| &mut function.retirement),
+        )
+        .flatten()
+    {
+        let plan = Arc::get_mut(plan).expect("new retirement plan has no shared references");
+        plan.directory = EdgeDirectory::build(&plan.edges, &mut budget);
+    }
+    // Optional contract retirement must not displace a body or ensure plan,
+    // nor crowd out the independent optional edge directories above.
+    for function in &mut program.functions {
+        if let Some(plan) = &mut function.retirement {
+            let plan = Arc::get_mut(plan).expect("new retirement plan has no shared references");
+            plan.before_needs = plan_need_retirement(&plan.entry, &function.contracts, &mut budget)
+                .unwrap_or_default();
+        }
+    }
+    // Default schedules cannot displace any already-available body or
+    // contract retirement metadata. Plans remain entirely optional.
+    for function in &mut program.functions {
+        if let Some(plan) = &mut function.retirement {
+            let plan = Arc::get_mut(plan).expect("new retirement plan has no shared references");
+            plan.before_defaults = defaults::plan(
+                &plan.entry,
+                &function.defaults,
+                &function.contracts,
+                &mut budget,
+            )
+            .unwrap_or_default();
+        }
+    }
+}
+
+fn plan_need_retirement(
+    entry: &[usize],
+    contracts: &[super::ResolvedContract],
+    budget: &mut AnalysisBudget,
+) -> Option<Box<[(usize, usize)]>> {
+    if entry.is_empty() || contracts.is_empty() || contracts.len() > budget.work {
+        return None;
+    }
+    // Reserve the actual retained cost (two scalar items per entry) before
+    // doing work. Slots live at body entry, including all ensure inputs, are
+    // ineligible even when their last precondition use is very early.
+    let retained = entry.len().checked_mul(2)?;
+    if retained > budget.retained {
+        return None;
+    }
+    // Charge the estimating scan even if the remaining work turns out
+    // unaffordable. Otherwise unsuccessful attempts could evade the
+    // aggregate compiler budget across many specializations.
+    budget.consume(contracts.len())?;
+    let log = entry.len().ilog2() as usize + 2;
+    let mut work = contracts
+        .len()
+        .checked_add(entry.len().checked_mul(log + 3)?)?;
+    if work > budget.work {
+        return None;
+    }
+    let mut has_needs = false;
+    for contract in contracts {
+        if !contract.postcondition {
+            has_needs = true;
+            work = work.checked_add(contract.expression.slots.len().checked_mul(log)?)?;
+            if work > budget.work {
+                return None;
+            }
+        }
+    }
+    if !has_needs || work > budget.work {
+        return None;
+    }
+    budget.consume(work)?;
+    let mut last = vec![0; entry.len()];
+    for (index, contract) in contracts.iter().enumerate() {
+        if !contract.postcondition {
+            for slot in contract.expression.slots.iter().flatten() {
+                if let Ok(position) = entry.binary_search(slot) {
+                    last[position] = index + 1;
+                }
+            }
+        }
+    }
+    // A last use at the final needs clause may still permit recovery before
+    // scanning trailing ensures. Everything with no needs use dies at zero.
+    let mut retirements = Vec::with_capacity(entry.len());
+    for (&slot, next) in entry.iter().zip(last) {
+        retirements.push((next, slot));
+    }
+    retirements.sort_unstable();
+    budget.retained -= retained;
+    Some(retirements.into_boxed_slice())
 }
 
 fn owns_payload(kind: Option<ValueType>) -> bool {
@@ -411,8 +595,11 @@ impl PlanBuilder {
         Some(RetirementPlan {
             entry: self.entry.into_boxed_slice(),
             edges: self.edges.into_boxed_slice(),
+            directory: None,
             slots: self.slots.into_boxed_slice(),
             after_ensures: after_ensures.into_boxed_slice(),
+            before_needs: Box::default(),
+            before_defaults: Box::default(),
         })
     }
 }
@@ -421,6 +608,134 @@ impl PlanBuilder {
 mod tests {
     use super::*;
     use crate::resolver::ResolvedStatement;
+
+    fn indexed_fixture(rows: impl IntoIterator<Item = (usize, usize)>) -> RetirementPlan {
+        let mut builder = PlanBuilder::new(2048);
+        for (ordinal, (pc, target)) in rows.into_iter().enumerate() {
+            builder
+                .push_edge(pc, target, [ordinal].into_iter())
+                .unwrap();
+        }
+        let mut budget = AnalysisBudget {
+            work: 0,
+            retained: 2048,
+        };
+        builder.finish(&mut budget, Vec::new()).unwrap()
+    }
+
+    #[test]
+    fn optional_precondition_metadata_respects_work_and_retention_budgets() {
+        let program = crate::compile(
+            r#"pure funcra check(before: string, after: string, keep: string) -> string
+                 needs text_len(after) > 0;
+                 ensures result == keep;
+                 { return keep; }"#,
+        )
+        .unwrap();
+        let function = &program.functions[0];
+        let plan = function.retirement.as_deref().unwrap();
+        assert_eq!(plan.on_entry(), [0, 1]);
+        assert_eq!(plan.before_need(0).collect::<Vec<_>>(), [0]);
+        assert_eq!(plan.before_need(1).collect::<Vec<_>>(), [1]);
+        assert_eq!(plan.before_need(2).count(), 0);
+        let mut capped = AnalysisBudget {
+            work: 100,
+            retained: 3,
+        };
+        assert!(plan_need_retirement(plan.on_entry(), &function.contracts, &mut capped).is_none());
+        assert_eq!((capped.work, capped.retained), (100, 3));
+        capped.retained = 4;
+        capped.work = 1;
+        assert!(plan_need_retirement(plan.on_entry(), &function.contracts, &mut capped).is_none());
+        assert_eq!((capped.work, capped.retained), (1, 4));
+        capped.work = 5;
+        assert!(plan_need_retirement(plan.on_entry(), &function.contracts, &mut capped).is_none());
+        assert_eq!((capped.work, capped.retained), (3, 4));
+        capped.work = 100;
+        assert_eq!(
+            &*plan_need_retirement(plan.on_entry(), &function.contracts, &mut capped).unwrap(),
+            &[(0, 0), (1, 1)]
+        );
+        assert_eq!(capped.retained, 0);
+        assert!(capped.work < 100);
+    }
+
+    #[test]
+    fn indexed_lookup_matches_unindexed_dispatch_for_gaps_and_wide_branches() {
+        let rows = (31..67)
+            .filter(|pc| pc % 3 != 1)
+            .flat_map(|pc| (70..=70 + pc % 8).map(move |target| (pc, target)));
+        let mut plan = indexed_fixture(rows);
+        let mut budget = AnalysisBudget {
+            work: 2048,
+            retained: 128,
+        };
+        let directory = EdgeDirectory::build(&plan.edges, &mut budget).unwrap();
+        let directory_words = directory.positions.len();
+        let directory_work = directory_words + plan.edges.len();
+        assert_eq!(budget.retained, 128 - directory_words);
+        assert_eq!(budget.work, 2048 - directory_work);
+        assert_eq!(directory.row(31), None);
+        assert_eq!(directory.row(34).unwrap().len(), 0);
+        assert!(directory.row(usize::MAX).is_none());
+
+        let mut queries = Vec::new();
+        for pc in 0..=100 {
+            for target in 0..=100 {
+                queries.push((pc, target, plan.on_edge(pc, target).first().copied()));
+            }
+        }
+        plan.directory = Some(directory);
+        for (pc, target, expected) in queries {
+            assert_eq!(plan.on_edge(pc, target).first().copied(), expected);
+        }
+        assert!(plan.on_edge(usize::MAX, usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn sparse_and_budget_limited_directories_keep_the_existing_plan() {
+        let assert_fallback = |plan: &RetirementPlan, work, retained| {
+            let mut budget = AnalysisBudget { work, retained };
+            assert!(EdgeDirectory::build(&plan.edges, &mut budget).is_none());
+            assert_eq!((budget.work, budget.retained), (work, retained));
+            let edge = &plan.edges[0];
+            assert_eq!(plan.on_edge(edge.from, edge.target), [0]);
+        };
+
+        let tiny = indexed_fixture((0..MIN_INDEXED_EDGES - 1).map(|i| (i, i + 1)));
+        let sparse = indexed_fixture((0..64).map(|i| (100 * i, i + 1)));
+        assert_fallback(&tiny, 2048, 2048);
+        assert_fallback(&sparse, 2048, 2048);
+        let dense = indexed_fixture((16..48).map(|i| (i, i + 1)));
+        assert_fallback(&dense, 2048, 32);
+        assert_fallback(&dense, 64, 2048);
+        let mut exact = AnalysisBudget {
+            work: 65,
+            retained: 33,
+        };
+        assert!(EdgeDirectory::build(&dense.edges, &mut exact).is_some());
+        assert_eq!((exact.work, exact.retained), (0, 0));
+    }
+
+    #[test]
+    fn compiler_uses_an_index_for_dense_frame_edges() {
+        use std::fmt::Write;
+        let mut source = String::from("funcra process() -> integer { var total = 0; ");
+        for slot in 0..72 {
+            writeln!(
+                &mut source,
+                "bind text{slot} = \"data\"; total += text_len(text{slot});"
+            )
+            .unwrap();
+        }
+        source.push_str("return total; } print(process());");
+        let program = crate::compile(&source).unwrap();
+        let plan = program.functions[0].retirement.as_ref().unwrap();
+        assert!(plan.directory.is_some());
+        let mut output = Vec::new();
+        crate::run(&source, &mut output).unwrap();
+        assert_eq!(output, b"288\n");
+    }
 
     #[test]
     fn condition_release_depends_on_the_taken_edge() {

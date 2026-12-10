@@ -68,6 +68,23 @@ A legacy project returns:
 {"schema_version":1,"name":"legacy","version":null,"type":"application","entry":"src/main.srp","manifest":"Scarp.project","format":"legacy-v1"}
 ```
 
+### Selected manifest lookup spelling (schema 2)
+
+Use `scarp project info --json=v2 [DIRECTORY]` when a tool needs to read the
+same manifest the command opened. Schema 2 retains all schema-1 fields and
+adds `selected_manifest`, the validated root-relative lookup spelling.
+`manifest` remains the canonical spelling associated with the parsed format.
+
+For example, a version-2 manifest saved as `Scarp.project` on a
+case-sensitive filesystem yields `format: "v2"`, `manifest: "scarp.project"`,
+and `selected_manifest: "Scarp.project"`. On case-insensitive filesystems
+the preferred lowercase lookup can refer to the same file; in that case the
+field shows the lowercase lookup spelling, not a claim about on-disk case.
+The preferred lookup still wins when distinct files exist, and an invalid
+preferred manifest is never replaced by the fallback. No directory inventory
+or absolute host path is included. The text form and plain `--json` remain
+unchanged.
+
 ## Errors and compatibility
 
 For invalid project metadata, missing entries or unsafe paths, the command

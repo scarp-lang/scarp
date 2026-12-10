@@ -218,3 +218,87 @@ fn rejects_symlinked_manifests_and_outside_entrypoints() {
     assert_eq!(linked.status.code(), Some(1), "{linked:?}");
     assert!(linked.stdout.is_empty());
 }
+
+#[test]
+fn schema_two_separates_selected_path_from_manifest_format_on_both_spellings() {
+    let ws = Workspace::new();
+    let root = init(&ws, "museum");
+    let modern = fs::read(root.join("scarp.project")).unwrap();
+    let legacy = b"scarp-project: 1\nname: museum\nentry: src/main.srp\n";
+    fs::remove_file(root.join("scarp.project")).unwrap();
+    for spelling in ["scarp.project", "Scarp.project"] {
+        let manifest_path = root.join(spelling);
+        for (text, logical, format, version) in [
+            (modern.as_slice(), "scarp.project", "v2", "\"0.1.0\""),
+            (legacy.as_slice(), "Scarp.project", "legacy-v1", "null"),
+        ] {
+            fs::write(&manifest_path, text).unwrap();
+            let selected = if root.join("scarp.project").exists() {
+                "scarp.project"
+            } else {
+                spelling
+            };
+            let expected_v1 = format!(
+                "{{\"schema_version\":1,\"name\":\"museum\",\"version\":{version},\"type\":\"application\",\"entry\":\"src/main.srp\",\"manifest\":\"{logical}\",\"format\":\"{format}\"}}\n"
+            );
+            let mut expected_v2 =
+                expected_v1.replacen("\"schema_version\":1", "\"schema_version\":2", 1);
+            expected_v2.truncate(expected_v2.len() - 2);
+            expected_v2.push_str(&format!(",\"selected_manifest\":\"{selected}\"}}\n"));
+            for (flag, expected) in [("--json", expected_v1), ("--json=v2", expected_v2)] {
+                let actual = cli(&["project", "info", flag], &root);
+                assert!(actual.status.success(), "{spelling}: {actual:?}");
+                assert!(actual.stderr.is_empty());
+                assert_eq!(actual.stdout, expected.as_bytes(), "{spelling}: {flag}");
+            }
+            assert_eq!(fs::read(root.join(selected)).unwrap(), text);
+        }
+        fs::remove_file(&manifest_path).unwrap();
+    }
+}
+
+#[test]
+fn schema_two_reports_preferred_selection_without_opening_a_second_manifest() {
+    let ws = Workspace::new();
+    let root = init(&ws, "preferred");
+    let preferred = root.join("scarp.project");
+    let legacy = root.join("Scarp.project");
+    if !legacy.exists() {
+        // On a case-sensitive filesystem, a simultaneously present invalid
+        // legacy candidate must not invalidate the valid preferred manifest.
+        fs::write(&legacy, "not a manifest").unwrap();
+    }
+    let actual = cli(&["project", "info", "--json=v2"], &root);
+    assert!(actual.status.success(), "{actual:?}");
+    let json = std::str::from_utf8(&actual.stdout).unwrap();
+    assert!(
+        json.ends_with(",\"selected_manifest\":\"scarp.project\"}\n"),
+        "{json}"
+    );
+    assert!(!json.contains(&*root.to_string_lossy()), "{json}");
+    fs::write(&preferred, b"not a manifest").unwrap();
+    let rejected = cli(&["project", "info", "--json=v2"], &root);
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(rejected.stdout.is_empty());
+}
+
+#[test]
+fn schema_two_rejects_duplicate_or_unsupported_json_flags_and_accepts_a_separator() {
+    let ws = Workspace::new();
+    let root = init(&ws, "schema");
+    for flags in [
+        &["--json=v2", "--json=v2"][..],
+        &["--json", "--json=v2"][..],
+        &["--json=v2", "--json"][..],
+        &["--json=v3"][..],
+    ] {
+        let mut args = vec!["project", "info"];
+        args.extend_from_slice(flags);
+        let rejected = cli(&args, &root);
+        assert_eq!(rejected.status.code(), Some(2), "{flags:?}");
+        assert!(rejected.stdout.is_empty());
+    }
+    let selected = cli(&["project", "info", "--json=v2", "--", "."], &root);
+    assert!(selected.status.success(), "{selected:?}");
+    assert!(selected.stdout.starts_with(b"{\"schema_version\":2,"));
+}

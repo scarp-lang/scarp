@@ -317,3 +317,15 @@ values contribute. Immutable aggregate storage caches its logical total.
 Sharing a string or a composite counts its strings once per occurrence.
 Direct positional and named arguments still determine the supplied-value count.
 Composite arguments still receive the existing scalar-parameter binder diagnostic after admission.
+
+### Exact inline callable arguments
+
+The checked callable binder accepts `integer`, each fixed-width integer
+(`i8` through `i128`, `u8` through `u128`, `isize`, and `usize`),
+`boolean`, `float`, `decimal`, and `string`. Construct an exact
+`Decimal`, `FixedInteger`, or `WideFixedInteger` value for the matching
+source parameter; the binder does not coerce integer widths, signedness,
+or decimal and floating representations. An inline numeric argument
+counts as a supplied value and adds no UTF-8 argument bytes. BigInt and
+heap-backed composites are not admitted by this scalar binder; legacy
+UTF-8 and execution limits remain in force.

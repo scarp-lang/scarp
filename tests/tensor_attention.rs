@@ -364,3 +364,176 @@ fn generated_small_attention_cases_are_finite() {
         }
     }
 }
+
+#[test]
+fn attention_backward_keeps_a_finite_weighted_score_gap() {
+    let max = f64::MAX;
+    let log_three = 3.0_f64.ln();
+    let q = t(&[1.0], &[1, 1]);
+    let k = t(&[log_three, 0.0], &[2, 1]);
+    let upstream = t(&[1.0], &[1, 1]);
+    for sign in [-1.0, 1.0] {
+        let values = t(&[sign * max, -sign * max], &[2, 1]);
+        let (dq, dk, dv) =
+            scaled_dot_product_attention_backward(&q, &k, &values, false, &upstream, LIMITS)
+                .unwrap();
+        // With scores (ln 3, 0), probabilities are (3/4, 1/4).
+        // The analytic score adjoints are (3/8 MAX, -3/8 MAX).
+        let expected = sign * (max * 0.375);
+        assert!((dq.cells()[0].get() / expected / log_three - 1.0).abs() < 1e-14);
+        assert!((dk.cells()[0].get() / expected - 1.0).abs() < 1e-14);
+        assert!((dk.cells()[1].get() / -expected - 1.0).abs() < 1e-14);
+        close(dv.cells()[0].get(), 0.75);
+        close(dv.cells()[1].get(), 0.25);
+    }
+}
+
+#[test]
+fn attention_zero_probability_does_not_turn_wide_gap_into_nan() {
+    let q = t(&[1.0], &[1, 1]);
+    let k = t(&[850.0, 0.0], &[2, 1]);
+    let values = t(&[f64::MAX, -f64::MAX], &[2, 1]);
+    let upstream = t(&[1.0], &[1, 1]);
+    let (dq, dk, dv) =
+        scaled_dot_product_attention_backward(&q, &k, &values, false, &upstream, LIMITS).unwrap();
+    assert_eq!(dq, t(&[0.0], &[1, 1]));
+    assert_eq!(dk, t(&[0.0, 0.0], &[2, 1]));
+    assert_eq!(dv, t(&[1.0, 0.0], &[2, 1]));
+}
+
+#[test]
+fn attention_rejects_oversized_inferred_output_before_charging_it() {
+    let width = scarp::value::MAX_VECTOR_LENGTH / 2 + 1;
+    let query = t(&[0.0, 0.0], &[2, 1]);
+    let key = t(&[0.0], &[1, 1]);
+    let value = t(&vec![0.0; width], &[1, width]);
+    assert_eq!(
+        scaled_dot_product_attention(
+            &query,
+            &key,
+            &value,
+            false,
+            TensorLimits {
+                max_steps: 0,
+                max_vector_bytes: 0
+            },
+        )
+        .unwrap_err()
+        .kind,
+        Kind::VectorLength,
+    );
+}
+
+#[test]
+fn batched_attention_and_gradients_equal_independent_plane_evaluations() {
+    let payload = |n, salt| -> Vec<f64> {
+        (0..n)
+            .map(|i| ((13 * i + salt) % 23) as f64 / 8.0 - 1.0)
+            .collect()
+    };
+    for causal in [false, true] {
+        for batches in 1..=4 {
+            for queries in 1..=3 {
+                for depth in 1..=4 {
+                    let keys = if causal { queries } else { queries + 1 };
+                    let width = 2;
+                    let q = payload(batches * queries * depth, 1);
+                    let k = payload(batches * keys * depth, 2);
+                    let v = payload(batches * keys * width, 3);
+                    let g = payload(batches * queries * width, 4);
+                    let qb = t(&q, &[batches, queries, depth]);
+                    let kb = t(&k, &[batches, keys, depth]);
+                    let vb = t(&v, &[batches, keys, width]);
+                    let gb = t(&g, &[batches, queries, width]);
+                    let output =
+                        scaled_dot_product_attention(&qb, &kb, &vb, causal, LIMITS).unwrap();
+                    let batch_grad =
+                        scaled_dot_product_attention_backward(&qb, &kb, &vb, causal, &gb, LIMITS)
+                            .unwrap();
+                    assert_eq!(output.shape(), &[batches, queries, width]);
+                    assert_eq!(batch_grad.0.shape(), qb.shape());
+                    assert_eq!(batch_grad.1.shape(), kb.shape());
+                    assert_eq!(batch_grad.2.shape(), vb.shape());
+
+                    for batch in 0..batches {
+                        let plane = |data: &[f64], rows, cols| {
+                            let cells = rows * cols;
+                            t(&data[batch * cells..(batch + 1) * cells], &[rows, cols])
+                        };
+                        let q = plane(&q, queries, depth);
+                        let k = plane(&k, keys, depth);
+                        let v = plane(&v, keys, width);
+                        let g = plane(&g, queries, width);
+                        let expected =
+                            scaled_dot_product_attention(&q, &k, &v, causal, LIMITS).unwrap();
+                        assert_eq!(output.slice_first(batch).unwrap(), expected);
+                        let (dq, dk, dv) =
+                            scaled_dot_product_attention_backward(&q, &k, &v, causal, &g, LIMITS)
+                                .unwrap();
+                        for (actual, expected) in [
+                            (&batch_grad.0, dq),
+                            (&batch_grad.1, dk),
+                            (&batch_grad.2, dv),
+                        ] {
+                            assert_eq!(actual.slice_first(batch).unwrap(), expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn batched_scratch_is_reused_and_work_constrains_the_number_of_planes() {
+    let q = t(&[0.0; 4], &[2, 2, 1]);
+    let v = t(&[1.0, 2.0, 3.0, 4.0], &[2, 2, 1]);
+    let limit = |steps, bytes| TensorLimits {
+        max_steps: steps,
+        max_vector_bytes: bytes,
+    };
+    let f = |limits| scaled_dot_product_attention(&q, &q, &v, false, limits);
+    let d = |limits| scaled_dot_product_attention_backward(&q, &q, &v, false, &v, limits);
+    assert_eq!(
+        f(limit(96, 48)).unwrap(),
+        t(&[1.5, 1.5, 3.5, 3.5], &[2, 2, 1])
+    );
+    assert_eq!(f(limit(95, 48)).unwrap_err().kind, Kind::ExecutionLimit);
+    assert_eq!(f(limit(96, 47)).unwrap_err().kind, Kind::VectorBudget);
+    assert!(d(limit(208, 128)).is_ok());
+    assert_eq!(d(limit(207, 128)).unwrap_err().kind, Kind::ExecutionLimit);
+    assert_eq!(d(limit(208, 127)).unwrap_err().kind, Kind::VectorBudget);
+}
+
+#[test]
+fn zero_batch_preserves_large_inactive_dimensions_and_uses_no_workspace() {
+    let max = scarp::value::MAX_VECTOR_LENGTH;
+    let q = t(&[], &[0, max, 0]);
+    let k = t(&[], &[0, max, 0]);
+    let v = t(&[], &[0, max, max]);
+    let no_work = TensorLimits {
+        max_steps: 0,
+        max_vector_bytes: 0,
+    };
+    let output = scaled_dot_product_attention(&q, &k, &v, true, no_work).unwrap();
+    assert_eq!(output.shape(), &[0, max, max]);
+    let grad = scaled_dot_product_attention_backward(&q, &k, &v, true, &output, no_work).unwrap();
+    assert_eq!(grad, (q, k, v));
+}
+
+#[test]
+fn batched_geometry_rejects_incompatible_planes_and_mixed_ranks() {
+    let q = t(&[0.0, 0.0], &[2, 1, 1]);
+    let k = t(&[0.0], &[1, 1, 1]);
+    let v = t(&[1.0, 2.0], &[2, 1, 1]);
+    let wrong_batch = scaled_dot_product_attention(&q, &k, &v, false, LIMITS).unwrap_err();
+    assert_eq!(wrong_batch.kind, Kind::VectorLength);
+    assert!(wrong_batch.message.contains("equal batch counts"));
+    let k = t(&[0.0, 0.0], &[2, 1]);
+    assert_eq!(
+        scaled_dot_product_attention(&q, &k, &v, false, LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::VectorLength
+    );
+}

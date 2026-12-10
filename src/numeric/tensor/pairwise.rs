@@ -20,16 +20,23 @@ fn shape_error(message: &str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::VectorLength, Span::default(), message)
 }
 
-fn geometry(
-    left: &NumericTensor,
-    right: &NumericTensor,
-) -> Result<(usize, usize, usize), Diagnostic> {
-    if left.rank() != 2 || right.rank() != 2 || left.shape()[1] != right.shape()[1] {
+pub(crate) fn geometry(
+    left: &[usize],
+    right: &[usize],
+) -> Result<(usize, usize, usize, usize), Diagnostic> {
+    let ([rows_left, left_width], [rows_right, right_width]) = (left, right) else {
+        return Err(shape_error(
+            "pairwise metrics require rank-two tensors with equal feature width",
+        ));
+    };
+    if left_width != right_width {
         return Err(shape_error(
             "pairwise metrics require rank-two tensors with equal feature width",
         ));
     }
-    Ok((left.shape()[0], right.shape()[0], left.shape()[1]))
+    let count = crate::value::tensor_element_count(&[*rows_left, *rows_right])
+        .ok_or_else(|| shape_error("pairwise output exceeds tensor bounds"))?;
+    Ok((*rows_left, *rows_right, *left_width, count))
 }
 
 fn distance_components(
@@ -134,10 +141,7 @@ pub(crate) fn pairwise_with_budget(
     right: &NumericTensor,
     budget: &mut Budget,
 ) -> Result<NumericTensor, Diagnostic> {
-    let (rows_left, rows_right, width) = geometry(left, right)?;
-    let count = rows_left
-        .checked_mul(rows_right)
-        .ok_or_else(|| shape_error("pairwise output exceeds tensor bounds"))?;
+    let (rows_left, rows_right, width, count) = geometry(left.shape(), right.shape())?;
     budget.charge(count as u64 * (width as u64 * 8 + 8), Span::default())?;
     let mut output = buffer(count, budget, Span::default())?;
     for left_row in 0..rows_left {
@@ -169,7 +173,7 @@ pub(crate) fn pairwise_backward_with_budget(
     upstream: &NumericTensor,
     budget: &mut Budget,
 ) -> Result<(NumericTensor, NumericTensor), Diagnostic> {
-    let (rows_left, rows_right, width) = geometry(left, right)?;
+    let (rows_left, rows_right, width, _) = geometry(left.shape(), right.shape())?;
     if upstream.shape() != [rows_left, rows_right] {
         return Err(shape_error(
             "pairwise backward requires exact forward output shape",

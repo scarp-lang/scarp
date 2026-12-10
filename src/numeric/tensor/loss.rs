@@ -4,7 +4,12 @@
 //! scalar. Source programs can choose the reduction they need, and the tensor
 //! graph can differentiate through the same kernels.
 
+use std::cell::Cell;
+
 use super::{broadcast_shape, finish, TensorLimits, MAX_TENSOR_RANK};
+
+#[path = "loss_exact_sum.rs"]
+mod exact_sum;
 use crate::{
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     limits::Budget,
@@ -129,6 +134,48 @@ fn forward_cell(
     finite_number(result, span).map(FiniteFloat::get)
 }
 
+// Keep powers of two on the upstream side only when forming the usual
+// derivative would overflow. Multiplying a finite binary float by two is
+// exact whenever the product is finite; the last multiply rounds once.
+fn weighted_squared_gradient(prediction: f64, target: f64, upstream: f64) -> f64 {
+    let difference = prediction - target;
+    let derivative = 2.0 * difference;
+    if derivative.is_finite() {
+        upstream * derivative
+    } else if difference.is_finite() {
+        (2.0 * upstream) * difference
+    } else {
+        // An overflowing difference has opposite signs. Halving both
+        // operands before subtraction retains a finite half-difference.
+        // Here an overflowing scaled upstream implies true overflow.
+        (4.0 * upstream) * (0.5 * prediction - 0.5 * target)
+    }
+}
+
+fn weighted_bce_gradient(logit: f64, target: f64, upstream: f64) -> f64 {
+    let magnitude = logit.abs();
+    if magnitude <= 1.0 {
+        if target == 0.5 && magnitude < 4.0 * f64::MIN_POSITIVE {
+            // For these inputs the cubic correction is insignificant
+            // even after weighting. Do not round x/4 before weighting.
+            return logit * (0.25 * upstream);
+        }
+        // sigmoid(x)-1/2 = tanh(x/2)/2; center near a target of 1/2.
+        return upstream * ((0.5 - target) + 0.5 * (0.5 * logit).tanh());
+    }
+    let exponential = (-magnitude).exp();
+    let base = if logit > 0.0 { 1.0 - target } else { -target };
+    let sign = if logit > 0.0 { -1.0 } else { 1.0 };
+    if exponential < f64::MIN_POSITIVE {
+        // 1 + exp(-|x|) already rounds to one. Splitting the exponential
+        // prevents it rounding to zero or a coarse subnormal before the
+        // upstream multiplier can bring it into representable range.
+        let half = (-0.5 * magnitude).exp();
+        return (sign * half).mul_add(half * upstream, base * upstream);
+    }
+    upstream * (base + sign * (exponential / (1.0 + exponential)))
+}
+
 fn local_gradients(
     operation: TensorLoss,
     prediction: f64,
@@ -137,47 +184,34 @@ fn local_gradients(
     span: Span,
 ) -> Result<(f64, f64), Diagnostic> {
     validate_target(operation, target, span)?;
-    let difference = finite_number(prediction - target, span)?.get();
     if upstream == 0.0 {
         return Ok((0.0, 0.0));
     }
-    let derivative = match operation {
-        TensorLoss::SquaredError => 2.0 * difference,
+    let prediction_gradient = match operation {
+        TensorLoss::SquaredError => weighted_squared_gradient(prediction, target, upstream),
         TensorLoss::AbsoluteError => {
-            if difference > 0.0 {
-                1.0
-            } else if difference < 0.0 {
-                -1.0
+            if prediction > target {
+                upstream
+            } else if prediction < target {
+                -upstream
             } else {
                 0.0
             }
         }
-        TensorLoss::Huber => difference.clamp(-1.0, 1.0),
-        TensorLoss::LogCosh => difference.tanh(),
+        // These derivatives have bounded limits even when the unweighted
+        // residual overflows. No nonfinite residual is stored in a tensor.
+        TensorLoss::Huber => upstream * (prediction - target).clamp(-1.0, 1.0),
+        TensorLoss::LogCosh => upstream * (prediction - target).tanh(),
         TensorLoss::BinaryCrossEntropyWithLogits => {
-            if prediction.abs() <= 1.0 {
-                // sigmoid(x) = 1/2 + tanh(x/2)/2. Center before
-                // adding, retaining tiny gradients for soft target 1/2.
-                (0.5 - target) + 0.5 * (0.5 * prediction).tanh()
-            } else {
-                let tail = (-prediction.abs()).exp();
-                let tail = tail / (1.0 + tail);
-                if prediction > 0.0 {
-                    // Subtracting target from a rounded sigmoid would
-                    // drop a representable tail on confident positives.
-                    (1.0 - target) - tail
-                } else {
-                    tail - target
-                }
-            }
+            weighted_bce_gradient(prediction, target, upstream)
         }
     };
-    let prediction_gradient = finite_number(upstream * derivative, span)?.get();
-    let target_derivative = match operation {
-        TensorLoss::BinaryCrossEntropyWithLogits => -prediction,
-        _ => -derivative,
+    let prediction_gradient = finite_number(prediction_gradient, span)?.get();
+    let target_gradient = if operation == TensorLoss::BinaryCrossEntropyWithLogits {
+        finite_number(-upstream * prediction, span)?.get()
+    } else {
+        -prediction_gradient
     };
-    let target_gradient = finite_number(upstream * target_derivative, span)?.get();
     Ok((prediction_gradient, target_gradient))
 }
 
@@ -320,70 +354,98 @@ pub(crate) fn loss_binary_backward_with_budget(
 
     let mut prediction_output = buffer(prediction.len(), budget, span)?;
     let mut target_output = buffer(target.len(), budget, span)?;
-    accumulate_gradient(
+    let inputs = AdjointInputs {
         operation,
-        true,
         prediction,
         target,
         upstream,
-        shape,
-        &mut prediction_output,
-    )?;
-    accumulate_gradient(
-        operation,
-        false,
-        prediction,
-        target,
-        upstream,
-        shape,
-        &mut target_output,
-    )?;
+    };
+    inputs.accumulate(true, shape, &mut prediction_output, budget)?;
+    inputs.accumulate(false, shape, &mut target_output, budget)?;
     Ok((
         finish(prediction_output, prediction.shape())?,
         finish(target_output, target.shape())?,
     ))
 }
 
-fn accumulate_gradient(
+struct AdjointInputs<'a> {
     operation: TensorLoss,
-    for_prediction: bool,
-    prediction: &NumericTensor,
-    target: &NumericTensor,
-    upstream: &NumericTensor,
-    broadcast: &[usize],
-    output: &mut Vec<FiniteFloat>,
-) -> Result<(), Diagnostic> {
-    let own = if for_prediction { prediction } else { target };
-    if own.is_empty() {
-        return Ok(());
+    prediction: &'a NumericTensor,
+    target: &'a NumericTensor,
+    upstream: &'a NumericTensor,
+}
+
+impl AdjointInputs<'_> {
+    fn accumulate(
+        &self,
+        for_prediction: bool,
+        broadcast: &[usize],
+        output: &mut Vec<FiniteFloat>,
+        budget: &mut Budget,
+    ) -> Result<(), Diagnostic> {
+        let own = if for_prediction {
+            self.prediction
+        } else {
+            self.target
+        };
+        if own.is_empty() {
+            return Ok(());
+        }
+        if self.upstream.is_empty() {
+            output.resize(own.len(), finite_number(0.0, Span::default())?);
+            return Ok(());
+        }
+        let span = Span::default();
+        let plan = GradientPlan::new(broadcast, own.shape());
+        for flat in 0..own.len() {
+            let mut coordinates = [0; MAX_TENSOR_RANK];
+            plan.fixed_coordinates(flat, &mut coordinates[..broadcast.len()]);
+            let terms = || {
+                (0..plan.repeats).scan(coordinates, |coordinates, repeat| {
+                    let coordinates = &mut coordinates[..broadcast.len()];
+                    let broadcast_index = plan.select_broadcast(repeat, coordinates);
+                    let prediction = self.prediction.cells()
+                        [projected_offset(self.prediction.shape(), coordinates)]
+                    .get();
+                    let target = self.target.cells()
+                        [projected_offset(self.target.shape(), coordinates)]
+                    .get();
+                    Some(
+                        local_gradients(
+                            self.operation,
+                            prediction,
+                            target,
+                            self.upstream.cells()[broadcast_index].get(),
+                            span,
+                        )
+                        .map(|(left, right)| if for_prediction { left } else { right }),
+                    )
+                })
+            };
+            let invalid_term = Cell::new(false);
+            let mut remaining = terms().inspect(|term| {
+                if term.is_err() {
+                    invalid_term.set(true);
+                }
+            });
+            let total = match compensated(remaining.by_ref(), span) {
+                Err(error)
+                    if error.kind == DiagnosticKind::NonFiniteNumber && !invalid_term.get() =>
+                {
+                    // A wide prefix can stop the first traversal before a
+                    // domain or local-range error. Complete its precharged
+                    // traversal once before requesting extra replay work.
+                    for term in remaining {
+                        term?;
+                    }
+                    exact_sum::replay(terms(), plan.repeats, budget, span)?
+                }
+                other => other?,
+            };
+            output.push(finite_number(total, span)?);
+        }
+        Ok(())
     }
-    if upstream.is_empty() {
-        output.resize(own.len(), finite_number(0.0, Span::default())?);
-        return Ok(());
-    }
-    let span = Span::default();
-    let plan = GradientPlan::new(broadcast, own.shape());
-    let mut coordinates = [0; MAX_TENSOR_RANK];
-    let coordinates = &mut coordinates[..broadcast.len()];
-    for flat in 0..own.len() {
-        plan.fixed_coordinates(flat, coordinates);
-        let terms = (0..plan.repeats).map(|repeat| {
-            let broadcast_index = plan.select_broadcast(repeat, coordinates);
-            let prediction_value =
-                prediction.cells()[projected_offset(prediction.shape(), coordinates)].get();
-            let target_value = target.cells()[projected_offset(target.shape(), coordinates)].get();
-            let (left, right) = local_gradients(
-                operation,
-                prediction_value,
-                target_value,
-                upstream.cells()[broadcast_index].get(),
-                span,
-            )?;
-            Ok(if for_prediction { left } else { right })
-        });
-        output.push(finite_number(compensated(terms, span)?, span)?);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

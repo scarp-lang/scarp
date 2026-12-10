@@ -561,11 +561,18 @@ pub(super) fn call_expectations(
     let mut pending = Vec::new();
     for (index, node) in syntax.nodes().iter().enumerate() {
         match &node.kind {
-            ExpressionKind::Record { name, fields, .. } => {
-                let Some(record) = resolver.layouts.get(name).and_then(SourceType::as_record)
-                else {
+            ExpressionKind::Record {
+                name, base, fields, ..
+            } => {
+                let Some(kind) = resolver.layouts.get(name) else {
                     continue;
                 };
+                let Some(record) = kind.as_record() else {
+                    continue;
+                };
+                if let Some(base) = base {
+                    pending.push((*base, kind.clone()));
+                }
                 for field in fields {
                     let (name, _) = field.label.as_ref().expect("record fields have names");
                     if let Some((_, kind)) = record.fields().iter().find(|(field, _)| field == name)
@@ -665,31 +672,54 @@ fn parameter_expectations(
         return Vec::new();
     };
     let Some(&id) = resolver.names.get(name) else {
-        return Vec::new();
+        return match (expected, type_arguments) {
+            (Some(expected), None) => lookup_expectations(
+                name,
+                arguments,
+                expected,
+                syntax,
+                resolver.scopes.as_slice(),
+            ),
+            _ => Vec::new(),
+        };
     };
     let function = &resolver.functions[id];
-    let bindings = if !function.type_parameters.is_empty()
-        && (type_arguments.is_some() || expected.is_some())
-    {
-        let explicit = type_arguments.as_deref().map_or(&[][..], Vec::as_slice);
-        Inference::new(
-            function,
-            explicit,
-            |annotation| {
-                resolve_type(
-                    resolver.layouts,
-                    &annotation.kind,
-                    resolver.type_bindings,
-                    resolver.registry,
-                    annotation.span,
-                )
-            },
-            *function_span,
-        )
-        .and_then(|inference| inference.contextual_bindings(expected, *function_span))
-        .ok()
-    } else {
+    let bindings = if function.type_parameters.is_empty() {
         None
+    } else {
+        let explicit = type_arguments.as_deref().map_or(&[][..], Vec::as_slice);
+        let mut new_inference = || {
+            Inference::new(
+                function,
+                explicit,
+                |annotation| {
+                    resolve_type(
+                        resolver.layouts,
+                        &annotation.kind,
+                        resolver.type_bindings,
+                        resolver.registry,
+                        annotation.span,
+                    )
+                },
+                *function_span,
+            )
+        };
+        if type_arguments.is_some() {
+            new_inference()
+                .and_then(|inference| inference.contextual_bindings(expected, *function_span))
+                .ok()
+        } else {
+            let mut inference = Inference::new(function, &[], |_| unreachable!(), *function_span)
+                .expect("no explicit arguments to resolve");
+            // Like the checked call pass, infer from known supplied arguments
+            // before using an expected result. Never guess the type of a
+            // compound expression or turn a speculative error into a diagnostic.
+            if !seed_known_arguments(&mut inference, arguments, syntax, &resolver.scopes) {
+                inference = Inference::new(function, &[], |_| unreachable!(), *function_span)
+                    .expect("no explicit arguments to resolve");
+            }
+            inference.contextual_bindings(expected, *function_span).ok()
+        }
     };
     arguments
         .iter()
@@ -714,4 +744,123 @@ fn parameter_expectations(
             Some((argument.expression, kind))
         })
         .collect()
+}
+
+/// The lookup shares lexical shadowing and exact types with normal resolution.
+/// A small leaf language keeps inference predictable and does not evaluate inputs.
+fn known_argument_type(
+    syntax: &Expression,
+    mut index: usize,
+    scopes: &[Scope],
+) -> Option<SourceType> {
+    loop {
+        let primitive = match &syntax.nodes()[index].kind {
+            ExpressionKind::Group { expression } => {
+                index = *expression;
+                continue;
+            }
+            ExpressionKind::Name(name) => {
+                return lookup(scopes, name).map(|item| item.kind.clone())
+            }
+            ExpressionKind::Integer(_) => ValueType::Integer,
+            ExpressionKind::Float(_) => ValueType::Float,
+            ExpressionKind::Decimal(_) => ValueType::Decimal,
+            ExpressionKind::Boolean(_) => ValueType::Boolean,
+            ExpressionKind::String(_) => ValueType::String,
+            _ => return None,
+        };
+        return Some(primitive.into());
+    }
+}
+
+/// Walk the normal positional/named mapping and ignore incomplete or invalid
+/// hints rather than hiding a normal call error. Missing defaults do not seed.
+fn seed_known_arguments(
+    inference: &mut Inference<'_>,
+    arguments: &[crate::ast::CallArgument],
+    syntax: &Expression,
+    scopes: &[Scope],
+) -> bool {
+    let parameters = &inference.function.parameters;
+    if arguments.len() > parameters.len() {
+        return false;
+    }
+    let mut supplied = vec![false; parameters.len()];
+    let mut named = false;
+    for (index, arg) in arguments.iter().enumerate() {
+        let parameter = if let Some((label, _)) = &arg.label {
+            named = true;
+            let Some(index) = parameters.iter().position(|p| &p.name == label) else {
+                return false;
+            };
+            index
+        } else if named {
+            return false;
+        } else {
+            index
+        };
+        if std::mem::replace(&mut supplied[parameter], true) {
+            return false;
+        }
+        let formal = &parameters[parameter];
+        if formal.kind.has_parameter() {
+            if let Some(actual) = known_argument_type(syntax, arg.expression, scopes) {
+                if inference
+                    .infer_argument(formal, &actual, syntax.nodes()[arg.expression].span)
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// A dynamic list lookup exposes its element in Option, and a map lookup
+/// exposes its value. Only infer a map receiver when the key type is already
+/// static. A fixed array length is never recoverable from a lookup result.
+fn lookup_expectations(
+    name: &str,
+    arguments: &[crate::ast::CallArgument],
+    expected: &SourceType,
+    syntax: &Expression,
+    scopes: &[Scope],
+) -> Vec<(usize, SourceType)> {
+    if arguments.iter().any(|argument| argument.label.is_some()) {
+        return Vec::new();
+    }
+    let option_payload = || {
+        let (family, value, _) = expected.as_variant()?.builtin_arguments()?;
+        (family == BuiltinVariant::Option).then_some(value)
+    };
+    let map_receiver = |key_index: usize, value: &SourceType| {
+        let key = known_argument_type(syntax, key_index, scopes)?;
+        SourceType::map(&key, value)
+    };
+    match (name, arguments) {
+        ("list_get", [list, index]) => match option_payload().and_then(SourceType::list) {
+            Some(receiver) => vec![
+                (list.expression, receiver),
+                (index.expression, ValueType::Integer.into()),
+            ],
+            None => Vec::new(),
+        },
+        ("map_get", [map, key]) => {
+            match option_payload().and_then(|payload| map_receiver(key.expression, payload)) {
+                Some(receiver) => vec![(map.expression, receiver)],
+                None => Vec::new(),
+            }
+        }
+        ("map_get_or", [map, key, fallback]) => {
+            // The explicit fallback itself must have the known result type,
+            // even when the key is not statically known enough for the map.
+            let fallback = (fallback.expression, expected.clone());
+            match map_receiver(key.expression, expected) {
+                Some(receiver) => vec![(map.expression, receiver), fallback],
+                None => vec![fallback],
+            }
+        }
+        _ => Vec::new(),
+    }
 }

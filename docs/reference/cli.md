@@ -67,7 +67,7 @@ and the [binary encoding format](../development/bigint-file-arithmetic.md#stream
 | `scarp create DIRECTORY` | Development branch: same v2 scaffold as `init`; older binaries used `Scarp.project` |
 | `scarp run [DIRECTORY]` | Execute the project entrypoint with the interpreter |
 | `scarp verify [DIRECTORY]` | Type-check the entrypoint and imports without executing runtime statements |
-| `scarp project info [--json] [DIRECTORY]` | Inspect the validated manifest and entrypoint |
+| `scarp project info [--json\|--json=v2] [DIRECTORY]` | Inspect the validated manifest and entrypoint |
 | `scarp test [--list] [--json] [--require-tests] [--filter SUBSTRING] [DIRECTORY]` | Discover or run project tests |
 
 The optional directory defaults to the current project. `run FILE` and
@@ -81,11 +81,15 @@ for [structured diagnostics](../project-testing.md#structured-failure-reports).
 **Published in v0.0.6-alpha.10:** `scarp exec
 --input-file DATA.txt app.srp` selects a UTF-8 file as the program's explicit
 input source. `run FILE`, `run PROJECT` and `launch PROJECT` accept the
-same option. An input file takes priority over ambient stdin; normal input
-quotas, UTF-8 errors and transactional output remain unchanged. The path is
-relative to the process working directory, not automatically to the Scarp
-source directory. Static commands reject the flag. Input is streamed through
-a buffered file reader rather than loaded into memory all at once.
+same option. The path must resolve to a regular file; directories and other
+non-file inputs are rejected even if the program never requests input. A
+symlink to a regular file is accepted. Scarp checks this input after static
+source validation and before evaluation, including interactive prompts.
+The file takes priority over ambient stdin; normal input quotas, UTF-8 errors
+and transactional output remain unchanged. The path is relative to the
+process working directory, not automatically to the Scarp source directory.
+Static commands reject the flag. Input is streamed through a buffered file
+reader rather than loaded into memory all at once.
 
 **Published in v0.0.6-alpha.10:** `--interactive`
 allows `ask(prompt)` and `ask_or(prompt, fallback)` to flush a prompt before
@@ -409,8 +413,10 @@ Imported-file load/path failures use E0038/E0043 at the importing source span.
 | Invalid command-line usage | Empty | Error and usage | `2` |
 
 Output I/O failures can occur after some bytes have been written. The CLI treats
-a broken output pipe as normal termination; library callers receive the output
-error. Source and semantic errors do not produce partial program output.
+a broken output pipe as normal termination for a successful command; it does
+not hide a failure already reported by the command, such as a failing test
+suite. Library callers receive output errors, including broken pipes. Source
+and semantic errors do not produce partial program output.
 An `eprint` message is user-program output, not automatically a failure:
 inspect the exit code to distinguish it from a diagnostic. Successful `check`
 suppresses both stdout and user-program stderr. Budget flags are rejected by

@@ -13,7 +13,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 use crate::{
-    ast::{Program, Statement},
+    ast::{self, Program, Statement},
     diagnostics::{self, Diagnostic, DiagnosticKind as Kind, Span},
     interpreter, lexer, parser,
     resolver::ResolvedProgram,
@@ -140,10 +140,13 @@ impl SourceMap {
         Some((file, local, &self.text[file.range()]))
     }
     pub fn render(&self, error: &Diagnostic) -> String {
+        self.render_with(error, diagnostics::excerpt)
+    }
+    fn render_with(&self, error: &Diagnostic, excerpt: diagnostics::ExcerptRenderer) -> String {
         let mut text = error.to_string();
         if let Some((file, span, source)) = self.locate(error.span) {
             text.push('\n');
-            text.push_str(&diagnostics::excerpt(span, &file.name, source));
+            text.push_str(&excerpt(span, &file.name, source));
         } else {
             text.push_str(&format!("\n --> {}", self.entry));
         }
@@ -151,7 +154,7 @@ impl SourceMap {
             text.push_str(&format!("\n = note: {}", note.message));
             if let Some((file, span, source)) = self.locate(note.span) {
                 text.push('\n');
-                text.push_str(&diagnostics::excerpt(span, &file.name, source));
+                text.push_str(&excerpt(span, &file.name, source));
             }
         }
         if let Some(help) = &error.help {
@@ -190,6 +193,12 @@ pub struct ModuleDiagnostic {
 impl ModuleDiagnostic {
     pub fn render(&self) -> String {
         self.sources.render(&self.diagnostic)
+    }
+
+    /// Render the same diagnostic with bounded source excerpts.
+    pub fn render_compact(&self) -> String {
+        self.sources
+            .render_with(&self.diagnostic, diagnostics::compact_excerpt)
     }
 }
 impl fmt::Display for ModuleDiagnostic {
@@ -401,10 +410,11 @@ impl ModuleGraph {
         loader: &dyn SourceLoader,
         identity: String,
         label: String,
-        span: Span,
+        importer: Option<Span>,
         token_cache: Option<&mut cache::TokenCache>,
         mut syntax_cache: Option<&mut cache::SyntaxCache>,
     ) -> Result<SourceId, Diagnostic> {
+        let span = importer.unwrap_or_default();
         if self.modules.len() >= self.limits.max_files {
             return Err(limit(span, "unique module file count"));
         }
@@ -424,6 +434,13 @@ impl ModuleGraph {
         }
         self.source_bytes += source.len();
         let base = self.sources.add(label, &source)?;
+        // Read, identity, and size failures already point at the import.
+        // Frontend failures point inside the opened module instead; link
+        // them back to the exact declaration that caused it to be loaded.
+        let source_error = |error: Diagnostic| match importer {
+            Some(span) => error.with_related(span, "this import loads the failing module"),
+            None => error,
+        };
         let reused = match &mut syntax_cache {
             Some(cache) => cache.try_reuse(&identity, &source, base),
             None => None,
@@ -437,21 +454,36 @@ impl ModuleGraph {
             }
             .map_err(|mut error| {
                 shift(&mut error.span, base);
-                error
+                source_error(error)
             })?;
-            for token in &mut tokens {
-                shift(&mut token.span, base);
-            }
-            let program = parser::parse(&tokens)?;
             if let Some(cache) = syntax_cache {
-                cache.store(&identity, &source, base, &program);
+                // On a syntax-cache miss, size the local parser result
+                // before deciding whether to retain a copy. Only the graph
+                // result needs to acquire the current source-map offset.
+                let mut program = parser::parse(&tokens).map_err(|mut error| {
+                    shift(&mut error.span, base);
+                    for related in &mut error.related {
+                        shift(&mut related.span, base);
+                    }
+                    source_error(error)
+                })?;
+                cache.store_local(&identity, &source, &mut program);
+                if base != 0 {
+                    ast::relocate(&mut program, base, false);
+                }
+                program
+            } else {
+                for token in &mut tokens {
+                    shift(&mut token.span, base);
+                }
+                parser::parse(&tokens).map_err(source_error)?
             }
-            program
         };
         let imports = validate_imports(
             &program,
             self.limits.max_imports.saturating_sub(self.imports),
-        )?;
+        )
+        .map_err(source_error)?;
         self.imports += imports.len();
         let id = self.modules.len();
         self.modules.push(ParsedModule {
@@ -482,7 +514,7 @@ impl ModuleGraph {
             loader,
             identity.clone(),
             entry.to_string(),
-            Span::default(),
+            None,
             token_cache.as_deref_mut(),
             syntax_cache.as_deref_mut(),
         )?;
@@ -529,13 +561,16 @@ impl ModuleGraph {
                 child
             } else {
                 if stack.len() > self.limits.max_depth {
-                    return Err(limit(import.span, "import depth"));
+                    let path = stack[..stack.len() - 1]
+                        .iter()
+                        .map(|&(node, next)| self.modules[node].imports[next - 1].span);
+                    return Err(import_depth_error(import.span, path));
                 }
                 let child = self.load_one(
                     loader,
                     identity.clone(),
                     loader.display_name(&identity),
-                    import.span,
+                    Some(import.span),
                     token_cache.as_deref_mut(),
                     syntax_cache.as_deref_mut(),
                 )?;
@@ -554,15 +589,56 @@ impl ModuleGraph {
                 let height = heights[*child]
                     .checked_add(1)
                     .ok_or_else(|| limit(import.span, "import depth"))?;
-                if height > self.limits.max_depth {
-                    return Err(limit(import.span, "import depth"));
-                }
                 heights[id] = heights[id].max(height);
             }
+        }
+        if heights[0] > self.limits.max_depth {
+            return Err(self.explain_depth_path(&heights));
         }
         self.completion_order = ordered;
         Ok(())
     }
+
+    /// Discovery checked only newly loaded edges. Reconstruct a real
+    /// violating path through reused subgraphs before reporting the edge
+    /// that first exceeds the limit, not the head that exposed the height.
+    fn explain_depth_path(&self, heights: &[usize]) -> Diagnostic {
+        let mut node = 0;
+        let mut remaining = self.limits.max_depth;
+        let mut trace = std::collections::VecDeque::with_capacity(MAX_IMPORT_DEPTH_NOTES);
+        loop {
+            let (import, child) = self.modules[node]
+                .dependencies
+                .iter()
+                .find(|(_, child)| heights[*child] >= remaining)
+                .expect("a source with an excessive height has a violating successor");
+            if remaining == 0 {
+                return import_depth_error(import.span, trace.into_iter());
+            }
+            if trace.len() == MAX_IMPORT_DEPTH_NOTES {
+                trace.pop_front();
+            }
+            trace.push_back(import.span);
+            remaining -= 1;
+            node = *child;
+        }
+    }
+}
+
+const MAX_IMPORT_DEPTH_NOTES: usize = 8;
+
+fn import_depth_error(
+    primary: Span,
+    earlier_edges: impl DoubleEndedIterator<Item = Span>,
+) -> Diagnostic {
+    let mut error = limit(primary, "import depth");
+    // Attach at most the last eight real edges before the failing import,
+    // in traversal order, even with large host-supplied depth limits.
+    let mut tail: Vec<_> = earlier_edges.rev().take(MAX_IMPORT_DEPTH_NOTES).collect();
+    while let Some(ancestor) = tail.pop() {
+        error = error.with_related(ancestor, "this import leads to the depth limit");
+    }
+    error
 }
 
 fn duplicate(name: &str, span: Span, previous: Span) -> Diagnostic {

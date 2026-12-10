@@ -2,7 +2,7 @@ use super::*;
 use crate::types::{
     FunctionEffect, TypeKind, TypeRegistry, TypeRegistryBuilder, TypeRegistryError,
 };
-use std::collections::BTreeMap;
+use std::collections::{hash_map::Entry as HashEntry, BTreeMap, HashMap};
 
 #[derive(Debug, Default, Clone)]
 pub(super) struct ProgramTypes {
@@ -10,8 +10,101 @@ pub(super) struct ProgramTypes {
     bindings: Vec<TypeId>,
     functions: Vec<TypeId>,
     builtins: BTreeMap<(Builtin, usize), TypeId>,
+    inline_calls: HashMap<InlineSignature, TypeId>,
+    numeric_calls: HashMap<Box<[TypeId]>, TypeId>,
     bigint_tuples: BTreeMap<BigIntTupleIntrinsic, TypeId>,
     input: BTreeMap<crate::input::IoBuiltin, TypeId>,
+}
+
+/// Overloaded fixed-width and immutable collection calls use the exact
+/// argument and result shapes, not the intrinsic's name, as their signature.
+/// The inline key avoids repeated allocation for the common small arities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct InlineSignature {
+    first: TypeId,
+    second: Option<TypeId>,
+    third: Option<TypeId>,
+    result: TypeId,
+}
+
+impl InlineSignature {
+    fn resolved(expression: &ResolvedExpression, index: usize) -> Self {
+        let ExpressionKind::UserCall { arguments, .. } = &expression.syntax.nodes()[index].kind
+        else {
+            unreachable!("resolved inline intrinsic must be a call");
+        };
+        let (first, second, third) = match arguments.as_slice() {
+            [first] => (first, None, None),
+            [first, second] => (first, Some(second), None),
+            [first, second, third] => (first, Some(second), Some(third)),
+            _ => unreachable!("fixed and collection intrinsics have one to three arguments"),
+        };
+        Self {
+            first: expression.types[first.expression],
+            second: second.map(|arg| expression.types[arg.expression]),
+            third: third.map(|arg| expression.types[arg.expression]),
+            result: expression.types[index],
+        }
+    }
+
+    fn into_kind(self) -> TypeKind {
+        TypeKind::Function {
+            parameters: std::iter::once(self.first)
+                .chain(self.second)
+                .chain(self.third)
+                .collect(),
+            result: self.result,
+            effect: FunctionEffect::Pure,
+        }
+    }
+}
+
+/// The key starts with the result and retains argument order and arity. All
+/// current numeric calls fit the stack buffer (conv2d backward uses eleven
+/// operands). Admit future wider calls without hard-coding a type-system cap.
+fn with_numeric_signature<R>(
+    expression: &ResolvedExpression,
+    index: usize,
+    arguments: &[crate::ast::CallArgument],
+    use_key: impl FnOnce(&[TypeId]) -> R,
+) -> R {
+    const INLINE_TYPES: usize = 12;
+    let types = || {
+        std::iter::once(expression.types[index]).chain(
+            arguments
+                .iter()
+                .map(|argument| expression.types[argument.expression]),
+        )
+    };
+    if arguments.len() < INLINE_TYPES {
+        let mut key = [ValueType::Unit.id(); INLINE_TYPES];
+        for (slot, kind) in key.iter_mut().zip(types()) {
+            *slot = kind;
+        }
+        use_key(&key[..arguments.len() + 1])
+    } else {
+        use_key(&types().collect::<Vec<_>>())
+    }
+}
+
+/// Tensor operators share the resolved kernel representation but are not
+/// named calls. Graph forms also stay distinct: they capture source
+/// expressions rather than passing ordinary evaluated arguments.
+fn numeric_arguments<'a>(
+    call: Option<&ResolvedCall>,
+    syntax: &'a ExpressionKind,
+) -> Option<&'a [crate::ast::CallArgument]> {
+    match (call, syntax) {
+        (
+            Some(
+                ResolvedCall::Tensor(_)
+                | ResolvedCall::TensorOptimizer(_)
+                | ResolvedCall::ScalarUnary(_),
+            ),
+            ExpressionKind::UserCall { arguments, .. },
+        ) => Some(arguments),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,15 +179,28 @@ impl TypedExpression<'_> {
                         self.types.bigint_tuples.get(&op).copied()
                     }
                     Some(
-                        ResolvedCall::Array(_)
-                        | ResolvedCall::List(_)
-                        | ResolvedCall::Map(_)
-                        | ResolvedCall::Tensor(_)
-                        | ResolvedCall::TensorOptimizer(_)
-                        | ResolvedCall::FixedCast(_)
+                        ResolvedCall::FixedCast(_)
                         | ResolvedCall::FixedIntrinsic(_)
-                        | ResolvedCall::ScalarUnary(_)
-                        | ResolvedCall::ScalarGraph(_)
+                        | ResolvedCall::Array(_)
+                        | ResolvedCall::List(_)
+                        | ResolvedCall::Map(_),
+                    ) => self
+                        .types
+                        .inline_calls
+                        .get(&InlineSignature::resolved(self.expression, index))
+                        .copied(),
+                    Some(
+                        ResolvedCall::Tensor(_)
+                        | ResolvedCall::TensorOptimizer(_)
+                        | ResolvedCall::ScalarUnary(_),
+                    ) => numeric_arguments(self.expression.calls[index].as_ref(), &node.kind)
+                        .and_then(|arguments| {
+                            with_numeric_signature(self.expression, index, arguments, |key| {
+                                self.types.numeric_calls.get(key).copied()
+                            })
+                        }),
+                    Some(
+                        ResolvedCall::ScalarGraph(_)
                         | ResolvedCall::TensorGraph(_)
                         | ResolvedCall::Native(_),
                     ) => None,
@@ -111,27 +217,39 @@ impl TypedExpression<'_> {
     }
 }
 
+/// The expression operands shared by typed inspection, type interning,
+/// generic expansion accounting, and call-graph discovery. List expressionless
+/// operations explicitly so a new operation cannot silently skip those passes.
 pub(super) fn operation_expressions(
     operation: &ResolvedOperation,
 ) -> impl Iterator<Item = &ResolvedExpression> {
-    let (single, arguments): (Option<&ResolvedExpression>, &[ResolvedArgument]) =
+    let (direct, arguments): ([Option<&ResolvedExpression>; 2], &[ResolvedArgument]) =
         match &operation.kind {
-            ResolvedStatement::Return { value } => (value.as_ref(), &[]),
-            ResolvedStatement::Call { expression } => (Some(expression), &[]),
-            ResolvedStatement::RepeatInit { count, .. } => (Some(count), &[]),
-            ResolvedStatement::JumpIfFalse { condition, .. } => (Some(condition), &[]),
+            ResolvedStatement::Return { value } => ([value.as_ref(), None], &[]),
+            ResolvedStatement::Call { expression } => ([Some(expression), None], &[]),
+            ResolvedStatement::RepeatInit { count, .. } => ([Some(count), None], &[]),
+            ResolvedStatement::Assert { condition, .. }
+            | ResolvedStatement::JumpIfFalse { condition, .. } => ([Some(condition), None], &[]),
             ResolvedStatement::Store { value, .. }
             | ResolvedStatement::Propagate { value, .. }
             | ResolvedStatement::Destructure { value, .. }
             | ResolvedStatement::Match { value, .. }
             | ResolvedStatement::MatchLiteral { value, .. }
             | ResolvedStatement::Update { value, .. }
-            | ResolvedStatement::TupleSet { value, .. } => (Some(value), &[]),
-            ResolvedStatement::Output { arguments, .. } => (None, arguments),
-            _ => (None, &[]),
+            | ResolvedStatement::TupleSet { value, .. } => ([Some(value), None], &[]),
+            ResolvedStatement::ArraySet { index, value, .. } => {
+                ([Some(index.as_ref()), Some(value)], &[])
+            }
+            ResolvedStatement::Output { arguments, .. } => ([None, None], arguments),
+            ResolvedStatement::RepeatGuard { .. }
+            | ResolvedStatement::RepeatNext { .. }
+            | ResolvedStatement::LoopControl { .. }
+            | ResolvedStatement::Retire { .. }
+            | ResolvedStatement::Jump { .. } => ([None, None], &[]),
         };
-    single
+    direct
         .into_iter()
+        .flatten()
         .chain(arguments.iter().filter_map(|argument| match argument {
             ResolvedArgument::Expression(expression) => Some(expression),
             _ => None,
@@ -275,11 +393,30 @@ pub(super) fn build(
         functions.push(id);
     }
     let mut builtins = BTreeMap::new();
+    let mut inline_calls = HashMap::new();
+    let mut numeric_calls = HashMap::<Box<[TypeId]>, TypeId>::new();
     let mut bigint_tuples = BTreeMap::new();
     let mut input = BTreeMap::new();
     for (_, expression) in expressions(program, program.functions.len()) {
         for (index, call) in expression.calls.iter().enumerate() {
-            let span = expression.syntax.nodes()[index].span;
+            let node = &expression.syntax.nodes()[index];
+            let span = node.span;
+            if let Some(arguments) = numeric_arguments(call.as_ref(), &node.kind) {
+                with_numeric_signature(expression, index, arguments, |key| {
+                    if !numeric_calls.contains_key(key) {
+                        let id = registry
+                            .intern(TypeKind::Function {
+                                parameters: key[1..].into(),
+                                result: key[0],
+                                effect: FunctionEffect::Pure,
+                            })
+                            .map_err(|error| failure(error, span))?;
+                        numeric_calls.insert(key.into(), id);
+                    }
+                    Ok(())
+                })?;
+                continue;
+            }
             match call {
                 Some(ResolvedCall::Io(builtin)) => {
                     if let std::collections::btree_map::Entry::Vacant(entry) = input.entry(*builtin)
@@ -324,6 +461,21 @@ pub(super) fn build(
                         entry.insert(id);
                     }
                 }
+                Some(
+                    ResolvedCall::FixedCast(_)
+                    | ResolvedCall::FixedIntrinsic(_)
+                    | ResolvedCall::Array(_)
+                    | ResolvedCall::List(_)
+                    | ResolvedCall::Map(_),
+                ) => {
+                    let signature = InlineSignature::resolved(expression, index);
+                    if let HashEntry::Vacant(entry) = inline_calls.entry(signature) {
+                        let id = registry
+                            .intern(signature.into_kind())
+                            .map_err(|error| failure(error, span))?;
+                        entry.insert(id);
+                    }
+                }
                 _ => {}
             }
         }
@@ -341,6 +493,8 @@ pub(super) fn build(
         bindings,
         functions,
         builtins,
+        inline_calls,
+        numeric_calls,
         bigint_tuples,
         input,
     })

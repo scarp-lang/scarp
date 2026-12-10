@@ -36,6 +36,80 @@ pub(super) fn evaluate(
             [argument_span(0), argument_span(1)],
         )
         .map(Value::BigInt),
+        Builtin::BigIntCatalan => BigInt::catalan(
+            args[0].as_integer().expect("typed integer"),
+            budget,
+            argument_span(0),
+        )
+        .map(Value::BigInt),
+        Builtin::BigIntDerangements => BigInt::derangements(
+            args[0].as_integer().expect("typed integer"),
+            budget,
+            argument_span(0),
+        )
+        .map(Value::BigInt),
+        Builtin::BigIntPartitions => BigInt::partitions(
+            args[0].as_integer().expect("typed integer"),
+            budget,
+            argument_span(0),
+        )
+        .map(Value::BigInt),
+        Builtin::BigIntBell => BigInt::bell(
+            args[0].as_integer().expect("typed integer"),
+            budget,
+            argument_span(0),
+        )
+        .map(Value::BigInt),
+        Builtin::BigIntInversionCount => BigInt::inversion_count(
+            args[0].as_integer().expect("typed permutation size"),
+            args[1].as_integer().expect("typed inversion index"),
+            budget,
+            span,
+            [argument_span(0), argument_span(1)],
+        )
+        .map(Value::BigInt),
+        Builtin::BigIntLah => BigInt::lah(
+            args[0].as_integer().expect("typed integer"),
+            args[1].as_integer().expect("typed integer"),
+            budget,
+            span,
+            [argument_span(0), argument_span(1)],
+        )
+        .map(Value::BigInt),
+        Builtin::BigIntMultinomial => BigInt::multinomial(
+            args[0]
+                .as_integers()
+                .expect("typed integer vector")
+                .as_slice(),
+            budget,
+            argument_span(0),
+        )
+        .map(Value::BigInt),
+        Builtin::BigIntFixedPointPermutations => BigInt::fixed_point_permutations(
+            args[0].as_integer().expect("typed integer"),
+            args[1].as_integer().expect("typed integer"),
+            budget,
+            span,
+            [argument_span(0), argument_span(1)],
+        )
+        .map(Value::BigInt),
+        Builtin::BigIntBinomialPrimeValuation => BigInt::binomial_prime_valuation(
+            args[0].as_bigint().expect("typed bigint"),
+            args[1].as_bigint().expect("typed bigint"),
+            args[2].as_integer().expect("typed integer"),
+            budget,
+            span,
+            [argument_span(0), argument_span(1), argument_span(2)],
+        )
+        .map(Value::Integer),
+        Builtin::BigIntStirlingSecond => BigInt::stirling_second(
+            args[0].as_integer().expect("typed integer"),
+            args[1].as_integer().expect("typed integer"),
+            budget,
+            span,
+            [argument_span(0), argument_span(1)],
+        )
+        .map(Value::BigInt),
         Builtin::BigIntBinomial | Builtin::BigIntPermutation => {
             let n = args[0].as_integer().expect("typed integer");
             let k = args[1].as_integer().expect("typed integer");
@@ -80,6 +154,17 @@ pub(super) fn evaluate(
             .expect("typed bigint")
             .mod_inverse(args[1].as_bigint().expect("typed bigint"), budget, span)
             .map(Value::BigInt),
+        Builtin::BigIntFactorialPrimeValuation => args[0]
+            .as_bigint()
+            .expect("typed bigint")
+            .factorial_prime_valuation(
+                args[1].as_integer().expect("typed integer"),
+                budget,
+                span,
+                argument_span(0),
+                argument_span(1),
+            )
+            .map(Value::BigInt),
         Builtin::BigIntFactorial => BigInt::factorial(
             args[0].as_integer().expect("typed integer"),
             budget,
@@ -121,6 +206,17 @@ pub(super) fn evaluate(
                 args[1].as_bigint().expect("typed bigint"),
                 budget,
                 span,
+                argument_span(1),
+            )
+            .map(Value::Integer),
+        Builtin::BigIntKronecker => args[0]
+            .as_bigint()
+            .expect("typed bigint")
+            .kronecker(
+                args[1].as_bigint().expect("typed bigint"),
+                budget,
+                span,
+                argument_span(0),
                 argument_span(1),
             )
             .map(Value::Integer),

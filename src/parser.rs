@@ -398,7 +398,7 @@ impl Parser<'_> {
         };
         self.tokens
             .get(after_type)
-            .is_some_and(|t| t.kind == TokenKind::LeftBrace)
+            .is_some_and(|t| matches!(t.kind, TokenKind::LeftBrace | TokenKind::LeftParen))
     }
 
     #[inline(never)]
@@ -411,7 +411,18 @@ impl Parser<'_> {
         self.expression_depth(depth, opening)?;
         self.advance();
         let (name, name_span) = self.qualified_identifier()?;
-        self.punctuation(TokenKind::LeftBrace, "'{' after the record name")?;
+        let base = if self.at(&TokenKind::LeftParen) {
+            self.advance();
+            let base = self.logical_or(nodes, depth + 1)?;
+            self.punctuation(TokenKind::RightParen, "')' after the record update source")?;
+            Some(base)
+        } else {
+            None
+        };
+        self.punctuation(
+            TokenKind::LeftBrace,
+            "'{' after the record name or update source",
+        )?;
         let mut fields = Vec::new();
         while !self.at(&TokenKind::RightBrace) {
             let label = self.identifier()?;
@@ -433,6 +444,7 @@ impl Parser<'_> {
             ExpressionKind::Record {
                 name,
                 name_span,
+                base,
                 fields,
             },
             Span::new(opening.start, end),
@@ -997,7 +1009,7 @@ impl Parser<'_> {
         let name = name.clone();
         let name_span = token.span;
         self.advance();
-        let index = if self.at(&TokenKind::LeftBracket) {
+        let (index, index_is_literal) = if self.at(&TokenKind::LeftBracket) {
             self.advance();
             let expression = self.expression()?;
             // Preserve literal provenance even after module constant folding.
@@ -1006,22 +1018,12 @@ impl Parser<'_> {
             {
                 literal = inner;
             }
-            if !matches!(
-                expression.nodes()[literal].kind,
-                ExpressionKind::Integer(n) if n >= 0
-            ) {
-                let span = expression.nodes()[expression.root()].span;
-                return Err(ParseError::new(
-                    DiagnosticKind::TupleIndex,
-                    span,
-                    "tuple assignment index must be a nonnegative integer literal",
-                )
-                .with_help("use tuple[0] = value; computed indices are not supported"));
-            }
-            self.punctuation(TokenKind::RightBracket, "']' after tuple index")?;
-            Some(expression)
+            let is_literal =
+                matches!(expression.nodes()[literal].kind, ExpressionKind::Integer(n) if n >= 0);
+            self.punctuation(TokenKind::RightBracket, "']' after assignment index")?;
+            (Some(expression), is_literal)
         } else {
-            None
+            (None, false)
         };
         let operator_span = self.current().ok_or_else(|| self.expected("'='"))?.span;
         let operator = self
@@ -1032,9 +1034,9 @@ impl Parser<'_> {
             return Err(ParseError::new(
                 DiagnosticKind::UnexpectedToken,
                 operator_span,
-                "indexed tuple assignment currently supports '=' only",
+                "indexed assignment currently supports '=' only",
             )
-            .with_help("use tuple[index] = expression;"));
+            .with_help("use collection[index] = expression;"));
         }
         self.advance();
         let mut nodes = Vec::new();
@@ -1053,6 +1055,7 @@ impl Parser<'_> {
             name,
             name_span,
             index,
+            index_is_literal,
             operator,
             operator_span,
             value: Expression { nodes, root },
@@ -2759,17 +2762,7 @@ impl Parser<'_> {
                 kind: TokenKind::Decimal(digits),
                 span,
             }) => {
-                // Parse the exact base-10 source spelling, without binary64.
-                let value = digits.parse::<crate::decimal::Decimal>().map_err(|error| {
-                    let kind = match error {
-                        crate::decimal::DecimalError::ScaleExceeded
-                        | crate::decimal::DecimalError::PrecisionExceeded => {
-                            DiagnosticKind::DecimalLimit
-                        }
-                        _ => DiagnosticKind::InvalidDecimal,
-                    };
-                    ParseError::new(kind, *span, error.to_string())
-                })?;
+                let value = parse_decimal_literal(digits, *span)?;
                 let span = *span;
                 self.advance();
                 Ok(push(nodes, ExpressionKind::Decimal(value), span))
@@ -2891,20 +2884,37 @@ fn reduce_binary(
     operands.push(binary(nodes, left, operator, right, span));
 }
 
-fn integer_magnitude(digits: &str) -> Option<u64> {
+/// Use identical precision and syntax diagnostics for values and case endpoints.
+fn parse_decimal_literal(digits: &str, span: Span) -> Result<crate::decimal::Decimal, ParseError> {
+    digits.parse::<crate::decimal::Decimal>().map_err(|error| {
+        let kind = match error {
+            crate::decimal::DecimalError::ScaleExceeded
+            | crate::decimal::DecimalError::PrecisionExceeded => DiagnosticKind::DecimalLimit,
+            _ => DiagnosticKind::InvalidDecimal,
+        };
+        ParseError::new(kind, span, error.to_string())
+    })
+}
+
+fn integer_digits_and_radix(digits: &str) -> (&str, u32) {
     if let Some(digits) = digits
         .strip_prefix("0x")
         .or_else(|| digits.strip_prefix("0X"))
     {
-        u64::from_str_radix(digits, 16).ok()
+        (digits, 16)
     } else if let Some(digits) = digits
         .strip_prefix("0b")
         .or_else(|| digits.strip_prefix("0B"))
     {
-        u64::from_str_radix(digits, 2).ok()
+        (digits, 2)
     } else {
-        digits.parse().ok()
+        (digits, 10)
     }
+}
+
+fn integer_magnitude(digits: &str) -> Option<u64> {
+    let (digits, radix) = integer_digits_and_radix(digits);
+    u64::from_str_radix(digits, radix).ok()
 }
 
 fn infix_operator(kind: &TokenKind) -> Option<(BinaryOperator, u8)> {

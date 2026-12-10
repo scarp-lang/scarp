@@ -59,6 +59,19 @@ record Names { values: list<string> }
 bind initial = new Names { values: empty() };
 ```
 
+A directly typed sibling argument can also guide an inner call, even if it
+appears later in source order. For example, given `choose<T>(fallback:
+list<T>, known: list<T>)`, the call `choose(empty(), counts)` uses the declared
+type of `counts` to infer the result of `empty()`. Simple literals, bound
+names and grouping can supply this information. Scarp does not evaluate
+sibling arguments during inference; evaluation order is unchanged.
+
+An expected `option<T>` can guide the receiver of `list_get` because the
+result determines the list's element type. For `map_get`, the key must
+already have a known valid type; the expected result supplies the map value
+type. With `map_get_or`, the expected result also guides the default value.
+Scarp does not guess a fixed array length or an unknown map key type.
+
 Use an explicit type argument for a call such as `print(empty());`, where
 neither a value argument nor an expected result determines `T`. Supply either
 all type arguments or none. Scarp resolves input expressions from the inside

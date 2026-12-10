@@ -47,7 +47,24 @@ fn interpolation(input: usize, output: usize, index: usize, align_corners: bool)
     }
 }
 
-fn replaced_last(shape: &[usize], extent: usize) -> Result<Vec<usize>, Diagnostic> {
+/// Preserve the existing rounding where the subtraction fits. For opposite
+/// wide endpoints, halve the gap before subtraction, then use a fused
+/// multiply-add measured from the nearer endpoint. No intermediate needs
+/// the full overflowing gap, and weights zero/one return their endpoint.
+fn convex_mix(low: f64, high: f64, high_weight: f64) -> f64 {
+    let difference = high - low;
+    if difference.is_finite() {
+        return low + difference * high_weight;
+    }
+    let half_gap = high * 0.5 - low * 0.5;
+    if high_weight <= 0.5 {
+        half_gap.mul_add(high_weight * 2.0, low)
+    } else {
+        half_gap.mul_add((high_weight - 1.0) * 2.0, high)
+    }
+}
+
+pub(crate) fn replaced_last(shape: &[usize], extent: usize) -> Result<Vec<usize>, Diagnostic> {
     if shape.is_empty() || extent > MAX_VECTOR_LENGTH {
         return Err(shape_error(
             "resampling requires a non-scalar tensor and bounded output axis",
@@ -59,7 +76,7 @@ fn replaced_last(shape: &[usize], extent: usize) -> Result<Vec<usize>, Diagnosti
     Ok(output)
 }
 
-fn replaced_last_two(
+pub(crate) fn replaced_last_two(
     shape: &[usize],
     height: usize,
     width: usize,
@@ -94,6 +111,10 @@ pub(crate) fn resize_linear_with_budget(
     budget: &mut Budget,
 ) -> Result<NumericTensor, Diagnostic> {
     let shape = replaced_last(input.shape(), output_length)?;
+    let output_count = crate::value::tensor_element_count(&shape).unwrap();
+    if output_count == 0 {
+        return finish(Vec::new(), &shape);
+    }
     let input_length = *input.shape().last().unwrap();
     let planes = crate::value::tensor_element_count(&input.shape()[..input.rank() - 1])
         .ok_or_else(|| length_error(Span::default()))?;
@@ -103,7 +124,6 @@ pub(crate) fn resize_linear_with_budget(
             "cannot resize a nonempty output from an empty source axis",
         ));
     }
-    let output_count = crate::value::tensor_element_count(&shape).unwrap();
     budget.charge(output_count as u64 * 7, Span::default())?;
     let mut output = buffer(output_count, budget, Span::default())?;
     for plane in 0..planes {
@@ -112,7 +132,7 @@ pub(crate) fn resize_linear_with_budget(
             let p = interpolation(input_length, output_length, index, align_corners);
             let low = input.cells()[base + p.low].get();
             let high = input.cells()[base + p.high].get();
-            let value = low + (high - low) * p.high_weight;
+            let value = convex_mix(low, high, p.high_weight);
             output.push(finite_number(value, Span::default())?);
         }
     }
@@ -149,6 +169,9 @@ pub(crate) fn resize_linear_backward_with_budget(
             "linear resize backward requires exact forward output shape",
         ));
     }
+    if upstream.is_empty() {
+        return empty_upstream_adjoint(original_shape, budget);
+    }
     let input_length = *original_shape.last().unwrap();
     let planes = crate::value::tensor_element_count(&original_shape[..original_shape.len() - 1])
         .ok_or_else(|| length_error(Span::default()))?;
@@ -184,6 +207,21 @@ pub(crate) fn resize_linear_backward_with_budget(
     finish(output, original_shape)
 }
 
+/// With no seed values there is no interpolation geometry to enumerate;
+/// only the actual output zeros are charged. Inactive planes may have an
+/// otherwise oversized, unused prefix product.
+fn empty_upstream_adjoint(
+    shape: &[usize],
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let span = Span::default();
+    let count = crate::value::tensor_element_count(shape).ok_or_else(|| length_error(span))?;
+    budget.charge(count as u64, span)?;
+    let mut cells = buffer(count, budget, span)?;
+    cells.resize(count, finite_number(0.0, span)?);
+    finish(cells, shape)
+}
+
 pub fn resize_bilinear(
     input: &NumericTensor,
     output_height: usize,
@@ -209,6 +247,10 @@ pub(crate) fn resize_bilinear_with_budget(
     budget: &mut Budget,
 ) -> Result<NumericTensor, Diagnostic> {
     let shape = replaced_last_two(input.shape(), output_height, output_width)?;
+    let output_count = crate::value::tensor_element_count(&shape).unwrap();
+    if output_count == 0 {
+        return finish(Vec::new(), &shape);
+    }
     let rank = input.rank();
     let input_height = input.shape()[rank - 2];
     let input_width = input.shape()[rank - 1];
@@ -224,7 +266,6 @@ pub(crate) fn resize_bilinear_with_budget(
             "cannot bilinear-resize nonempty output from an empty spatial axis",
         ));
     }
-    let output_count = crate::value::tensor_element_count(&shape).unwrap();
     budget.charge(output_count as u64 * 16, Span::default())?;
     let mut output = buffer(output_count, budget, Span::default())?;
     let input_plane = input_height * input_width;
@@ -238,10 +279,10 @@ pub(crate) fn resize_bilinear_with_budget(
                 let top_right = input.cells()[base + py.low * input_width + px.high].get();
                 let bottom_left = input.cells()[base + py.high * input_width + px.low].get();
                 let bottom_right = input.cells()[base + py.high * input_width + px.high].get();
-                let top = top_left + (top_right - top_left) * px.high_weight;
-                let bottom = bottom_left + (bottom_right - bottom_left) * px.high_weight;
+                let top = convex_mix(top_left, top_right, px.high_weight);
+                let bottom = convex_mix(bottom_left, bottom_right, px.high_weight);
                 output.push(finite_number(
-                    top + (bottom - top) * py.high_weight,
+                    convex_mix(top, bottom, py.high_weight),
                     Span::default(),
                 )?);
             }
@@ -282,6 +323,9 @@ pub(crate) fn resize_bilinear_backward_with_budget(
         return Err(shape_error(
             "bilinear resize backward requires exact forward output shape",
         ));
+    }
+    if upstream.is_empty() {
+        return empty_upstream_adjoint(original_shape, budget);
     }
     let rank = original_shape.len();
     let input_height = original_shape[rank - 2];

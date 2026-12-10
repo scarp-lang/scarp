@@ -17,7 +17,7 @@ use crate::{
     types::{SourceType, MAX_LIST_LENGTH, MAX_MAP_ENTRIES},
     value::{
         finite_number, key_compare, key_work, type_mismatch, ArrayValue, ListValue, MapValue,
-        RecordValue, TupleValue, Value, ValueType, VariantValue,
+        RecordValue, SequencePermutation, TupleValue, Value, ValueType, VariantValue,
     },
 };
 
@@ -85,7 +85,7 @@ pub(crate) enum Evaluation {
     },
     Call {
         node: usize,
-        arguments: Vec<Value>,
+        argument_count: usize,
         span: Span,
     },
 }
@@ -175,11 +175,19 @@ impl Workspace {
             } else {
                 crate::input::unavailable(span)
             }),
-            Evaluation::Call { span, .. } => Err(Diagnostic::new(
-                DiagnosticKind::FunctionUnsupported,
+            Evaluation::Call {
+                argument_count,
                 span,
-                "user calls require a program execution frame",
-            )),
+                ..
+            } => {
+                // This evaluator has no frame to receive the evaluated arguments.
+                drop(self.take_call_arguments(argument_count));
+                Err(Diagnostic::new(
+                    DiagnosticKind::FunctionUnsupported,
+                    span,
+                    "user calls require a program execution frame",
+                ))
+            }
         }
     }
 
@@ -197,6 +205,12 @@ impl Workspace {
     ) -> Result<(), Diagnostic> {
         self.values.extend([Value::Boolean(present), line]);
         finish_tuple(&mut self.values, 2, budget, span)
+    }
+
+    /// Move the evaluated suffix into its destination, without allocating an
+    /// intervening argument buffer or disturbing the caller's earlier values.
+    pub(crate) fn take_call_arguments(&mut self, count: usize) -> impl Iterator<Item = Value> + '_ {
+        self.values.drain(self.values.len() - count..)
     }
 
     pub(crate) fn accept(&mut self, value: Value) {
@@ -328,10 +342,13 @@ impl Workspace {
                                 tasks.push(Task::Visit(payload));
                             }
                         }
-                        ExpressionKind::Record { fields, .. } => {
+                        ExpressionKind::Record { base, fields, .. } => {
                             tasks.push(Task::Record(index, node.span));
                             for field in fields.iter().rev() {
                                 tasks.push(Task::Visit(field.expression));
+                            }
+                            if let Some(base) = base {
+                                tasks.push(Task::Visit(*base));
                             }
                         }
                         ExpressionKind::Field { receiver, .. } => {
@@ -489,29 +506,86 @@ impl Workspace {
                     )));
                 }
                 Task::Record(node, span) => {
-                    let resolver::NodeMetadata::Record { kind, order } =
-                        &expression.node_metadata[&node]
-                    else {
-                        unreachable!("resolved record constructor");
+                    let metadata = &expression.node_metadata[&node];
+                    let count = match metadata {
+                        resolver::NodeMetadata::Record { order, .. } => order.len(),
+                        resolver::NodeMetadata::RecordUpdate { order, .. } => order.len(),
+                        _ => unreachable!("resolved record expression"),
                     };
-                    budget.charge(order.len() as u64, span)?;
+                    budget.charge(count as u64, span)?;
                     budget.charge_nominal_allocation(
-                        RecordValue::allocation_bytes(order.len()),
+                        RecordValue::allocation_bytes(count),
                         span,
                         DiagnosticKind::RecordAllocation,
                     )?;
-                    let start = values.len() - order.len();
+                    if let resolver::NodeMetadata::RecordUpdate {
+                        kind,
+                        order,
+                        inputs,
+                    } = metadata
+                    {
+                        let start = values.len() - inputs - 1;
+                        let (prefix, replacements) = values.split_at_mut(start + 1);
+                        let Value::Record(base) = &mut prefix[start] else {
+                            unreachable!("resolved nominal update source");
+                        };
+                        let edits = order.iter().enumerate().filter_map(|(index, input)| {
+                            input.map(|input| {
+                                (
+                                    index,
+                                    std::mem::replace(&mut replacements[input], Value::Unit),
+                                )
+                            })
+                        });
+                        if base.try_update_unique(kind, edits) {
+                            let result = std::mem::replace(&mut values[start], Value::Unit);
+                            values.truncate(start);
+                            values.push(result);
+                            continue;
+                        }
+                    }
                     let mut fields = Vec::new();
-                    fields.try_reserve_exact(order.len()).map_err(|_| {
+                    fields.try_reserve_exact(count).map_err(|_| {
                         Diagnostic::new(
                             DiagnosticKind::RecordAllocation,
                             span,
                             "could not reserve record storage",
                         )
                     })?;
-                    for &input in order.iter() {
-                        fields.push(std::mem::replace(&mut values[start + input], Value::Unit));
-                    }
+                    let (kind, start) = match metadata {
+                        resolver::NodeMetadata::Record { kind, order } => {
+                            let start = values.len() - order.len();
+                            for &input in order.iter() {
+                                fields.push(std::mem::replace(
+                                    &mut values[start + input],
+                                    Value::Unit,
+                                ));
+                            }
+                            (kind, start)
+                        }
+                        resolver::NodeMetadata::RecordUpdate {
+                            kind,
+                            order,
+                            inputs,
+                        } => {
+                            let start = values.len() - inputs - 1;
+                            let Value::Record(base) =
+                                std::mem::replace(&mut values[start], Value::Unit)
+                            else {
+                                unreachable!("resolved nominal update source");
+                            };
+                            for (index, input) in order.iter().enumerate() {
+                                let value = if let Some(input) = input {
+                                    std::mem::replace(&mut values[start + 1 + input], Value::Unit)
+                                } else {
+                                    base.fields()[index].clone()
+                                };
+                                fields.push(value);
+                            }
+                            (kind, start)
+                        }
+                        _ => unreachable!("resolved record expression"),
+                    };
                     values.truncate(start);
                     values.push(Value::Record(RecordValue::from_checked(
                         kind.clone(),
@@ -891,18 +965,29 @@ impl Workspace {
                             let first = check_index(1)?;
                             if operation == ArrayIntrinsic::Swap {
                                 let second = check_index(2)?;
-                                snapshot_array(array, budget, span, |items| {
-                                    items.swap(first, second);
-                                })?
+                                permute_array(
+                                    &mut values[start],
+                                    SequencePermutation::Swap(first, second),
+                                    budget,
+                                    span,
+                                )?
                             } else {
-                                snapshot_array(array, budget, span, |items| {
-                                    items[first] = values[start + 2].clone();
-                                })?
+                                let replacement = values[start + 2].clone();
+                                replace_array_item(
+                                    &mut values[start],
+                                    first,
+                                    replacement,
+                                    budget,
+                                    span,
+                                )?
                             }
                         }
-                        ArrayIntrinsic::Reverse => snapshot_array(array, budget, span, |items| {
-                            items.reverse();
-                        })?,
+                        ArrayIntrinsic::Reverse => permute_array(
+                            &mut values[start],
+                            SequencePermutation::Reverse,
+                            budget,
+                            span,
+                        )?,
                     };
                     values.truncate(start);
                     values.push(result);
@@ -1000,6 +1085,73 @@ impl Workspace {
                                 )
                             })?;
                         budget.charge_list_allocation(bytes, span)?;
+                        let permutation = match operation {
+                            ListIntrinsic::Reverse => Some(SequencePermutation::Reverse),
+                            ListIntrinsic::Swap => Some(SequencePermutation::Swap(
+                                index.expect("checked first list index"),
+                                second_index.expect("checked second list index"),
+                            )),
+                            _ => None,
+                        };
+                        if let Some(permutation) = permutation {
+                            let Value::List(owned) = &mut values[start] else {
+                                unreachable!("list permutation has a checked list argument");
+                            };
+                            if owned.try_permute(permutation) {
+                                let result = std::mem::replace(&mut values[start], Value::Unit);
+                                values.truncate(start);
+                                values.push(result);
+                                continue;
+                            }
+                        }
+                        let mut pushed = None;
+                        let resized = match operation {
+                            ListIntrinsic::Remove => {
+                                let Value::List(owned) = &mut values[start] else {
+                                    unreachable!("checked list argument");
+                                };
+                                owned.try_remove(index.expect("checked list index"))
+                            }
+                            ListIntrinsic::Push => {
+                                let value = values[start + 1].clone();
+                                let Value::List(owned) = &mut values[start] else {
+                                    unreachable!("checked list argument");
+                                };
+                                match owned.try_push(value) {
+                                    Ok(()) => true,
+                                    Err(value) => {
+                                        pushed = Some(value);
+                                        false
+                                    }
+                                }
+                            }
+                            _ => false,
+                        };
+                        if resized {
+                            let result = std::mem::replace(&mut values[start], Value::Unit);
+                            values.truncate(start);
+                            values.push(result);
+                            continue;
+                        }
+                        let replacement = if operation == ListIntrinsic::Set {
+                            let replacement = values[start + 2].clone();
+                            let Value::List(owned) = &mut values[start] else {
+                                unreachable!("checked list argument");
+                            };
+                            match owned.try_replace(index.expect("checked list index"), replacement)
+                            {
+                                Ok(()) => {
+                                    let result = std::mem::replace(&mut values[start], Value::Unit);
+                                    values.truncate(start);
+                                    values.push(result);
+                                    continue;
+                                }
+                                Err(replacement) => Some(replacement),
+                            }
+                        } else {
+                            None
+                        };
+                        let list = values[start].as_list().expect("checked list argument");
                         let mut items = Vec::new();
                         items.try_reserve_exact(length).map_err(|_| {
                             Diagnostic::new(
@@ -1012,28 +1164,23 @@ impl Workspace {
                         match operation {
                             ListIntrinsic::Push => {
                                 items.extend_from_slice(elements);
-                                items.push(values[start + 1].clone());
+                                items.push(pushed.expect("checked list push"));
                             }
                             ListIntrinsic::Set => {
                                 items.extend_from_slice(elements);
                                 items[index.expect("checked list index")] =
-                                    values[start + 2].clone();
+                                    replacement.expect("checked list replacement");
                             }
                             ListIntrinsic::Remove => {
                                 let index = index.expect("checked list index");
                                 items.extend_from_slice(&elements[..index]);
                                 items.extend_from_slice(&elements[index + 1..]);
                             }
-                            ListIntrinsic::Reverse => {
+                            ListIntrinsic::Reverse | ListIntrinsic::Swap => {
                                 items.extend_from_slice(elements);
-                                items.reverse();
-                            }
-                            ListIntrinsic::Swap => {
-                                items.extend_from_slice(elements);
-                                items.swap(
-                                    index.expect("checked first list index"),
-                                    second_index.expect("checked second list index"),
-                                );
+                                permutation
+                                    .expect("checked list permutation")
+                                    .apply(&mut items);
                             }
                             ListIntrinsic::Len | ListIntrinsic::Get => {
                                 unreachable!("query needs no list snapshot allocation")
@@ -1181,6 +1328,30 @@ impl Workspace {
                                 )
                             })?;
                             budget.charge_map_allocation(bytes, span)?;
+                            let (leading, arguments) = values.split_at_mut(start + 1);
+                            let Value::Map(owned) = &mut leading[start] else {
+                                unreachable!("checked map operand");
+                            };
+                            let reused = if let Some(index) = found {
+                                let replacement = (operation == MapIntrinsic::Set)
+                                    .then(|| (&arguments[0], &arguments[1]));
+                                owned.try_edit_existing(index, replacement)
+                            } else {
+                                debug_assert_eq!(operation, MapIntrinsic::Set);
+                                owned.try_insert(
+                                    insertion,
+                                    &arguments[0],
+                                    &arguments[1],
+                                    |suffix| budget.charge(suffix as u64, span),
+                                )?
+                            };
+                            if reused {
+                                let result = std::mem::replace(&mut leading[start], Value::Unit);
+                                values.truncate(start);
+                                values.push(result);
+                                continue;
+                            }
+                            let map = values[start].as_map().expect("checked map operand");
                             let mut entries = Vec::new();
                             entries.try_reserve_exact(next_len).map_err(|_| {
                                 Diagnostic::new(
@@ -1230,10 +1401,9 @@ impl Workspace {
                     });
                 }
                 Task::UserCall(node, count, span) => {
-                    let arguments = values.split_off(values.len() - count);
                     return Ok(Evaluation::Call {
                         node,
-                        arguments,
+                        argument_count: count,
                         span,
                     });
                 }
@@ -1618,15 +1788,49 @@ fn reserve_array_elements(
     Ok(elements)
 }
 
-fn snapshot_array(
-    array: &ArrayValue,
+pub(crate) fn replace_array_item(
+    value: &mut Value,
+    index: usize,
+    replacement: Value,
     budget: &mut Budget,
     span: Span,
-    edit: impl FnOnce(&mut [Value]),
 ) -> Result<Value, Diagnostic> {
-    let mut elements = reserve_array_snapshot(array, array.len(), budget, span)?;
+    let Value::Array(array) = value else {
+        unreachable!("checked array argument");
+    };
+    let length = array.len();
+    charge_array_snapshot(array, length, budget, span)?;
+    match array.try_replace(index, replacement) {
+        Ok(()) => Ok(std::mem::replace(value, Value::Unit)),
+        Err(replacement) => {
+            let mut elements = allocate_array_snapshot(length, span)?;
+            elements.extend_from_slice(array.elements());
+            elements[index] = replacement;
+            Ok(Value::Array(ArrayValue::from_checked(
+                array.kind().clone(),
+                elements,
+            )))
+        }
+    }
+}
+
+fn permute_array(
+    value: &mut Value,
+    permutation: SequencePermutation,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Value, Diagnostic> {
+    let Value::Array(array) = value else {
+        unreachable!("array permutation has a checked array argument");
+    };
+    let length = array.len();
+    charge_array_snapshot(array, length, budget, span)?;
+    if array.try_permute(permutation) {
+        return Ok(std::mem::replace(value, Value::Unit));
+    }
+    let mut elements = allocate_array_snapshot(length, span)?;
     elements.extend_from_slice(array.elements());
-    edit(&mut elements);
+    permutation.apply(&mut elements);
     Ok(Value::Array(ArrayValue::from_checked(
         array.kind().clone(),
         elements,
@@ -1639,8 +1843,18 @@ fn reserve_array_snapshot(
     budget: &mut Budget,
     span: Span,
 ) -> Result<Vec<Value>, Diagnostic> {
-    // Each snapshot owns a new immutable backing. Charge work and the shared
-    // array/list/map allocation quota before attempting a fallible reservation.
+    charge_array_snapshot(array, length, budget, span)?;
+    allocate_array_snapshot(length, span)
+}
+
+fn charge_array_snapshot(
+    array: &ArrayValue,
+    length: usize,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    // Charge the same logical snapshot whether its physical buffer can be
+    // reused or must be allocated. The user's limits never depend on aliases.
     budget.charge((length + array.kind().node_count() + 1) as u64, span)?;
     let bytes = ArrayValue::allocation_bytes(array.element_type(), length).ok_or_else(|| {
         Diagnostic::new(
@@ -1649,7 +1863,10 @@ fn reserve_array_snapshot(
             "array snapshot allocation size overflow",
         )
     })?;
-    budget.charge_array_allocation(bytes, span)?;
+    budget.charge_array_allocation(bytes, span)
+}
+
+fn allocate_array_snapshot(length: usize, span: Span) -> Result<Vec<Value>, Diagnostic> {
     let mut elements = Vec::new();
     elements.try_reserve_exact(length).map_err(|_| {
         Diagnostic::new(
@@ -1674,8 +1891,12 @@ fn evaluate_bigint_tuple(
     let a = values[start].as_bigint().expect("typed bigint");
     let b = values[start + 1].as_bigint().expect("typed bigint");
     match op {
-        BigIntTupleIntrinsic::DivMod => {
-            let (q, r) = crate::bigint::divmod(a, b, budget, divisor_span)?;
+        BigIntTupleIntrinsic::DivMod | BigIntTupleIntrinsic::FloorDivMod => {
+            let (q, r) = if op == BigIntTupleIntrinsic::FloorDivMod {
+                crate::bigint::floor_divmod(a, b, budget, divisor_span)?
+            } else {
+                crate::bigint::divmod(a, b, budget, divisor_span)?
+            };
             values.truncate(start);
             values.extend([Value::BigInt(q), Value::BigInt(r)]);
             finish_tuple(values, 2, budget, span)

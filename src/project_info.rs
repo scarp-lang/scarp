@@ -27,25 +27,46 @@ pub(crate) fn quote_json(value: &str) -> String {
     quoted
 }
 
-/// Stable schema 1 for tooling, or a readable summary for interactive use.
-/// Output includes only validated manifest fields and contained entry labels,
-/// never source code, absolute host paths or an inferred dependency graph.
-pub fn write(info: &ProjectInfo, stdout: &mut impl Write, json: bool) -> io::Result<()> {
-    if json {
+#[derive(Clone, Copy)]
+pub enum JsonVersion {
+    V1,
+    V2,
+}
+
+/// Write validated metadata, never source code, absolute host paths or an
+/// inferred dependency graph. Schema 2 includes the manifest lookup spelling.
+pub fn write(
+    info: &ProjectInfo,
+    stdout: &mut impl Write,
+    json: Option<JsonVersion>,
+) -> io::Result<()> {
+    if let Some(json) = json {
         let version = info
             .version
             .as_deref()
             .map(quote_json)
             .unwrap_or_else(|| "null".to_owned());
-        writeln!(
+        let schema = match json {
+            JsonVersion::V1 => 1,
+            JsonVersion::V2 => 2,
+        };
+        write!(
             stdout,
-            "{{\"schema_version\":1,\"name\":{},\"version\":{version},\"type\":{},\"entry\":{},\"manifest\":{},\"format\":{}}}",
+            "{{\"schema_version\":{schema},\"name\":{},\"version\":{version},\"type\":{},\"entry\":{},\"manifest\":{},\"format\":{}",
             quote_json(&info.name),
             quote_json(&info.kind),
             quote_json(&info.entry),
             quote_json(info.manifest_filename),
             quote_json(info.format),
-        )
+        )?;
+        if matches!(json, JsonVersion::V2) {
+            write!(
+                stdout,
+                ",\"selected_manifest\":{}",
+                quote_json(info.selected_manifest_filename)
+            )?;
+        }
+        writeln!(stdout, "}}")
     } else {
         writeln!(stdout, "Name: {}", info.name)?;
         writeln!(
@@ -76,6 +97,7 @@ mod tests {
             kind: "application".into(),
             entry: "src/main.srp".into(),
             manifest_filename: "scarp.project",
+            selected_manifest_filename: "scarp.project",
             format: "v2",
             entry_path: PathBuf::from("ignored"),
         }
@@ -85,7 +107,7 @@ mod tests {
     fn preserves_unicode_and_escapes_json_special_characters() {
         let info = example();
         let mut output = Vec::new();
-        write(&info, &mut output, true).unwrap();
+        write(&info, &mut output, Some(JsonVersion::V1)).unwrap();
         let text = String::from_utf8(output).unwrap();
         assert!(text.contains("\"name\":\"unicode हिंदी \\\"quoted\\\"\""));
         assert!(text.starts_with("{\"schema_version\":1,"));
@@ -100,12 +122,12 @@ mod tests {
         info.format = "legacy-v1";
         info.manifest_filename = "Scarp.project";
         let mut json = Vec::new();
-        write(&info, &mut json, true).unwrap();
+        write(&info, &mut json, Some(JsonVersion::V1)).unwrap();
         assert!(String::from_utf8(json)
             .unwrap()
             .contains("\"version\":null"));
         let mut text = Vec::new();
-        write(&info, &mut text, false).unwrap();
+        write(&info, &mut text, None).unwrap();
         assert!(String::from_utf8(text)
             .unwrap()
             .contains("Version: unspecified\n"));

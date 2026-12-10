@@ -11,7 +11,7 @@ use crate::{
     value::{finite_number, NumericTensor, MAX_TENSOR_RANK, MAX_VECTOR_LENGTH},
 };
 
-use super::{finish, TensorLimits};
+use super::{embedding::LookupIndices, finish, TensorLimits};
 
 fn shape_error(message: &str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::VectorLength, Span::default(), message)
@@ -56,38 +56,63 @@ pub fn take_axis(
     limits: TensorLimits,
 ) -> Result<NumericTensor, Diagnostic> {
     let mut budget = limits.budget();
-    take_axis_with_budget(input, axis, indices, &mut budget)
+    take_axis_with_budget(input, axis, LookupIndices::Host(indices), &mut budget)
+}
+
+fn validate_take_indices(indices: LookupIndices<'_>, extent: usize) -> Result<(), Diagnostic> {
+    if indices.len() > MAX_VECTOR_LENGTH {
+        return Err(shape_error("tensor take index count exceeds its bound"));
+    }
+    for slot in 0..indices.len() {
+        if indices
+            .checked_at(slot)
+            .map_or(true, |index| index >= extent)
+        {
+            return Err(Diagnostic::new(
+                DiagnosticKind::VectorIndex,
+                Span::default(),
+                format!(
+                    "tensor take index {} is outside axis length {extent}",
+                    indices.display_index(slot)
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Shape of a statically bounded gather, including the host layout checks.
+pub(crate) fn take_shape(
+    shape: &[usize],
+    axis: usize,
+    length: usize,
+) -> Result<[usize; MAX_TENSOR_RANK], Diagnostic> {
+    axis_parts(shape, axis)?;
+    replaced_shape(shape, axis, length)
 }
 
 pub(crate) fn take_axis_with_budget(
     input: &NumericTensor,
     axis: usize,
-    indices: &[usize],
+    indices: LookupIndices<'_>,
     budget: &mut Budget,
 ) -> Result<NumericTensor, Diagnostic> {
-    if indices.len() > MAX_VECTOR_LENGTH {
-        return Err(shape_error("tensor take index count exceeds its bound"));
-    }
     let (outer, extent, inner) = axis_parts(input.shape(), axis)?;
-    if let Some(&bad) = indices.iter().find(|&&index| index >= extent) {
-        return Err(Diagnostic::new(
-            DiagnosticKind::VectorIndex,
-            Span::default(),
-            format!("tensor take index {bad} is outside axis length {extent}"),
-        ));
-    }
+    validate_take_indices(indices, extent)?;
     let shape = replaced_shape(input.shape(), axis, indices.len())?;
     let output_count = count(&shape[..input.rank()])?;
     budget.charge(
-        (output_count as u64)
-            .saturating_mul(2)
-            .saturating_add(indices.len() as u64),
+        output_count as u64 * 2 + indices.len() as u64,
         Span::default(),
     )?;
     let mut output = buffer(output_count, budget, Span::default())?;
+    if output_count == 0 {
+        return finish(output, &shape[..input.rank()]);
+    }
     for outer_index in 0..outer {
         let base = outer_index * extent * inner;
-        for &selected in indices {
+        for slot in 0..indices.len() {
+            let selected = indices.at(slot);
             let start = base + selected * inner;
             output.extend_from_slice(&input.cells()[start..start + inner]);
         }
@@ -103,13 +128,19 @@ pub fn take_axis_backward(
     limits: TensorLimits,
 ) -> Result<NumericTensor, Diagnostic> {
     let mut budget = limits.budget();
-    take_axis_backward_with_budget(original_shape, axis, indices, upstream, &mut budget)
+    take_axis_backward_with_budget(
+        original_shape,
+        axis,
+        LookupIndices::Host(indices),
+        upstream,
+        &mut budget,
+    )
 }
 
 pub(crate) fn take_axis_backward_with_budget(
     original_shape: &[usize],
     axis: usize,
-    indices: &[usize],
+    indices: LookupIndices<'_>,
     upstream: &NumericTensor,
     budget: &mut Budget,
 ) -> Result<NumericTensor, Diagnostic> {
@@ -121,26 +152,25 @@ pub(crate) fn take_axis_backward_with_budget(
     }
     let original_count = count(original_shape)?;
     let (outer, extent, inner) = axis_parts(original_shape, axis)?;
-    if let Some(&bad) = indices.iter().find(|&&index| index >= extent) {
-        return Err(Diagnostic::new(
-            DiagnosticKind::VectorIndex,
-            Span::default(),
-            format!("tensor take index {bad} is outside axis length {extent}"),
-        ));
-    }
+    validate_take_indices(indices, extent)?;
     budget.charge(
         (upstream.len() as u64)
             .saturating_mul(4)
-            .saturating_add(original_count as u64),
+            .saturating_add(original_count as u64)
+            .saturating_add(indices.len() as u64),
         Span::default(),
     )?;
     let zero = finite_number(0.0, Span::default())?;
     let mut output = buffer(original_count, budget, Span::default())?;
     output.resize(original_count, zero);
+    if upstream.is_empty() {
+        return finish(output, original_shape);
+    }
     for outer_index in 0..outer {
         let destination_base = outer_index * extent * inner;
         let source_base = outer_index * indices.len() * inner;
-        for (slot, &selected) in indices.iter().enumerate() {
+        for slot in 0..indices.len() {
+            let selected = indices.at(slot);
             for offset in 0..inner {
                 let destination = destination_base + selected * inner + offset;
                 let source = source_base + slot * inner + offset;
@@ -328,7 +358,10 @@ pub(crate) fn repeat_axis_backward_with_budget(
     finish(output, original_shape)
 }
 
-fn diagonal_geometry(shape: &[usize], offset: i64) -> Result<(usize, usize, usize), Diagnostic> {
+pub(crate) fn diagonal_geometry(
+    shape: &[usize],
+    offset: i64,
+) -> Result<(usize, usize, usize), Diagnostic> {
     if shape.len() < 2 {
         return Err(shape_error("tensor diagonal requires rank at least two"));
     }
@@ -348,7 +381,10 @@ fn diagonal_geometry(shape: &[usize], offset: i64) -> Result<(usize, usize, usiz
     Ok((row_start, column_start, length))
 }
 
-fn diagonal_shape(shape: &[usize], length: usize) -> Result<[usize; MAX_TENSOR_RANK], Diagnostic> {
+pub(crate) fn diagonal_shape(
+    shape: &[usize],
+    length: usize,
+) -> Result<[usize; MAX_TENSOR_RANK], Diagnostic> {
     let mut output = [0; MAX_TENSOR_RANK];
     let rank = shape.len();
     output[..rank - 2].copy_from_slice(&shape[..rank - 2]);
@@ -377,6 +413,9 @@ pub(crate) fn diagonal_with_budget(
     let output_count = count(&shape[..rank - 1])?;
     budget.charge(output_count as u64 * 3, Span::default())?;
     let mut output = buffer(output_count, budget, Span::default())?;
+    if output_count == 0 {
+        return finish(output, &shape[..rank - 1]);
+    }
     let rows = input.shape()[rank - 2];
     let columns = input.shape()[rank - 1];
     let matrix = rows * columns;
@@ -421,6 +460,9 @@ pub(crate) fn diagonal_backward_with_budget(
     let zero = finite_number(0.0, Span::default())?;
     let mut output = buffer(original_count, budget, Span::default())?;
     output.resize(original_count, zero);
+    if upstream.is_empty() {
+        return finish(output, original_shape);
+    }
     let rank = original_shape.len();
     let rows = original_shape[rank - 2];
     let columns = original_shape[rank - 1];
@@ -459,6 +501,10 @@ pub(crate) fn trace_with_budget(
         Span::default(),
     )?;
     let mut output = buffer(output_count, budget, Span::default())?;
+    if output_count == 0 || length == 0 {
+        output.resize(output_count, finite_number(0.0, Span::default())?);
+        return finish(output, output_shape);
+    }
     let rows = input.shape()[rank - 2];
     let columns = input.shape()[rank - 1];
     let matrix = rows * columns;
@@ -506,6 +552,9 @@ pub(crate) fn trace_backward_with_budget(
     let zero = finite_number(0.0, Span::default())?;
     let mut output = buffer(original_count, budget, Span::default())?;
     output.resize(original_count, zero);
+    if upstream.is_empty() || length == 0 {
+        return finish(output, original_shape);
+    }
     let rows = original_shape[rank - 2];
     let columns = original_shape[rank - 1];
     let matrix = rows * columns;

@@ -224,3 +224,72 @@ fn generated_lookup_adjoint_cases_cover_repeated_indices() {
         }
     }
 }
+
+#[test]
+fn contiguous_lookup_can_view_immutable_rows_without_copy_or_new_buffer_charge() {
+    let values: Vec<_> = (0..32).map(|n| n as f64).collect();
+    let table = NumericTensor::new(&values, &[8, 4]).unwrap();
+    let limits = TensorLimits {
+        max_steps: 18,
+        max_vector_bytes: 0,
+    };
+    let rows = embedding_lookup(&table, &[3, 4], limits).unwrap();
+    assert_eq!(rows.shape(), &[2, 4]);
+    assert!(std::ptr::eq(
+        rows.cells().as_ptr(),
+        table.cells()[12..].as_ptr()
+    ));
+    assert_eq!(rows, NumericTensor::new(&values[12..20], &[2, 4]).unwrap());
+    assert_eq!(
+        embedding_lookup(
+            &table,
+            &[3, 4],
+            TensorLimits {
+                max_steps: 17,
+                ..limits
+            }
+        )
+        .unwrap_err()
+        .kind,
+        Kind::ExecutionLimit
+    );
+    for indexes in [[3, 3], [4, 3], [3, 5]] {
+        assert_eq!(
+            embedding_lookup(&table, &indexes, limits).unwrap_err().kind,
+            Kind::VectorBudget
+        );
+    }
+}
+
+#[test]
+fn a_small_embedding_view_does_not_pin_a_large_backing_table() {
+    let values: Vec<_> = (0..64).map(|n| n as f64).collect();
+    let table = NumericTensor::new(&values, &[16, 4]).unwrap();
+    let window = table.as_vector().window(16, 16).unwrap();
+    let already_windowed = NumericTensor::from_vector(window, &[4, 4]).unwrap();
+    let limits = TensorLimits {
+        max_steps: 18,
+        max_vector_bytes: 0,
+    };
+    assert_eq!(
+        embedding_lookup(&already_windowed, &[1, 2], limits)
+            .unwrap_err()
+            .kind,
+        Kind::VectorBudget,
+        "do not judge retention using only the previous view length"
+    );
+    let copy = embedding_lookup(
+        &already_windowed,
+        &[1, 2],
+        TensorLimits {
+            max_vector_bytes: 64,
+            ..limits
+        },
+    )
+    .unwrap();
+    assert_eq!(copy, NumericTensor::new(&values[20..28], &[2, 4]).unwrap());
+    assert!(!std::ptr::eq(
+        copy.cells().as_ptr(),
+        table.cells()[20..].as_ptr()
+    ));
+}

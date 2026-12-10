@@ -1,4 +1,4 @@
-//! Memory-bounded scaled dot-product attention for rank-two tensors.
+//! Memory-bounded scaled dot-product attention for rank-two or batched rank-three tensors.
 //!
 //! Attention scores are generated one query row at a time. A single reusable
 //! key-length scratch buffer holds softmax probabilities, so forward execution
@@ -18,22 +18,72 @@ fn shape_error(message: &str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::VectorLength, Span::default(), message)
 }
 
-fn geometry(
-    query: &NumericTensor,
-    key: &NumericTensor,
-    value: &NumericTensor,
-    causal: bool,
-) -> Result<(usize, usize, usize, usize), Diagnostic> {
-    if query.rank() != 2 || key.rank() != 2 || value.rank() != 2 {
-        return Err(shape_error(
-            "attention requires rank-two query, key and value tensors",
-        ));
+#[derive(Clone, Copy)]
+pub(crate) struct AttentionShape {
+    batches: usize,
+    queries: usize,
+    keys: usize,
+    depth: usize,
+    value_depth: usize,
+    rank: usize,
+    output_count: usize,
+}
+
+impl AttentionShape {
+    pub(crate) fn rank(self) -> usize {
+        self.rank
     }
-    let queries = query.shape()[0];
-    let keys = key.shape()[0];
-    let depth = query.shape()[1];
-    let value_depth = value.shape()[1];
-    if key.shape()[1] != depth || value.shape()[0] != keys {
+
+    pub(crate) fn dimensions(self) -> [usize; 3] {
+        [self.batches, self.queries, self.value_depth]
+    }
+
+    fn work(self, overhead: usize) -> Result<u64, Diagnostic> {
+        self.pair_work(self.depth + self.value_depth + overhead)
+    }
+
+    fn pair_work(self, operations: usize) -> Result<u64, Diagnostic> {
+        // Each shape axis is bounded; widened multiplication avoids a
+        // transient narrower overflow even for a zero-width output.
+        let work = (self.batches as u128)
+            * (self.queries as u128)
+            * (self.keys as u128)
+            * (operations as u128);
+        u64::try_from(work).map_err(|_| {
+            Diagnostic::new(
+                DiagnosticKind::ExecutionLimit,
+                Span::default(),
+                "attention work exceeds execution counter range",
+            )
+        })
+    }
+}
+
+pub(crate) fn geometry(
+    query: &[usize],
+    key: &[usize],
+    value: &[usize],
+    causal: bool,
+) -> Result<AttentionShape, Diagnostic> {
+    let (batches, q, k, v, rank) = match (query, key, value) {
+        ([_, _], [_, _], [_, _]) => (1, query, key, value, 2),
+        ([qb, _, _], [kb, _, _], [vb, _, _]) if qb == kb && kb == vb => {
+            (*qb, &query[1..], &key[1..], &value[1..], 3)
+        }
+        ([_, _, _], [_, _, _], [_, _, _]) => {
+            return Err(shape_error("batched attention requires equal batch counts"));
+        }
+        _ => {
+            return Err(shape_error(
+                "attention requires three rank-two or three rank-three tensors",
+            ))
+        }
+    };
+    let queries = q[0];
+    let keys = k[0];
+    let depth = q[1];
+    let value_depth = v[1];
+    if k[1] != depth || v[0] != keys {
         return Err(shape_error(
             "attention key depth must match query depth and value rows must match keys",
         ));
@@ -43,96 +93,123 @@ fn geometry(
             "causal attention requires equal query and key row counts",
         ));
     }
-    if queries != 0 && keys == 0 {
+    if batches != 0 && queries != 0 && keys == 0 {
         return Err(domain(
             Span::default(),
             "attention requires at least one key for every query",
         ));
     }
-    if queries != 0 && depth == 0 {
+    if batches != 0 && queries != 0 && depth == 0 {
         return Err(domain(
             Span::default(),
             "scaled attention requires a positive query/key depth",
         ));
     }
-    Ok((queries, keys, depth, value_depth))
+    let output_dimensions = [batches, queries, value_depth];
+    let output_count = crate::value::tensor_element_count(&output_dimensions[3 - rank..])
+        .ok_or_else(|| shape_error("attention output shape exceeds tensor bounds"))?;
+    Ok(AttentionShape {
+        batches,
+        queries,
+        keys,
+        depth,
+        value_depth,
+        rank,
+        output_count,
+    })
 }
 
-fn score(
-    query: &NumericTensor,
-    key: &NumericTensor,
-    query_row: usize,
-    key_row: usize,
+/// Shared immutable inputs for both the primal and its replayed softmax.
+/// Keep scaling and ordered summation identical for the two traversals.
+struct Scores<'a> {
+    query: &'a NumericTensor,
+    key: &'a NumericTensor,
     depth: usize,
-) -> Result<f64, Diagnostic> {
-    let scale = 1.0 / (depth as f64).sqrt();
-    let terms = (0..depth).map(|column| {
-        let q = query.cells()[query_row * depth + column].get();
-        let k = key.cells()[key_row * depth + column].get();
-        finite_number(q * (k * scale), Span::default()).map(FiniteFloat::get)
-    });
-    compensated(terms, Span::default())
+    scale: f64,
 }
 
-fn probabilities(
-    query: &NumericTensor,
-    key: &NumericTensor,
-    query_row: usize,
-    keys: usize,
-    depth: usize,
-    causal: bool,
-    scratch: &mut Vec<f64>,
-) -> Result<usize, Diagnostic> {
-    scratch.clear();
-    let active = if causal { query_row + 1 } else { keys };
-    let mut maximum = f64::NEG_INFINITY;
-    for key_row in 0..active {
-        let value = score(query, key, query_row, key_row, depth)?;
-        maximum = maximum.max(value);
-        scratch.push(value);
-    }
-    let sum = compensated(
-        scratch.iter().map(|&value| {
-            let shifted = value - maximum;
-            Ok(if shifted.is_finite() {
-                shifted.exp()
-            } else {
+impl<'a> Scores<'a> {
+    fn new(query: &'a NumericTensor, key: &'a NumericTensor, depth: usize) -> Self {
+        Self {
+            query,
+            key,
+            depth,
+            scale: if depth == 0 {
                 0.0
-            })
-        }),
-        Span::default(),
-    )?;
-    debug_assert!(sum > 0.0 && sum.is_finite());
-    for value in scratch.iter_mut() {
-        let shifted = *value - maximum;
-        *value = if shifted.is_finite() {
-            shifted.exp() / sum
-        } else {
-            0.0
-        };
+            } else {
+                1.0 / (depth as f64).sqrt()
+            },
+        }
     }
-    Ok(active)
+
+    fn score(&self, query_row: usize, key_row: usize) -> Result<f64, Diagnostic> {
+        let start_q = query_row * self.depth;
+        let start_k = key_row * self.depth;
+        let query = &self.query.cells()[start_q..start_q + self.depth];
+        let key = &self.key.cells()[start_k..start_k + self.depth];
+        let terms = query.iter().zip(key).map(|(q, k)| {
+            finite_number(q.get() * (k.get() * self.scale), Span::default()).map(FiniteFloat::get)
+        });
+        compensated(terms, Span::default())
+    }
+
+    fn probabilities(
+        &self,
+        query_row: usize,
+        keys_start: usize,
+        active: usize,
+        scratch: &mut Vec<f64>,
+    ) -> Result<(), Diagnostic> {
+        scratch.clear();
+        let mut maximum = f64::NEG_INFINITY;
+        for key_row in 0..active {
+            let value = self.score(query_row, keys_start + key_row)?;
+            maximum = maximum.max(value);
+            scratch.push(value);
+        }
+        let sum = compensated(
+            scratch.iter_mut().map(|slot| {
+                let shifted = *slot - maximum;
+                *slot = if shifted.is_finite() {
+                    shifted.exp()
+                } else {
+                    0.0
+                };
+                Ok(*slot)
+            }),
+            Span::default(),
+        )?;
+        debug_assert!(sum > 0.0 && sum.is_finite());
+        for value in scratch.iter_mut() {
+            *value /= sum;
+        }
+        Ok(())
+    }
 }
 
-fn charge_forward(
-    budget: &mut Budget,
-    queries: usize,
-    keys: usize,
-    depth: usize,
-    value_depth: usize,
-) -> Result<(), Diagnostic> {
-    let work = (queries as u128)
-        .checked_mul(keys as u128)
-        .and_then(|n| n.checked_mul((depth + value_depth + 10) as u128))
-        .unwrap_or(u128::MAX);
-    let work = u64::try_from(work).map_err(|_| {
-        Diagnostic::new(
-            DiagnosticKind::ExecutionLimit,
-            Span::default(),
-            "attention work exceeds execution counter range",
-        )
-    })?;
-    budget.charge(work, Span::default())
+/// Preserve the fast path's existing roundings. If two finite opposite-sign
+/// derivatives overflow on subtraction, scale first. Multiplication by a
+/// probability cannot overflow, and FMA avoids a second rounded product.
+pub(super) fn score_adjoint(
+    probability: f64,
+    derivative: f64,
+    mean: f64,
+) -> Result<f64, Diagnostic> {
+    let gap = derivative - mean;
+    let value = if gap.is_finite() {
+        probability * gap
+    } else {
+        probability.mul_add(derivative, -(probability * mean))
+    };
+    finite_number(value, Span::default()).map(FiniteFloat::get)
+}
+
+fn active_keys(causal: bool, query_row_in_batch: usize, keys: usize) -> usize {
+    if causal {
+        query_row_in_batch + 1
+    } else {
+        keys
+    }
 }
 
 pub fn scaled_dot_product_attention(
@@ -153,22 +230,34 @@ pub(crate) fn scaled_dot_product_attention_with_budget(
     causal: bool,
     budget: &mut Budget,
 ) -> Result<NumericTensor, Diagnostic> {
-    let (queries, keys, depth, value_depth) = geometry(query, key, value, causal)?;
-    charge_forward(budget, queries, keys, depth, value_depth)?;
-    let output_count = queries
-        .checked_mul(value_depth)
-        .ok_or_else(|| shape_error("attention output shape exceeds tensor bounds"))?;
+    let shape = geometry(query.shape(), key.shape(), value.shape(), causal)?;
+    let dimensions = shape.dimensions();
+    let output_shape = &dimensions[3 - shape.rank..];
+    let AttentionShape {
+        batches,
+        queries,
+        keys,
+        depth,
+        value_depth,
+        output_count,
+        ..
+    } = shape;
+    budget.charge(shape.work(10)?, Span::default())?;
     let mut output = buffer(output_count, budget, Span::default())?;
-    let mut weights = buffer(keys, budget, Span::default())?;
-    if queries == 0 || value_depth == 0 {
-        return finish(output, &[queries, value_depth]);
+    let mut weights = buffer(if batches == 0 { 0 } else { keys }, budget, Span::default())?;
+    if batches == 0 || queries == 0 || value_depth == 0 {
+        return finish(output, output_shape);
     }
-    for query_row in 0..queries {
-        let active = probabilities(query, key, query_row, keys, depth, causal, &mut weights)?;
+    let scores = Scores::new(query, key, depth);
+    for query_row in 0..batches * queries {
+        let keys_start = (query_row / queries) * keys;
+        let active = active_keys(causal, query_row % queries, keys);
+        scores.probabilities(query_row, keys_start, active, &mut weights)?;
         for column in 0..value_depth {
             let terms = (0..active).map(|key_row| {
                 finite_number(
-                    weights[key_row] * value.cells()[key_row * value_depth + column].get(),
+                    weights[key_row]
+                        * value.cells()[(keys_start + key_row) * value_depth + column].get(),
                     Span::default(),
                 )
                 .map(FiniteFloat::get)
@@ -179,7 +268,7 @@ pub(crate) fn scaled_dot_product_attention_with_budget(
             )?);
         }
     }
-    finish(output, &[queries, value_depth])
+    finish(output, output_shape)
 }
 
 pub fn scaled_dot_product_attention_backward(
@@ -209,89 +298,139 @@ pub(crate) fn scaled_dot_product_attention_backward_with_budget(
     upstream: &NumericTensor,
     budget: &mut Budget,
 ) -> Result<(NumericTensor, NumericTensor, NumericTensor), Diagnostic> {
-    let (queries, keys, depth, value_depth) = geometry(query, key, value, causal)?;
-    if upstream.shape() != [queries, value_depth] {
+    let [dq, dk, dv] = selected_attention_adjoints_with_budget(
+        query, key, value, causal, upstream, [true; 3], budget,
+    )?;
+    Ok((
+        dq.expect("requested query gradient"),
+        dk.expect("requested key gradient"),
+        dv.expect("requested value gradient"),
+    ))
+}
+
+/// Compute only gradient roles that reach selected tape bindings. An
+/// irrelevant bilinear product must not overflow an otherwise finite VJP.
+pub(crate) fn selected_attention_adjoints_with_budget(
+    query: &NumericTensor,
+    key: &NumericTensor,
+    value: &NumericTensor,
+    causal: bool,
+    upstream: &NumericTensor,
+    needed: [bool; 3],
+    budget: &mut Budget,
+) -> Result<[Option<NumericTensor>; 3], Diagnostic> {
+    let shape = geometry(query.shape(), key.shape(), value.shape(), causal)?;
+    let dimensions = shape.dimensions();
+    if upstream.shape() != &dimensions[3 - shape.rank..] {
         return Err(shape_error(
             "attention backward requires upstream matching forward output",
         ));
     }
-    charge_forward(budget, queries, keys, depth, value_depth)?;
-    budget.charge(
-        (queries as u64)
-            .saturating_mul(keys as u64)
-            .saturating_mul((depth + value_depth + 12) as u64),
+    let AttentionShape {
+        batches,
+        queries,
+        keys,
+        depth,
+        value_depth,
+        ..
+    } = shape;
+    let score_gradient = needed[0] || needed[1];
+    budget.charge(shape.work(10)?, Span::default())?;
+    let work = if score_gradient {
+        // Preserve the established conservative score-path budget.
+        shape.work(12)?
+    } else {
+        shape.pair_work(value_depth + 1)?
+    };
+    budget.charge(work, Span::default())?;
+    let zero = finite_number(0.0, Span::default())?;
+    let mut gradient_buffer = |active: bool, len: usize| {
+        if !active {
+            return Ok(None);
+        }
+        let mut cells = buffer(len, budget, Span::default())?;
+        cells.resize(len, zero);
+        Ok::<_, Diagnostic>(Some(cells))
+    };
+    let mut dq = gradient_buffer(needed[0], query.len())?;
+    let mut dk = gradient_buffer(needed[1], key.len())?;
+    let mut dv = gradient_buffer(needed[2], value.len())?;
+    let scratch_keys = if batches == 0 { 0 } else { keys };
+    let mut weights = buffer(scratch_keys, budget, Span::default())?;
+    let mut dweights = buffer(
+        if score_gradient { scratch_keys } else { 0 },
+        budget,
         Span::default(),
     )?;
-    let zero = finite_number(0.0, Span::default())?;
-    let mut dq = buffer(query.len(), budget, Span::default())?;
-    let mut dk = buffer(key.len(), budget, Span::default())?;
-    let mut dv = buffer(value.len(), budget, Span::default())?;
-    dq.resize(query.len(), zero);
-    dk.resize(key.len(), zero);
-    dv.resize(value.len(), zero);
-    let mut weights = buffer(keys, budget, Span::default())?;
-    let mut dweights = buffer(keys, budget, Span::default())?;
-    let scale = if depth == 0 {
-        0.0
-    } else {
-        1.0 / (depth as f64).sqrt()
-    };
-    for query_row in 0..queries {
-        let active = probabilities(query, key, query_row, keys, depth, causal, &mut weights)?;
+    let scores = Scores::new(query, key, depth);
+    let scale = scores.scale;
+    for query_row in 0..batches * queries {
+        let keys_start = (query_row / queries) * keys;
+        let active = active_keys(causal, query_row % queries, keys);
+        scores.probabilities(query_row, keys_start, active, &mut weights)?;
         dweights.clear();
         for (key_row, &weight) in weights.iter().take(active).enumerate() {
-            let terms = (0..value_depth).map(|column| {
-                finite_number(
-                    upstream.cells()[query_row * value_depth + column].get()
-                        * value.cells()[key_row * value_depth + column].get(),
-                    Span::default(),
-                )
-                .map(FiniteFloat::get)
-            });
-            dweights.push(compensated(terms, Span::default())?);
-            for column in 0..value_depth {
-                let index = key_row * value_depth + column;
-                let contribution = finite_number(
-                    weight * upstream.cells()[query_row * value_depth + column].get(),
-                    Span::default(),
-                )?
-                .get();
-                dv[index] = finite_number(dv[index].get() + contribution, Span::default())?;
+            if score_gradient {
+                let terms = (0..value_depth).map(|column| {
+                    finite_number(
+                        upstream.cells()[query_row * value_depth + column].get()
+                            * value.cells()[(keys_start + key_row) * value_depth + column].get(),
+                        Span::default(),
+                    )
+                    .map(FiniteFloat::get)
+                });
+                dweights.push(compensated(terms, Span::default())?);
             }
+            if let Some(dv) = &mut dv {
+                for column in 0..value_depth {
+                    let index = (keys_start + key_row) * value_depth + column;
+                    let contribution = finite_number(
+                        weight * upstream.cells()[query_row * value_depth + column].get(),
+                        Span::default(),
+                    )?
+                    .get();
+                    dv[index] = finite_number(dv[index].get() + contribution, Span::default())?;
+                }
+            }
+        }
+        if !score_gradient {
+            continue;
         }
         let weighted = compensated(
             (0..active).map(|key_row| Ok(weights[key_row] * dweights[key_row])),
             Span::default(),
         )?;
         for key_row in 0..active {
-            let dscore = finite_number(
-                weights[key_row] * (dweights[key_row] - weighted),
-                Span::default(),
-            )?
-            .get();
+            let dscore = score_adjoint(weights[key_row], dweights[key_row], weighted)?;
             for column in 0..depth {
                 let q_index = query_row * depth + column;
-                let k_index = key_row * depth + column;
-                let q_contribution = finite_number(
-                    dscore * (key.cells()[k_index].get() * scale),
-                    Span::default(),
-                )?
-                .get();
-                let k_contribution = finite_number(
-                    dscore * (query.cells()[q_index].get() * scale),
-                    Span::default(),
-                )?
-                .get();
-                dq[q_index] = finite_number(dq[q_index].get() + q_contribution, Span::default())?;
-                dk[k_index] = finite_number(dk[k_index].get() + k_contribution, Span::default())?;
+                let k_index = (keys_start + key_row) * depth + column;
+                let contribution = |cell: FiniteFloat| {
+                    finite_number(dscore * (cell.get() * scale), Span::default())
+                        .map(FiniteFloat::get)
+                };
+                let q_contribution = dq
+                    .as_ref()
+                    .map(|_| contribution(key.cells()[k_index]))
+                    .transpose()?;
+                let k_contribution = dk
+                    .as_ref()
+                    .map(|_| contribution(query.cells()[q_index]))
+                    .transpose()?;
+                if let (Some(dq), Some(q)) = (&mut dq, q_contribution) {
+                    dq[q_index] = finite_number(dq[q_index].get() + q, Span::default())?;
+                }
+                if let (Some(dk), Some(k)) = (&mut dk, k_contribution) {
+                    dk[k_index] = finite_number(dk[k_index].get() + k, Span::default())?;
+                }
             }
         }
     }
-    Ok((
-        finish(dq, query.shape())?,
-        finish(dk, key.shape())?,
-        finish(dv, value.shape())?,
-    ))
+    Ok([
+        dq.map(|cells| finish(cells, query.shape())).transpose()?,
+        dk.map(|cells| finish(cells, key.shape())).transpose()?,
+        dv.map(|cells| finish(cells, value.shape())).transpose()?,
+    ])
 }
 
 #[cfg(test)]

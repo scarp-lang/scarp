@@ -244,7 +244,12 @@ fn array_types_are_exact_and_errors_relate_their_inference_or_annotation_site() 
         Default::default(),
         Kind::InvalidReturn,
     );
-    assert!(scarp::compile("var a=[array: 1]; a[0]=2;").is_err());
+    assert_eq!(run("var a=[array: 1]; a[0]=2; print(a[0]);").0, b"2\n");
+    failure(
+        "var a=[array: 1]; a[0]=2.0;",
+        Default::default(),
+        Kind::TypeMismatch,
+    );
 }
 
 #[test]

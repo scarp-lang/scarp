@@ -4,7 +4,7 @@ use crate::{
     diagnostics::{Location, LocationTracker},
     resolver::FunctionInfo,
 };
-use std::{collections::HashSet, ops::Range};
+use std::ops::Range;
 
 /// A validated import declaration. All spans use the program's source map.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,24 +32,70 @@ pub(super) struct Inspection {
     imports: Vec<ImportInfo>,
     import_ranges: Vec<Range<usize>>,
     function_ranges: Vec<Range<usize>>,
-    forward: Vec<Vec<SourceId>>,
-    reverse: Vec<Vec<SourceId>>,
+    forward: Links,
+    reverse: Links,
 }
+/// Compact neighbor lists. Each source owns one half-open slice in a shared
+/// buffer, including empty slices for isolated files and leaves.
+#[derive(Debug, Clone)]
+struct Links {
+    offsets: Vec<usize>,
+    targets: Vec<SourceId>,
+}
+
+impl Links {
+    fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    fn get(&self, source: SourceId) -> Option<&[SourceId]> {
+        let start = *self.offsets.get(source)?;
+        let end = *self.offsets.get(source + 1)?;
+        Some(&self.targets[start..end])
+    }
+
+    fn reverse(&self, mut offsets: Vec<usize>, mut cursors: Vec<usize>) -> Self {
+        // The input counts were accumulated at target + 1. Prefix sums
+        // turn them into the bounds of each target's importer list.
+        for i in 1..offsets.len() {
+            offsets[i] += offsets[i - 1];
+        }
+        cursors.copy_from_slice(&offsets[..self.len()]);
+        let mut targets = vec![0; self.targets.len()];
+        // Visiting sources in discovery order produces the documented
+        // reverse order without an extra sort or per-source buffer.
+        for source in 0..self.len() {
+            for &target in self.get(source).expect("valid source id") {
+                let cursor = &mut cursors[target];
+                targets[*cursor] = source;
+                *cursor += 1;
+            }
+        }
+        Self { offsets, targets }
+    }
+}
+
 impl Inspection {
     pub(super) fn new(parsed: &[ParsedModule], modules: &[ModuleInfo]) -> Self {
-        let mut result = Self {
-            imports: Vec::new(),
-            import_ranges: Vec::new(),
-            function_ranges: Vec::new(),
-            forward: vec![Vec::new(); modules.len()],
-            reverse: vec![Vec::new(); modules.len()],
+        let files = modules.len();
+        let mut imports = Vec::new();
+        let mut import_ranges = Vec::with_capacity(files);
+        let mut function_ranges = Vec::with_capacity(files);
+        let mut forward = Links {
+            offsets: Vec::with_capacity(files + 1),
+            targets: Vec::new(),
         };
+        let mut reverse_offsets = vec![0; files + 1];
+        // Resolved IDs are dense. A stamp per target deduplicates direct
+        // neighbors without a fresh hash set for every source. Reuse this
+        // temporary buffer as insertion cursors for the reverse lists.
+        let mut last_source = vec![usize::MAX; files];
         let mut function = 0;
         for (id, module) in parsed.iter().enumerate() {
-            let start = result.imports.len();
-            let mut seen = HashSet::new();
+            let start = imports.len();
+            forward.offsets.push(forward.targets.len());
             for (import, target) in &module.dependencies {
-                result.imports.push(ImportInfo {
+                imports.push(ImportInfo {
                     source: id,
                     target: *target,
                     path: import.path.clone(),
@@ -58,21 +104,30 @@ impl Inspection {
                     path_span: import.span,
                     alias_span: import.alias_span,
                 });
-                if seen.insert(*target) {
-                    result.forward[id].push(*target);
-                    result.reverse[*target].push(id);
+                if last_source[*target] != id {
+                    last_source[*target] = id;
+                    forward.targets.push(*target);
+                    reverse_offsets[*target + 1] += 1;
                 }
             }
-            result.import_ranges.push(start..result.imports.len());
+            import_ranges.push(start..imports.len());
             let count = modules[id]
                 .symbols
                 .iter()
                 .filter(|s| matches!(&s.kind, SymbolKind::Function { .. }))
                 .count();
-            result.function_ranges.push(function..function + count);
+            function_ranges.push(function..function + count);
             function += count;
         }
-        result
+        forward.offsets.push(forward.targets.len());
+        let reverse = forward.reverse(reverse_offsets, last_source);
+        Self {
+            imports,
+            import_ranges,
+            function_ranges,
+            forward,
+            reverse,
+        }
     }
     /// Linked function indices, excluding non-function module symbols.
     pub(super) fn function_range(&self, source: SourceId) -> Option<Range<usize>> {
@@ -95,11 +150,11 @@ impl ModuleProgram {
     }
     /// Unique direct targets in first-import order. Invalid IDs return None.
     pub fn dependencies(&self, source: SourceId) -> Option<&[SourceId]> {
-        self.inspection.forward.get(source).map(Vec::as_slice)
+        self.inspection.forward.get(source)
     }
     /// Unique direct importers in source discovery order.
     pub fn dependents(&self, source: SourceId) -> Option<&[SourceId]> {
-        self.inspection.reverse.get(source).map(Vec::as_slice)
+        self.inspection.reverse.get(source)
     }
     /// Reachable targets in source discovery order, excluding the queried file.
     pub fn transitive_dependencies(&self, source: SourceId) -> Option<Vec<SourceId>> {
@@ -241,8 +296,8 @@ impl ModuleProgram {
     }
 }
 
-fn closure(links: &[Vec<SourceId>], source: SourceId) -> Option<Vec<SourceId>> {
-    let mut stack = links.get(source)?.clone();
+fn closure(links: &Links, source: SourceId) -> Option<Vec<SourceId>> {
+    let mut stack = links.get(source)?.to_vec();
     let mut seen = vec![false; links.len()];
     seen[source] = true;
     while let Some(id) = stack.pop() {
@@ -250,7 +305,14 @@ fn closure(links: &[Vec<SourceId>], source: SourceId) -> Option<Vec<SourceId>> {
             continue;
         }
         seen[id] = true;
-        stack.extend(links[id].iter().copied().filter(|&next| !seen[next]));
+        stack.extend(
+            links
+                .get(id)
+                .expect("valid target id")
+                .iter()
+                .copied()
+                .filter(|&next| !seen[next]),
+        );
     }
     Some(
         seen.into_iter()

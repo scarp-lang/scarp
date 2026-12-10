@@ -11,7 +11,7 @@ use crate::{
     diagnostics::{Diagnostic, DiagnosticKind},
     input::InputLimits,
     limits::{ExecutionOptions, ExecutionUsage},
-    types::{PrimitiveType, SourceType, TypeId, TypeRegistryError},
+    types::{PrimitiveType, TypeId, TypeRegistryError},
     value::{Value, MAX_TEXT_BYTES},
     RunError,
 };
@@ -357,19 +357,26 @@ impl NamedCallableRef {
     }
 
     fn check_value(parameter: &super::ParameterInfo, value: &Value) -> Result<(), RunError> {
-        if !matches!(
-            &parameter.kind,
-            SourceType::Primitive(
-                PrimitiveType::Integer
-                    | PrimitiveType::Boolean
-                    | PrimitiveType::Float
-                    | PrimitiveType::String
-            )
-        ) {
+        // Fixed-width integers and exact decimals are checked inline values.
+        // Unlike BigInt and composites, admitting them cannot introduce a
+        // host-owned heap payload that bypasses an interpreter allocation
+        // limit. Keep the existing explicit string admission gate below.
+        let supported = parameter.kind.as_primitive().is_some_and(|kind| {
+            kind.fixed_integer_width().is_some()
+                || matches!(
+                    kind,
+                    PrimitiveType::Integer
+                        | PrimitiveType::Boolean
+                        | PrimitiveType::Float
+                        | PrimitiveType::Decimal
+                        | PrimitiveType::String
+                )
+        });
+        if !supported {
             return Err(RunError::Diagnostic(Diagnostic::new(
                 DiagnosticKind::FunctionUnsupported,
                 parameter.span,
-                "host callable invocation currently supports only scalar integer, boolean, float and string parameters",
+                "host callable invocation supports integer, fixed-width integers, boolean, float, decimal and string parameters",
             )));
         }
         if value.kind() != parameter.kind {

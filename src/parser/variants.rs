@@ -1,9 +1,40 @@
 use super::*;
 use crate::ast::{
-    MatchArm, MatchLiteral, MatchStatement, TypeAnnotation, VariantCase, VariantConstructor,
-    VariantDeclaration,
+    MatchArm, MatchDecimalRange, MatchIntegerEndpoint, MatchIntegerRange, MatchLiteral,
+    MatchStatement, TypeAnnotation, VariantCase, VariantConstructor, VariantDeclaration,
 };
 use crate::types::MAX_VARIANT_CASES;
+
+fn match_integer(digits: &str, negative: bool, span: Span) -> Result<MatchLiteral, ParseError> {
+    let (digits, radix) = integer_digits_and_radix(digits);
+    let magnitude = u128::from_str_radix(digits, radix).map_err(|_| {
+        ParseError::new(
+            DiagnosticKind::InvalidInteger,
+            span,
+            "match integer literal requires valid digits and a magnitude fitting 128 bits",
+        )
+    })?;
+    if negative && magnitude == (1_u128 << 63) {
+        return Ok(MatchLiteral::Integer(i64::MIN));
+    }
+    if let Ok(number) = i64::try_from(magnitude) {
+        return Ok(MatchLiteral::Integer(if negative {
+            -number
+        } else {
+            number
+        }));
+    }
+    Ok(MatchLiteral::WideInteger {
+        negative,
+        magnitude,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum CaseNumber {
+    Integer,
+    Decimal,
+}
 
 impl Parser<'_> {
     #[inline(never)]
@@ -188,6 +219,92 @@ impl Parser<'_> {
                 .is_some_and(|t| matches!(&t.kind, TokenKind::Identifier(name) if name == "on"))
     }
 
+    fn match_number_token(
+        &mut self,
+        expected: Option<CaseNumber>,
+    ) -> Result<(MatchLiteral, Span), ParseError> {
+        let minus = self
+            .current()
+            .filter(|token| token.kind == TokenKind::Minus)
+            .map(|token| token.span);
+        if minus.is_some() {
+            self.advance();
+        }
+        let expectation = || {
+            self.expected(match (expected, minus.is_some()) {
+                (Some(CaseNumber::Decimal), _) => {
+                    "a decimal endpoint ending in 'd' after 'through' in a match case"
+                }
+                (_, true) => "an integer or decimal literal after '-' in a match case",
+                _ => "an integer endpoint after 'through' in a match case",
+            })
+        };
+        let token = self.current().cloned().ok_or_else(expectation)?;
+        let whole = minus.map_or(token.span, |minus| Span::new(minus.start, token.span.end));
+        let literal = match token.kind {
+            TokenKind::Integer(digits) if !matches!(expected, Some(CaseNumber::Decimal)) => {
+                match_integer(&digits, minus.is_some(), whole)?
+            }
+            TokenKind::Decimal(digits) if !matches!(expected, Some(CaseNumber::Integer)) => {
+                let value = parse_decimal_literal(&digits, whole)?;
+                let value = if minus.is_some() {
+                    crate::decimal::Decimal::new(-value.coefficient(), value.scale())
+                        .expect("negating a valid decimal preserves its bounds")
+                } else {
+                    value
+                };
+                MatchLiteral::Decimal(value)
+            }
+            _ => return Err(expectation()),
+        };
+        self.advance();
+        Ok((literal, whole))
+    }
+
+    fn match_number_or_range(
+        &mut self,
+    ) -> Result<(String, Span, Option<MatchLiteral>), ParseError> {
+        let (lower, lower_span) = self.match_number_token(None)?;
+        if !self.keyword("through") {
+            return Ok((String::new(), lower_span, Some(lower)));
+        }
+        self.advance();
+        let number = if matches!(lower, MatchLiteral::Decimal(_)) {
+            CaseNumber::Decimal
+        } else {
+            CaseNumber::Integer
+        };
+        let (upper, upper_span) = self.match_number_token(Some(number))?;
+        let range = match (lower, upper) {
+            (MatchLiteral::Decimal(lower), MatchLiteral::Decimal(upper)) => {
+                MatchLiteral::DecimalRange(Box::new(MatchDecimalRange {
+                    lower: (lower, lower_span),
+                    upper: (upper, upper_span),
+                }))
+            }
+            (lower, upper) => {
+                let endpoint = |literal: MatchLiteral, span| {
+                    let (negative, magnitude) =
+                        literal.integer_parts().expect("parsed integer endpoint");
+                    MatchIntegerEndpoint {
+                        negative,
+                        magnitude,
+                        span,
+                    }
+                };
+                MatchLiteral::IntegerRange(Box::new(MatchIntegerRange {
+                    lower: endpoint(lower, lower_span),
+                    upper: endpoint(upper, upper_span),
+                }))
+            }
+        };
+        Ok((
+            String::new(),
+            Span::new(lower_span.start, upper_span.end),
+            Some(range),
+        ))
+    }
+
     #[inline(never)]
     pub(super) fn match_into(
         &mut self,
@@ -205,51 +322,9 @@ impl Parser<'_> {
             self.advance();
             let (tag, tag_span, literal) = match self.current().cloned() {
                 Some(Token {
-                    kind: TokenKind::Integer(digits),
-                    span,
-                }) => {
-                    let value = integer_magnitude(&digits)
-                        .and_then(|value| i64::try_from(value).ok())
-                        .ok_or_else(|| {
-                            ParseError::new(
-                                DiagnosticKind::InvalidInteger,
-                                span,
-                                "match literal is outside the signed 64-bit integer range",
-                            )
-                        })?;
-                    self.advance();
-                    (String::new(), span, Some(MatchLiteral::Integer(value)))
-                }
-                Some(Token {
-                    kind: TokenKind::Minus,
-                    span: minus,
-                }) => {
-                    self.advance();
-                    let Some(Token {
-                        kind: TokenKind::Integer(digits),
-                        span,
-                    }) = self.current().cloned()
-                    else {
-                        return Err(self.expected("an integer literal after '-' in a match case"));
-                    };
-                    let value = integer_magnitude(&digits).and_then(|magnitude| {
-                        if magnitude == (1_u64 << 63) {
-                            Some(i64::MIN)
-                        } else {
-                            i64::try_from(magnitude).ok().map(|number| -number)
-                        }
-                    });
-                    let whole = Span::new(minus.start, span.end);
-                    let value = value.ok_or_else(|| {
-                        ParseError::new(
-                            DiagnosticKind::InvalidInteger,
-                            whole,
-                            "match literal is outside the signed 64-bit integer range",
-                        )
-                    })?;
-                    self.advance();
-                    (String::new(), whole, Some(MatchLiteral::Integer(value)))
-                }
+                    kind: TokenKind::Integer(_) | TokenKind::Decimal(_) | TokenKind::Minus,
+                    ..
+                }) => self.match_number_or_range()?,
                 Some(Token {
                     kind: TokenKind::String(value),
                     span,

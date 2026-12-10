@@ -66,6 +66,8 @@ pub(super) fn resolve_function(
         resolver.slot_types.push(signature.result.clone());
     }
     let mut contracts = Vec::new();
+    let parameter_count = defaults.len();
+    let mut postcondition_parameter_reads = None;
     for contract in function.contracts {
         if contract.postcondition {
             if let Some(slot) = result_slot {
@@ -84,6 +86,18 @@ pub(super) fn resolve_function(
         }
         let expression = resolver.expression(contract.expression)?;
         require_type(&expression.kind, ValueType::Boolean, contract.span)?;
+        if contract.postcondition {
+            // All normal names (including names captured by compiled numeric
+            // graphs) are in the resolved slot table. Exclude the result slot.
+            let word_bits = u64::BITS as usize;
+            let reads = postcondition_parameter_reads
+                .get_or_insert_with(|| vec![0_u64; parameter_count.div_ceil(word_bits)]);
+            for &slot in expression.slots.iter().flatten() {
+                if slot < parameter_count {
+                    reads[slot / word_bits] |= 1 << (slot % word_bits);
+                }
+            }
+        }
         resolver.scopes[0].remove("result");
         contracts.push(ResolvedContract {
             expression,
@@ -118,6 +132,7 @@ pub(super) fn resolve_function(
             .collect::<Result<Vec<_>, _>>()?,
         defaults,
         contracts,
+        postcondition_parameter_reads: postcondition_parameter_reads.map(Vec::into_boxed_slice),
         result_slot,
     })
 }
@@ -168,32 +183,22 @@ pub(super) fn build_call_graph(program: &mut ResolvedProgram, instance_origins: 
     let count = program.source_function_count;
     let mut graph = vec![Vec::new(); count];
     for (id, function) in program.functions[..count].iter().enumerate() {
-        let mut expressions = Vec::new();
-        expressions.extend(function.defaults.iter().flatten());
-        expressions.extend(function.contracts.iter().map(|c| &c.expression));
-        for operation in &function.statements {
-            match &operation.kind {
-                ResolvedStatement::Store { value, .. }
-                | ResolvedStatement::Propagate { value, .. }
-                | ResolvedStatement::Destructure { value, .. }
-                | ResolvedStatement::Match { value, .. }
-                | ResolvedStatement::MatchLiteral { value, .. }
-                | ResolvedStatement::Update { value, .. }
-                | ResolvedStatement::TupleSet { value, .. }
-                | ResolvedStatement::Return { value: Some(value) } => expressions.push(value),
-                ResolvedStatement::Call { expression } => expressions.push(expression),
-                ResolvedStatement::Assert { condition, .. }
-                | ResolvedStatement::JumpIfFalse { condition, .. } => expressions.push(condition),
-                ResolvedStatement::RepeatInit { count, .. } => expressions.push(count),
-                ResolvedStatement::Output { arguments, .. } => {
-                    expressions.extend(arguments.iter().filter_map(|a| match a {
-                        ResolvedArgument::Expression(e) => Some(e),
-                        _ => None,
-                    }));
-                }
-                _ => {}
-            }
-        }
+        let expressions = function
+            .defaults
+            .iter()
+            .flatten()
+            .chain(
+                function
+                    .contracts
+                    .iter()
+                    .map(|contract| &contract.expression),
+            )
+            .chain(
+                function
+                    .statements
+                    .iter()
+                    .flat_map(type_info::operation_expressions),
+            );
         let mut callees = Vec::new();
         for expression in expressions {
             for call in expression.calls.iter().flatten() {

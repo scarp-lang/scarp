@@ -3,7 +3,11 @@ use super::{
     DefinitionId, PrimitiveType, TypeConstraint, TypeId, TypeKind, TypeRegistryBuilder,
     TypeRegistryError,
 };
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
 
 pub const MAX_TUPLE_ARITY: usize = 32;
 pub const MAX_RECORD_FIELDS: usize = 32;
@@ -17,6 +21,27 @@ pub const MAX_LIST_LENGTH: usize = 4096;
 /// Maximum entries in one sorted, immutable source-level map.
 pub const MAX_MAP_ENTRIES: usize = 1024;
 pub const MAX_EXPANDED_VALUE_NODES: usize = 65_536;
+
+// A structural descriptor compares semantic components only. Shape caches
+// also hold bytes for the displayed spelling; for example, a resolved Option
+// containing the same record may have been written with two different module
+// aliases. That spelling is useful in diagnostics, not part of type identity.
+macro_rules! identity_by_fields {
+    ($descriptor:ident, $first:ident $(, $rest:ident)* $(,)?) => {
+        impl PartialEq for $descriptor {
+            fn eq(&self, other: &Self) -> bool {
+                self.$first == other.$first $(&& self.$rest == other.$rest)*
+            }
+        }
+        impl Eq for $descriptor {}
+        impl Hash for $descriptor {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.$first.hash(state);
+                $(self.$rest.hash(state);)*
+            }
+        }
+    };
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SourceType {
@@ -79,13 +104,14 @@ impl BuiltinVariant {
 }
 
 /// Parsed Option/Result application whose arguments still contain type parameters.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug)]
 pub struct VariantApplication {
     family: BuiltinVariant,
     first: SourceType,
     second: Option<SourceType>,
     shape: Shape,
 }
+identity_by_fields!(VariantApplication, family, first, second);
 
 impl fmt::Display for VariantApplication {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -118,7 +144,7 @@ impl NominalKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy)]
 struct Shape {
     depth: usize,
     nodes: usize,
@@ -139,12 +165,14 @@ impl Shape {
 }
 
 /// Checked structural metadata; private fields prevent invalid host shapes.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug)]
 pub struct TupleType {
     elements: Box<[SourceType]>,
     tuple_depth: usize,
     shape: Shape,
 }
+identity_by_fields!(TupleType, elements);
+
 impl TupleType {
     pub fn elements(&self) -> &[SourceType] {
         &self.elements
@@ -158,12 +186,13 @@ impl TupleType {
 }
 
 /// Checked type of an immutable, fixed-length array.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug)]
 pub struct ArrayType {
     element: SourceType,
     length: usize,
     shape: Shape,
 }
+identity_by_fields!(ArrayType, element, length);
 
 impl ArrayType {
     pub fn element(&self) -> &SourceType {
@@ -180,11 +209,12 @@ impl ArrayType {
 }
 
 /// A validated shape for an immutable finite float tensor.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug)]
 pub struct TensorType {
     dimensions: Box<[usize]>,
     cells: usize,
 }
+identity_by_fields!(TensorType, dimensions);
 
 impl TensorType {
     pub fn dimensions(&self) -> &[usize] {
@@ -198,11 +228,13 @@ impl TensorType {
 
 /// A dynamically sized, immutable list with one exact element type.
 /// The runtime limits visible entries separately from this type descriptor.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug)]
 pub struct ListType {
     element: SourceType,
     shape: Shape,
 }
+identity_by_fields!(ListType, element);
+
 impl ListType {
     pub fn element(&self) -> &SourceType {
         &self.element
@@ -211,12 +243,14 @@ impl ListType {
 
 /// Deterministic typed map. Key types are integer, bigint, boolean or string.
 /// Values use the same bounded composite type model as lists and arrays.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug)]
 pub struct MapType {
     key: SourceType,
     value: SourceType,
     shape: Shape,
 }
+identity_by_fields!(MapType, key, value);
+
 impl MapType {
     pub fn key(&self) -> &SourceType {
         &self.key
@@ -388,10 +422,58 @@ impl SourceType {
         }
     }
 
-    pub(crate) fn nominal_declaration(&self) -> Option<crate::diagnostics::Span> {
+    /// Find the first pair of distinct named definitions at corresponding
+    /// positions in two resolved types. Structural wrappers have no definition
+    /// of their own, and Option/Result application spans are not declarations.
+    pub(crate) fn distinct_nominal_declarations(
+        &self,
+        actual: &Self,
+    ) -> Option<(crate::diagnostics::Span, crate::diagnostics::Span)> {
+        if let (Some((expected, first)), Some((found, second))) =
+            (self.named_definition(), actual.named_definition())
+        {
+            return (expected != found).then_some((first, second));
+        }
+        // Type constructors bound structural depth and nodes. Walk type
+        // positions, never array values or user-defined nominal members.
+        match (self, actual) {
+            (Self::Tuple(left), Self::Tuple(right))
+                if left.elements.len() == right.elements.len() =>
+            {
+                left.elements
+                    .iter()
+                    .zip(right.elements.iter())
+                    .find_map(|(expected, found)| expected.distinct_nominal_declarations(found))
+            }
+            (Self::Array(left), Self::Array(right)) if left.length == right.length => {
+                left.element.distinct_nominal_declarations(&right.element)
+            }
+            (Self::List(left), Self::List(right)) => {
+                left.element.distinct_nominal_declarations(&right.element)
+            }
+            (Self::Map(left), Self::Map(right)) if left.key == right.key => {
+                left.value.distinct_nominal_declarations(&right.value)
+            }
+            (Self::Variant(left), Self::Variant(right)) => {
+                let (left_family, left_first, left_second) = left.builtin_arguments()?;
+                let (right_family, right_first, right_second) = right.builtin_arguments()?;
+                if left_family != right_family {
+                    return None;
+                }
+                left_first
+                    .distinct_nominal_declarations(right_first)
+                    .or_else(|| left_second?.distinct_nominal_declarations(right_second?))
+            }
+            _ => None,
+        }
+    }
+
+    fn named_definition(&self) -> Option<(TypeId, crate::diagnostics::Span)> {
         match self {
-            Self::Record(record) => Some(record.declaration_span()),
-            Self::Variant(variant) => Some(variant.declaration_span()),
+            Self::Record(record) => Some((record.type_id(), record.declaration_span())),
+            Self::Variant(variant) if variant.builtin_arguments().is_none() => {
+                Some((variant.type_id(), variant.declaration_span()))
+            }
             _ => None,
         }
     }

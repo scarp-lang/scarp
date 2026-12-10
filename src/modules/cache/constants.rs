@@ -80,6 +80,11 @@ impl Hash for Key<'_> {
             match value {
                 Value::Integer(value) => value.hash(state),
                 Value::Float(value) => value.get().to_bits().hash(state),
+                Value::Decimal(value) => {
+                    // Like Decimal equality, use its canonical exact representation.
+                    value.coefficient().hash(state);
+                    value.scale().hash(state);
+                }
                 Value::Boolean(value) => value.hash(state),
                 Value::String(value) => value.hash(state),
                 _ => unreachable!("validated scalar constant"),
@@ -99,6 +104,7 @@ struct Entry {
 /// resolved loader identity and ordered, freshly resolved reference values.
 ///
 /// Float references compare by bits so that the sign of zero is preserved.
+/// Exact decimals compare and hash by their canonical coefficient and scale.
 /// Entries contain no source coordinates, symbol IDs or editor revisions.
 /// Successful constant evaluations may be retained when a later compilation
 /// stage fails. Current imports, visibility and references are checked again

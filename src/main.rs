@@ -33,7 +33,7 @@ Commands:
   inspect tokens <file.srp>        Inspect lexer tokens and source locations
   create <directory>               Create a new scarp.project app (same as init)
   init <directory>                 Initialize a new scarp.project app
-  project info [--json] [directory]  Display validated project metadata
+  project info [--json|--json=v2] [directory]  Display validated project metadata
   launch <directory>               Execute a Scarp project entrypoint
   run [directory|file.srp]          Run a project or legacy source file
   test [--json|--json=v2] [--list] [--require-tests] [--filter SUBSTRING] [directory]  Project tests
@@ -81,7 +81,7 @@ const VERIFY_HELP: &str =
     "Usage: scarp verify [--diagnostic-format=json|text] [--] [file.srp|project-directory]
 
 Statically validate the selected source file or a Scarp project. With no
-arguments, validate the current directory if it contains a project manifest.
+path, validate the current directory if it contains a project manifest.
 Project mode validates scarp.project or legacy Scarp.project and resolves its
 contained entrypoint using the same safety checks as launch.
 The real compiler loads imports, resolves names/types and checks constants
@@ -220,7 +220,7 @@ No dependency installation, per-test timeout, or custom budgets are supported.
 ";
 
 const PROJECT_HELP: &str = "Usage:
-  scarp project info [--json] [--] [project-directory]
+  scarp project info [--json|--json=v2] [--] [project-directory]
 
 Display validated local project metadata without executing Scarp source.
 The default directory is the current working directory. The parser checks
@@ -230,6 +230,7 @@ file type, but does not compile the source graph.
 manifest and format. Legacy Scarp.project reports a null version.
 No dependencies, lockfiles or network operations are involved.
 Errors go to stderr and do not emit partial successful JSON output.
+--json=v2 includes the root-relative manifest lookup spelling.
 ";
 
 const LAUNCH_HELP: &str = "Usage: scarp launch [--diagnostic-format=json|text] [budget options] [--] <project-directory>
@@ -378,10 +379,10 @@ fn main() -> ExitCode {
     let mut errors = stderr.lock();
     let status = dispatch(args, &mut output, &mut errors);
     if let Err(error) = output.flush() {
-        return output_error(error, &mut errors, json_diagnostics);
+        return output_error(status, error, &mut errors, json_diagnostics);
     }
     if let Err(error) = errors.flush() {
-        return output_error(error, &mut errors, json_diagnostics);
+        return output_error(status, error, &mut errors, json_diagnostics);
     }
     ExitCode::from(status)
 }
@@ -571,18 +572,23 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             let _ = writeln!(errors, "error: expected 'project info'\n\n{PROJECT_HELP}");
             return 2;
         }
-        let mut json = false;
+        use project_info::JsonVersion;
+        let mut json = None;
         let mut directory = None;
         let mut separator = false;
         let mut invalid = false;
         for arg in args.iter().skip(2) {
             if !separator && arg == "--" {
                 separator = true;
-            } else if !separator && arg == "--json" {
-                if json {
+            } else if !separator && (arg == "--json" || arg == "--json=v2") {
+                if json.is_some() {
                     invalid = true;
                 }
-                json = true;
+                json = Some(if arg == "--json" {
+                    JsonVersion::V1
+                } else {
+                    JsonVersion::V2
+                });
             } else if (!separator && arg.to_string_lossy().starts_with('-')) || directory.is_some()
             {
                 invalid = true;
@@ -816,8 +822,9 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                 json_diagnostics,
             ),
         },
-        None if args.len() == 1
-            && (command == "run" || command == "verify")
+        // Options do not provide a source path. Use the same implicit
+        // project as a bare invocation after valid options have been parsed.
+        None if (command == "run" || command == "verify")
             && project::has_manifest_candidate(Path::new(".")) => OsStr::new("."),
         None => return file_usage_error(
             "expected a command and a file path",
@@ -912,7 +919,7 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             let result = if let Some(input_path) = input_file {
                 // Explicit file selection never touches ambient stdin. Open
                 // only after source graph compilation and static checks pass.
-                let file = match fs::File::open(input_path) {
+                let file = match open_program_input_file(Path::new(input_path)) {
                     Ok(file) => file,
                     Err(error) => {
                         let message = format!(
@@ -1015,17 +1022,34 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
     }
 }
 
-fn read_frontend_source(path: &Path) -> io::Result<String> {
-    // Reject a known non-regular path before opening it (for example a FIFO).
-    // The opened handle is then independently checked before any read.
-    if !fs::metadata(path)?.is_file() {
-        return Err(io::Error::new(
+fn require_regular_file(metadata: fs::Metadata) -> io::Result<fs::Metadata> {
+    if metadata.is_file() {
+        Ok(metadata)
+    } else {
+        Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "not a regular file",
-        ));
+        ))
     }
+}
+
+fn open_regular_path(path: &Path) -> io::Result<fs::File> {
+    // Reject known non-regular paths before opening them. Following a
+    // symlink to an ordinary file is supported; callers separately check
+    // the opened handle before consuming bytes.
+    require_regular_file(fs::metadata(path)?)?;
+    fs::File::open(path)
+}
+
+fn open_program_input_file(path: &Path) -> io::Result<fs::File> {
+    let file = open_regular_path(path)?;
+    require_regular_file(file.metadata()?)?;
+    Ok(file)
+}
+
+fn read_frontend_source(path: &Path) -> io::Result<String> {
     read_frontend_source_file(
-        fs::File::open(path)?,
+        open_regular_path(path)?,
         ModuleLimits::default().max_file_bytes,
     )
 }
@@ -1037,13 +1061,7 @@ fn read_frontend_source_file(file: fs::File, limit: usize) -> io::Result<String>
             format!("source file exceeds {limit} bytes"),
         )
     };
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
-    }
+    let metadata = require_regular_file(file.metadata()?)?;
     if metadata.len() > limit as u64 {
         return Err(too_large());
     }
@@ -1294,7 +1312,11 @@ fn report_diagnostic(
     if json {
         let _ = error.write_json(&path.to_string_lossy(), source, errors);
     } else {
-        let _ = writeln!(errors, "{}", error.render(&path.to_string_lossy(), source));
+        let _ = writeln!(
+            errors,
+            "{}",
+            error.render_compact(&path.to_string_lossy(), source)
+        );
     }
     1
 }
@@ -1307,7 +1329,7 @@ fn report_module_diagnostic(
     if json {
         let _ = error.write_json(errors);
     } else {
-        let _ = writeln!(errors, "{}", error.render());
+        let _ = writeln!(errors, "{}", error.render_compact());
     }
     1
 }
@@ -1335,8 +1357,11 @@ fn write_output(result: io::Result<()>, errors: &mut impl Write) -> u8 {
     write_formatted_output(result, errors, false)
 }
 
-fn output_error(error: io::Error, errors: &mut impl Write, json: bool) -> ExitCode {
-    ExitCode::from(write_formatted_output(Err(error), errors, json))
+fn output_error(status: u8, error: io::Error, errors: &mut impl Write, json: bool) -> ExitCode {
+    let flush_status = write_formatted_output(Err(error), errors, json);
+    // A consumer that stops reading a buffered report has not changed the
+    // command's outcome. Only upgrade a successful status for a real I/O error.
+    ExitCode::from(if status == 0 { flush_status } else { status })
 }
 
 #[cfg(test)]

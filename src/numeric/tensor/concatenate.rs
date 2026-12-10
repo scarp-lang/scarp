@@ -148,3 +148,94 @@ fn window(tensor: &NumericTensor, start: usize, len: usize, shape: &[usize]) -> 
         .expect("validated gradient range");
     NumericTensor::from_vector(cells, shape).expect("validated gradient shape")
 }
+
+pub(crate) fn stack_shape(
+    left: &[usize],
+    right: &[usize],
+    axis: usize,
+    output: &mut [usize; MAX_TENSOR_RANK],
+) -> Result<usize, Diagnostic> {
+    if left != right {
+        return Err(shape_error(
+            "stacked tensors must have the same input shape",
+        ));
+    }
+    if left.len() >= MAX_TENSOR_RANK || axis > left.len() {
+        return Err(shape_error(
+            "stacked tensor axis or resulting rank is out of bounds",
+        ));
+    }
+    output[..axis].copy_from_slice(&left[..axis]);
+    output[axis] = 2;
+    output[axis + 1..left.len() + 1].copy_from_slice(&left[axis..]);
+    let rank = left.len() + 1;
+    tensor_element_count(&output[..rank])
+        .ok_or_else(|| shape_error("stacked tensor exceeds axis or cell limits"))?;
+    Ok(rank)
+}
+
+/// Insert a new axis with two entries, one for each input. Unlike
+/// concatenation, stacking grows the rank, and can stack scalar tensors.
+pub fn stack_pair(
+    left: &NumericTensor,
+    right: &NumericTensor,
+    axis: usize,
+    limits: TensorLimits,
+) -> Result<NumericTensor, Diagnostic> {
+    stack_pair_with_budget(left, right, axis, &mut limits.budget())
+}
+
+pub(crate) fn stack_pair_with_budget(
+    left: &NumericTensor,
+    right: &NumericTensor,
+    axis: usize,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let mut dimensions = [0; MAX_TENSOR_RANK];
+    let rank = stack_shape(left.shape(), right.shape(), axis, &mut dimensions)?;
+    dimensions[axis] = 1;
+    let expanded = &dimensions[..rank];
+    let left = left
+        .reshape(expanded)
+        .expect("validated singleton insertion");
+    let right = right
+        .reshape(expanded)
+        .expect("validated singleton insertion");
+    concatenate_with_budget(&left, &right, axis, budget)
+}
+
+/// Split the derivative across the inserted axis and remove that axis
+/// from both returned tensors. Any contiguous split remains a view.
+pub fn stack_pair_backward(
+    original: &[usize],
+    axis: usize,
+    upstream: &NumericTensor,
+    limits: TensorLimits,
+) -> Result<(NumericTensor, NumericTensor), Diagnostic> {
+    stack_pair_backward_with_budget(original, axis, upstream, &mut limits.budget())
+}
+
+pub(crate) fn stack_pair_backward_with_budget(
+    original: &[usize],
+    axis: usize,
+    upstream: &NumericTensor,
+    budget: &mut Budget,
+) -> Result<(NumericTensor, NumericTensor), Diagnostic> {
+    let mut dimensions = [0; MAX_TENSOR_RANK];
+    let rank = stack_shape(original, original, axis, &mut dimensions)?;
+    if upstream.shape() != &dimensions[..rank] {
+        return Err(shape_error(
+            "stack gradient must have the exact forward output shape",
+        ));
+    }
+    dimensions[axis] = 1;
+    let expanded = &dimensions[..rank];
+    let (left, right) =
+        concatenate_backward_with_budget(expanded, expanded, axis, upstream, budget)?;
+    Ok((
+        left.reshape(original).expect("validated singleton removal"),
+        right
+            .reshape(original)
+            .expect("validated singleton removal"),
+    ))
+}

@@ -167,6 +167,13 @@ pub(crate) enum ResolvedStatement {
         value: ResolvedExpression,
         index_span: Span,
     },
+    /// Replace one fixed array cell after resolving a checked runtime index.
+    ArraySet {
+        slot: usize,
+        index: Box<ResolvedExpression>,
+        value: ResolvedExpression,
+        index_span: Span,
+    },
     Output {
         arguments: Vec<ResolvedArgument>,
         target: OutputTarget,
@@ -213,6 +220,12 @@ pub(crate) enum NodeMetadata {
     Record {
         kind: SourceType,
         order: Box<[usize]>,
+    },
+    RecordUpdate {
+        kind: SourceType,
+        /// Destination slots contain the corresponding source evaluation index, or inherit.
+        order: Box<[Option<usize>]>,
+        inputs: usize,
     },
     Field(usize),
     Variant {
@@ -356,6 +369,7 @@ pub(crate) enum ResolvedCall {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum BigIntTupleIntrinsic {
     DivMod,
+    FloorDivMod,
     ExtendedGcd,
     Crt,
 }
@@ -364,6 +378,7 @@ impl BigIntTupleIntrinsic {
     fn named(name: &str) -> Option<Self> {
         Some(match name {
             "bigint_divmod" => Self::DivMod,
+            "bigint_floor_divmod" => Self::FloorDivMod,
             "bigint_extended_gcd" => Self::ExtendedGcd,
             "bigint_crt" => Self::Crt,
             _ => return None,
@@ -372,14 +387,14 @@ impl BigIntTupleIntrinsic {
 
     pub(crate) fn arity(self) -> usize {
         match self {
-            Self::DivMod | Self::ExtendedGcd => 2,
+            Self::DivMod | Self::FloorDivMod | Self::ExtendedGcd => 2,
             Self::Crt => 4,
         }
     }
 
     fn result_arity(self) -> usize {
         match self {
-            Self::DivMod | Self::Crt => 2,
+            Self::DivMod | Self::FloorDivMod | Self::Crt => 2,
             Self::ExtendedGcd => 3,
         }
     }
@@ -521,6 +536,9 @@ pub(crate) struct ResolvedFunction {
     pub slot_types: Vec<TypeId>,
     pub defaults: Vec<Option<ResolvedExpression>>,
     pub contracts: Vec<ResolvedContract>,
+    // None means no ensures; Some(empty) still represents a postcondition
+    // in a function without parameters. Words describe parameters, not result.
+    pub postcondition_parameter_reads: Option<Box<[u64]>>,
     pub result_slot: Option<usize>,
 }
 
@@ -1177,6 +1195,7 @@ impl<'a> Resolver<'a> {
             name,
             name_span,
             index,
+            index_is_literal,
             operator,
             operator_span,
             value,
@@ -1215,13 +1234,40 @@ impl<'a> Resolver<'a> {
         let declaration = binding.declaration;
         if let Some(index_expression) = index {
             let index_span = index_expression.nodes()[index_expression.root()].span;
+            if let Some(array) = expected_type.as_array() {
+                let expected_index = ValueType::Integer.into();
+                let index =
+                    self.expression_with_expected(index_expression, Some(&expected_index))?;
+                require_type(&index.kind, ValueType::Integer, index_span)?;
+                let element = array.element();
+                let value = self.expression_with_expected(value, Some(element))?;
+                if &value.kind != element {
+                    let span = value.syntax.nodes()[value.syntax.root()].span;
+                    return Err(type_mismatch(span, element, &value.kind).with_related(
+                        declaration,
+                        "the array's element type is established here",
+                    ));
+                }
+                self.emit(
+                    ResolvedStatement::ArraySet {
+                        slot,
+                        index: Box::new(index),
+                        value,
+                        index_span,
+                    },
+                    span,
+                );
+                return Ok(());
+            }
             let members = expected_type.tuple_elements().ok_or_else(|| {
                 Diagnostic::new(
                     DiagnosticKind::TypeMismatch,
                     index_span,
-                    "indexed assignment currently supports tuple bindings only",
+                    "indexed assignment requires a tuple or fixed array binding",
                 )
-                .with_help("use var tuple = (...); or replace a non-tuple collection as a whole")
+                .with_help(
+                    "use a mutable tuple or fixed array; replace another collection as a whole",
+                )
             })?;
             let mut literal = index_expression.root();
             while let ExpressionKind::Group { expression } = index_expression.nodes()[literal].kind
@@ -1229,7 +1275,7 @@ impl<'a> Resolver<'a> {
                 literal = expression;
             }
             let element = match &index_expression.nodes()[literal].kind {
-                ExpressionKind::Integer(n) if *n >= 0 => usize::try_from(*n)
+                ExpressionKind::Integer(n) if index_is_literal && *n >= 0 => usize::try_from(*n)
                     .ok()
                     .and_then(|n| members.get(n).map(|member| (n, member.clone()))),
                 _ => None,
@@ -2109,11 +2155,13 @@ fn resolve_expression(
             ExpressionKind::Record {
                 name,
                 name_span,
+                base,
                 fields,
             } => {
                 let kind =
                     nominal::lookup(layouts, crate::types::NominalKind::Record, name, *name_span)?;
-                let operation = records::constructor(&kind, fields, &types, &syntax, node.span)?;
+                let operation =
+                    records::constructor(&kind, *base, fields, &types, &syntax, node.span)?;
                 node_metadata.insert(index, operation);
                 (kind, None)
             }
@@ -2503,9 +2551,9 @@ fn resolve_expression(
                         || arguments.iter().any(|a| a.label.is_some())
                     {
                         let arity = match operation {
-                            BigIntTupleIntrinsic::DivMod | BigIntTupleIntrinsic::ExtendedGcd => {
-                                "two"
-                            }
+                            BigIntTupleIntrinsic::DivMod
+                            | BigIntTupleIntrinsic::FloorDivMod
+                            | BigIntTupleIntrinsic::ExtendedGcd => "two",
                             BigIntTupleIntrinsic::Crt => "four",
                         };
                         return Err(Diagnostic::new(
@@ -3066,9 +3114,7 @@ pub(crate) fn require_type(
         Ok(())
     } else {
         let error = type_mismatch(span, &expected, &found);
-        if let (Some(expected), Some(found)) =
-            (expected.nominal_declaration(), found.nominal_declaration())
-        {
+        if let Some((expected, found)) = expected.distinct_nominal_declarations(&found) {
             return Err(error
                 .with_related(expected, "the expected type is declared here")
                 .with_related(found, "the actual type is declared here"));

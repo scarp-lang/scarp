@@ -181,10 +181,11 @@ fn forward_cell(operation: TensorMathUnary, x: f64, span: Span) -> Result<Finite
     finite_number(value, span)
 }
 
-fn derivative(
+fn weighted_derivative(
     operation: TensorMathUnary,
     x: f64,
     forward: f64,
+    g: f64,
     span: Span,
 ) -> Result<f64, Diagnostic> {
     let value = match operation {
@@ -215,13 +216,15 @@ fn derivative(
         TensorMathUnary::Sin => x.cos(),
         TensorMathUnary::Cos => -x.sin(),
         TensorMathUnary::Atan => {
-            if x.abs() > 1.0 {
-                let inverse = 1.0 / x;
-                let square = inverse * inverse;
-                square / (1.0 + square)
+            let magnitude = x.abs();
+            return Ok(if magnitude > 1.0 {
+                let inverse = 1.0 / magnitude;
+                // Keep the weight in the numerator before dividing twice:
+                // squaring the reciprocal first can round to zero.
+                ((g / magnitude) / magnitude) / (1.0 + inverse * inverse)
             } else {
-                1.0 / (1.0 + x * x)
-            }
+                g / (1.0 + x * x)
+            });
         }
         TensorMathUnary::Asinh => {
             // hypot avoids x*x overflow for very large finite x.
@@ -250,7 +253,10 @@ fn derivative(
             if x == 0.0 {
                 return Err(domain(span, "tensor reciprocal requires nonzero input"));
             }
-            -forward / x
+            // Both divides move in the same direction in magnitude. A
+            // nonfinite first quotient when |x| < 1 is a true overflow.
+            let magnitude = x.abs();
+            return Ok((-g / magnitude) / magnitude);
         }
         TensorMathUnary::Swish => {
             let s = sigmoid(x);
@@ -271,12 +277,13 @@ fn derivative(
             }
         }
         TensorMathUnary::Softsign => {
-            let reciprocal = 1.0 / (1.0 + x.abs());
-            reciprocal * reciprocal
+            let denominator = 1.0 + x.abs();
+            return Ok((g / denominator) / denominator);
         }
         TensorMathUnary::Gelu => gelu_derivative(x),
     };
-    finite_number(value, span).map(FiniteFloat::get)
+    let derivative = finite_number(value, span)?.get();
+    Ok(g * derivative)
 }
 
 /// Apply one additional shape-preserving mathematical operation.
@@ -335,8 +342,8 @@ pub(crate) fn math_unary_backward_with_budget(
             output.push(finite_number(0.0, span)?);
             continue;
         }
-        let local = derivative(operation, x, forward, span)?;
-        output.push(finite_number(g * local, span)?);
+        let weighted = weighted_derivative(operation, x, forward, g, span)?;
+        output.push(finite_number(weighted, span)?);
     }
     finish(output, input.shape())
 }

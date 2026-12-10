@@ -12,7 +12,7 @@ use crate::{
     value::{finite_number, NumericTensor, MAX_TENSOR_RANK, MAX_VECTOR_LENGTH},
 };
 
-use super::{finish, TensorLimits};
+use super::{embedding::LookupIndices, finish, TensorLimits};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SegmentReduction {
@@ -27,7 +27,7 @@ fn shape_error(message: &str) -> Diagnostic {
 
 fn geometry(
     input: &NumericTensor,
-    segment_ids: &[usize],
+    segment_ids: LookupIndices<'_>,
     segments: usize,
 ) -> Result<(usize, usize), Diagnostic> {
     if input.rank() == 0 {
@@ -44,19 +44,28 @@ fn geometry(
     if segments > MAX_VECTOR_LENGTH {
         return Err(shape_error("segment count exceeds its bound"));
     }
-    if let Some(&id) = segment_ids.iter().find(|&&id| id >= segments) {
-        return Err(Diagnostic::new(
-            DiagnosticKind::VectorIndex,
-            Span::default(),
-            format!("segment id {id} is outside segment count {segments}"),
-        ));
+    for row in 0..rows {
+        if segment_ids
+            .checked_at(row)
+            .map_or(true, |id| id >= segments)
+        {
+            let id = segment_ids.display_index(row);
+            return Err(Diagnostic::new(
+                DiagnosticKind::VectorIndex,
+                Span::default(),
+                format!("segment id {id} is outside segment count {segments}"),
+            ));
+        }
     }
     let row_width = crate::value::tensor_element_count(&input.shape()[1..])
         .ok_or_else(|| length_error(Span::default()))?;
     Ok((rows, row_width))
 }
 
-fn segment_counts(segment_ids: &[usize], segments: usize) -> Result<Vec<usize>, Diagnostic> {
+fn segment_counts(
+    segment_ids: LookupIndices<'_>,
+    segments: usize,
+) -> Result<Vec<usize>, Diagnostic> {
     // Segment counts are bounded metadata rather than numerical tensor payload.
     // Reserve fallibly so a host cannot turn a valid bounded request into an
     // allocation panic. The segment-count ceiling limits this buffer to 512 KiB
@@ -70,20 +79,72 @@ fn segment_counts(segment_ids: &[usize], segments: usize) -> Result<Vec<usize>, 
         )
     })?;
     counts.resize(segments, 0);
-    for &id in segment_ids {
-        counts[id] += 1;
+    for row in 0..segment_ids.len() {
+        counts[segment_ids.at(row)] += 1;
     }
     Ok(counts)
 }
 
-fn output_shape(
-    input: &NumericTensor,
+/// Stable row groups built in linear time. The converted end counters
+/// become starts as reverse iteration fills each group; visiting the
+/// resulting slices retains the original ascending input-row order.
+struct RowGroups {
+    starts: Vec<usize>,
+    rows: Vec<usize>,
+}
+
+impl RowGroups {
+    fn new(mut counts: Vec<usize>, ids: LookupIndices<'_>) -> Result<Self, Diagnostic> {
+        let mut previous_end = 0;
+        for count in &mut counts {
+            previous_end += *count;
+            *count = previous_end;
+        }
+        debug_assert_eq!(previous_end, ids.len());
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(ids.len()).map_err(|_| {
+            Diagnostic::new(
+                DiagnosticKind::VectorAllocation,
+                Span::default(),
+                "cannot reserve bounded segment row metadata",
+            )
+        })?;
+        rows.resize(ids.len(), 0);
+        for row in (0..ids.len()).rev() {
+            let id = ids.at(row);
+            counts[id] -= 1;
+            rows[counts[id]] = row;
+        }
+        Ok(Self {
+            starts: counts,
+            rows,
+        })
+    }
+
+    fn for_segment(&self, index: usize) -> &[usize] {
+        let start = self.starts[index];
+        let end = self
+            .starts
+            .get(index + 1)
+            .copied()
+            .unwrap_or(self.rows.len());
+        &self.rows[start..end]
+    }
+}
+
+pub(crate) fn output_shape(
+    axes: &[usize],
     segments: usize,
 ) -> Result<[usize; MAX_TENSOR_RANK], Diagnostic> {
+    if axes.is_empty() || axes.len() > MAX_TENSOR_RANK {
+        return Err(shape_error(
+            "segment reduction requires a bounded leading tensor axis",
+        ));
+    }
     let mut shape = [0; MAX_TENSOR_RANK];
-    shape[..input.rank()].copy_from_slice(input.shape());
+    shape[..axes.len()].copy_from_slice(axes);
     shape[0] = segments;
-    crate::value::tensor_element_count(&shape[..input.rank()])
+    crate::value::tensor_element_count(&shape[..axes.len()])
         .ok_or_else(|| length_error(Span::default()))?;
     Ok(shape)
 }
@@ -96,18 +157,24 @@ pub fn segment_reduce(
     limits: TensorLimits,
 ) -> Result<NumericTensor, Diagnostic> {
     let mut budget = limits.budget();
-    segment_reduce_with_budget(operation, input, segment_ids, segments, &mut budget)
+    segment_reduce_with_budget(
+        operation,
+        input,
+        LookupIndices::Host(segment_ids),
+        segments,
+        &mut budget,
+    )
 }
 
 pub(crate) fn segment_reduce_with_budget(
     operation: SegmentReduction,
     input: &NumericTensor,
-    segment_ids: &[usize],
+    segment_ids: LookupIndices<'_>,
     segments: usize,
     budget: &mut Budget,
 ) -> Result<NumericTensor, Diagnostic> {
     let (rows, row_width) = geometry(input, segment_ids, segments)?;
-    let shape = output_shape(input, segments)?;
+    let shape = output_shape(input.shape(), segments)?;
     let output_count = segments
         .checked_mul(row_width)
         .ok_or_else(|| length_error(Span::default()))?;
@@ -124,17 +191,24 @@ pub(crate) fn segment_reduce_with_budget(
     )?;
     let zero = finite_number(0.0, Span::default())?;
     let mut output = buffer(output_count, budget, Span::default())?;
+    // With no output cells there are no row reductions or row indices to
+    // construct. The validation and existing work charge have already run.
+    if output_count == 0 {
+        return finish(output, &shape[..input.rank()]);
+    }
+    let groups = RowGroups::new(counts, segment_ids)?;
     match operation {
         SegmentReduction::Sum | SegmentReduction::Mean => {
             output.resize(output_count, zero);
             for segment in 0..segments {
+                let members = groups.for_segment(segment);
                 for cell in 0..row_width {
-                    let terms = (0..rows)
-                        .filter(|&row| segment_ids[row] == segment)
-                        .map(|row| Ok(input.cells()[row * row_width + cell].get()));
+                    let terms = members
+                        .iter()
+                        .map(|&row| Ok(input.cells()[row * row_width + cell].get()));
                     let mut value = compensated(terms, Span::default())?;
-                    if operation == SegmentReduction::Mean && counts[segment] != 0 {
-                        value /= counts[segment] as f64;
+                    if operation == SegmentReduction::Mean && !members.is_empty() {
+                        value /= members.len() as f64;
                     }
                     output[segment * row_width + cell] = finite_number(value, Span::default())?;
                 }
@@ -142,15 +216,14 @@ pub(crate) fn segment_reduce_with_budget(
         }
         SegmentReduction::Maximum => {
             for segment in 0..segments {
-                let first_row = (0..rows)
-                    .find(|&row| segment_ids[row] == segment)
+                let (&first_row, more) = groups
+                    .for_segment(segment)
+                    .split_first()
                     .expect("validated nonempty segment");
                 for cell in 0..row_width {
                     let mut best = input.cells()[first_row * row_width + cell].get();
-                    for (row, &id) in segment_ids.iter().enumerate().skip(first_row + 1) {
-                        if id == segment {
-                            best = best.max(input.cells()[row * row_width + cell].get());
-                        }
+                    for &row in more {
+                        best = best.max(input.cells()[row * row_width + cell].get());
                     }
                     output.push(finite_number(best, Span::default())?);
                 }
@@ -172,7 +245,7 @@ pub fn segment_reduce_backward(
     segment_reduce_backward_with_budget(
         operation,
         input,
-        segment_ids,
+        LookupIndices::Host(segment_ids),
         segments,
         upstream,
         &mut budget,
@@ -182,13 +255,13 @@ pub fn segment_reduce_backward(
 pub(crate) fn segment_reduce_backward_with_budget(
     operation: SegmentReduction,
     input: &NumericTensor,
-    segment_ids: &[usize],
+    segment_ids: LookupIndices<'_>,
     segments: usize,
     upstream: &NumericTensor,
     budget: &mut Budget,
 ) -> Result<NumericTensor, Diagnostic> {
     let (rows, row_width) = geometry(input, segment_ids, segments)?;
-    let expected = output_shape(input, segments)?;
+    let expected = output_shape(input.shape(), segments)?;
     if upstream.shape() != &expected[..input.rank()] {
         return Err(shape_error(
             "segment backward requires exact forward output shape",
@@ -208,10 +281,13 @@ pub(crate) fn segment_reduce_backward_with_budget(
     let zero = finite_number(0.0, Span::default())?;
     let mut output = buffer(input.len(), budget, Span::default())?;
     output.resize(input.len(), zero);
+    if row_width == 0 {
+        return finish(output, input.shape());
+    }
     match operation {
         SegmentReduction::Sum | SegmentReduction::Mean => {
             for row in 0..rows {
-                let segment = segment_ids[row];
+                let segment = segment_ids.at(row);
                 let factor = if operation == SegmentReduction::Mean && counts[segment] != 0 {
                     1.0 / counts[segment] as f64
                 } else {
@@ -226,20 +302,20 @@ pub(crate) fn segment_reduce_backward_with_budget(
             }
         }
         SegmentReduction::Maximum => {
+            let groups = RowGroups::new(counts, segment_ids)?;
             for segment in 0..segments {
-                let first_row = (0..rows)
-                    .find(|&row| segment_ids[row] == segment)
+                let (&first_row, more) = groups
+                    .for_segment(segment)
+                    .split_first()
                     .expect("validated nonempty segment");
                 for cell in 0..row_width {
                     let mut selected = first_row;
                     let mut best = input.cells()[first_row * row_width + cell].get();
-                    for (row, &id) in segment_ids.iter().enumerate().skip(first_row + 1) {
-                        if id == segment {
-                            let value = input.cells()[row * row_width + cell].get();
-                            if value > best {
-                                best = value;
-                                selected = row;
-                            }
+                    for &row in more {
+                        let value = input.cells()[row * row_width + cell].get();
+                        if value > best {
+                            best = value;
+                            selected = row;
                         }
                     }
                     output[selected * row_width + cell] =

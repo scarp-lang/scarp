@@ -323,3 +323,83 @@ fn generated_small_bilinear_resizes_are_finite_and_shape_correct() {
         }
     }
 }
+
+#[test]
+fn forward_linear_interpolates_opposite_wide_endpoints_without_overflow() {
+    let max = f64::MAX;
+    for endpoints in [[-max, max], [max, -max]] {
+        let input = NumericTensor::new(&endpoints, &[2]).unwrap();
+        let result = resize_linear(&input, 5, true, LIMITS).unwrap();
+        let expected = [
+            endpoints[0],
+            endpoints[0] * 0.5,
+            0.0,
+            endpoints[1] * 0.5,
+            endpoints[1],
+        ];
+        for (cell, value) in result.cells().iter().zip(expected) {
+            assert_eq!(cell.get(), value);
+        }
+        let result = resize_linear(&input, 4, false, LIMITS).unwrap();
+        let expected = [
+            endpoints[0],
+            endpoints[0] * 0.5,
+            endpoints[1] * 0.5,
+            endpoints[1],
+        ];
+        for (cell, value) in result.cells().iter().zip(expected) {
+            assert_eq!(cell.get(), value);
+        }
+    }
+}
+
+#[test]
+fn forward_bilinear_interpolates_wide_corners_in_both_axes() {
+    let max = f64::MAX;
+    let input = NumericTensor::new(&[-max, max, max, -max], &[2, 2]).unwrap();
+    let result = resize_bilinear(&input, 3, 3, true, LIMITS).unwrap();
+    let expected = [-max, 0.0, max, 0.0, 0.0, 0.0, max, 0.0, -max];
+    assert_eq!(
+        result.cells().iter().map(|v| v.get()).collect::<Vec<_>>(),
+        expected
+    );
+
+    let input = NumericTensor::new(&[-max, max], &[2, 1]).unwrap();
+    let result = resize_bilinear(&input, 5, 1, true, LIMITS).unwrap();
+    let expected = [-max, -max * 0.5, 0.0, max * 0.5, max];
+    assert_eq!(
+        result.cells().iter().map(|v| v.get()).collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test]
+fn empty_forward_resizes_do_not_evaluate_inactive_axes_or_prefix_products() {
+    let m = scarp::value::MAX_VECTOR_LENGTH;
+    let quota = TensorLimits {
+        max_steps: 0,
+        max_vector_bytes: 0,
+    };
+    let input = NumericTensor::new(&[], &[m, m, 0]).unwrap();
+    assert_eq!(
+        resize_linear(&input, 0, false, quota).unwrap().shape(),
+        &[m, m, 0]
+    );
+    let input = NumericTensor::new(&[], &[0, 2]).unwrap();
+    assert_eq!(
+        resize_bilinear(&input, 4, 0, false, quota).unwrap().shape(),
+        &[4, 0]
+    );
+    let input = NumericTensor::new(&[], &[m, m, 0, 2]).unwrap();
+    assert_eq!(
+        resize_bilinear(&input, 4, 0, false, quota).unwrap().shape(),
+        &[m, m, 4, 0]
+    );
+    let input = NumericTensor::new(&[], &[0, 2]).unwrap();
+    assert_eq!(
+        resize_bilinear(&input, 4, 2, false, LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::NumericDomain
+    );
+}

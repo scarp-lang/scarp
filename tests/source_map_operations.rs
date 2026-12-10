@@ -191,3 +191,24 @@ fn removing_boundary_keys_keeps_canonical_order_and_prior_snapshot() {
     "#;
     scarp::run(source, &mut Vec::new()).unwrap();
 }
+
+#[test]
+fn insert_after_owned_removal_matches_shared_copy_at_sorted_boundaries() {
+    let source = r#"
+        bind original = [map: "a": [list: "水"], "b": [list: "old"], "z": [list: "끝"]];
+        bind beginning = map_set(
+            map_remove([map: "a": [list: "水"], "b": [list: "old"], "z": [list: "끝"]], "b"),
+            "", [list: "first"]);
+        bind ending = map_set(
+            map_remove([map: "a": [list: "水"], "b": [list: "old"], "z": [list: "끝"]], "b"),
+            "λ", [list: "last"]);
+        bind shared = map_remove(original, "b");
+        print(beginning == map_set(shared, "", [list: "first"]),
+              ending == map_set(shared, "λ", [list: "last"]));
+        print(map_keys(beginning), map_keys(ending), map_get_or(original, "b", [list: "absent"]));
+    "#;
+    assert_eq!(
+        run(source),
+        "true true\n[list: \"\", \"a\", \"z\"] [list: \"a\", \"z\", \"λ\"] [list: \"old\"]\n"
+    );
+}

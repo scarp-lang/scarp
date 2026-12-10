@@ -59,21 +59,100 @@ impl BigInt {
     ) -> Result<Self, Diagnostic> {
         validate_selection(n, k, span)?;
         let k = k.min(n - k) as u64;
-        // C(n,k) >= C(2k,k) >= 2^k after symmetry. A conservative
-        // decimal bound cheaply rejects unrepresentably large selections.
-        let lower_digits = k * 3 / 10 + 1;
-        budget.check_bigint_digits(usize::try_from(lower_digits).unwrap_or(usize::MAX), span)?;
+        selection_digit_bound(k, budget, span)?;
         let mut result = buffer(1, budget, span)?;
         result.push(1);
-        let base = n as u64 - k;
-        for i in 1..=k {
-            budget.charge(1, span)?;
-            let numerator = base + i;
-            let common = bounded_word_gcd(numerator, i, budget, span)?;
-            let divisor = i / common;
-            // C(base+i,i) is integral. After reducing numerator and
-            // denominator to coprime words, divisor divides the old
-            // C(base+i-1,i-1) exactly, before any multiplication.
+        multiply_by_binomial(&mut result, n as u64, k, budget, span)?;
+        finish(result, false, budget, span)
+    }
+
+    /// Count words with prescribed nonnegative multiplicities.
+    pub(crate) fn multinomial(
+        groups: &[i64],
+        budget: &mut Budget,
+        span: Span,
+    ) -> Result<Self, Diagnostic> {
+        // Validate the whole input before forming any potentially large
+        // exact count. Charge for both linear passes, including empty groups.
+        budget.charge((groups.len() as u64) * 2, span)?;
+        let mut total = 0_i64;
+        let mut largest = (0_i64, None);
+        for (index, &count) in groups.iter().enumerate() {
+            if count < 0 {
+                return Err(domain(
+                    span,
+                    "bigint_multinomial requires nonnegative counts",
+                ));
+            }
+            total = total.checked_add(count).ok_or_else(|| {
+                domain(
+                    span,
+                    "bigint_multinomial total must fit a nonnegative integer",
+                )
+            })?;
+            if count > largest.0 {
+                largest = (count, Some(index));
+            }
+        }
+        if largest.0 == total {
+            return Self::from_integer(1, budget, span);
+        }
+        // Put the largest group first: thereafter the growing prefix
+        // dominates each inserted group so the sum of the symmetric
+        // binomial loop lengths is exactly total - largest.
+        selection_digit_bound((total - largest.0) as u64, budget, span)?;
+        let mut prefix = largest.0 as u64;
+        let mut result = buffer(1, budget, span)?;
+        result.push(1);
+        for (index, &count) in groups.iter().enumerate() {
+            if count == 0 || largest.1 == Some(index) {
+                continue;
+            }
+            let k = count as u64;
+            prefix += k; // bounded by the validated total.
+            multiply_by_binomial(&mut result, prefix, k, budget, span)?;
+        }
+        finish(result, false, budget, span)
+    }
+
+    /// The nth Catalan number, without forming C(2n,n) or a factorial.
+    pub(crate) fn catalan(n: i64, budget: &mut Budget, span: Span) -> Result<Self, Diagnostic> {
+        let n = u64::try_from(n)
+            .map_err(|_| domain(span, "bigint_catalan requires a nonnegative index"))?;
+        if n < 2 {
+            return Self::from_integer(1, budget, span);
+        }
+
+        // C(4)=14, and C(i)/C(i-1) >= 3 for i >= 5. Since 3^20 > 10^9,
+        // floor(9*(n-4)/20)+2 is a conservative digit bound for n >= 4.
+        // Evaluate the bound at full word width before forming 4*i-2.
+        let lower = if n >= 4 {
+            u128::from(n - 4) * 9 / 20 + 2
+        } else {
+            1
+        };
+        let lower = usize::try_from(lower).unwrap_or(usize::MAX);
+        budget.check_bigint_digits(lower, span)?;
+        let minimum_payload = lower
+            .div_ceil(9)
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| allocation(span))?;
+        budget.check_bigint_allocation(minimum_payload, span)?;
+
+        // Passing the digit ceiling above implies n < 2^32 on every
+        // supported host. Neither denominator nor numerator can overflow.
+        let mut result = buffer(1, budget, span)?;
+        result.push(1);
+        for i in 2..=n {
+            budget.charge(4, span)?;
+            let denominator = i + 1;
+            let numerator = 4 * i - 2;
+            // gcd(4*i-2,i+1) = gcd(6,i+1). Cancel these word factors
+            // first. Integrality then forces the residual denominator
+            // to divide the old Catalan number, not the larger product.
+            let common = (if denominator % 2 == 0 { 2 } else { 1 })
+                * if denominator % 3 == 0 { 3 } else { 1 };
+            let divisor = denominator / common;
             if divisor != 1 {
                 divide_selection_limb_buffer(&mut result, divisor, budget, span)?;
             }
@@ -81,6 +160,127 @@ impl BigInt {
             budget.check_bigint_digits(digits(&result), span)?;
         }
         finish(result, false, budget, span)
+    }
+
+    /// Number of permutations of n distinct items that move every item.
+    pub(crate) fn derangements(
+        n: i64,
+        budget: &mut Budget,
+        span: Span,
+    ) -> Result<Self, Diagnostic> {
+        let n = u64::try_from(n)
+            .map_err(|_| domain(span, "derangements require a nonnegative index"))?;
+        if n <= 2 {
+            return Self::from_integer(i64::from(n != 1), budget, span);
+        }
+
+        // D(n) = (n - 1)(D(n - 1) + D(n - 2)), and D(4) = 9.
+        // For n >= 4, D(n) >= 9*4^(n-4); since 4^5 > 10^3,
+        // floor(3*(n-4)/5)+1 lower-bounds the decimal digit count.
+        let lower = u128::from(n.saturating_sub(4)) * 3 / 5 + 1;
+        let lower = usize::try_from(lower).unwrap_or(usize::MAX);
+        budget.check_bigint_digits(lower, span)?;
+        budget.check_bigint_allocation(
+            lower
+                .div_ceil(9)
+                .checked_mul(std::mem::size_of::<u32>())
+                .ok_or_else(|| allocation(span))?,
+            span,
+        )?;
+        budget.charge(n - 2, span)?;
+
+        // Equivalent single-row recurrence D(i) = i*D(i-1) + (-1)^i.
+        // D(i) increases for i >= 2, so no completed intermediate is
+        // bigger than the answer. No factorial or signed BigInt temporary
+        // is constructed; the work and reallocations are budgeted.
+        let mut limbs = buffer(1, budget, span)?;
+        limbs.push(1);
+        for i in 3..=n {
+            multiply_selection_limb_buffer(&mut limbs, i, budget, span)?;
+            if i % 2 == 0 {
+                // The low limb of this even product is even because BASE
+                // is even, so adding one cannot carry out of it.
+                limbs[0] += 1;
+            } else {
+                // The product is positive. Borrow across any zero limbs,
+                // paying for the scan before modifying the magnitude.
+                budget.charge(limbs.len() as u64, span)?;
+                subtract_one(&mut limbs);
+            }
+            budget.check_bigint_digits(digits(&limbs), span)?;
+        }
+        finish(limbs, false, budget, span)
+    }
+
+    /// Choose fixed positions, then derange only the remaining positions.
+    pub(crate) fn fixed_point_permutations(
+        n: i64,
+        fixed: i64,
+        budget: &mut Budget,
+        span: Span,
+        [n_span, fixed_span]: [Span; 2],
+    ) -> Result<Self, Diagnostic> {
+        if n < 0 {
+            return Err(domain(
+                n_span,
+                "fixed-point permutations require nonnegative n",
+            ));
+        }
+        if fixed < 0 || fixed > n {
+            return Err(domain(
+                fixed_span,
+                "fixed-point permutations require 0 <= fixed <= n",
+            ));
+        }
+        let displaced = n - fixed;
+        match (fixed, displaced) {
+            (0, _) => Self::derangements(n, budget, n_span),
+            (_, 0) => Self::from_integer(1, budget, span),
+            (_, 1) => Self::from_integer(0, budget, span),
+            (_, 2) => Self::binomial(n, 2, budget, span),
+            _ => {
+                let derangements = Self::derangements(displaced, budget, span)?;
+                let choices = Self::binomial(n, fixed, budget, span)?;
+                multiply(&derangements, &choices, budget, span)
+            }
+        }
+    }
+
+    /// Count partitions of a labeled set into unordered nonempty lists.
+    pub(crate) fn lah(
+        n: i64,
+        k: i64,
+        budget: &mut Budget,
+        span: Span,
+        [n_span, k_span]: [Span; 2],
+    ) -> Result<Self, Diagnostic> {
+        if n < 0 {
+            return Err(domain(n_span, "Lah numbers require nonnegative n"));
+        }
+        if k < 0 || k > n {
+            return Err(domain(k_span, "Lah numbers require 0 <= k <= n"));
+        }
+        if n == k {
+            return Self::from_integer(1, budget, span);
+        }
+        if k == 0 {
+            return Self::from_integer(0, budget, span);
+        }
+        let (n, k) = (n as u64, k as u64);
+        // Permute all elements, cut into k lists, then divide by the
+        // k! orders of those lists. Cancel k! before touching the limbs.
+        // Each of the n-k remaining factors is >=2, so this shared
+        // lower bound applies even when the binomial factor equals one.
+        budget.charge(n - k, span)?;
+        selection_digit_bound(n - k, budget, span)?;
+        let mut limbs = buffer(1, budget, span)?;
+        limbs.push(1);
+        multiply_by_binomial(&mut limbs, n - 1, (k - 1).min(n - k), budget, span)?;
+        for factor in k + 1..=n {
+            multiply_selection_limb_buffer(&mut limbs, factor, budget, span)?;
+            budget.check_bigint_digits(digits(&limbs), span)?;
+        }
+        finish(limbs, false, budget, span)
     }
 
     pub(crate) fn permutation(
@@ -286,6 +486,38 @@ fn bounded_word_gcd(
     Ok(a)
 }
 
+fn selection_digit_bound(k: u64, budget: &mut Budget, span: Span) -> Result<(), Diagnostic> {
+    // C(n,k) >= C(2k,k) >= 2^k after symmetry. For a product,
+    // the factors' exponents add before applying the decimal bound.
+    let lower_digits = u128::from(k) * 3 / 10 + 1;
+    budget.check_bigint_digits(usize::try_from(lower_digits).unwrap_or(usize::MAX), span)
+}
+
+/// Multiply an exact existing product by C(n,k), with k <= n-k.
+fn multiply_by_binomial(
+    result: &mut Vec<u32>,
+    n: u64,
+    k: u64,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    let base = n - k;
+    for i in 1..=k {
+        budget.charge(1, span)?;
+        let numerator = base + i;
+        let common = bounded_word_gcd(numerator, i, budget, span)?;
+        let divisor = i / common;
+        // After canceling coprime words, the divisor divides the
+        // previous C(base+i-1,i-1), hence also the running product.
+        if divisor != 1 {
+            divide_selection_limb_buffer(result, divisor, budget, span)?;
+        }
+        multiply_selection_limb_buffer(result, numerator / common, budget, span)?;
+        budget.check_bigint_digits(digits(result), span)?;
+    }
+    Ok(())
+}
+
 fn divide_selection_limb_buffer(
     limbs: &mut Vec<u32>,
     divisor: u64,
@@ -362,6 +594,18 @@ fn multiply_selection_limb_buffer(
         carry /= radix;
     }
     Ok(())
+}
+
+fn subtract_one(limbs: &mut Vec<u32>) {
+    for limb in limbs.iter_mut() {
+        if *limb == 0 {
+            *limb = (BASE - 1) as u32;
+        } else {
+            *limb -= 1;
+            break;
+        }
+    }
+    normalize(limbs);
 }
 
 fn range_product(lo: i64, hi: i64, budget: &mut Budget, span: Span) -> Result<BigInt, Diagnostic> {

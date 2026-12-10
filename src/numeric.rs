@@ -157,6 +157,7 @@ pub enum Builtin {
     BigIntToText,
     BigIntGcd,
     BigIntJacobi,
+    BigIntKronecker,
     BigIntLcm,
     BigIntSqrt,
     BigIntPowMod,
@@ -192,11 +193,22 @@ pub enum Builtin {
     BigIntIsPrime,
     BigIntIsProbablePrime,
     BigIntFactorial,
+    BigIntFactorialPrimeValuation,
     BigIntRoot,
     BigIntFibonacci,
     BigIntFibonacciMod,
     BigIntNextPrime,
     BigIntBinomial,
+    BigIntStirlingSecond,
+    BigIntCatalan,
+    BigIntDerangements,
+    BigIntPartitions,
+    BigIntBell,
+    BigIntLah,
+    BigIntInversionCount,
+    BigIntMultinomial,
+    BigIntFixedPointPermutations,
+    BigIntBinomialPrimeValuation,
     BigIntPermutation,
     BigIntIsPerfectSquare,
     BigIntIsPowerOfTwo,
@@ -250,6 +262,7 @@ impl Builtin {
             "bigint_to_text" => Self::BigIntToText,
             "bigint_gcd" => Self::BigIntGcd,
             "bigint_jacobi" => Self::BigIntJacobi,
+            "bigint_kronecker" => Self::BigIntKronecker,
             "bigint_lcm" => Self::BigIntLcm,
             "bigint_sqrt" => Self::BigIntSqrt,
             "bigint_pow_mod" => Self::BigIntPowMod,
@@ -275,11 +288,22 @@ impl Builtin {
             "bigint_is_prime" => Self::BigIntIsPrime,
             "bigint_is_probable_prime" => Self::BigIntIsProbablePrime,
             "bigint_factorial" => Self::BigIntFactorial,
+            "bigint_factorial_prime_valuation" => Self::BigIntFactorialPrimeValuation,
             "bigint_root" => Self::BigIntRoot,
             "bigint_fibonacci" => Self::BigIntFibonacci,
             "bigint_fibonacci_mod" => Self::BigIntFibonacciMod,
             "bigint_next_prime" => Self::BigIntNextPrime,
             "bigint_binomial" => Self::BigIntBinomial,
+            "bigint_stirling_second" => Self::BigIntStirlingSecond,
+            "bigint_catalan" => Self::BigIntCatalan,
+            "bigint_derangements" => Self::BigIntDerangements,
+            "bigint_partitions" => Self::BigIntPartitions,
+            "bigint_bell" => Self::BigIntBell,
+            "bigint_lah" => Self::BigIntLah,
+            "bigint_inversion_count" => Self::BigIntInversionCount,
+            "bigint_multinomial" => Self::BigIntMultinomial,
+            "bigint_fixed_point_permutations" => Self::BigIntFixedPointPermutations,
+            "bigint_binomial_prime_valuation" => Self::BigIntBinomialPrimeValuation,
             "bigint_permutation" => Self::BigIntPermutation,
             "bigint_is_perfect_square" => Self::BigIntIsPerfectSquare,
             "bigint_is_power_of_two" => Self::BigIntIsPowerOfTwo,
@@ -465,9 +489,21 @@ impl Builtin {
             | Self::BigIntLog2
             | Self::BigIntIsPrime
             | Self::BigIntIsProbablePrime => &[ValueType::BigInt],
-            Self::BigIntFactorial | Self::BigIntFibonacci => &[Integer],
+            Self::BigIntFactorial
+            | Self::BigIntFibonacci
+            | Self::BigIntCatalan
+            | Self::BigIntDerangements
+            | Self::BigIntPartitions
+            | Self::BigIntBell => &[Integer],
+            Self::BigIntMultinomial => &[ValueType::Integers],
             Self::BigIntFibonacciMod => &[Integer, ValueType::BigInt],
-            Self::BigIntBinomial | Self::BigIntPermutation => &[Integer, Integer],
+            Self::BigIntBinomial
+            | Self::BigIntStirlingSecond
+            | Self::BigIntPermutation
+            | Self::BigIntFixedPointPermutations
+            | Self::BigIntLah
+            | Self::BigIntInversionCount => &[Integer, Integer],
+            Self::BigIntBinomialPrimeValuation => &[ValueType::BigInt, ValueType::BigInt, Integer],
             Self::BigIntRatioCmp => &[ValueType::BigInt; 4],
             Self::BigIntMin | Self::BigIntMax | Self::BigIntModInverse => {
                 &[ValueType::BigInt, ValueType::BigInt]
@@ -477,7 +513,9 @@ impl Builtin {
             | Self::BigIntIsPowerOfTwo
             | Self::BigIntReverse
             | Self::BigIntIsPalindrome => &[ValueType::BigInt],
-            Self::BigIntPow | Self::BigIntRoot => &[ValueType::BigInt, Integer],
+            Self::BigIntPow | Self::BigIntRoot | Self::BigIntFactorialPrimeValuation => {
+                &[ValueType::BigInt, Integer]
+            }
             Self::BigIntPowMod => &[ValueType::BigInt, Integer, ValueType::BigInt],
             Self::BigIntPowBig => &[ValueType::BigInt, ValueType::BigInt],
             Self::BigIntPowModBig => &[ValueType::BigInt, ValueType::BigInt, ValueType::BigInt],
@@ -488,7 +526,7 @@ impl Builtin {
             }
             Self::BigIntNot => &[ValueType::BigInt],
             Self::BigIntShl | Self::BigIntShr => &[ValueType::BigInt, Integer],
-            Self::BigIntGcd | Self::BigIntJacobi | Self::BigIntLcm => {
+            Self::BigIntGcd | Self::BigIntJacobi | Self::BigIntKronecker | Self::BigIntLcm => {
                 &[ValueType::BigInt, ValueType::BigInt]
             }
             Self::BigIntSqrt => &[ValueType::BigInt],
@@ -618,6 +656,8 @@ impl Builtin {
             | Self::BigIntShr => ValueType::BigInt,
             Self::BigIntBitLength
             | Self::BigIntJacobi
+            | Self::BigIntBinomialPrimeValuation
+            | Self::BigIntKronecker
             | Self::BigIntDigits
             | Self::BigIntDigitSum
             | Self::BigIntTrailingZeros
@@ -632,11 +672,21 @@ impl Builtin {
             | Self::BigIntIsPrime
             | Self::BigIntIsProbablePrime => ValueType::Boolean,
             Self::BigIntFactorial
+            | Self::BigIntFactorialPrimeValuation
             | Self::BigIntRoot
             | Self::BigIntFibonacci
             | Self::BigIntFibonacciMod
             | Self::BigIntNextPrime
             | Self::BigIntBinomial
+            | Self::BigIntStirlingSecond
+            | Self::BigIntCatalan
+            | Self::BigIntDerangements
+            | Self::BigIntPartitions
+            | Self::BigIntBell
+            | Self::BigIntLah
+            | Self::BigIntInversionCount
+            | Self::BigIntMultinomial
+            | Self::BigIntFixedPointPermutations
             | Self::BigIntPermutation
             | Self::BigIntReverse
             | Self::BigIntMin
@@ -772,6 +822,7 @@ impl Builtin {
                 | Self::BigIntToText
                 | Self::BigIntGcd
                 | Self::BigIntJacobi
+                | Self::BigIntKronecker
                 | Self::BigIntLcm
                 | Self::BigIntSqrt
                 | Self::BigIntPowMod
@@ -797,11 +848,22 @@ impl Builtin {
                 | Self::BigIntIsPrime
                 | Self::BigIntIsProbablePrime
                 | Self::BigIntFactorial
+                | Self::BigIntFactorialPrimeValuation
                 | Self::BigIntRoot
                 | Self::BigIntFibonacci
                 | Self::BigIntFibonacciMod
                 | Self::BigIntNextPrime
                 | Self::BigIntBinomial
+                | Self::BigIntStirlingSecond
+                | Self::BigIntCatalan
+                | Self::BigIntDerangements
+                | Self::BigIntPartitions
+                | Self::BigIntBell
+                | Self::BigIntLah
+                | Self::BigIntInversionCount
+                | Self::BigIntMultinomial
+                | Self::BigIntFixedPointPermutations
+                | Self::BigIntBinomialPrimeValuation
                 | Self::BigIntPermutation
                 | Self::BigIntIsPerfectSquare
                 | Self::BigIntIsPowerOfTwo
@@ -1571,6 +1633,7 @@ pub(crate) fn evaluate_with_spans(
         | Builtin::BigIntToText
         | Builtin::BigIntGcd
         | Builtin::BigIntJacobi
+        | Builtin::BigIntKronecker
         | Builtin::BigIntLcm
         | Builtin::BigIntSqrt
         | Builtin::BigIntPowMod
@@ -1596,11 +1659,22 @@ pub(crate) fn evaluate_with_spans(
         | Builtin::BigIntIsPrime
         | Builtin::BigIntIsProbablePrime
         | Builtin::BigIntFactorial
+        | Builtin::BigIntFactorialPrimeValuation
         | Builtin::BigIntRoot
         | Builtin::BigIntFibonacci
         | Builtin::BigIntFibonacciMod
         | Builtin::BigIntNextPrime
         | Builtin::BigIntBinomial
+        | Builtin::BigIntStirlingSecond
+        | Builtin::BigIntCatalan
+        | Builtin::BigIntDerangements
+        | Builtin::BigIntPartitions
+        | Builtin::BigIntBell
+        | Builtin::BigIntLah
+        | Builtin::BigIntInversionCount
+        | Builtin::BigIntMultinomial
+        | Builtin::BigIntFixedPointPermutations
+        | Builtin::BigIntBinomialPrimeValuation
         | Builtin::BigIntPermutation
         | Builtin::BigIntIsPerfectSquare
         | Builtin::BigIntIsPowerOfTwo

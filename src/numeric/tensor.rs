@@ -12,6 +12,7 @@ pub mod embedding;
 pub mod layout;
 pub mod linear;
 mod loss;
+pub mod masked_softmax;
 pub mod normalization;
 pub mod pairwise;
 pub mod reduction_ext;
@@ -41,19 +42,21 @@ pub(crate) use axis::{
 
 pub use advanced_math::{math_unary, math_unary_backward, TensorMathUnary};
 pub(crate) use advanced_math::{math_unary_backward_with_budget, math_unary_with_budget};
-pub use concatenate::{concatenate, concatenate_backward};
+pub use concatenate::{concatenate, concatenate_backward, stack_pair, stack_pair_backward};
 pub(crate) use concatenate::{
     concatenate_backward_with_budget, concatenate_shape, concatenate_with_budget,
+    stack_pair_backward_with_budget, stack_pair_with_budget, stack_shape,
 };
 pub use convolution::{
     avg_pool1d, avg_pool1d_backward, avg_pool2d, avg_pool2d_backward, conv1d, conv1d_backward,
-    conv2d, conv2d_backward, conv_transpose1d, max_pool1d, max_pool1d_backward, max_pool2d,
-    max_pool2d_backward,
+    conv2d, conv2d_backward, conv_transpose1d, conv_transpose1d_backward, max_pool1d,
+    max_pool1d_backward, max_pool2d, max_pool2d_backward,
 };
 pub(crate) use convolution::{
     avg_pool1d_backward_with_budget, avg_pool1d_with_budget, avg_pool2d_backward_with_budget,
     avg_pool2d_with_budget, conv1d_backward_with_budget, conv1d_shape, conv1d_with_budget,
-    conv2d_backward_with_budget, conv2d_shape, conv2d_with_budget, conv_transpose1d_with_budget,
+    conv2d_backward_with_budget, conv2d_shape, conv2d_with_budget,
+    conv_transpose1d_backward_with_budget, conv_transpose1d_with_budget,
     max_pool1d_backward_with_budget, max_pool1d_with_budget, max_pool2d_backward_with_budget,
     max_pool2d_with_budget,
 };

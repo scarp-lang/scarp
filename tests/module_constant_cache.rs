@@ -518,3 +518,61 @@ fn computed_text_uses_expansion_bytes_even_without_constant_references() {
         assert_eq!(&source[span.start..span.end], name);
     }
 }
+
+#[test]
+fn decimal_reference_keys_reuse_exact_values_across_source_edits() {
+    let main = r#"import "café.srp" as lib; pub bind score = lib.total + lib.base; print(score);"#;
+    let mut cache = ConstantCache::new(ConstantCacheLimits::default());
+    for (base, expected, hits, misses) in [
+        ("0.10d", "0.4\n", 0, 3),
+        ("0.10d", "0.4\n", 3, 3),
+        ("0.100d", "0.4\n", 5, 4),
+        ("0.125d", "0.45\n", 5, 7),
+        ("-0.125d", "-0.05\n", 5, 10),
+        ("0.10d", "0.4\n", 8, 10),
+    ] {
+        let library = format!(
+            "// नमस्ते 🌍\r\npub bind base: decimal = {base}; pub bind total = base + 0.2d;",
+        );
+        let sources = loader(&[("main.srp", main), ("café.srp", &library)]);
+        let module_limits = ModuleLimits::default();
+        let constant_limits = ConstantLimits::default();
+        let cold = compile(&sources, module_limits, constant_limits, None).unwrap();
+        let warm = compile(&sources, module_limits, constant_limits, Some(&mut cache)).unwrap();
+        assert_eq!(output(&cold), expected, "{base}");
+        assert_eq!(output(&warm), expected, "{base}");
+        assert_eq!(warm.constant_dependencies(), cold.constant_dependencies());
+        let stats = cache.stats();
+        assert_eq!(
+            (stats.hits, stats.misses, stats.entries),
+            (hits, misses, misses as usize),
+            "{base}"
+        );
+    }
+}
+
+#[test]
+fn warm_decimal_folds_preserve_budget_and_error_span_parity() {
+    let sources = loader(&[
+        ("main.srp", "import \"café.srp\" as lib; print(lib.total);"),
+        (
+            "café.srp",
+            "pub bind base = 0.1d; pub bind total = base + 0.2d;",
+        ),
+    ]);
+    // Previously successful decimal folds cannot hide a diagnostic at a tighter budget.
+    let mut cache = ConstantCache::new(ConstantCacheLimits::default());
+    let options = ModuleLimits::default();
+    assert_eq!(output(&cached(&sources, &mut cache)), "0.3\n");
+    let limits = ConstantLimits {
+        max_steps: 3,
+        ..Default::default()
+    };
+    let cold = compile(&sources, options, limits, None).unwrap_err();
+    let warm = compile(&sources, options, limits, Some(&mut cache)).unwrap_err();
+    assert_same_error(&warm, &cold, Kind::ModuleLimit);
+    assert_eq!(warm.diagnostic, cold.diagnostic);
+    assert_eq!(warm.render(), cold.render());
+    assert_eq!(cache.stats().hits, 1);
+    assert_eq!(cache.stats().entries, 2);
+}

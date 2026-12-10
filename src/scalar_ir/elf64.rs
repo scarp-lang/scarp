@@ -30,6 +30,7 @@ use crate::{
         CHECKED_KERNEL_WORK_LIMIT,
     },
     native_platform::{NativeIntrinsic, NativeProfile, NativeStatement},
+    value::fixed_integer::intrinsics::{Bits, Intrinsic},
 };
 use std::borrow::Cow;
 
@@ -39,6 +40,18 @@ const REGISTER_ARGUMENTS: usize = INTEGER_ARGUMENT_REGISTERS.len();
 const STACK_PROBE_INTERVAL: u32 = 4096; // Linux x86-64 base page size
 const TEMPORARY_REGISTER: u8 = 11; // R11, caller-saved by x86-64 SysV
 
+// Keep the small per-site representation private to a function. Calls and
+// public returns still use the low 32-bit status and high 32-bit span ABI.
+const EXPAND_FAILURE_PAYLOAD: &[u8] = &[
+    0x0f, 0xb6, 0xc2, // movzx eax, dl
+    0xc1, 0xea, 8, // shr edx, 8
+    0x48, 0xc1, 0xe2, 32, // shl rdx, 32
+    0x48, 0x09, 0xc2, // or rdx, rax
+];
+// MOV EDX saves five bytes per site. Require enough guaranteed emitted
+// metered guards to pay for the local decoder even before other checks.
+const COMPACT_FAILURE_MIN_SITES: usize = EXPAND_FAILURE_PAYLOAD.len() / 5 + 1;
+
 fn failure() -> Diagnostic {
     invalid(Span::default())
 }
@@ -46,6 +59,8 @@ fn failure() -> Diagnostic {
 struct Code {
     data: Vec<u8>,
     branches_to_failure: Vec<usize>,
+    packed_branches_to_failure: Vec<usize>,
+    pack_local_failures: bool,
     failure_spans: Vec<Span>,
     call_fixups: Vec<(usize, usize)>,
     // Keep the two existing kernel encodings byte-for-byte compatible.
@@ -63,9 +78,13 @@ enum Condition {
     AboveEqual = 0x83,
     Equal = 0x84,
     NotEqual = 0x85,
+    BelowEqual = 0x86,
     Above = 0x87,
     Sign = 0x88,
+    Less = 0x8c,
     GreaterEqual = 0x8d,
+    LessEqual = 0x8e,
+    Greater = 0x8f,
 }
 
 impl Code {
@@ -81,6 +100,8 @@ impl Code {
         Ok(Self {
             data,
             branches_to_failure: Vec::new(),
+            packed_branches_to_failure: Vec::new(),
+            pack_local_failures: false,
             failure_spans: Vec::new(),
             call_fixups: Vec::new(),
             compact_function,
@@ -203,9 +224,28 @@ impl Code {
         self.push(&value.to_le_bytes())
     }
 
+    fn compact_frame(&self) -> bool {
+        self.metered && self.profile == NativeProfile::Scalar
+    }
+
+    fn adjust_stack(&mut self, bytes: u32, restore: bool) -> Result<(), Diagnostic> {
+        let mod_rm = if restore { 0xc4 } else { 0xec };
+        if self.compact_frame() {
+            // Group-one imm8 is sign-extended. In particular 0x80 would
+            // *reverse* a 128-byte adjustment, so it must use imm32.
+            if bytes == 0 {
+                return Ok(());
+            }
+            if let Ok(short) = i8::try_from(bytes) {
+                return self.push(&[0x48, 0x83, mod_rm, short as u8]);
+            }
+        }
+        self.push(&[0x48, 0x81, mod_rm])?;
+        self.push(&bytes.to_le_bytes())
+    }
+
     fn restore_stack_and_return(&mut self, bytes: u32) -> Result<(), Diagnostic> {
-        self.push(&[0x48, 0x81, 0xc4])?; // add rsp, imm32
-        self.push(&bytes.to_le_bytes())?;
+        self.adjust_stack(bytes, true)?;
         self.push(&[0xc3])
     }
 
@@ -244,8 +284,7 @@ impl Code {
             bytes -= STACK_PROBE_INTERVAL;
         }
         if bytes != 0 {
-            self.push(&[0x48, 0x81, 0xec])?;
-            self.push(&bytes.to_le_bytes())?;
+            self.adjust_stack(bytes, false)?;
         }
         Ok(())
     }
@@ -313,6 +352,19 @@ impl Code {
         status: u32,
         span_id: u32,
     ) -> Result<(), Diagnostic> {
+        if self.pack_local_failures {
+            if let Some(payload) = packed_failure_payload(status, span_id) {
+                self.packed_branches_to_failure
+                    .try_reserve(1)
+                    .map_err(|_| failure())?;
+                // MOV EDX writes the compact tag without clobbering flags.
+                self.push(&[0xba])?;
+                self.push(&payload.to_le_bytes())?;
+                let displacement = self.near_branch(condition)?;
+                self.packed_branches_to_failure.push(displacement);
+                return Ok(());
+            }
+        }
         self.branches_to_failure
             .try_reserve(1)
             .map_err(|_| failure())?;
@@ -343,6 +395,10 @@ impl Code {
         self.push(&[0x48, 0x85, 0xc9])?; // test rcx, rcx
         self.branch_to_failure(Condition::Equal, CHECKED_KERNEL_DIVISION_BY_ZERO, span_id)?;
 
+        if self.compact_fixed_lanes() {
+            return self.compact_signed_division(remainder, minimum, span_id);
+        }
+
         // The quotient must fit the source width even when only RDX is used.
         self.push(&[0x48, 0x83, 0xf9, 0xff])?; // cmp rcx, -1
         let ordinary_divisor = self.near_branch(Condition::NotEqual)?;
@@ -352,6 +408,116 @@ impl Code {
         self.branch_to_failure(Condition::Equal, CHECKED_KERNEL_INTEGER_OVERFLOW, span_id)?;
         let division = self.data.len();
         patch_forward_branch(&mut self.data, ordinary_divisor, division)?;
+        self.emit_signed_divide(remainder)
+    }
+
+    /// Both divisor failures continue to share the original source span ID.
+    fn compact_signed_division(
+        &mut self,
+        remainder: bool,
+        minimum: i64,
+        span_id: u32,
+    ) -> Result<(), Diagnostic> {
+        self.push(&[0x48, 0x83, 0xf9, 0xff])?; // cmp rcx, -1
+        self.push(&[0x75, 0])?; // jne ordinary divisor (patched below)
+        let ordinary = self.data.len() - 1;
+
+        if minimum == i64::MIN {
+            // For a full-width divisor of -1, NEG computes the quotient
+            // and sets OF exactly for MIN / -1. Even the remainder must
+            // diagnose that overflow before returning its otherwise-zero value.
+            self.push(&[0x48, 0xf7, 0xd8])?; // neg rax
+            self.branch_to_failure(
+                Condition::Overflow,
+                CHECKED_KERNEL_INTEGER_OVERFLOW,
+                span_id,
+            )?;
+            if remainder {
+                self.push(&[0x31, 0xc0])?; // xor eax, eax
+            }
+            self.push(&[0xeb, 0])?; // jmp done (patched below)
+            let done = self.data.len() - 1;
+            let divide = self.data.len();
+            patch_short_forward_branch(&mut self.data, ordinary, divide)?;
+            self.emit_signed_divide(remainder)?;
+            let end = self.data.len();
+            patch_short_forward_branch(&mut self.data, done, end)
+        } else {
+            // Narrow values are already canonical sign-extended. Their
+            // minimum fits a sign-extended x86 CMP immediate.
+            if let Ok(imm) = i8::try_from(minimum) {
+                self.push(&[0x48, 0x83, 0xf8, imm as u8])?;
+            } else {
+                let imm = i32::try_from(minimum).map_err(|_| failure())?;
+                self.push(&[0x48, 0x3d])?; // cmp rax, sign-extended imm32
+                self.push(&imm.to_le_bytes())?;
+            }
+            self.branch_to_failure(Condition::Equal, CHECKED_KERNEL_INTEGER_OVERFLOW, span_id)?;
+            let divide = self.data.len();
+            patch_short_forward_branch(&mut self.data, ordinary, divide)?;
+            // The verified operands fit signed 32 bits, and the preceding
+            // guards already excluded division by zero and MIN / -1. A
+            // remainder fits the source lane; sign-extend EDX into RAX in
+            // one instruction. Keep the quotient on the shorter 64-bit
+            // sequence so it needs no additional extension.
+            if remainder {
+                self.push(&[0x99, 0xf7, 0xf9, 0x48, 0x63, 0xc2])
+            } else {
+                self.emit_signed_divide(false)
+            }
+        }
+    }
+
+    fn signed_power_division(
+        &mut self,
+        remainder: bool,
+        shift: u8,
+        negative: bool,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        // Keep even an unreachable dynamic failure span in the table so
+        // later diagnostic IDs and metered source events are unchanged.
+        let span_id = self.record_failure_span(span)?;
+        if shift == 0 {
+            if negative {
+                // The -1 remainder also diagnoses MIN / -1 before it
+                // returns zero, matching the interpreter and dynamic path.
+                self.push(&[0x48, 0xf7, 0xd8])?; // neg rax
+                self.branch_to_failure(
+                    Condition::Overflow,
+                    CHECKED_KERNEL_INTEGER_OVERFLOW,
+                    span_id,
+                )?;
+            }
+            return if remainder {
+                self.push(&[0x31, 0xc0])
+            } else {
+                Ok(())
+            };
+        }
+        if remainder {
+            self.push(&[0x48, 0x89, 0xc1])?; // mov rcx, rax (save dividend)
+        }
+        // Quotient truncates toward zero, not toward minus infinity:
+        // for a negative dividend add (2^shift - 1) before SAR.
+        // The biased sum is representable on either sign path.
+        self.push(&[0x48, 0x99])?; // cqo: rdx = sign fill
+        self.push(&[0x48, 0xc1, 0xea, 64 - shift])?; // shr rdx, 64 - shift
+        self.push(&[0x48, 0x01, 0xd0])?; // add rax, rdx
+        self.push(&[0x48, 0xc1, 0xf8, shift])?; // sar rax, shift
+        if remainder {
+            self.push(&[0x48, 0xc1, 0xe0, shift])?; // shl rax, shift (quotient * divisor)
+            self.push(&[0x48, 0x29, 0xc1])?; // sub rcx, rax (remainder)
+            self.push(&[0x48, 0x89, 0xc8])?; // mov rax, rcx
+        } else if negative {
+            // For |divisor| >= 2 the quotient's magnitude cannot reach
+            // 2^63. Remainder never depends on the divisor's sign.
+            self.push(&[0x48, 0xf7, 0xd8])?; // neg rax
+        }
+        Ok(())
+    }
+
+    fn emit_signed_divide(&mut self, remainder: bool) -> Result<(), Diagnostic> {
         self.push(&[0x48, 0x99])?; // cqo (sign-extend RAX into RDX:RAX)
         self.push(&[0x48, 0xf7, 0xf9])?; // idiv rcx
         if remainder {
@@ -383,6 +549,89 @@ impl Code {
         Ok(())
     }
 
+    /// Scalar 64-bit ALU immediates are sign-extended from 8/32 bits.
+    /// The verified caller only uses operations with the same checked
+    /// flags and divisor-free evaluation as their register forms.
+    fn binary_immediate(
+        &mut self,
+        op: BinaryOperator,
+        value: i32,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        use BinaryOperator as Op;
+        let short = i8::try_from(value).ok();
+        if op == Op::Multiply {
+            // IMUL rax, rax, sign-extended immediate.
+            if let Some(immediate) = short {
+                self.push(&[0x48, 0x6b, 0xc0, immediate as u8])?;
+            } else {
+                self.push(&[0x48, 0x69, 0xc0])?;
+                self.push(&value.to_le_bytes())?;
+            }
+        } else {
+            let (group, accumulator_opcode) = match op {
+                Op::Add => (0xc0, 0x05),
+                Op::Subtract => (0xe8, 0x2d),
+                Op::BitAnd => (0xe0, 0x25),
+                Op::BitOr => (0xc8, 0x0d),
+                Op::BitXor => (0xf0, 0x35),
+                _ => return Err(invalid(span)),
+            };
+            if let Some(immediate) = short {
+                self.push(&[0x48, 0x83, group, immediate as u8])?;
+            } else {
+                self.push(&[0x48, accumulator_opcode])?;
+                self.push(&value.to_le_bytes())?;
+            }
+        }
+        if matches!(op, Op::Add | Op::Subtract | Op::Multiply) {
+            self.guard_overflow(span)?;
+        }
+        Ok(())
+    }
+
+    /// A statically in-range count does not need to be loaded or guarded.
+    /// The planner has already checked the Scarp width before instruction
+    /// selection; x86's masking is never used to validate a source count.
+    fn shift_immediate(
+        &mut self,
+        op: BinaryOperator,
+        width: IntegerWidth,
+        count: u8,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        use BinaryOperator as Op;
+        if count >= width.bits {
+            return Err(invalid(span));
+        }
+        let opcode = match op {
+            Op::ShiftLeft => 0xe0,                      // shl
+            Op::ShiftRight if width.signed => 0xf8,     // sar
+            Op::ShiftRight | Op::UnsignedRight => 0xe8, // shr
+            _ => return Err(invalid(span)),
+        };
+        if count == 0 {
+            return Ok(()); // all canonical incoming lanes are unchanged
+        }
+        if op == Op::UnsignedRight && width.signed {
+            self.normalize_width(IntegerWidth {
+                signed: false,
+                ..width
+            })?;
+        }
+        if count == 1 {
+            self.push(&[0x48, 0xd1, opcode])?;
+        } else {
+            self.push(&[0x48, 0xc1, opcode, count])?;
+        }
+        // A right shift of a canonical lane remains canonical: arithmetic
+        // extends its sign, logical produces a value below the sign bit.
+        if op == Op::ShiftLeft {
+            self.normalize_width(width)?;
+        }
+        Ok(())
+    }
+
     fn shift(&mut self, mod_rm: u8, max_count: u8, span: Span) -> Result<(), Diagnostic> {
         self.guard_shift_count(max_count, span)?;
         self.push(&[0x48, 0xd3, mod_rm])
@@ -396,32 +645,51 @@ impl Code {
         self.branch_to_failure(Condition::Above, CHECKED_KERNEL_INVALID_SHIFT, span_id)
     }
 
+    fn compare_i64_immediate(&mut self, immediate: i32) -> Result<(), Diagnostic> {
+        if immediate == 0 {
+            // TEST and CMP zero agree on the flags read by every comparison.
+            self.push(&[0x48, 0x85, 0xc0]) // test rax, rax
+        } else if let Ok(short) = i8::try_from(immediate) {
+            self.push(&[0x48, 0x83, 0xf8, short as u8]) // cmp rax, sign-extended imm8
+        } else {
+            self.push(&[0x48, 0x3d])?; // cmp rax, sign-extended imm32
+            self.push(&immediate.to_le_bytes())
+        }
+    }
+
     fn compare(&mut self, op: BinaryOperator, signed: bool, span: Span) -> Result<(), Diagnostic> {
-        let opcode = match (op, signed) {
-            (BinaryOperator::Equal, _) => 0x94,
-            (BinaryOperator::NotEqual, _) => 0x95,
-            (BinaryOperator::Less, true) => 0x9c,
-            (BinaryOperator::LessEqual, true) => 0x9e,
-            (BinaryOperator::Greater, true) => 0x9f,
-            (BinaryOperator::GreaterEqual, true) => 0x9d,
-            (BinaryOperator::Less, false) => 0x92,
-            (BinaryOperator::LessEqual, false) => 0x96,
-            (BinaryOperator::Greater, false) => 0x97,
-            (BinaryOperator::GreaterEqual, false) => 0x93,
-            _ => return Err(invalid(span)),
-        };
-        self.push(&[0x48, 0x39, 0xc8])?; // cmp rax, rcx
-        self.push(&[0x0f, opcode, 0xc0])?; // setcc al
+        let opcode = comparison_condition(op, signed, true).ok_or_else(|| invalid(span))? as u8;
+        self.compare_operands()?;
+        self.push(&[0x0f, opcode + 0x10, 0xc0])?; // setcc al
         self.push(&[0x0f, 0xb6, 0xc0]) // movzx eax, al
+    }
+
+    fn compare_operands(&mut self) -> Result<(), Diagnostic> {
+        self.push(&[0x48, 0x39, 0xc8]) // cmp rax, rcx
     }
 
     fn finish_checked_return(&mut self) -> Result<(), Diagnostic> {
         self.push(&[0x31, 0xd2])?; // success: xor edx, edx
-        if self.branches_to_failure.is_empty() {
+        let has_packed = !self.packed_branches_to_failure.is_empty();
+        if !has_packed && self.branches_to_failure.is_empty() {
             return Ok(());
         }
         let clear_failed_value = [0x31, 0xc0]; // failure: xor eax, eax
-        self.push(&[0xeb, clear_failed_value.len() as u8])?; // success skips failure
+        let packed_bytes = if has_packed {
+            EXPAND_FAILURE_PAYLOAD.len()
+        } else {
+            0
+        };
+        self.push(&[0xeb, (packed_bytes + clear_failed_value.len()) as u8])?;
+        if has_packed {
+            let packed_target = self.data.len();
+            self.push(EXPAND_FAILURE_PAYLOAD)?;
+            for displacement in self.packed_branches_to_failure.drain(..) {
+                patch_forward_branch(&mut self.data, displacement, packed_target)?;
+            }
+        }
+        // Callees already returned the full ABI payload. Never decode their
+        // propagated failures a second time.
         let failure_target = self.data.len();
         self.push(&clear_failed_value)?;
         for displacement in self.branches_to_failure.drain(..) {
@@ -429,6 +697,59 @@ impl Code {
         }
         Ok(())
     }
+}
+
+fn packed_failure_payload(status: u32, span_id: u32) -> Option<u32> {
+    let status = u8::try_from(status).ok()?;
+    (span_id <= 0x00ff_ffff).then(|| (span_id << 8) | u32::from(status))
+}
+
+fn comparison_condition(op: BinaryOperator, signed: bool, when_true: bool) -> Option<Condition> {
+    use BinaryOperator as Op;
+    let op = if when_true {
+        op
+    } else {
+        match op {
+            Op::Equal => Op::NotEqual,
+            Op::NotEqual => Op::Equal,
+            Op::Less => Op::GreaterEqual,
+            Op::LessEqual => Op::Greater,
+            Op::Greater => Op::LessEqual,
+            Op::GreaterEqual => Op::Less,
+            _ => return None,
+        }
+    };
+    Some(match (op, signed) {
+        (Op::Equal, _) => Condition::Equal,
+        (Op::NotEqual, _) => Condition::NotEqual,
+        (Op::Less, true) => Condition::Less,
+        (Op::LessEqual, true) => Condition::LessEqual,
+        (Op::Greater, true) => Condition::Greater,
+        (Op::GreaterEqual, true) => Condition::GreaterEqual,
+        (Op::Less, false) => Condition::Below,
+        (Op::LessEqual, false) => Condition::BelowEqual,
+        (Op::Greater, false) => Condition::Above,
+        (Op::GreaterEqual, false) => Condition::AboveEqual,
+        _ => return None,
+    })
+}
+
+/// Patch a local, forward one-byte displacement without silently wrapping.
+fn patch_short_forward_branch(
+    code: &mut [u8],
+    displacement: usize,
+    target: usize,
+) -> Result<(), Diagnostic> {
+    if target > code.len() {
+        return Err(failure());
+    }
+    let offset = displacement
+        .checked_add(1)
+        .and_then(|end| target.checked_sub(end))
+        .and_then(|offset| i8::try_from(offset).ok())
+        .ok_or_else(failure)?;
+    *code.get_mut(displacement).ok_or_else(failure)? = offset as u8;
+    Ok(())
 }
 
 fn patch_forward_branch(
@@ -526,6 +847,213 @@ fn text(program: &ScalarProgramIr, checked_arithmetic: bool) -> Result<Code, Dia
     Ok(code)
 }
 
+#[derive(Clone, Copy)]
+struct ComparisonGuard {
+    pc: usize,
+    left: usize,
+    right: usize,
+    op: BinaryOperator,
+    rhs_immediate: Option<i32>,
+}
+
+/// A conditional-expression guard uses the comparison result after exactly
+/// one source work event. Move only the infallible comparison after that
+/// event; evaluating the operands and charging their work are unchanged.
+/// Reject later reads of the Boolean and alternate entries into the pair.
+fn comparison_guards(expr: &ScalarExpressionIr) -> Result<Vec<ComparisonGuard>, Diagnostic> {
+    let candidate =
+        |steps: &[super::Instruction]| match [&steps[0].kind, &steps[1].kind, &steps[2].kind] {
+            [&Operation::Binary {
+                dst,
+                left,
+                right,
+                op,
+            }, &Operation::Work, &Operation::Branch { condition, .. }]
+                if dst == condition && op.is_comparison() =>
+            {
+                Some((dst, left, right, op))
+            }
+            _ => None,
+        };
+    let mut guards = Vec::new();
+    if !expr
+        .steps
+        .windows(3)
+        .any(|steps| candidate(steps).is_some())
+    {
+        return Ok(guards);
+    }
+    let (reads, targeted) = direct_operand_facts(expr)?;
+    for (pc, steps) in expr.steps.windows(3).enumerate() {
+        if let Some((dst, left, right, op)) = candidate(steps) {
+            if reads[dst] == 1 && !targeted[pc + 1] && !targeted[pc + 2] {
+                guards.try_reserve(1).map_err(|_| failure())?;
+                let rhs_immediate = if reads[right] == 1
+                    && expr.registers[left] == crate::value::ValueType::Integer
+                    && !targeted[pc]
+                {
+                    // Preserve the preceding Work event and never move an
+                    // immediate across an alternate entry or a shared use.
+                    pc.checked_sub(2).and_then(|start| {
+                        match (&expr.steps[start].kind, &expr.steps[start + 1].kind) {
+                            (Operation::Integer { dst, value }, Operation::Work)
+                                if *dst == right && !targeted[start + 1] =>
+                            {
+                                i32::try_from(*value).ok()
+                            }
+                            _ => None,
+                        }
+                    })
+                } else {
+                    None
+                };
+                guards.push(ComparisonGuard {
+                    pc,
+                    left,
+                    right,
+                    op,
+                    rhs_immediate,
+                });
+            }
+        }
+    }
+    Ok(guards)
+}
+
+/// Verified use counts and alternate incoming edges for local fusions. Only a
+/// value with one read and no result role can lose its physical definition.
+fn direct_operand_facts(expr: &ScalarExpressionIr) -> Result<(Vec<u8>, Vec<bool>), Diagnostic> {
+    let mut reads = Vec::<u8>::new();
+    reads
+        .try_reserve_exact(expr.registers.len())
+        .map_err(|_| failure())?;
+    reads.resize(expr.registers.len(), 0);
+    let mut targeted = Vec::new();
+    targeted
+        .try_reserve_exact(expr.steps.len() + 1)
+        .map_err(|_| failure())?;
+    targeted.resize(expr.steps.len() + 1, false);
+    for step in &expr.steps {
+        let (_, operands, arguments) = step.kind.register_accesses();
+        for input in operands
+            .into_iter()
+            .flatten()
+            .chain(arguments.iter().copied())
+        {
+            reads[input] = reads[input].saturating_add(1);
+        }
+        if let Operation::Jump { target } | Operation::Branch { target, .. } = step.kind {
+            targeted[target] = true;
+        }
+    }
+    for result in expr.results() {
+        reads[result] = reads[result].saturating_add(1);
+    }
+    Ok((reads, targeted))
+}
+
+#[derive(Clone, Copy)]
+struct ImmediateRhs {
+    pc: usize,
+    encoding: RhsEncoding,
+}
+
+#[derive(Clone, Copy)]
+enum RhsEncoding {
+    Alu(i32),
+    SignedPowerDivision {
+        shift: u8,
+        negative: bool,
+    },
+    Shift {
+        width: IntegerWidth,
+        count: u8,
+    },
+    Rotate {
+        width: IntegerWidth,
+        count: u8,
+        left: bool,
+    },
+}
+
+fn immediate_rhs(expr: &ScalarExpressionIr) -> Result<Vec<ImmediateRhs>, Diagnostic> {
+    use BinaryOperator as Op;
+    let candidate =
+        |steps: &[super::Instruction]| match [&steps[0].kind, &steps[1].kind, &steps[2].kind] {
+            [&Operation::Integer { dst, value }, &Operation::Work, &Operation::Binary {
+                left, right, op, ..
+            }] if dst == right && expr.registers[right] == crate::value::ValueType::Integer => {
+                let left_type = expr.registers[left];
+                let encoding = match op {
+                    Op::ShiftLeft | Op::ShiftRight | Op::UnsignedRight => {
+                        let width = IntegerWidth::of(left_type)?;
+                        let count = u8::try_from(value).ok()?;
+                        if count >= width.bits {
+                            return None;
+                        }
+                        RhsEncoding::Shift { width, count }
+                    }
+                    Op::Divide | Op::Remainder if left_type == crate::value::ValueType::Integer => {
+                        let magnitude = value.unsigned_abs();
+                        if !magnitude.is_power_of_two() {
+                            return None;
+                        }
+                        RhsEncoding::SignedPowerDivision {
+                            shift: magnitude.trailing_zeros() as u8,
+                            negative: value < 0,
+                        }
+                    }
+                    Op::Add | Op::Subtract | Op::Multiply | Op::BitAnd | Op::BitOr | Op::BitXor
+                        if left_type == crate::value::ValueType::Integer =>
+                    {
+                        RhsEncoding::Alu(i32::try_from(value).ok()?)
+                    }
+                    _ => return None,
+                };
+                Some((dst, encoding))
+            }
+            [&Operation::Integer { dst, value }, &Operation::Work, &Operation::FixedIntrinsic {
+                left,
+                right: Some(right),
+                op: Intrinsic::Bits(op),
+                ..
+            }] if dst == right && matches!(op, Bits::RotateLeft | Bits::RotateRight) => {
+                let width = IntegerWidth::fixed(expr.registers[left])?;
+                let count = u8::try_from(value).ok()?;
+                if count >= width.bits {
+                    return None;
+                }
+                Some((
+                    dst,
+                    RhsEncoding::Rotate {
+                        width,
+                        count,
+                        left: op == Bits::RotateLeft,
+                    },
+                ))
+            }
+            _ => None,
+        };
+    let mut plan = Vec::new();
+    if !expr
+        .steps
+        .windows(3)
+        .any(|steps| candidate(steps).is_some())
+    {
+        return Ok(plan);
+    }
+    let (reads, targeted) = direct_operand_facts(expr)?;
+    for (pc, steps) in expr.steps.windows(3).enumerate() {
+        if let Some((rhs, encoding)) = candidate(steps) {
+            if reads[rhs] == 1 && !targeted[pc + 1] && !targeted[pc + 2] {
+                plan.try_reserve(1).map_err(|_| failure())?;
+                plan.push(ImmediateRhs { pc, encoding });
+            }
+        }
+    }
+    Ok(plan)
+}
+
 fn expression(
     code: &mut Code,
     expr: &ScalarExpressionIr,
@@ -549,9 +1077,33 @@ fn expression(
             TemporaryHome::R11 => Ok(TemporaryHome::R11),
         }
     };
-    for step in &expr.steps {
+    let guards = if control_flow && code.metered && code.profile == NativeProfile::Scalar {
+        comparison_guards(expr)?
+    } else {
+        Vec::new()
+    };
+    let mut guards = guards.into_iter().peekable();
+    let immediates = if control_flow && code.compact_fixed_lanes() {
+        immediate_rhs(expr)?
+    } else {
+        Vec::new()
+    };
+    let mut immediates = immediates.into_iter().peekable();
+    for (pc, step) in expr.steps.iter().enumerate() {
         if control_flow {
             offsets.push(code.data.len());
+        }
+        if guards.peek().is_some_and(|guard| {
+            guard.pc == pc || (guard.rhs_immediate.is_some() && guard.pc == pc + 2)
+        }) {
+            // The upcoming flag branch consumes the comparison directly
+            // and, when planned, encodes its exclusive literal operand.
+            continue;
+        }
+        if immediates.peek().is_some_and(|rhs| rhs.pc == pc) {
+            // Keep both source Work events, but do not allocate/store a
+            // physical temporary value for the exclusive literal operand.
+            continue;
         }
         match step.kind {
             Operation::Work => code.charge_work(step.span)?,
@@ -589,10 +1141,18 @@ fn expression(
                 let width =
                     IntegerWidth::fixed(expr.registers[left]).ok_or_else(|| invalid(step.span))?;
                 code.load_temporary(home(left)?, 0)?;
-                if let Some(right) = right {
-                    code.load_temporary(home(right)?, 1)?;
+                if immediates.peek().is_some_and(|rhs| rhs.pc + 2 == pc) {
+                    let rhs = immediates.next().expect("peeked literal rotation count");
+                    let RhsEncoding::Rotate { width, count, left } = rhs.encoding else {
+                        return Err(invalid(step.span));
+                    };
+                    code.rotate_immediate(width, count, left, step.span)?;
+                } else {
+                    if let Some(right) = right {
+                        code.load_temporary(home(right)?, 1)?;
+                    }
+                    code.fixed_intrinsic(op, width, step.span)?;
                 }
-                code.fixed_intrinsic(op, width, step.span)?;
                 code.store_temporary(home(dst)?)?;
                 if let Some(overflow) = overflow {
                     code.move_register(0, 2)?;
@@ -625,13 +1185,31 @@ fn expression(
                 op,
             } => {
                 code.load_temporary(home(left)?, 0)?;
-                code.load_temporary(home(right)?, 1)?;
-                if let Some(width) = IntegerWidth::fixed(expr.registers[left]) {
-                    code.fixed_binary(op, width, step.span)?;
-                } else if control_flow && op.is_comparison() {
-                    code.compare(op, true, step.span)?;
+                if immediates.peek().is_some_and(|rhs| rhs.pc + 2 == pc) {
+                    let rhs = immediates.next().expect("peeked literal RHS");
+                    match rhs.encoding {
+                        RhsEncoding::Alu(value) => code.binary_immediate(op, value, step.span)?,
+                        RhsEncoding::SignedPowerDivision { shift, negative } => code
+                            .signed_power_division(
+                                op == BinaryOperator::Remainder,
+                                shift,
+                                negative,
+                                step.span,
+                            )?,
+                        RhsEncoding::Shift { width, count } => {
+                            code.shift_immediate(op, width, count, step.span)?
+                        }
+                        RhsEncoding::Rotate { .. } => return Err(invalid(step.span)),
+                    }
                 } else {
-                    code.binary(op, checked, step.span)?;
+                    code.load_temporary(home(right)?, 1)?;
+                    if let Some(width) = IntegerWidth::fixed(expr.registers[left]) {
+                        code.fixed_binary(op, width, step.span)?;
+                    } else if control_flow && op.is_comparison() {
+                        code.compare(op, true, step.span)?;
+                    } else {
+                        code.binary(op, checked, step.span)?;
+                    }
                 }
                 code.store_temporary(home(dst)?)?;
             }
@@ -658,12 +1236,27 @@ fn expression(
                 when_true,
                 target,
             } if control_flow => {
-                code.load_temporary(home(condition)?, 0)?;
-                code.push(&[0x48, 0x85, 0xc0])?; // test rax, rax
-                let condition = if when_true {
-                    Condition::NotEqual
+                let condition = if guards.peek().is_some_and(|guard| guard.pc + 2 == pc) {
+                    let guard = guards.next().expect("peeked comparison guard");
+                    let signed = IntegerWidth::fixed(expr.registers[guard.left])
+                        .map_or(true, |width| width.signed);
+                    code.load_temporary(home(guard.left)?, 0)?;
+                    if let Some(immediate) = guard.rhs_immediate {
+                        code.compare_i64_immediate(immediate)?;
+                    } else {
+                        code.load_temporary(home(guard.right)?, 1)?;
+                        code.compare_operands()?;
+                    }
+                    comparison_condition(guard.op, signed, when_true)
+                        .ok_or_else(|| invalid(step.span))?
                 } else {
-                    Condition::Equal
+                    code.load_temporary(home(condition)?, 0)?;
+                    code.push(&[0x48, 0x85, 0xc0])?; // test rax, rax
+                    if when_true {
+                        Condition::NotEqual
+                    } else {
+                        Condition::Equal
+                    }
                 };
                 branches.push((code.near_branch(condition)?, target));
             }
@@ -818,6 +1411,20 @@ fn append_function(
     if program.is_bounded() != code.metered {
         return Err(failure());
     }
+    let statement_work = program.operations().iter().filter(|step| step.charge_work);
+    let expression_work = layout
+        .expressions
+        .iter()
+        .flatten()
+        .flat_map(|(expression, _)| &expression.steps)
+        .filter(|step| matches!(step.kind, Operation::Work));
+    code.pack_local_failures = code.compact_fixed_lanes()
+        && statement_work
+            .map(|_| ())
+            .chain(expression_work.map(|_| ()))
+            .take(COMPACT_FAILURE_MIN_SITES)
+            .count()
+            == COMPACT_FAILURE_MIN_SITES;
     let parameters = program.parameters();
     let register_count = parameters.min(REGISTER_ARGUMENTS);
     let registers = &INTEGER_ARGUMENT_REGISTERS[..register_count];
@@ -843,7 +1450,28 @@ fn append_function(
     let mut offsets = Vec::with_capacity(program.operations().len() + 1);
     let mut branches = Vec::new();
     let mut returns = Vec::new();
-    for (step, planned) in program.operations().iter().zip(&layout.expressions) {
+    // A terminal Return may fall into the same success epilogue. Only
+    // proven emission-free retirement bookkeeping may follow it; never
+    // skip any other branch, value calculation or work charge.
+    let last_emitted_step = if code.compact_frame() {
+        program
+            .operations()
+            .iter()
+            .zip(&layout.expressions)
+            .rposition(|(step, expression)| {
+                step.charge_work
+                    || expression.is_some()
+                    || !matches!(step.kind, ProgramOp::Retire { .. })
+            })
+    } else {
+        None
+    };
+    for (pc, (step, planned)) in program
+        .operations()
+        .iter()
+        .zip(&layout.expressions)
+        .enumerate()
+    {
         offsets.push(code.data.len());
         if step.charge_work {
             code.charge_work(step.span)?;
@@ -877,7 +1505,9 @@ fn append_function(
                 code.store_rax(home)?;
             }
             ProgramOp::Return { .. } => {
-                returns.push(code.jump()?);
+                if last_emitted_step != Some(pc) {
+                    returns.push(code.jump()?);
+                }
             }
             ProgramOp::JumpIfFalse { target, .. } => {
                 code.push(&[0x48, 0x85, 0xc0])?; // test rax, rax
@@ -1382,6 +2012,364 @@ fn object_with_entry(
 #[cfg(test)]
 mod encoding_tests {
     use super::*;
+
+    #[test]
+    fn compact_failure_representation_rejects_truncation() {
+        for status in [0, 1, 14, 255] {
+            for span in [0, 1, 255, 256, 65535, 0x00ff_ffff] {
+                let local = packed_failure_payload(status, span).unwrap();
+                let restored = (u64::from(local >> 8) << 32) | u64::from(local & 0xff);
+                assert_eq!(restored, (u64::from(span) << 32) | u64::from(status));
+            }
+        }
+        assert!(packed_failure_payload(256, 0).is_none());
+        assert!(packed_failure_payload(7, 0x0100_0000).is_none());
+        assert!(packed_failure_payload(14, u32::MAX).is_none());
+    }
+
+    #[test]
+    fn compact_failure_and_full_call_fixups_land_on_different_entries() {
+        let mut code = Code::new(1, true).unwrap();
+        code.pack_local_failures = true;
+        code.branch_to_failure(Condition::Below, 4, 700).unwrap();
+        code.branch_to_failure(Condition::Equal, 2, 0x0100_0000)
+            .unwrap();
+        code.call(0).unwrap();
+        let local = code.packed_branches_to_failure[0];
+        let full = code.branches_to_failure.clone();
+        let start = code.data.len();
+        code.finish_checked_return().unwrap();
+        let destination = |displacement| {
+            let after = displacement + 4;
+            let offset = i32::from_le_bytes(code.data[displacement..after].try_into().unwrap());
+            after + usize::try_from(offset).unwrap()
+        };
+        assert_eq!(destination(local), start + 4);
+        assert_eq!(
+            &code.data[start + 4..start + 4 + EXPAND_FAILURE_PAYLOAD.len()],
+            EXPAND_FAILURE_PAYLOAD
+        );
+        assert!(full
+            .into_iter()
+            .all(|site| destination(site) == start + 4 + EXPAND_FAILURE_PAYLOAD.len()));
+        assert!(code.packed_branches_to_failure.is_empty());
+        assert!(code.branches_to_failure.is_empty());
+    }
+
+    #[test]
+    fn local_division_branches_never_wrap_displacements() {
+        let mut code = [0_u8; 130];
+        patch_short_forward_branch(&mut code, 0, 128).unwrap();
+        assert_eq!(code[0], 127);
+        assert!(patch_short_forward_branch(&mut code, 0, 129).is_err());
+        assert!(patch_short_forward_branch(&mut code, 1, 1).is_err());
+        assert!(patch_short_forward_branch(&mut code, 129, 131).is_err());
+        assert!(patch_short_forward_branch(&mut code, usize::MAX, 130).is_err());
+        patch_short_forward_branch(&mut code, 129, 130).unwrap();
+        assert_eq!(code[129], 0);
+    }
+
+    #[test]
+    fn compact_signed_division_shares_the_failure_span_and_excludes_legacy() {
+        let span = Span::new(18, 19);
+        for remainder in [false, true] {
+            for (minimum, expected) in [
+                (i64::MIN, &[0x48, 0xf7, 0xd8][..]), // neg rax
+                (-128, &[0x48, 0x83, 0xf8, 0x80][..]),
+                (-32768, &[0x48, 0x3d, 0, 0x80, 0xff, 0xff][..]),
+                (-2147483648, &[0x48, 0x3d, 0, 0, 0, 0x80][..]),
+            ] {
+                let mut hosted = Code::new(1, true).unwrap();
+                hosted.metered = true;
+                hosted.signed_division(remainder, minimum, span).unwrap();
+                assert_eq!(hosted.failure_spans, [span]);
+                assert_eq!(hosted.branches_to_failure.len(), 2);
+                assert!(hosted
+                    .data
+                    .windows(expected.len())
+                    .any(|bytes| bytes == expected));
+                for (profile, metered) in [
+                    (NativeProfile::Scalar, false),
+                    (NativeProfile::Firmware, true),
+                    (NativeProfile::Kernel, true),
+                ] {
+                    let mut legacy = Code::new(1, true).unwrap();
+                    legacy.profile = profile;
+                    legacy.metered = metered;
+                    legacy.signed_division(remainder, minimum, span).unwrap();
+                    assert_eq!(legacy.failure_spans, [span]);
+                    assert_eq!(legacy.branches_to_failure.len(), 2);
+                    assert!(hosted.data.len() < legacy.data.len());
+                    assert!(!legacy
+                        .data
+                        .windows(expected.len())
+                        .any(|bytes| bytes == expected));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hosted_narrow_normalization_uses_single_flag_neutral_instructions() {
+        for (bits, signed, expected) in [
+            (8, true, &[0x48, 0x0f, 0xbe, 0xc0][..]),
+            (8, false, &[0x0f, 0xb6, 0xc0][..]),
+            (16, true, &[0x48, 0x0f, 0xbf, 0xc0][..]),
+            (16, false, &[0x0f, 0xb7, 0xc0][..]),
+            (32, true, &[0x48, 0x63, 0xc0][..]),
+            (32, false, &[0x89, 0xc0][..]),
+            (64, true, &[][..]),
+            (64, false, &[][..]),
+        ] {
+            let width = IntegerWidth { bits, signed };
+            let mut hosted = Code::new(1, true).unwrap();
+            hosted.metered = true;
+            hosted.normalize_width(width).unwrap();
+            assert_eq!(hosted.data, expected);
+            for (profile, metered) in [
+                (NativeProfile::Scalar, false),
+                (NativeProfile::Firmware, true),
+                (NativeProfile::Kernel, true),
+            ] {
+                let mut legacy = Code::new(1, true).unwrap();
+                legacy.metered = metered;
+                legacy.profile = profile;
+                legacy.normalize_width(width).unwrap();
+                if bits == 64 {
+                    assert!(legacy.data.is_empty());
+                } else {
+                    let shift = 64 - bits;
+                    let opcode = if signed { 0xf8 } else { 0xe8 };
+                    assert_eq!(
+                        legacy.data,
+                        [0x48, 0xc1, 0xe0, shift, 0x48, 0xc1, opcode, shift]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn immediate_rhs_plan_requires_an_exclusive_encodable_integer_on_every_edge() {
+        use super::super::Instruction;
+        use crate::value::ValueType;
+
+        let wrap = |kind| Instruction {
+            kind,
+            span: Span::default(),
+        };
+        let base = ScalarExpressionIr {
+            registers: vec![ValueType::Integer; 3],
+            slots: Vec::new(),
+            root: 2,
+            result_width: 1,
+            steps: [
+                Operation::Integer { dst: 0, value: 2 },
+                Operation::Integer {
+                    dst: 1,
+                    value: -128,
+                },
+                Operation::Work,
+                Operation::Binary {
+                    dst: 2,
+                    left: 0,
+                    right: 1,
+                    op: BinaryOperator::Add,
+                },
+            ]
+            .into_iter()
+            .map(wrap)
+            .collect(),
+        };
+        let plan = immediate_rhs(&base).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].pc, 1);
+        assert!(matches!(plan[0].encoding, RhsEncoding::Alu(-128)));
+
+        let mut wide = base.clone();
+        wide.steps[1].kind = Operation::Integer {
+            dst: 1,
+            value: 1_i64 << 31,
+        };
+        assert!(immediate_rhs(&wide).unwrap().is_empty());
+
+        let mut returned_literal = base.clone();
+        returned_literal.root = 1;
+        assert!(immediate_rhs(&returned_literal).unwrap().is_empty());
+
+        let mut separate_read = base.clone();
+        separate_read
+            .steps
+            .push(wrap(Operation::Move { dst: 2, src: 1 }));
+        assert!(immediate_rhs(&separate_read).unwrap().is_empty());
+
+        for target in [2, 3] {
+            let mut alternate_entry = base.clone();
+            alternate_entry.steps[0].kind = Operation::Jump { target };
+            assert!(immediate_rhs(&alternate_entry).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn comparison_guard_plan_requires_exclusive_use_and_control_flow_entry() {
+        use super::super::Instruction;
+        use crate::value::ValueType;
+
+        let wrap = |kind| Instruction {
+            kind,
+            span: Span::default(),
+        };
+        let guard = ScalarExpressionIr {
+            registers: vec![ValueType::Integer, ValueType::Integer, ValueType::Boolean],
+            slots: Vec::new(),
+            root: 0,
+            result_width: 1,
+            steps: [
+                Operation::Integer { dst: 0, value: 2 },
+                Operation::Integer { dst: 1, value: 3 },
+                Operation::Binary {
+                    dst: 2,
+                    left: 0,
+                    right: 1,
+                    op: BinaryOperator::Less,
+                },
+                Operation::Work,
+                Operation::Branch {
+                    condition: 2,
+                    when_true: true,
+                    target: 5,
+                },
+            ]
+            .into_iter()
+            .map(wrap)
+            .collect(),
+        };
+        assert_eq!(comparison_guards(&guard).unwrap()[0].pc, 2);
+
+        let mut read_again = guard.clone();
+        read_again.steps.push(wrap(Operation::Branch {
+            condition: 2,
+            when_true: false,
+            target: 6,
+        }));
+        assert!(comparison_guards(&read_again).unwrap().is_empty());
+
+        let mut observable_result = guard.clone();
+        observable_result.root = 2;
+        assert!(comparison_guards(&observable_result).unwrap().is_empty());
+
+        // The verified guard planner must never move a compare over a PC
+        // with another explicit incoming edge, even if the taken path is
+        // unreachable when running this particular fixture.
+        for target in [3, 4] {
+            let mut external_edge = guard.clone();
+            external_edge.steps[0].kind = Operation::Jump { target };
+            assert!(comparison_guards(&external_edge).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn comparison_immediate_requires_fit_and_exclusive_reaching_definition() {
+        use super::super::Instruction;
+        use crate::value::ValueType;
+
+        let wrap = |kind| Instruction {
+            kind,
+            span: Span::default(),
+        };
+        let expression = ScalarExpressionIr {
+            registers: vec![ValueType::Integer, ValueType::Integer, ValueType::Boolean],
+            slots: Vec::new(),
+            root: 0,
+            result_width: 1,
+            steps: [
+                Operation::Integer { dst: 0, value: 2 },
+                Operation::Integer {
+                    dst: 1,
+                    value: -128,
+                },
+                Operation::Work,
+                Operation::Binary {
+                    dst: 2,
+                    left: 0,
+                    right: 1,
+                    op: BinaryOperator::Less,
+                },
+                Operation::Work,
+                Operation::Branch {
+                    condition: 2,
+                    when_true: false,
+                    target: 6,
+                },
+            ]
+            .into_iter()
+            .map(wrap)
+            .collect(),
+        };
+
+        let plan = comparison_guards(&expression).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].rhs_immediate, Some(-128));
+
+        let mut too_wide = expression.clone();
+        too_wide.steps[1].kind = Operation::Integer {
+            dst: 1,
+            value: 1_i64 << 31,
+        };
+        assert_eq!(comparison_guards(&too_wide).unwrap()[0].rhs_immediate, None);
+
+        let mut retained = expression.clone();
+        retained.root = 1;
+        assert_eq!(comparison_guards(&retained).unwrap()[0].rhs_immediate, None);
+
+        for target in [2, 3] {
+            let mut alternate = expression.clone();
+            alternate.steps[0].kind = Operation::Jump { target };
+            assert_eq!(
+                comparison_guards(&alternate).unwrap()[0].rhs_immediate,
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn hosted_stack_adjustments_respect_signed_immediate_boundaries_and_full_pages() {
+        for (size, sub, add) in [
+            (0, &[][..], &[][..]),
+            (1, &[0x48, 0x83, 0xec, 1][..], &[0x48, 0x83, 0xc4, 1][..]),
+            (
+                127,
+                &[0x48, 0x83, 0xec, 127][..],
+                &[0x48, 0x83, 0xc4, 127][..],
+            ),
+            (
+                128,
+                &[0x48, 0x81, 0xec, 128, 0, 0, 0][..],
+                &[0x48, 0x81, 0xc4, 128, 0, 0, 0][..],
+            ),
+        ] {
+            let mut code = Code::new(0, true).unwrap();
+            code.metered = true;
+            code.allocate_stack(size).unwrap();
+            assert_eq!(code.data, sub);
+            code.restore_stack_and_return(size).unwrap();
+            assert_eq!(&code.data[sub.len()..code.data.len() - 1], add);
+            assert_eq!(code.data.last(), Some(&0xc3));
+        }
+
+        let mut code = Code::new(0, true).unwrap();
+        code.metered = true;
+        let size = 2 * STACK_PROBE_INTERVAL + 127;
+        code.allocate_stack(size).unwrap();
+        code.restore_stack_and_return(size).unwrap();
+        let probe = [0x48, 0x81, 0xec, 0, 0x10, 0, 0, 0xc6, 0x04, 0x24, 0];
+        assert_eq!(&code.data[..11], &probe);
+        assert_eq!(&code.data[11..22], &probe);
+        assert_eq!(&code.data[22..26], &[0x48, 0x83, 0xec, 127]);
+        assert_eq!(&code.data[26..29], &[0x48, 0x81, 0xc4]);
+        assert_eq!(&code.data[29..33], &size.to_le_bytes());
+        assert_eq!(&code.data[33..], &[0xc3]);
+    }
 
     #[test]
     fn compact_prologue_probes_all_full_pages_and_restores_the_entire_frame() {

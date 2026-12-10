@@ -198,8 +198,10 @@ print(position, before); // (50, 20) (10, 20)
 
 Only a compile-time nonnegative integer literal index (optionally grouped)
 inside the tuple's arity is accepted. The new value must match that member's
-exact structural type. Immutable `bind` assignments, computed indices,
-compound indexed assignments and indexed writes to non-tuple types are rejected.
+exact structural type. Immutable `bind` assignments, computed indices, and
+compound indexed assignments are rejected.
+[Fixed arrays](fixed-arrays.md#indexed-assignment-to-a-mutable-binding)
+separately allow runtime integer indices.
 A successful replacement constructs and charges a new tuple payload under
 `--max-tuple-bytes`. The original value and its aliases remain unchanged.
 The interpreter executes this form; scalar native emitters still reject

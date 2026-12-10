@@ -2,15 +2,18 @@
 //! Keep the exhaustive variant matches updated when the AST expands.
 
 use super::{
-    ConditionalBranch, Expression, ExpressionKind, FunctionDeclaration, PrintArgument, Program,
-    Statement,
+    ConditionalBranch, Expression, ExpressionKind, FunctionDeclaration, MatchLiteral,
+    PrintArgument, Program, Statement,
 };
-use crate::diagnostics::Span;
+use crate::{diagnostics::Span, types::SourceType};
 
-/// Relocate every span and return the number of statement, expression and pattern nodes.
+/// Relocate every span and return the logical size of syntax and retained types.
 /// Parser depth limits bound the recursive statement walk; expressions are flat.
 pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> usize {
     fn span(value: &mut Span, base: usize, to_local: bool) {
+        if base == 0 {
+            return;
+        }
         let move_one = |point: usize| {
             if to_local {
                 point
@@ -23,6 +26,18 @@ pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> us
         value.start = move_one(value.start);
         value.end = move_one(value.end);
     }
+    fn add_type(kind: &SourceType, nodes: &mut usize) {
+        *nodes = nodes.saturating_add(kind.node_count());
+    }
+    fn annotation(
+        value: &mut super::TypeAnnotation,
+        base: usize,
+        to_local: bool,
+        nodes: &mut usize,
+    ) {
+        span(&mut value.span, base, to_local);
+        add_type(&value.kind, nodes);
+    }
     fn expr(value: &mut Expression, base: usize, to_local: bool, nodes: &mut usize) {
         *nodes = nodes.saturating_add(value.nodes.len());
         for node in &mut value.nodes {
@@ -31,6 +46,9 @@ pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> us
                 ExpressionKind::Variant(constructor) => {
                     span(&mut constructor.name_span, base, to_local);
                     span(&mut constructor.tag_span, base, to_local);
+                    if let Some(application) = &constructor.application {
+                        add_type(application, nodes);
+                    }
                 }
                 ExpressionKind::Record {
                     name_span, fields, ..
@@ -60,9 +78,15 @@ pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> us
                 } => {
                     span(function_span, base, to_local);
                     if let Some(type_arguments) = type_arguments {
-                        for argument in std::sync::Arc::make_mut(type_arguments) {
-                            span(&mut argument.span, base, to_local);
-                            *nodes = nodes.saturating_add(argument.kind.node_count());
+                        if base == 0 {
+                            // Sizing an AST must not detach shared type arguments.
+                            for argument in type_arguments.iter() {
+                                add_type(&argument.kind, nodes);
+                            }
+                        } else {
+                            for argument in std::sync::Arc::make_mut(type_arguments) {
+                                annotation(argument, base, to_local, nodes);
+                            }
                         }
                     }
                     for argument in arguments {
@@ -71,14 +95,25 @@ pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> us
                         }
                     }
                 }
-                ExpressionKind::Tensor { kind, .. } => {
-                    *nodes = nodes.saturating_add(kind.node_count());
+                ExpressionKind::Tensor { kind, .. } => add_type(kind, nodes),
+                ExpressionKind::Array {
+                    empty_element_type, ..
+                }
+                | ExpressionKind::List {
+                    empty_element_type, ..
+                } => {
+                    if let Some(kind) = empty_element_type {
+                        add_type(kind, nodes);
+                    }
+                }
+                ExpressionKind::Map { empty_types, .. } => {
+                    if let Some((key, value)) = empty_types {
+                        add_type(key, nodes);
+                        add_type(value, nodes);
+                    }
                 }
                 ExpressionKind::Conditional { .. }
                 | ExpressionKind::Tuple { .. }
-                | ExpressionKind::Array { .. }
-                | ExpressionKind::List { .. }
-                | ExpressionKind::Map { .. }
                 | ExpressionKind::Integers { .. }
                 | ExpressionKind::Vector { .. }
                 | ExpressionKind::Integer(_)
@@ -144,7 +179,7 @@ pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> us
                     for case in &mut variant.cases {
                         span(&mut case.span, base, to_local);
                         if let Some(ty) = &mut case.payload {
-                            span(&mut ty.span, base, to_local);
+                            annotation(ty, base, to_local, nodes);
                         }
                     }
                 }
@@ -155,6 +190,22 @@ pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> us
                     for arm in &mut statement.arms {
                         span(&mut arm.span, base, to_local);
                         span(&mut arm.tag_span, base, to_local);
+                        if let Some(literal) = &mut arm.literal {
+                            match literal {
+                                MatchLiteral::IntegerRange(range) => {
+                                    span(&mut range.lower.span, base, to_local);
+                                    span(&mut range.upper.span, base, to_local);
+                                }
+                                MatchLiteral::DecimalRange(range) => {
+                                    span(&mut range.lower.1, base, to_local);
+                                    span(&mut range.upper.1, base, to_local);
+                                }
+                                MatchLiteral::Integer(_)
+                                | MatchLiteral::WideInteger { .. }
+                                | MatchLiteral::Decimal(_)
+                                | MatchLiteral::Text(_) => {}
+                            }
+                        }
                         if let Some(payload) = &mut arm.payload {
                             pattern(payload, base, to_local, nodes);
                         }
@@ -167,7 +218,7 @@ pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> us
                     *nodes = nodes.saturating_add(record.fields.len());
                     for (_, name_span, ty) in &mut record.fields {
                         span(name_span, base, to_local);
-                        span(&mut ty.span, base, to_local);
+                        annotation(ty, base, to_local, nodes);
                     }
                 }
                 Statement::Function(function) => {
@@ -175,6 +226,7 @@ pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> us
                         name_span,
                         parameters,
                         type_parameters,
+                        result,
                         contracts,
                         statements: body,
                         span: whole,
@@ -182,12 +234,14 @@ pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> us
                     } = function.as_mut();
                     span(name_span, base, to_local);
                     span(whole, base, to_local);
+                    add_type(result, nodes);
                     *nodes = nodes.saturating_add(type_parameters.len());
                     for parameter in type_parameters {
                         span(&mut parameter.span, base, to_local);
                     }
                     for parameter in parameters {
                         span(&mut parameter.span, base, to_local);
+                        add_type(&parameter.kind, nodes);
                         if let Some(default) = &mut parameter.default {
                             expr(default, base, to_local, nodes);
                         }
@@ -282,7 +336,7 @@ pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> us
                 }
                 Statement::Declaration {
                     name_span,
-                    annotation,
+                    annotation: binding_type,
                     initializer,
                     propagate,
                     span: whole,
@@ -293,8 +347,8 @@ pub(crate) fn relocate(program: &mut Program, base: usize, to_local: bool) -> us
                     if let Some(marker) = propagate {
                         span(marker, base, to_local);
                     }
-                    if let Some(annotation) = annotation {
-                        span(&mut annotation.span, base, to_local);
+                    if let Some(ty) = binding_type {
+                        annotation(ty, base, to_local, nodes);
                     }
                     expr(initializer, base, to_local, nodes);
                 }
@@ -361,5 +415,41 @@ print(values[1] + calculate(3, factor: 4));
         assert_ne!(shifted, original);
         assert_eq!(relocate(&mut shifted, 317, true), nodes);
         assert_eq!(shifted, original);
+    }
+    #[test]
+    fn sizing_shared_type_arguments_does_not_detach_or_edit_them() {
+        use crate::ast::{ExpressionKind, Statement};
+        use std::sync::Arc;
+
+        let stream = lexer::lex("bind value = id::<list<list<integer>>>(3);").unwrap();
+        let original = parser::parse(&stream).unwrap();
+        let mut candidate = original.clone();
+        let argument_pointer = |program: &crate::ast::Program| {
+            let [Statement::Declaration {
+                initializer: expression,
+                ..
+            }] = &program.statements[..]
+            else {
+                panic!("expected a declaration");
+            };
+            let ExpressionKind::UserCall {
+                type_arguments: Some(arguments),
+                ..
+            } = &expression.nodes[expression.root].kind
+            else {
+                panic!("expected an explicitly typed call");
+            };
+            Arc::as_ptr(arguments)
+        };
+
+        let original_args = argument_pointer(&original);
+        assert!(std::ptr::eq(original_args, argument_pointer(&candidate)));
+        let count = relocate(&mut candidate, 0, false);
+        assert!(std::ptr::eq(original_args, argument_pointer(&candidate)));
+        assert_eq!(candidate, original);
+        assert_eq!(relocate(&mut candidate, 157, false), count);
+        assert!(!std::ptr::eq(original_args, argument_pointer(&candidate)));
+        assert_eq!(relocate(&mut candidate, 157, true), count);
+        assert_eq!(candidate, original);
     }
 }

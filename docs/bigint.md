@@ -81,6 +81,7 @@ runtime binding, not a folded library constant.
 | `bigint_pow_mod(x, exponent, modulus)` | Nonnegative residue for a nonnegative integer exponent and strictly positive BigInt modulus. Uses variable-time arithmetic. |
 | `bigint_pow_mod_big(x, exponent, modulus)` | Nonnegative residue for a nonnegative BigInt exponent and strictly positive BigInt modulus. Uses variable-time arithmetic. |
 | `bigint_divmod(a,b)` | `tuple<bigint,bigint>` with truncating quotient and dividend-signed remainder. Divisor must be nonzero. |
+| `bigint_floor_divmod(a,b)` | `tuple<bigint,bigint>` with floor quotient and divisor-signed nonzero remainder. Divisor must be nonzero. |
 | `bigint_extended_gcd(a,b)` | `tuple<bigint,bigint,bigint>` holding `(g,x,y)` with `g >= 0` and `a*x+b*y == g`. Both zero returns `(0,0,0)`. |
 | `bigint_crt(a,m,b,n)` | `tuple<bigint,bigint>` holding the least nonnegative value congruent to `a` modulo `m` and to `b` modulo `n`, and the positive period `lcm(m,n)`. Moduli must be positive, and inconsistent pairs report a numeric domain diagnostic. |
 
@@ -89,6 +90,17 @@ digit count against `--max-bigint-digits`. Radix formatting pays text allocation
 and work quotas. Modular multiplication intermediates pay the ordinary BigInt
 limits. Run [`examples/bigint_exact.srp`](../examples/bigint_exact.srp) with the
 development compiler.
+
+### Floor division (development)
+
+`bigint_floor_divmod(a,b)` returns the exact pair `(q,r)` with
+`a = q*b + r`, where `q = floor(a/b)`, `abs(r) < abs(b)`, and a
+nonzero `r` has the divisor's sign. For example, `-15` divided by
+`4` returns `(-4,1)`, while `15` divided by `-4` returns `(-4,-1)`.
+
+The ordinary `bigint_divmod`, `/`, and `%` still truncate toward
+zero with a dividend-signed remainder. A zero divisor is an error for
+both forms.
 
 ### Jacobi symbol (development)
 
@@ -101,6 +113,138 @@ The algorithm uses quadratic reciprocity and bounded remainder operations,
 not factorization. For an odd prime denominator it gives the Legendre symbol.
 For a composite denominator, a result of `1` alone does **not** establish
 that the numerator is a quadratic residue. The operation is variable-time.
+
+### Kronecker symbol (development)
+
+`bigint_kronecker(a, n) -> integer` extends Jacobi to all signed BigInt
+denominators. It returns `-1`, `0`, or `1`. For `n = 0`, the result is
+`1` exactly for `a = ±1`, and `0` otherwise. A negative denominator adds
+a factor of `-1` only when the numerator is negative. An even denominator
+uses the numerator modulo 8 for its factor of 2, and gives zero if both
+operands are even. For example, `bigint_kronecker(bigint("3"), bigint("-10"))`
+returns `1`.
+
+This operation strips powers of two from the denominator, then uses the
+bounded Jacobi algorithm on the odd part. It does not factor the odd part
+and is variable-time. Like Jacobi, a result of `1` for a composite
+denominator is not by itself proof of a quadratic residue.
+
+### Catalan numbers (development)
+
+`bigint_catalan(n) -> bigint` gives the standard Catalan sequence,
+including `bigint_catalan(0) = 1` and `bigint_catalan(9) = 4862`.
+It accepts nonnegative `integer` indices, and returns an exact BigInt.
+
+The cancelled recurrence divides before multiplying. It does not expand
+the generally larger central binomial coefficient, so the configured
+digit limit can equal the Catalan result's exact size. Work and mutable
+limb allocations are charged under the normal BigInt limits.
+
+### Permutations with fixed points (development)
+
+`bigint_derangements(n) -> bigint` counts permutations of `n` distinct
+items that leave no item in its original position. It returns `1` for
+`n = 0` (the empty permutation), `0` for `n = 1`, and `9` for `n = 4`.
+
+`bigint_fixed_point_permutations(n, fixed) -> bigint` counts permutations
+with **exactly** `fixed` items in their original positions. Its `integer`
+arguments must satisfy `0 <= fixed <= n`. For example, there are six
+permutations of four items with exactly two fixed points, but none with
+exactly three. The calculation chooses the fixed positions and deranges
+only the remaining positions; it never enumerates permutations or forms
+`n!`. Both operations obey the normal BigInt digit, allocation, and work
+limits, and support pure functions.
+
+### Multinomial counts (development)
+
+`bigint_multinomial(counts: integers) -> bigint` counts distinct
+orders of symbols with the listed multiplicities. For example,
+`bigint_multinomial([integer: 2, 1, 1])` returns `12`. Empty and
+all-zero counts return `1`. Counts must be nonnegative and their
+sum must fit a signed `integer`.
+
+The implementation multiplies successive binomial factors in one
+bounded decimal-limb buffer, cancelling each exact divisor before
+multiplication. It never constructs factorials or materializes any
+ordering. The largest group is taken first to minimize the number
+of binomial recurrence steps.
+
+### Unordered integer partitions (development)
+
+`bigint_partitions(n) -> bigint` counts the unordered sums of positive
+integers that equal the nonnegative `integer` argument. For instance
+`bigint_partitions(5)` is `7`: the parts can be `5`, `4+1`, `3+2`,
+`3+1+1`, `2+2+1`, `2+1+1+1` or `1+1+1+1+1`. There is one empty
+partition of zero. This is not the number of subsets, compositions (where
+order matters), or set partitions.
+
+Euler's generalized pentagonal recurrence evaluates about O(sqrt(n)) pairs
+per row, counting finite-width limb operations separately. The kernel does
+not enumerate the partitions. It pairs positive terms with no-larger
+negative terms so intermediate counts stay within the final decimal digit
+limit. History metadata counts against the vector allocation budget;
+its decimal limbs count against the cumulative BigInt allocation budget.
+
+### Set partitions (development)
+
+`bigint_bell(n) -> bigint` counts the ways to partition `n` distinct
+elements into any number of nonempty, unlabeled blocks. For example, its
+values for `n = 0, 1, 2, 3, 4` are `1, 1, 2, 5, 15`. Unlike
+`bigint_partitions`, which partitions an integer into unordered parts,
+`bigint_bell` partitions a labeled set. Its argument must be a nonnegative
+`integer`. A rolling Bell triangle recycles the decimal buffers already
+present in the preceding row. The algorithm does not enumerate set
+partitions; work, row metadata, and decimal-limb buffers are limited
+by the execution budgets.
+
+### Set partitions into internally ordered blocks (development)
+
+`bigint_lah(n, k) -> bigint` counts ways to partition `n` distinct items
+into exactly `k` unlabeled lists. The order within each list matters; the
+order of the lists does not. For example, `bigint_lah(3, 2)` is `6`.
+The empty set has one partition into zero lists, while a nonempty set
+has none. Arguments must satisfy `0 <= k <= n`. The implementation
+cancels the list-order factorial symbolically and updates one bounded
+decimal buffer; it does not enumerate partitions or form `n!`.
+
+### Prime factors of a binomial coefficient (development)
+
+`bigint_binomial_prime_valuation(n, k, p) -> integer` returns the exponent
+of prime `p` in the exact binomial coefficient `C(n, k)`. The two
+`bigint` inputs must satisfy `0 <= k <= n`. The `integer` input `p`
+must be prime, checked deterministically. For example, `C(32, 1) = 32`
+has valuation `5` at `p = 2`. The value is `0` for `k = 0` or
+`k = n`, but the radix is still validated.
+
+Kummer's theorem reduces the computation to the number of base-`p` borrows
+in `n - k`. The implementation processes word-sized digit blocks with
+explicit work and scratch charges. Neither a factorial nor the potentially
+enormous binomial coefficient is constructed.
+
+### Prime factors of a factorial (development)
+
+`bigint_factorial_prime_valuation(n, p) -> bigint` gives the exponent
+of the prime `p` in `n!`. The index is a nonnegative `bigint`, and
+`p` is a prime `integer`, checked deterministically. For example,
+`bigint_factorial_prime_valuation(bigint("10"), 2)` returns the BigInt
+`8`. A prime greater than the index gives zero.
+
+The calculation uses Legendre's formula without expanding the factorial.
+Its output can exceed the `integer` range, and large calculations use a
+single metered limb buffer for base conversion and the final result.
+
+### Stirling numbers of the second kind (development)
+
+`bigint_stirling_second(n,k) -> bigint` counts partitions of an
+`n`-element set into exactly `k` nonempty blocks. Its `integer` inputs
+require `0 <= k <= n`. There is one empty partition of the empty set.
+For example, `bigint_stirling_second(4,2)` returns `7`.
+
+The implementation follows one row of the recurrence, using at most
+`min(k,n-k)+1` slots and retaining only states that can contribute.
+The work and BigInt limb limits apply; row metadata also counts under
+the vector storage limit. The edge cases and the first subdiagonal do
+not need a row.
 
 ### Powers with BigInt exponents
 
@@ -369,3 +513,15 @@ profiling remain later optimization work.
 Runnable examples: [arithmetic](../examples/bigint_arithmetic.srp),
 [Fibonacci/factorial](../examples/bigint_sequences.srp), and
 [module functions](../examples/bigint_module.srp), each with exact stdout fixtures.
+
+### Permutations with an exact inversion count
+
+`bigint_inversion_count(n, k) -> bigint` counts permutations of `n` distinct
+items with exactly `k` inverted pairs (a larger item before a smaller one).
+For example, the counts for three items at indices 0 through 3 are 1, 2, 2, 1.
+Both arguments must be nonnegative; indices above the maximum count return
+zero. At size zero, the empty permutation has no inversions.
+
+The bounded algorithm exploits reversal symmetry and computes only reachable
+coefficients in two reusable rows. Inserting the next largest item gives a
+sliding window of inversion counts; it does not enumerate permutations.

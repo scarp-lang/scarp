@@ -88,7 +88,13 @@ than a character that must be deleted.
 Internal spans are half-open UTF-8 byte ranges. Columns count Unicode scalar
 values. Multibyte text, combining marks, wide glyphs, and tabs can therefore make
 byte offsets, columns, and terminal cells differ. Error excerpts expand tabs to
-four spaces and escape control characters.
+four spaces and escape control characters. On a long physical line, standalone
+CLI diagnostics show up to 120 source characters in each direction from the
+diagnostic start, including the selected character in the right-hand window.
+An ellipsis marks omitted text. The reported line and column, and the
+byte spans in JSON diagnostics, still describe the original source. In the Rust
+embedding API, `render()` retains the full affected line and `render_compact()`
+uses the CLI excerpt format.
 
 Duplicate bindings, immutable writes, and assignment type errors can include a
 related source location. Read that declaration as well as the primary caret:

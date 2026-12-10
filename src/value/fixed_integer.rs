@@ -304,6 +304,21 @@ impl Repr {
     }
 }
 
+/// Validate scalar patterns with the same signedness and range as explicit casts.
+pub(crate) fn literal_fits(kind: ValueType, negative: bool, magnitude: u128) -> bool {
+    Repr::from_magnitude(kind, negative, magnitude).is_some()
+}
+
+/// Extract all bits of a verified fixed width case subject.
+pub(crate) fn match_integer_parts(value: &Value) -> Option<(bool, u128)> {
+    Repr::from_value(value).map(Repr::signed_magnitude)
+}
+
+/// The resolver has already validated the subject and pattern range.
+pub(crate) fn matches_literal(value: &Value, negative: bool, magnitude: u128) -> bool {
+    match_integer_parts(value) == Some((negative, magnitude))
+}
+
 pub(crate) fn binary(
     op: BinaryOperator,
     left: &Value,
