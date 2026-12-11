@@ -27,6 +27,28 @@ fn exponential(value: f64) -> f64 {
     }
 }
 
+// Rounded binary64 value of exp(-384). For a nonzero subnormal weight
+// the input shift is between -746 and -708, so adding 384 is exact by
+// Sterbenz's lemma. Both factors and the division stay normal; only the
+// final product rounds into subnormal range.
+const EXP_NEG_384: f64 = 1.701_840_870_191_714_6e-167;
+
+pub(super) fn normalized_probability(
+    weight: f64,
+    total: f64,
+    shift: impl FnOnce() -> f64,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<f64, Diagnostic> {
+    if weight != 0.0 && weight < f64::MIN_POSITIVE && total > 1.0 {
+        // Do not divide an exponential that was already rounded in
+        // subnormal units. The shift is needed only on this metered path.
+        budget.charge(4, span)?;
+        return Ok(((shift() + 384.0).exp() / total) * EXP_NEG_384);
+    }
+    Ok(weight / total)
+}
+
 pub(super) fn evaluate(
     function: Builtin,
     args: &[Value],
@@ -71,7 +93,13 @@ pub(super) fn evaluate(
     for score in scores.as_slice() {
         let difference = shifted(score.get(), maximum, temperature);
         let result = match function {
-            Builtin::SoftmaxTemp => exponential(difference) / normalizer,
+            Builtin::SoftmaxTemp => normalized_probability(
+                exponential(difference),
+                normalizer,
+                || difference,
+                budget,
+                span,
+            )?,
             Builtin::LogSoftmaxTemp => difference - normalizer,
             _ => unreachable!("temperature dispatch accepts only normalization built-ins"),
         };

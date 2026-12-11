@@ -31,6 +31,88 @@ struct NominalSymbol {
 }
 
 impl Table {
+    fn lookup_alias(&self, alias: &str, span: Span) -> Result<SourceId, Diagnostic> {
+        self.aliases.get(alias).copied().ok_or_else(|| {
+            Diagnostic::new(
+                Kind::ModuleSymbol,
+                span,
+                format!("unknown module alias {alias:?}"),
+            )
+            .with_help(
+                match spelling_hint(alias, self.alias_order.iter().map(String::as_str)) {
+                    Some(hint) => format!(
+                        "did you mean module alias {hint:?}? use an import declared in this file"
+                    ),
+                    None => {
+                        "declare an import with this alias before using qualified members".into()
+                    }
+                },
+            )
+        })
+    }
+
+    fn missing_nominal(
+        &self,
+        kind: NominalKind,
+        name: &str,
+        member: &str,
+        alias: Option<&str>,
+        span: Span,
+        require_public: bool,
+    ) -> Diagnostic {
+        let error = unknown_nominal(kind, name, span);
+        // A known, visible declaration with the wrong nominal kind is more
+        // useful than a spelling guess. Do not reveal private foreign items.
+        if let Some(other) = self
+            .nominal
+            .get(member)
+            .filter(|other| other.kind != kind && (other.public || !require_public))
+        {
+            return error
+                .with_related(
+                    other.span,
+                    format!(
+                        "this declaration is a {}, not a {}",
+                        other.kind.name(),
+                        kind.name()
+                    ),
+                )
+                .with_help(
+                    "use a declaration of the requested kind, or use the matching type form",
+                );
+        }
+
+        let candidates = self.ordered.iter().filter(|symbol| {
+            (symbol.public || !require_public)
+                && matches!(
+                    (kind, &symbol.kind),
+                    (NominalKind::Record, SymbolKind::Record { .. })
+                        | (NominalKind::Variant, SymbolKind::Variant { .. })
+                )
+                // Built-in wrapper specializations are not user type names.
+                && !symbol.name.contains('<')
+        });
+        let hint = spelling_hint(member, candidates.map(|symbol| symbol.name.as_str()));
+        error.with_help(match (hint, alias) {
+            (Some(hint), Some(alias)) => format!(
+                "did you mean {alias}.{hint}? check the imported module's public {} declarations",
+                kind.name()
+            ),
+            (Some(hint), None) => format!(
+                "did you mean {hint}? check this file's {} declarations",
+                kind.name()
+            ),
+            (None, Some(_)) => format!(
+                "check the imported module's public {} declarations",
+                kind.name()
+            ),
+            (None, None) if require_public => {
+                format!("check this file's public {} declarations", kind.name())
+            }
+            (None, None) => format!("check this file's {} declarations", kind.name()),
+        })
+    }
+
     fn insert_nominal(
         &mut self,
         name: &str,
@@ -49,6 +131,18 @@ impl Table {
         self.ordered.push(info);
         Ok(())
     }
+}
+
+fn unknown_nominal(kind: NominalKind, name: &str, span: Span) -> Diagnostic {
+    let diagnostic = match kind {
+        NominalKind::Record => Kind::RecordDefinition,
+        NominalKind::Variant => Kind::VariantDefinition,
+    };
+    Diagnostic::new(
+        diagnostic,
+        span,
+        format!("unknown {} {name:?}", kind.name()),
+    )
 }
 
 fn syntax(span: Span, message: impl Into<String>) -> Diagnostic {
@@ -332,24 +426,7 @@ fn lookup_symbol<'a>(
     span: Span,
 ) -> Result<Option<&'a Symbol>, Diagnostic> {
     if let Some((alias, member)) = name.split_once('.') {
-        let target = local.aliases.get(alias).ok_or_else(|| {
-            Diagnostic::new(
-                Kind::ModuleSymbol,
-                span,
-                format!("unknown module alias {alias:?}"),
-            )
-            .with_help(
-                match spelling_hint(alias, local.alias_order.iter().map(String::as_str)) {
-                    Some(hint) => format!(
-                        "did you mean module alias {hint:?}? use an import declared in this file"
-                    ),
-                    None => {
-                        "declare an import with this alias before using qualified members".into()
-                    }
-                },
-            )
-        })?;
-        let target = table(*target);
+        let target = table(local.lookup_alias(alias, span)?);
         let symbol = target.symbols.get(member).ok_or_else(|| {
             Diagnostic::new(Kind::ModuleSymbol, span, format!("module {alias:?} has no symbol {member:?}"))
                 .with_help(match spelling_hint(member, target.ordered.iter().filter(|s| s.public).map(|s| s.name.as_str())) {
@@ -517,34 +594,25 @@ impl Rewriter<'_> {
         // specialization, not an alias qualifier for the wrapper itself.
         let generated = kind == NominalKind::Variant
             && (name.starts_with("option<") || name.starts_with("result<"));
-        let (module, unqualified, require_public) = if generated {
-            (self.id, name, public)
+        let (module, unqualified, require_public, alias) = if generated {
+            (self.id, name, public, None)
         } else if let Some((alias, item)) = name.split_once('.') {
-            let module = self.tables[self.id].aliases.get(alias).ok_or_else(|| {
-                Diagnostic::new(
-                    Kind::ModuleSymbol,
-                    span,
-                    format!("unknown module alias {alias:?}"),
-                )
-            })?;
-            (*module, item, true)
+            let module = self.tables[self.id].lookup_alias(alias, span)?;
+            (module, item, true, Some(alias))
         } else {
-            (self.id, name, public)
+            (self.id, name, public, None)
         };
-        let (unqualified, target) = self.tables[module]
+        let table = &self.tables[module];
+        let (unqualified, target) = table
             .nominal
             .get_key_value(unqualified)
             .filter(|(_, symbol)| symbol.kind == kind)
             .ok_or_else(|| {
-                let diagnostic = match kind {
-                    NominalKind::Record => Kind::RecordDefinition,
-                    NominalKind::Variant => Kind::VariantDefinition,
-                };
-                Diagnostic::new(
-                    diagnostic,
-                    span,
-                    format!("unknown {} {name:?}", kind.name()),
-                )
+                if generated {
+                    unknown_nominal(kind, name, span)
+                } else {
+                    table.missing_nominal(kind, name, unqualified, alias, span, require_public)
+                }
             })?;
         let declaration = target.span;
         if require_public && !target.public {

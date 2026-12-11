@@ -139,3 +139,69 @@ fn bounded_native_l2_work_is_prepaid_before_allocation() {
         Kind::NumericDomain
     );
 }
+
+#[test]
+fn subnormal_normalization_lanes_round_once_against_the_computed_norm() {
+    let q = f64::from_bits(1);
+    let input = [
+        3.0,
+        -3.0,
+        3.0,
+        -3.0,
+        4.0 * q,
+        -4.0 * q,
+        3.0 * q,
+        -3.0 * q,
+        9.0 * q,
+    ];
+    let units = numeric::evaluate(Builtin::Normalize, &[vector(&input)], 236).unwrap();
+    let units = units.as_vector().unwrap().as_slice();
+    assert_eq!(
+        &units[..4].iter().map(|a| a.get()).collect::<Vec<_>>(),
+        &[0.5, -0.5, 0.5, -0.5]
+    );
+    let bits: Vec<_> = units[4..].iter().map(|a| a.get().to_bits()).collect();
+    assert_eq!(bits, [1, (1 << 63) | 1, 0, 1 << 63, 2]);
+    assert_eq!(
+        numeric::evaluate(Builtin::Normalize, &[vector(&input)], 235)
+            .unwrap_err()
+            .kind,
+        Kind::ExecutionLimit
+    );
+    assert_eq!(
+        output("print(normalize([3.0,3.0,3.0,3.0,2e-323,-2e-323]));"),
+        "[0.5, 0.5, 0.5, 0.5, 5e-324, -5e-324]\n"
+    );
+}
+
+#[test]
+fn normalization_keeps_first_quotient_zero_and_unity_magnitude_on_base_budget() {
+    let q = f64::from_bits(1);
+    let cases = [
+        (vec![3.0, -q], vec![1.0, -0.0]),
+        (vec![1.0, q], vec![1.0, q]),
+        (
+            vec![f64::MAX, f64::MAX, -q],
+            vec![
+                std::f64::consts::FRAC_1_SQRT_2,
+                std::f64::consts::FRAC_1_SQRT_2,
+                -0.0,
+            ],
+        ),
+    ];
+    for (input, expected) in cases {
+        let result = numeric::evaluate(
+            Builtin::Normalize,
+            &[vector(&input)],
+            4 * input.len() as u64,
+        )
+        .unwrap();
+        for (actual, expected) in result.as_vector().unwrap().as_slice().iter().zip(expected) {
+            if expected.abs() < f64::MIN_POSITIVE {
+                assert_eq!(actual.get().to_bits(), expected.to_bits());
+            } else {
+                assert!((actual.get() - expected).abs() <= f64::EPSILON);
+            }
+        }
+    }
+}

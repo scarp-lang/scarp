@@ -24,14 +24,19 @@ output path, registry or network action is created here.
 ## Accepted source subset
 
 - Scalar i64 integers and booleans, with checked arithmetic, bit operations,
-  comparison and short-circuit boolean logic.
+  comparison and short-circuit boolean logic. Scalar `if` / `elif` / `else`
+  expressions evaluate only the reached guards and selected result, with the
+  interpreter's work accounting and failure spans. This is specific to C11;
+  binding-only ELF64 emission still rejects conditional expressions.
 - `bind` / `var` slots, compound assignments, blocks, `if` / `while`, and
   `repeat COUNT as index` counted loops (one-time count snapshot, zero-based
   immutable index, bounded advancement). `break` / `continue` follow the
   nearest loop. Scalar retirement does not consume work steps or need a C heap.
 - Exactly one output argument on stdout with terminating newline
   (`print` / `println`). The argument is a scalar expression or a literal
-  UTF-8 string. Strings in bindings or computed text are unsupported.
+  UTF-8 string, including one surrounded by parentheses. Parentheses and the
+  literal retain their normal work charges and byte spans. Strings in bindings
+  or computed text are unsupported.
 
 All unsupported forms fail with `E0049` before emission: functions,
 unsupported imports, floats, vectors, tiles, arrays, calls,
@@ -50,6 +55,14 @@ resource checks; see [the native pipeline plan](https://github.com/scarp-lang/sc
 The initial caps are 256 scalar slots, 4096 operations, 1024 nodes
 per expression, 16384 total expression nodes, and 65536 bytes of
 literal string payload. These are checked before emission.
+
+The C emitter recognizes resolved integer builtins, not same-named user
+functions. Supported calls are `integer_abs`, `integer_sign`, the one-argument
+bit-counting and bit-reordering builtins, the two bit rotations, and binary
+`integer_gcd` (also `integer_hcf`) and `integer_lcm`. These follow the interpreter's i64 range,
+selected-path work charges and byte spans. GCD and LCM charge for every
+Euclidean remainder; calls with more than two arguments are not in the C11
+subset.
 
 ## Generated C contract
 

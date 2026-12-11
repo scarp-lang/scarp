@@ -1,6 +1,6 @@
 //! Extract reads, definitions, and edge writes from resolved statements.
 
-use super::AnalysisBudget;
+use super::{literal_condition, AnalysisBudget};
 use crate::resolver::{DestructureStep, ResolvedArgument, ResolvedExpression, ResolvedStatement};
 
 #[derive(Debug)]
@@ -23,6 +23,51 @@ pub(super) fn for_pattern_slot(steps: &[DestructureStep], mut use_slot: impl FnM
             use_slot(slot);
         }
     }
+}
+
+// A grouped literal left operand can make this entire logical expression
+// read-free. The evaluator still walks the original expression and the resolver
+// still validates both operands. Only this optional liveness pass skips reads.
+fn read_free_short_circuit(
+    expression: &ResolvedExpression,
+    budget: &mut AnalysisBudget,
+) -> Option<bool> {
+    use crate::ast::{ExpressionKind, LogicalOperator};
+
+    let root = expression.syntax.root();
+    let nodes = expression.syntax.nodes();
+    if !matches!(
+        nodes.get(root)?.kind,
+        ExpressionKind::Group { .. } | ExpressionKind::Logical { .. }
+    ) {
+        return Some(false);
+    }
+
+    fn ungroup<'a>(
+        nodes: &'a [crate::ast::ExpressionNode],
+        mut index: usize,
+        budget: &mut AnalysisBudget,
+    ) -> Option<&'a ExpressionKind> {
+        loop {
+            budget.consume(1)?;
+            match &nodes.get(index)?.kind {
+                // Postorder edges decrease, including in generated syntax.
+                ExpressionKind::Group { expression } if *expression < index => {
+                    index = *expression;
+                }
+                kind => return Some(kind),
+            }
+        }
+    }
+
+    let ExpressionKind::Logical { left, operator, .. } = ungroup(nodes, root, budget)? else {
+        return Some(false);
+    };
+    Some(matches!(
+        (operator, ungroup(nodes, *left, budget)?),
+        (LogicalOperator::And, ExpressionKind::Boolean(false))
+            | (LogicalOperator::Or, ExpressionKind::Boolean(true))
+    ))
 }
 
 impl<'a> Flow<'a> {
@@ -70,6 +115,14 @@ impl<'a> Flow<'a> {
                 otherwise,
             } => {
                 flow.expression(value, budget)?;
+                let target =
+                    super::literal_match::known_target(value, cases, *otherwise, |work| {
+                        budget.consume(work)
+                    })?;
+                if let Some(target) = target {
+                    flow.edge(target, &[]);
+                    return Some(flow);
+                }
                 budget.consume(cases.len())?;
                 for (_, target) in cases.iter() {
                     flow.edge(*target, &[]);
@@ -86,7 +139,18 @@ impl<'a> Flow<'a> {
             }
             JumpIfFalse { condition, target } => {
                 flow.expression(condition, budget)?;
-                flow.edge(*target, &[]);
+                // Charge for traversing groups separately from collecting reads.
+                let (literal, inspected) = literal_condition(condition);
+                budget.consume(inspected)?;
+                match literal {
+                    Some(true) => flow.edge(next, &[]),
+                    Some(false) => flow.edge(*target, &[]),
+                    None => {
+                        flow.edge(*target, &[]);
+                        flow.edge(next, &[]);
+                    }
+                }
+                return Some(flow);
             }
             Store { slot, value } | Propagate { slot, value, .. } => {
                 flow.expression(value, budget)?;
@@ -181,6 +245,9 @@ impl<'a> Flow<'a> {
         expression: &ResolvedExpression,
         budget: &mut AnalysisBudget,
     ) -> Option<()> {
+        if read_free_short_circuit(expression, budget)? {
+            return Some(());
+        }
         // The evaluator's ordinary reads and all captured autodiff inputs
         // come from names annotated in the original expression slot table.
         budget.consume(expression.slots.len())?;

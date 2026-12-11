@@ -96,6 +96,8 @@ fn checked(value: f64) -> Result<FiniteFloat, Diagnostic> {
     finite_number(value, span())
 }
 
+mod exp_tail;
+
 fn sigmoid(x: f64) -> f64 {
     if x >= 0.0 {
         1.0 / (1.0 + (-x).exp())
@@ -147,7 +149,9 @@ fn binary_value(op: Binary, a: f64, b: f64) -> Result<FiniteFloat, Diagnostic> {
 fn unary_vjp(op: Unary, x: f64, y: f64, g: f64) -> Result<FiniteFloat, Diagnostic> {
     let value = match op {
         Unary::Negate => -g,
-        Unary::Square => checked(g * x)?.get() * 2.0,
+        // The forward square already passed its finite check, so doubling x
+        // is exact and finite. Rounding g*x first could lose a subnormal VJP.
+        Unary::Square => g * (2.0 * x),
         Unary::Exp => g * y,
         Unary::Log => g / x,
         Unary::Relu => {
@@ -171,12 +175,84 @@ fn unary_vjp(op: Unary, x: f64, y: f64, g: f64) -> Result<FiniteFloat, Diagnosti
     checked(value)
 }
 
+// x = significand * 2^exponent, with a 53-bit significand even for
+// subnormal inputs. The caller supplies only finite nonzero operands.
+fn binary_parts(x: f64) -> (u128, i32) {
+    let bits = x.abs().to_bits();
+    let fraction = bits & ((1_u64 << 52) - 1);
+    let encoded_exponent = (bits >> 52) as i32;
+    if encoded_exponent == 0 {
+        let shift = fraction.leading_zeros() - 11;
+        (u128::from(fraction << shift), -1074 - shift as i32)
+    } else {
+        (
+            u128::from(fraction | (1_u64 << 52)),
+            encoded_exponent - 1075,
+        )
+    }
+}
+
+// Compute the denominator partial -g*a/b² without independently rounding
+// the two quotients. Only the tiny-quotient path calls this. Thus the exact
+// product of the two quotients has magnitude less than four: at least one
+// rounded below MIN_POSITIVE and the other rounded to a finite number.
+fn tiny_division_right(a: f64, b: f64, g: f64) -> f64 {
+    let sign = u64::from(a.is_sign_negative() == g.is_sign_negative()) << 63;
+    let (a, ea) = binary_parts(a);
+    let (b, eb) = binary_parts(b);
+    let (g, eg) = binary_parts(g);
+    let (mut numerator, mut denominator) = (a * g, b * b);
+    let mut exponent = ea + eg - 2 * eb;
+    // The products of 53-bit integers fit in 106 bits. Their ratio
+    // starts in (1/4, 4); normalization takes at most two shifts.
+    while numerator < denominator {
+        numerator <<= 1;
+        exponent -= 1;
+    }
+    while numerator >= denominator << 1 {
+        denominator <<= 1;
+        exponent += 1;
+    }
+    debug_assert!(exponent <= 1);
+    let fraction_bits = match exponent {
+        ..=-1076 => return f64::from_bits(sign),
+        -1075 => return f64::from_bits(sign | u64::from(numerator != denominator)),
+        -1074..=-1023 => (exponent + 1074) as u32,
+        _ => 52,
+    };
+    // Digit-by-digit exact division. Each remainder is less than the
+    // denominator; doubling it fits comfortably within u128. Round once
+    // from the exact remainder, including subnormals and even ties.
+    let mut whole = 1_u64;
+    let mut remainder = numerator - denominator;
+    for _ in 0..fraction_bits {
+        whole <<= 1;
+        remainder <<= 1;
+        if remainder >= denominator {
+            whole |= 1;
+            remainder -= denominator;
+        }
+    }
+    let twice = remainder << 1;
+    if twice > denominator || (twice == denominator && whole & 1 != 0) {
+        whole += 1;
+    }
+    let bits = if exponent >= -1022 {
+        (((exponent + 1023) as u64) << 52) + whole - (1_u64 << 52)
+    } else {
+        // A carry can naturally round up to the least normal.
+        whole
+    };
+    f64::from_bits(sign | bits)
+}
+
 fn binary_vjp(
     op: Binary,
     a: f64,
     b: f64,
     y: f64,
     g: f64,
+    budget: &mut Budget,
 ) -> Result<(FiniteFloat, FiniteFloat), Diagnostic> {
     let (da, db) = match op {
         Binary::Add => (g, g),
@@ -184,7 +260,15 @@ fn binary_vjp(
         Binary::Multiply => (g * b, g * a),
         Binary::Divide => {
             let left = checked(g / b)?.get();
-            (left, -left * y)
+            let right = if a != 0.0 && g != 0.0 && (!left.is_normal() || !y.is_normal()) {
+                // Up to 52 quotient bits plus bounded exact normalization
+                // and rounding. Ordinary nodes keep their original charge.
+                budget.charge(64, span())?;
+                tiny_division_right(a, b, g)
+            } else {
+                -left * y
+            };
+            (left, right)
         }
     };
     Ok((checked(da)?, checked(db)?))
@@ -278,7 +362,9 @@ impl Graph {
 
     /// Evaluate one scalar output and its reverse-mode derivatives.
     /// Only ancestors of the output execute; disconnected operations do not.
-    /// Work is prepaid as 16 units per graph node plus one per supplied input.
+    /// Base work is prepaid as 16 units per graph node plus one per input.
+    /// Each denominator derivative needing the exact tiny-quotient fallback
+    /// prepays another 64 units before the fallback runs.
     /// Numerical tape payload is 17 logical bytes per node: two finite
     /// scalar buffers and one reachability byte. Metadata is separately bounded.
     pub fn evaluate(
@@ -353,6 +439,21 @@ impl Graph {
                 continue;
             }
             let g = gradients[index].get();
+            if g != 0.0 && values[index].get() < f64::MIN_POSITIVE {
+                if let Node::Unary(Unary::Exp, x) = self.nodes[index] {
+                    // Forward was already validated. Preserve its stored
+                    // value, but do not first round the local adjoint.
+                    budget.charge(7, span())?;
+                    let contribution = checked(exp_tail::weight(
+                        values[x].get(),
+                        g,
+                        values[index].get(),
+                        budget,
+                    )?)?;
+                    add_gradient(&mut gradients, x, contribution)?;
+                    continue;
+                }
+            }
             // A zero cotangent contributes nothing; avoid unnecessary local
             // derivatives that would overflow despite a zero contribution.
             if g == 0.0 {
@@ -360,12 +461,17 @@ impl Graph {
             }
             let y = values[index].get();
             match self.nodes[index] {
+                // Forward evaluation has already checked the operands and
+                // the division domain. Identical operands have one net zero
+                // contribution; evaluating or accumulating opposite partials
+                // separately can overflow or erase an existing gradient.
+                Node::Binary(Binary::Subtract | Binary::Divide, a, b) if a == b => {}
                 Node::Unary(op, x) => {
                     let contribution = unary_vjp(op, values[x].get(), y, g)?;
                     add_gradient(&mut gradients, x, contribution)?;
                 }
                 Node::Binary(op, a, b) => {
-                    let (da, db) = binary_vjp(op, values[a].get(), values[b].get(), y, g)?;
+                    let (da, db) = binary_vjp(op, values[a].get(), values[b].get(), y, g, budget)?;
                     // A repeated edge contributes twice, not once.
                     add_gradient(&mut gradients, a, da)?;
                     add_gradient(&mut gradients, b, db)?;

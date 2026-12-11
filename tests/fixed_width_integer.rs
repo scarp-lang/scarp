@@ -228,17 +228,21 @@ fn incompatible_host_types_and_unsupported_native_emitters_are_rejected() {
             Kind::TypeMismatch
         );
     }
-    for source in [
-        "print(integer_abs(-2));",
-        "print(integer_gcd(12,8));",
-        "print(integer_lcm(12,8));",
-        "print(integer_hcf(12,8,4));",
-        "print(integer_lcm(12,8,4));",
+    assert!(scarp::c_backend::emit_c("print(integer_abs(-2));").is_ok());
+    assert!(scarp::c_backend::emit_c("print(integer_sign(0));").is_ok());
+    for (source, c11_supported) in [
+        ("print(integer_gcd(12,8));", true),
+        ("print(integer_hcf(12,8));", true),
+        ("print(integer_lcm(12,8));", true),
+        ("print(integer_hcf(12,8,4));", false),
+        ("print(integer_lcm(12,8,4));", false),
     ] {
-        assert_eq!(
-            scarp::c_backend::emit_c(source).unwrap_err().kind,
-            Kind::NativeUnsupported
-        );
+        let c11 = scarp::c_backend::emit_c(source);
+        if c11_supported {
+            c11.unwrap();
+        } else {
+            assert_eq!(c11.unwrap_err().kind, Kind::NativeUnsupported);
+        }
         assert_eq!(
             scarp::native_object::emit_elf64_integer_kernel(source)
                 .unwrap_err()

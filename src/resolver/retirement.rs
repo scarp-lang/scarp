@@ -4,6 +4,7 @@
 //! interpreter frames exceeding the optional pass's work or retention budget.
 
 mod flow;
+pub(super) mod literal_match;
 
 use self::flow::{for_pattern_slot, Flow, FlowEdge};
 use super::{ResolvedOperation, ResolvedProgram};
@@ -326,6 +327,29 @@ fn plan_frame(
         .unwrap_or_else(|error| panic!("invalid last-use retirement: {error}"));
     }
     Some(Arc::new(result))
+}
+
+/// A boolean literal can only take one branch. Source groups preserve its
+/// value. The optional pass does not evaluate operators, names or calls.
+/// Report the number of nodes inspected so the caller can meter the probe.
+pub(super) fn literal_condition(condition: &super::ResolvedExpression) -> (Option<bool>, usize) {
+    use crate::{ast::ExpressionKind, parser::MAX_EXPRESSION_DEPTH};
+
+    let mut index = condition.syntax.root();
+    // One node for each permitted group plus the literal itself. Also bound
+    // individually assembled ASTs and require progress through postorder.
+    let limit = MAX_EXPRESSION_DEPTH + 1;
+    for inspected in 1..=limit {
+        let kind = condition.syntax.nodes().get(index).map(|node| &node.kind);
+        match kind {
+            Some(ExpressionKind::Boolean(value)) => return (Some(*value), inspected),
+            Some(ExpressionKind::Group { expression }) if *expression < index => {
+                index = *expression;
+            }
+            _ => return (None, inspected),
+        }
+    }
+    (None, limit)
 }
 
 fn row(matrix: &[u64], width: usize, index: usize) -> &[u64] {

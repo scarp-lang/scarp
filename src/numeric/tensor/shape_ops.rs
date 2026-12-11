@@ -14,6 +14,8 @@ use crate::{
 
 use super::{finish, TensorLimits};
 
+mod exact_sum;
+
 fn shape_error(message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::VectorLength, Span::default(), message)
 }
@@ -330,12 +332,21 @@ pub(crate) fn repeat_axis_backward_with_budget(
         let group_start = group * repeated_block;
         for index in 0..extent {
             for inner_index in 0..inner {
-                let terms = (0..repeats).map(|copy| {
-                    let repeated = index * repeats + copy;
-                    let offset = group_start + repeated * inner + inner_index;
-                    Ok(upstream.cells()[offset].get())
-                });
-                output.push(finite_number(compensated(terms, span)?, span)?);
+                let terms = || {
+                    (0..repeats).map(|copy| {
+                        let repeated = index * repeats + copy;
+                        let offset = group_start + repeated * inner + inner_index;
+                        upstream.cells()[offset].get()
+                    })
+                };
+                // The normal path preserves the established accumulation
+                // order and budget. Only a nonfinite intermediate triggers
+                // a prepaid exact retry for the representable final sum.
+                let value = match compensated(terms().map(Ok), span) {
+                    Ok(value) => value,
+                    Err(_) => exact_sum::sum(terms(), repeats, budget, span)?,
+                };
+                output.push(finite_number(value, span)?);
             }
         }
     }

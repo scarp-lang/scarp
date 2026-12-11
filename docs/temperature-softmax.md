@@ -54,9 +54,14 @@ nonpositive temperatures return **E0034**, with invalid temperatures attributed
 to the source's temperature argument. Type mismatches return **E0015** and
 incorrect arity returns **E0024**.
 
-Each invocation prepays exactly **4 × vector length** numerical work steps
+Each invocation prepays **4 × vector length** numerical work steps
 (E0017 if exceeded), and allocates exactly **8 × length bytes** for a new
 immutable result vector (cumulative vector budget E0036 if exceeded).
+In `softmax_temp` and ordinary `softmax`, a nonzero subnormal exponential
+with a normalizer greater than one prepays four extra steps. Factoring the
+exponential into two normal factors on that path avoids prematurely rounding
+its weight. Truly unrepresentable probabilities can still round to zero, and
+the log kernels do not use this retry.
 Input vectors are never modified; immutable visible windows work without
 copying their backing storage. All output remains transactional on failure.
 

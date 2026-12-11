@@ -8,6 +8,8 @@
 
 use super::*;
 
+mod exact_zero;
+
 struct Centered<'a> {
     values: &'a [FiniteFloat],
     anchor: f64,
@@ -92,7 +94,8 @@ pub(super) fn evaluate(
         ));
     }
     // A conservative fixed charge for overflow detection, independent pivot
-    // scans, normalized means, centered squared norms and cross-products.
+    // scans, normalized means, centered squared norms, cross-products and at most
+    // two additional linear pivot-loss probes for an apparent zero.
     // No allocations; early domain failures cannot leak partial stdout.
     budget.charge(left.len() as u64 * 12, span)?;
 
@@ -136,5 +139,14 @@ pub(super) fn evaluate(
     // The product of centered squared norms is <= (4 * 65536)^2,
     // so taking one square root avoids a second rounding and remains finite.
     let result = (xy / (xx * yy).sqrt()).clamp(-1.0, 1.0);
+    // An apparent zero is suspect when translating either axis erased
+    // representable information. Gate the exact calculation with a linear
+    // probe; normal correlations and lossless orthogonality keep their path.
+    let result =
+        if xy == 0.0 && (exact_zero::lost_pivot_bits(&x) || exact_zero::lost_pivot_bits(&y)) {
+            exact_zero::retry(&x, &y, (xx * yy).sqrt(), budget, span)?.clamp(-1.0, 1.0)
+        } else {
+            result
+        };
     finite_number(result, span).map(Value::Float)
 }

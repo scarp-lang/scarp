@@ -33,6 +33,74 @@ static inline int64_t scarp_from_bits(uint64_t value) {
 static inline uint64_t scarp_magnitude(int64_t value) {
     return value < 0 ? (uint64_t)(-(value + INT64_C(1))) + UINT64_C(1) : (uint64_t)value;
 }
+/* Unary bit operations interpret the scalar as an unsigned pattern.
+ * These loops each take at most 64 iterations, independent of source limits.
+ */
+static inline int64_t scarp_count_ones(uint64_t bits) {
+    int64_t count = 0;
+    while (bits) {
+        bits &= bits - UINT64_C(1);
+        ++count;
+    }
+    return count;
+}
+static inline int64_t scarp_count_end_zeros(uint64_t bits, int leading) {
+    int64_t count = 0;
+    const uint64_t mask = leading ? UINT64_C(1) << 63 : UINT64_C(1);
+    if (!bits) return 64;
+    while (!(bits & mask)) {
+        bits = leading ? bits << 1 : bits >> 1;
+        ++count;
+    }
+    return count;
+}
+/* The emitter supplies only literal widths 1 (bits) or 8 (bytes). */
+static inline int64_t scarp_reverse_chunks(uint64_t bits, unsigned width) {
+    uint64_t result = 0, mask = (UINT64_C(1) << width) - UINT64_C(1);
+    unsigned remaining;
+    for (remaining = 64; remaining != 0; remaining -= width) {
+        result = (result << width) | (bits & mask);
+        bits >>= width;
+    }
+    return scarp_from_bits(result);
+}
+/* Avoid a shift by 64 at zero; guard before converting the signed count. */
+static inline int scarp_rotate(struct scarp_workspace *w, uint64_t value,
+    int64_t count, int left, int64_t *out, uint64_t start, uint64_t end) {
+    unsigned n;
+    if (count < 0 || count >= 64) return scarp_fail(w, 46u, start, end);
+    if (count == 0) { *out = scarp_from_bits(value); return 1; }
+    n = (unsigned)count;
+    *out = scarp_from_bits(left ? (value << n) | (value >> (64 - n))
+                                : (value >> n) | (value << (64 - n)));
+    return 1;
+}
+/* Binary GCD/LCM share the same remainder work as the interpreter, even
+ * if one operand is zero. Unsigned magnitudes represent abs(INT64_MIN).
+ */
+static inline int scarp_gcd_lcm(struct scarp_workspace *w, int64_t left,
+    int64_t right, int lcm, int64_t *out, uint64_t start, uint64_t end) {
+    const uint64_t first = scarp_magnitude(left), second = scarp_magnitude(right);
+    uint64_t a = first, b = second;
+    while (b) {
+        uint64_t remainder;
+        if (!scarp_step(w, start, end)) return 0;
+        remainder = a % b;
+        a = b;
+        b = remainder;
+    }
+    if (lcm) {
+        if (a == 0 || second == 0) a = 0;
+        else {
+            const uint64_t quotient = first / a;
+            if (quotient > (uint64_t)INT64_MAX / second) return scarp_fail(w, 7u, start, end);
+            a = quotient * second;
+        }
+    }
+    if (a > (uint64_t)INT64_MAX) return scarp_fail(w, 7u, start, end);
+    *out = (int64_t)a;
+    return 1;
+}
 static inline int scarp_binary(struct scarp_workspace *w, unsigned op,
     int64_t a, int64_t b, int64_t *out, uint64_t start, uint64_t end) {
     uint64_t ua, ub, limit, bits;

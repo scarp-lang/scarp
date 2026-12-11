@@ -8,7 +8,10 @@
 use crate::{
     ast::{ExpressionKind, OutputTarget},
     diagnostics::{Diagnostic, DiagnosticKind, Span},
-    resolver::{ResolvedArgument, ResolvedProgram, ResolvedStatement},
+    numeric::Builtin,
+    resolver::{
+        ResolvedArgument, ResolvedCall, ResolvedExpression, ResolvedProgram, ResolvedStatement,
+    },
     value::ValueType,
 };
 
@@ -18,12 +21,126 @@ const MAX_EXPRESSION_NODES: usize = 1024;
 const MAX_TOTAL_EXPRESSION_NODES: usize = 16384;
 const MAX_LITERAL_BYTES: usize = 65536;
 
+/// Recognize the only non-scalar expression admitted by native script output:
+/// a static String node under one or more parenthesized groups. Postorder indices
+/// must form one contiguous chain; it contains no slots, calls or skipped nodes.
+pub(crate) fn grouped_print_literal(value: &crate::resolver::ResolvedExpression) -> Option<&str> {
+    let nodes = value.syntax.nodes();
+    if value.kind != ValueType::String
+        || !(2..=MAX_EXPRESSION_NODES).contains(&nodes.len())
+        || value.syntax.root() != nodes.len() - 1
+        || value.types.len() != nodes.len()
+        || value.calls.len() != nodes.len()
+        || value.slots.len() != nodes.len()
+    {
+        return None;
+    }
+    for (index, node) in nodes.iter().enumerate() {
+        if node.span.start > node.span.end
+            || value.types[index] != ValueType::String.id()
+            || value.calls[index].is_some()
+            || value.slots[index].is_some()
+        {
+            return None;
+        }
+        if index != 0
+            && !matches!(node.kind, ExpressionKind::Group { expression } if expression == index - 1)
+        {
+            return None;
+        }
+    }
+    match &nodes[0].kind {
+        ExpressionKind::String(text) => Some(text),
+        _ => None,
+    }
+}
+
 /// Backend workspace requirements after checking the exact supported subset.
 /// These are logical counts, not a process-heap allocation bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScalarRequirements {
     pub(crate) slot_count: usize,
     pub(crate) temporary_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IntegerUtility {
+    Abs,
+    Sign,
+    CountOnes,
+    LeadingZeros,
+    TrailingZeros,
+    ReverseBits,
+    SwapBytes,
+    RotateLeft,
+    RotateRight,
+    Gcd,
+    Lcm,
+}
+
+impl IntegerUtility {
+    /// Recognize resolved builtins only; a same-named user function is not
+    /// this operation. Each operand must precede the call in the postorder AST.
+    pub(crate) fn at(
+        value: &ResolvedExpression,
+        index: usize,
+    ) -> Option<(Self, usize, Option<usize>)> {
+        let kind = match value.calls.get(index)? {
+            Some(ResolvedCall::Builtin(Builtin::IntegerAbs)) => Self::Abs,
+            Some(ResolvedCall::Builtin(Builtin::IntegerSign)) => Self::Sign,
+            Some(ResolvedCall::Builtin(Builtin::BitsCountOnes)) => Self::CountOnes,
+            Some(ResolvedCall::Builtin(Builtin::BitsLeadingZeros)) => Self::LeadingZeros,
+            Some(ResolvedCall::Builtin(Builtin::BitsTrailingZeros)) => Self::TrailingZeros,
+            Some(ResolvedCall::Builtin(Builtin::BitsReverse)) => Self::ReverseBits,
+            Some(ResolvedCall::Builtin(Builtin::BitsSwapBytes)) => Self::SwapBytes,
+            Some(ResolvedCall::Builtin(Builtin::BitsRotateLeft)) => Self::RotateLeft,
+            Some(ResolvedCall::Builtin(Builtin::BitsRotateRight)) => Self::RotateRight,
+            Some(ResolvedCall::Builtin(Builtin::IntegerGcd)) => Self::Gcd,
+            Some(ResolvedCall::Builtin(Builtin::IntegerLcm)) => Self::Lcm,
+            _ => return None,
+        };
+        let ExpressionKind::UserCall {
+            arguments,
+            type_arguments: None,
+            ..
+        } = &value.syntax.nodes().get(index)?.kind
+        else {
+            return None;
+        };
+        let right = match (kind.takes_second_operand(), arguments.as_slice()) {
+            (false, [_]) => None,
+            (true, [_, right]) => Some(right.expression),
+            _ => return None,
+        };
+        arguments
+            .iter()
+            .all(|argument| argument.label.is_none() && argument.expression < index)
+            .then_some((kind, arguments[0].expression, right))
+    }
+
+    pub(crate) fn takes_second_operand(self) -> bool {
+        matches!(
+            self,
+            Self::RotateLeft | Self::RotateRight | Self::Gcd | Self::Lcm
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn builtin(self) -> Builtin {
+        match self {
+            Self::Abs => Builtin::IntegerAbs,
+            Self::Sign => Builtin::IntegerSign,
+            Self::CountOnes => Builtin::BitsCountOnes,
+            Self::LeadingZeros => Builtin::BitsLeadingZeros,
+            Self::TrailingZeros => Builtin::BitsTrailingZeros,
+            Self::ReverseBits => Builtin::BitsReverse,
+            Self::SwapBytes => Builtin::BitsSwapBytes,
+            Self::RotateLeft => Builtin::BitsRotateLeft,
+            Self::RotateRight => Builtin::BitsRotateRight,
+            Self::Gcd => Builtin::IntegerGcd,
+            Self::Lcm => Builtin::IntegerLcm,
+        }
+    }
 }
 
 fn unsupported(span: Span) -> Diagnostic {
@@ -91,6 +208,7 @@ fn operand_type(types: &[ValueType], child: usize, span: Span) -> Result<ValueTy
 fn verify_expression_shape(
     expression: &crate::resolver::ResolvedExpression,
     binding_types: &[crate::types::SourceType],
+    allow_conditional: bool,
 ) -> Result<(), Diagnostic> {
     let nodes = expression.syntax.nodes();
     if nodes.len() > MAX_EXPRESSION_NODES
@@ -105,18 +223,36 @@ fn verify_expression_shape(
     let mut inferred = Vec::with_capacity(nodes.len());
     for (index, node) in nodes.iter().enumerate() {
         if node.span.start > node.span.end
-            || expression.calls[index].is_some()
+            || (expression.calls[index].is_some()
+                && IntegerUtility::at(expression, index).is_none())
             || (!matches!(node.kind, ExpressionKind::Name(_)) && expression.slots[index].is_some())
         {
             return Err(unsupported(node.span));
         }
         let kind = match &node.kind {
-            ExpressionKind::Conditional { .. } => {
-                return Err(Diagnostic::new(
-                    DiagnosticKind::NativeUnsupported,
-                    node.span,
-                    "conditional expressions are not supported by the C11 or binding-only ELF64 emitters",
-                ))
+            ExpressionKind::Conditional {
+                branches,
+                otherwise,
+            } => {
+                if !allow_conditional {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::NativeUnsupported,
+                        node.span,
+                        "conditional expressions are not supported by the binding-only ELF64 emitters",
+                    ));
+                }
+                let result = operand_type(&inferred, *otherwise, node.span)?;
+                if branches.is_empty() {
+                    return Err(unsupported(node.span));
+                }
+                for branch in branches {
+                    if operand_type(&inferred, branch.condition, node.span)? != ValueType::Boolean
+                        || operand_type(&inferred, branch.result, node.span)? != result
+                    {
+                        return Err(unsupported(node.span));
+                    }
+                }
+                result
             }
             ExpressionKind::Integer(_) => ValueType::Integer,
             ExpressionKind::Boolean(_) => ValueType::Boolean,
@@ -126,6 +262,16 @@ fn verify_expression_shape(
                     .get(slot)
                     .and_then(|kind| kind.as_primitive())
                     .ok_or_else(|| unsupported(node.span))?
+            }
+            ExpressionKind::UserCall { .. } => {
+                let (_, argument, count) =
+                    IntegerUtility::at(expression, index).ok_or_else(|| unsupported(node.span))?;
+                for operand in std::iter::once(argument).chain(count) {
+                    if operand_type(&inferred, operand, node.span)? != ValueType::Integer {
+                        return Err(unsupported(node.span));
+                    }
+                }
+                ValueType::Integer
             }
             ExpressionKind::Group { expression: child } => {
                 operand_type(&inferred, *child, node.span)?
@@ -272,6 +418,19 @@ fn verify_operation_types(program: &ResolvedProgram) -> Result<(), Diagnostic> {
 /// generating any code. This consumes only the current typed resolver plan:
 /// no separate lexer, parser, type checker, loader or runtime evaluation.
 pub(crate) fn inspect(program: &ResolvedProgram) -> Result<ScalarRequirements, Diagnostic> {
+    inspect_subset(program, false)
+}
+
+/// The C11 emitter has lazy value branches; the legacy binding-only ELF64
+/// emitter deliberately keeps its original source subset.
+pub(crate) fn inspect_c11(program: &ResolvedProgram) -> Result<ScalarRequirements, Diagnostic> {
+    inspect_subset(program, true)
+}
+
+fn inspect_subset(
+    program: &ResolvedProgram,
+    allow_conditional: bool,
+) -> Result<ScalarRequirements, Diagnostic> {
     if !program.functions.is_empty()
         || program.binding_count() > MAX_SCALAR_SLOTS
         || program.statements.len() > MAX_OPERATIONS
@@ -302,7 +461,19 @@ pub(crate) fn inspect(program: &ResolvedProgram) -> Result<ScalarRequirements, D
                 target: OutputTarget::Stdout,
                 newline: true,
             } if arguments.len() == 1 => match &arguments[0] {
-                ResolvedArgument::Expression(value) => Some(value),
+                ResolvedArgument::Expression(value) => {
+                    if let Some(text) = grouped_print_literal(value) {
+                        literal_bytes = literal_bytes
+                            .checked_add(text.len())
+                            .ok_or_else(|| unsupported(operation.span))?;
+                        expression_nodes = expression_nodes
+                            .checked_add(value.syntax.nodes().len())
+                            .ok_or_else(|| unsupported(operation.span))?;
+                        None
+                    } else {
+                        Some(value)
+                    }
+                }
                 ResolvedArgument::String(value) => {
                     literal_bytes = literal_bytes
                         .checked_add(value.len())
@@ -318,7 +489,7 @@ pub(crate) fn inspect(program: &ResolvedProgram) -> Result<ScalarRequirements, D
             _ => return Err(unsupported(operation.span)),
         };
         if let Some(expression) = expression {
-            verify_expression_shape(expression, program.binding_types())?;
+            verify_expression_shape(expression, program.binding_types(), allow_conditional)?;
             if !matches!(
                 expression.kind.as_primitive(),
                 Some(ValueType::Integer | ValueType::Boolean)
@@ -329,6 +500,7 @@ pub(crate) fn inspect(program: &ResolvedProgram) -> Result<ScalarRequirements, D
                 if !matches!(
                     node.kind,
                     ExpressionKind::Integer(_)
+                        | ExpressionKind::UserCall { .. }
                         | ExpressionKind::Boolean(_)
                         | ExpressionKind::Name(_)
                         | ExpressionKind::Negate { .. }
@@ -336,6 +508,7 @@ pub(crate) fn inspect(program: &ResolvedProgram) -> Result<ScalarRequirements, D
                         | ExpressionKind::Not { .. }
                         | ExpressionKind::Binary { .. }
                         | ExpressionKind::Logical { .. }
+                        | ExpressionKind::Conditional { .. }
                         | ExpressionKind::Group { .. }
                 ) {
                     return Err(unsupported(node.span));
@@ -429,6 +602,38 @@ mod tests {
             inspect(&program).unwrap_err().kind,
             DiagnosticKind::NativeUnsupported
         );
+    }
+
+    #[test]
+    fn c11_conditionals_require_past_boolean_guards_and_matching_results() {
+        use crate::resolver::ResolvedStatement;
+
+        let source = "bind value = if true { 1 } elif false { 2 } else { 3 };";
+        for corruption in 0..4 {
+            let mut program = compile(source).unwrap();
+            let ResolvedStatement::Store { value, .. } = &mut program.statements[0].kind else {
+                panic!("scalar binding expected");
+            };
+            let root = value.syntax.root();
+            let node = &mut value.syntax.nodes[root];
+            let super::ExpressionKind::Conditional {
+                branches,
+                otherwise,
+            } = &mut node.kind
+            else {
+                panic!("conditional root expected");
+            };
+            match corruption {
+                0 => branches[0].condition = branches[0].result,
+                1 => branches[1].result = branches[1].condition,
+                2 => *otherwise = root,
+                _ => branches.clear(),
+            }
+            let expected_span = node.span;
+            let error = super::inspect_c11(&program).unwrap_err();
+            assert_eq!(error.kind, DiagnosticKind::NativeUnsupported);
+            assert_eq!(error.span, expected_span);
+        }
     }
 
     #[test]

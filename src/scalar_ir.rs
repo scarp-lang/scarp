@@ -13,6 +13,7 @@ use crate::{
     ast::{BinaryOperator, ExpressionKind, LogicalOperator, Statement},
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     native_platform::{NativeIntrinsic, NativeProfile, NativeValueOp},
+    native_preflight::IntegerUtility,
     resolver::{ResolvedCall, ResolvedExpression, ResolvedProgram},
     types::TypeRegistry,
     value::{fixed_integer::intrinsics::Intrinsic as FixedIntrinsic, ValueType},
@@ -77,6 +78,13 @@ enum Operation {
         dst: usize,
         src: usize,
     },
+    IntegerUtility {
+        dst: usize,
+        src: usize,
+        kind: IntegerUtility,
+        argument_span: Span,
+        count: Option<(usize, Span)>,
+    },
     FixedIntrinsic {
         dst: usize,
         overflow: Option<usize>,
@@ -137,6 +145,13 @@ impl Operation {
             Self::Move { dst, src }
             | Self::FixedCast { dst, src }
             | Self::Unary { dst, src, .. } => ([Some(dst), None], [Some(src), None], &[]),
+            Self::IntegerUtility {
+                dst, src, count, ..
+            } => (
+                [Some(dst), None],
+                [Some(src), count.map(|(register, _)| register)],
+                &[],
+            ),
             Self::FixedIntrinsic {
                 dst,
                 overflow,
@@ -185,6 +200,12 @@ enum Task {
     Finish(usize),
     FinishCall(usize),
     FinishCast(usize, usize),
+    FinishIntegerUtility {
+        dst: usize,
+        src: usize,
+        count: Option<usize>,
+        kind: IntegerUtility,
+    },
     Logical(usize),
     CloseLogical {
         node: usize,
@@ -427,6 +448,24 @@ impl ScalarExpressionIr {
                             tasks.push(Task::Visit(*subscript));
                             tasks.push(Task::Visit(*vector));
                         }
+                        ExpressionKind::UserCall { .. }
+                            if frame.is_none()
+                                && call_targets.is_none()
+                                && IntegerUtility::at(expression, index).is_some() =>
+                        {
+                            let (kind, src, count) = IntegerUtility::at(expression, index)
+                                .ok_or_else(|| invalid(node.span))?;
+                            tasks.push(Task::FinishIntegerUtility {
+                                dst: index,
+                                src,
+                                kind,
+                                count,
+                            });
+                            if let Some(count) = count {
+                                tasks.push(Task::Visit(count));
+                            }
+                            tasks.push(Task::Visit(src));
+                        }
                         ExpressionKind::UserCall { arguments, .. }
                             if frame.is_some()
                                 && matches!(
@@ -460,6 +499,25 @@ impl ScalarExpressionIr {
                     let span = nodes[dst].span;
                     ir.emit(span, Operation::Work)?;
                     ir.emit(span, Operation::FixedCast { dst, src })?;
+                }
+                Task::FinishIntegerUtility {
+                    dst,
+                    src,
+                    count,
+                    kind,
+                } => {
+                    let span = nodes[dst].span;
+                    ir.emit(span, Operation::Work)?; // evaluator dispatch
+                    ir.emit(
+                        span,
+                        Operation::IntegerUtility {
+                            dst,
+                            src,
+                            kind,
+                            argument_span: nodes[src].span,
+                            count: count.map(|register| (register, nodes[register].span)),
+                        },
+                    )?;
                 }
                 Task::FinishCall(index) => {
                     let node = &nodes[index];
@@ -819,6 +877,28 @@ impl ScalarExpressionIr {
                         return Err(invalid(span));
                     }
                     require_read(&initialized, types, *src, from, span)?;
+                    initialized[*dst] = true;
+                }
+                Operation::IntegerUtility {
+                    dst,
+                    src,
+                    argument_span,
+                    kind,
+                    count,
+                } => {
+                    if argument_span.start > argument_span.end
+                        || kind.takes_second_operand() != count.is_some()
+                    {
+                        return Err(invalid(span));
+                    }
+                    require_read(&initialized, types, *src, ValueType::Integer, span)?;
+                    if let Some((register, count_span)) = *count {
+                        if count_span.start > count_span.end {
+                            return Err(invalid(span));
+                        }
+                        require_read(&initialized, types, register, ValueType::Integer, span)?;
+                    }
+                    register_type(types, *dst, ValueType::Integer, span)?;
                     initialized[*dst] = true;
                 }
                 Operation::FixedIntrinsic {

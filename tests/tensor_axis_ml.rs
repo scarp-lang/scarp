@@ -418,6 +418,92 @@ fn rms_backward_matches_finite_differences_away_from_zero() {
 }
 
 #[test]
+fn rms_backward_does_not_derive_from_a_rounded_subnormal_root() {
+    let tiny = f64::from_bits(1);
+    let shape = [5, 2];
+    // Axis 0 is strided. Its first group has a nonzero mathematical RMS that
+    // rounds to zero. Its second has a nonzero rounded RMS but loses scale.
+    let input = t(
+        &[tiny, -tiny, 0.0, 2.0 * tiny, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        &shape,
+    );
+    for keep_dims in [false, true] {
+        let reduced: &[usize] = if keep_dims { &[1, 2] } else { &[2] };
+        assert_eq!(
+            rms_axis(&input, 0, keep_dims, LIMITS).unwrap(),
+            t(&[0.0, tiny], reduced)
+        );
+        let g = t(&[1.0, -5.0], reduced);
+        let actual = rms_axis_backward(&input, 0, keep_dims, &g, LIMITS).unwrap();
+        assert_eq!(actual.shape(), shape);
+        let expected = [
+            1.0 / 5.0_f64.sqrt(),
+            1.0,
+            0.0,
+            -2.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        for (actual, expected) in values(&actual).into_iter().zip(expected) {
+            close(actual, expected, 2e-15);
+        }
+    }
+}
+
+#[test]
+fn rms_backward_subnormal_group_handles_maximum_cotangent() {
+    let tiny = f64::from_bits(1);
+    let input = t(&[-tiny; 2], &[2]);
+    let upstream = t(&[f64::MAX], &[]);
+    let actual = rms_axis_backward(&input, 0, false, &upstream, LIMITS).unwrap();
+    assert_eq!(actual, t(&[-f64::MAX / 2.0; 2], &[2]));
+}
+
+#[test]
+fn rms_backward_budgets_only_the_returned_gradient_payload() {
+    let tiny = f64::from_bits(1);
+    let input = t(&[tiny; 10], &[5, 2]);
+    let upstream = t(&[1.0, -1.0], &[2]);
+    let exact = TensorLimits {
+        max_steps: 132,
+        max_vector_bytes: 80,
+    };
+    let backward = |limits| rms_axis_backward(&input, 0, false, &upstream, limits);
+    assert!(backward(exact).is_ok());
+    assert_eq!(
+        backward(TensorLimits {
+            max_steps: 131,
+            ..exact
+        })
+        .unwrap_err()
+        .kind,
+        Kind::ExecutionLimit,
+    );
+    assert_eq!(
+        backward(TensorLimits {
+            max_vector_bytes: 79,
+            ..exact
+        })
+        .unwrap_err()
+        .kind,
+        Kind::VectorBudget,
+    );
+}
+
+#[test]
+fn rms_backward_preserves_signed_zero_on_ordinary_groups() {
+    let input = t(&[1.0, -2.0, 0.0, -0.0], &[4]);
+    let upstream = t(&[-0.0], &[]);
+    let actual = rms_axis_backward(&input, 0, false, &upstream, LIMITS).unwrap();
+    let actual_bits: Vec<_> = values(&actual).into_iter().map(f64::to_bits).collect();
+    assert_eq!(actual_bits, [-0.0_f64, 0.0, -0.0, 0.0].map(f64::to_bits));
+}
+
+#[test]
 fn rms_zero_group_uses_zero_subgradient() {
     let input = t(&[0.0, -0.0, 0.0], &[3]);
     let upstream = t(&[f64::MAX], &[]);

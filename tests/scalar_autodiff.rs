@@ -42,6 +42,102 @@ fn repeated_edges_and_nonunit_seed_are_supported() {
 }
 
 #[test]
+fn self_divide_reverses_as_constant_without_hiding_forward_errors() {
+    let mut graph = Graph::new(2).unwrap();
+    let x = graph.input().unwrap();
+    let output = graph.binary(Binary::Divide, &x, &x).unwrap();
+    let exact = GraphLimits {
+        max_steps: 33,
+        max_vector_bytes: 34,
+    };
+    for input in [f64::from_bits(1), -f64::MIN_POSITIVE, f64::MAX] {
+        for seed in [1.0, -f64::MAX] {
+            let tape = graph.evaluate(&output, &[input], seed, exact).unwrap();
+            assert_eq!(tape.output(), 1.0);
+            assert_eq!(tape.gradient(&x).unwrap().to_bits(), 0);
+            assert_eq!(tape.value(&x), Some(input));
+        }
+    }
+    for zero in [0.0, -0.0] {
+        assert_eq!(
+            graph
+                .evaluate(&output, &[zero], 0.0, exact)
+                .unwrap_err()
+                .kind,
+            Kind::NumericDomain
+        );
+    }
+    assert_eq!(
+        graph
+            .evaluate(
+                &output,
+                &[1.0],
+                1.0,
+                GraphLimits {
+                    max_steps: 32,
+                    ..exact
+                }
+            )
+            .unwrap_err()
+            .kind,
+        Kind::ExecutionLimit
+    );
+    assert_eq!(
+        graph
+            .evaluate(
+                &output,
+                &[1.0],
+                1.0,
+                GraphLimits {
+                    max_vector_bytes: 33,
+                    ..exact
+                }
+            )
+            .unwrap_err()
+            .kind,
+        Kind::VectorBudget
+    );
+}
+
+#[test]
+fn opposite_aliased_edges_preserve_a_bypass_cotangent() {
+    let mut graph = Graph::new(5).unwrap();
+    let x = graph.input().unwrap();
+    let zero = graph.binary(Binary::Subtract, &x, &x).unwrap();
+    let scale = graph.constant(f64::MAX).unwrap();
+    let scaled = graph.binary(Binary::Multiply, &zero, &scale).unwrap();
+    let output = graph.binary(Binary::Add, &scaled, &x).unwrap();
+    for seed in [1.0, -f64::from_bits(1)] {
+        let tape = graph.evaluate(&output, &[2.0], seed, LIMITS).unwrap();
+        assert_eq!(tape.output(), 2.0);
+        assert_eq!(tape.gradient(&x), Some(seed));
+        assert_eq!(tape.gradient(&zero), Some(seed * f64::MAX));
+    }
+}
+
+#[test]
+fn equal_values_on_distinct_edges_do_not_cancel() {
+    let mut graph = Graph::new(4).unwrap();
+    let x = graph.input().unwrap();
+    let y = graph.input().unwrap();
+    let difference = graph.binary(Binary::Subtract, &x, &y).unwrap();
+    let quotient = graph.binary(Binary::Divide, &x, &y).unwrap();
+    for (output, left) in [(&difference, 1.0), (&quotient, 0.5)] {
+        let tape = graph.evaluate(output, &[2.0, 2.0], 1.0, LIMITS).unwrap();
+        assert_eq!(tape.gradient(&x), Some(left));
+        assert_eq!(tape.gradient(&y), Some(-left));
+    }
+    let smallest = f64::from_bits(1);
+    assert_eq!(
+        graph
+            .evaluate(&quotient, &[smallest, smallest], 1.0, LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber
+    );
+}
+
+#[test]
 fn graph_reuse_preserves_old_snapshots() {
     let mut graph = Graph::new(4).unwrap();
     let x = graph.input().unwrap();
@@ -364,4 +460,107 @@ fn reusable_graph_trains_scalar_linear_regression() {
         w -= 0.0625 * tape.gradient(&weight).unwrap();
     }
     close(w, 3.0);
+}
+
+#[test]
+fn square_vjp_rounds_after_exact_doubling() {
+    let mut graph = Graph::new(2).unwrap();
+    let x = graph.input().unwrap();
+    let squared = graph.unary(Unary::Square, &x).unwrap();
+    let least = f64::from_bits(1);
+
+    for (point, seed, expected) in [
+        (0.5, least, least),
+        (0.5, -least, -least),
+        (-0.75, 2.0 * least, -3.0 * least),
+        (least, 0.25, 0.0), // tie between zero and the first subnormal
+        (least, f64::from_bits(0.25_f64.to_bits() + 1), least),
+    ] {
+        let tape = graph.evaluate(&squared, &[point], seed, LIMITS).unwrap();
+        assert_eq!(tape.gradient(&x), Some(expected), "{point:e}, {seed:e}");
+        assert_eq!(tape.output(), point * point);
+    }
+}
+
+#[test]
+fn division_vjp_preserves_right_gradient_after_a_subnormal_partial() {
+    let mut graph = Graph::new(3).unwrap();
+    let a = graph.input().unwrap();
+    let b = graph.input().unwrap();
+    let quotient = graph.binary(Binary::Divide, &a, &b).unwrap();
+    let least = f64::from_bits(1);
+    let large = 2.0_f64.powi(1023);
+    let exact = -2.0_f64.powi(-53);
+    for (numerator, denominator, seed, expected) in [
+        (large, 2.0, least, exact),
+        (least, 2.0, large, exact),
+        (-large, -2.0, least, -exact),
+        (3.0 * least, 2.0, 1.0, -least),
+        (least, 2.0, 2.0, 0.0), // half a subnormal ties to even zero
+        (5.0 * least, 2.0, 2.0, -2.0 * least), // tie rounds down to even
+        (7.0 * least, 2.0, 2.0, -4.0 * least), // tie rounds up to even
+    ] {
+        let tape = graph
+            .evaluate(&quotient, &[numerator, denominator], seed, LIMITS)
+            .unwrap();
+        assert_eq!(tape.gradient(&a), Some(seed / denominator));
+        assert_eq!(
+            tape.gradient(&b),
+            Some(expected),
+            "{numerator:e}, {denominator:e}, {seed:e}"
+        );
+        assert_eq!(tape.output(), numerator / denominator);
+    }
+}
+
+#[test]
+fn division_vjp_charges_only_the_exceptional_work_and_preserves_overflow() {
+    let mut graph = Graph::new(3).unwrap();
+    let a = graph.input().unwrap();
+    let b = graph.input().unwrap();
+    let quotient = graph.binary(Binary::Divide, &a, &b).unwrap();
+    let at = |steps| GraphLimits {
+        max_steps: steps,
+        ..LIMITS
+    };
+    assert!(graph.evaluate(&quotient, &[3.0, 2.0], 1.0, at(50)).is_ok());
+    assert!(graph.evaluate(&quotient, &[0.0, 2.0], 1.0, at(50)).is_ok());
+    assert_eq!(
+        graph
+            .evaluate(&quotient, &[f64::from_bits(1), 2.0], 2.0, at(113))
+            .unwrap_err()
+            .kind,
+        Kind::ExecutionLimit
+    );
+    assert!(graph
+        .evaluate(&quotient, &[f64::from_bits(1), 2.0], 2.0, at(114))
+        .is_ok());
+    assert_eq!(
+        graph
+            .evaluate(&quotient, &[1.0, 0.5], f64::MAX, LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber
+    );
+}
+
+#[test]
+fn tiny_partials_survive_in_the_source_scalar_graph() {
+    let source = r#"
+        bind x = 0.5;
+        bind d = 2.0;
+        bind square = value_grad(x, scalar_square(x) * 5e-324);
+        bind left_tiny = value_grad(d, (8.98846567431158e307 / d) * 5e-324);
+        bind primal_tiny = value_grad(d, (5e-324 / d) * 8.98846567431158e307);
+        print(square[1], left_tiny[1], primal_tiny[1]);
+    "#;
+    let mut stdout = Vec::new();
+    scarp::run(source, &mut stdout).unwrap();
+    let output: Vec<f64> = std::str::from_utf8(&stdout)
+        .unwrap()
+        .split_whitespace()
+        .map(|field| field.parse().unwrap())
+        .collect();
+    let right = -2.0_f64.powi(-53);
+    assert_eq!(output, [f64::from_bits(1), right, right]);
 }

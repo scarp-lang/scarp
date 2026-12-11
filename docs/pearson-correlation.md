@@ -46,13 +46,20 @@ uncentered squared norms and products even when the original inputs are near
 the largest finite float. The result is clipped to [-1,1] only to correct
 rounding outside the mathematical interval.
 
-This is still finite precision: it does not guarantee exact results for all
-ill-conditioned data, and some tiny relative contributions may underflow.
+If the computed centered cross-product sum is zero and undoing an axis's
+anchor shift loses input information, the kernel retries only the covariance.
+It computes `N*sum(x*y) - sum(x)*sum(y)` exactly over the original binary64
+values, then divides by the same approximate norm using separate scale
+exponents. This distinguishes exact orthogonality from some false zeros.
+It is not a correctly-rounded Pearson implementation for arbitrary data:
+the norm is approximate, other cancellation can still occur, and a result
+too small for binary64 can still round to zero.
 
 ## Resource contract
 
-- Work is prepaid at **12 × N abstract kernel steps**, regardless of data,
-  where N is the visible vector length (maximum 65,536).
+- The ordinary computation prepays **12 × N abstract kernel steps**, where N
+  is the visible vector length (maximum 65,536). The guarded retry prepays a
+  further **200 × N + 12,000 steps**, using only bounded fixed-width scratch.
 - **Zero** new numerical vector payload bytes are allocated.
 - There are no new language keywords, tensor engine, GPU backend, dynamic
   numerical dependencies or native-object lowering claims.

@@ -116,7 +116,14 @@ pub(super) fn evaluate(
                 let slope = if difference.is_finite() {
                     difference / width
                 } else {
-                    y[1].get() / width - y[0].get() / width
+                    let divided = y[1].get() / width - y[0].get() / width;
+                    if divided.is_finite() || width <= 1.0 || width >= 2.0 {
+                        divided
+                    } else {
+                        // Only this exceptional path performs a wide quotient.
+                        budget.charge(16, span)?;
+                        round_wide_secant(y[0].get(), y[1].get(), width)
+                    }
                 };
                 slopes.push(finite_number(slope, span)?);
             }
@@ -124,4 +131,37 @@ pub(super) fn evaluate(
         }
         _ => unreachable!("sampled calculus dispatch accepts only sample kernels"),
     }
+}
+
+// The rounded ordinate difference overflowed, so the finite ordinates have
+// opposite signs. Their exact magnitude sum is at least MAX + 2^970. Each
+// magnitude is therefore at least 2^970 (even when the other is MAX), and
+// both can be represented in units of 2^(970-52) using at most 107 bits.
+// For binary64 1 < width < 2, the exact quotient exceeds 2^1023, so its
+// finite result is on the top binade's 2^971 grid. Divide the exact sum
+// by twice the width significand to round directly to that grid.
+fn round_wide_secant(first: f64, second: f64, width: f64) -> f64 {
+    const HIDDEN: u64 = 1 << 52;
+    const FRACTION: u64 = HIDDEN - 1;
+    fn units(value: f64) -> u128 {
+        let bits = value.abs().to_bits();
+        let shift = (bits >> 52) - (1023 + 970);
+        u128::from((bits & FRACTION) | HIDDEN) << shift
+    }
+    let sum = units(first) + units(second);
+    let divisor = 2 * u128::from((width.to_bits() & FRACTION) | HIDDEN);
+    let rounded_down = sum / divisor;
+    let twice_remainder = (sum % divisor) * 2;
+    let rounded = rounded_down
+        + u128::from(
+            twice_remainder > divisor || (twice_remainder == divisor && (rounded_down & 1) != 0),
+        );
+    let sign = second.to_bits() & (1 << 63);
+    let magnitude = if rounded >= 2 * u128::from(HIDDEN) {
+        // Rounding upward past the top binade, including the midpoint tie.
+        f64::INFINITY.to_bits()
+    } else {
+        (0x7fe << 52) | (rounded as u64 - HIDDEN)
+    };
+    f64::from_bits(sign | magnitude)
 }

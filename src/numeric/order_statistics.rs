@@ -14,6 +14,51 @@ fn invalid_quantile(span: Span) -> Diagnostic {
     .with_help("pass a finite fraction in [0.0, 1.0]")
 }
 
+/// Interpolate in integer units of the least positive subnormal. Rounding
+/// either weighted endpoint or the increment first can change the answer
+/// by an entire unit. The largest delta has 53 bits and the fraction has
+/// at most 53 significant bits, so their exact product fits in u128.
+fn interpolate_subnormal(lower: f64, upper: f64, fraction: f64) -> f64 {
+    const SIGN: u64 = 1 << 63;
+    const HIDDEN: u64 = 1 << 52;
+    fn units(value: f64) -> i64 {
+        let magnitude = (value.to_bits() & !SIGN) as i64;
+        if value.is_sign_negative() {
+            -magnitude
+        } else {
+            magnitude
+        }
+    }
+
+    let low = units(lower);
+    let delta = (units(upper) - low) as u128;
+    let bits = fraction.to_bits();
+    let field = (bits >> 52) as u32;
+    let mut significand = bits & (HIDDEN - 1);
+    let shift = if field == 0 {
+        1074
+    } else {
+        significand |= HIDDEN;
+        1075 - field
+    };
+    let numerator = delta * u128::from(significand);
+    let (floor, round_up) = if shift >= u128::BITS {
+        // The numerator is at most 106 bits: this exact increment is
+        // strictly less than half a subnormal unit.
+        (low, false)
+    } else {
+        let half = 1_u128 << (shift - 1);
+        let floor = low + (numerator >> shift) as i64;
+        let remainder = numerator & ((half << 1) - 1);
+        let round_up = remainder > half || (remainder == half && floor & 1 != 0);
+        (floor, round_up)
+    };
+    let rounded = floor + i64::from(round_up);
+    // A negative exact value rounded to zero is negative zero. The floor
+    // also identifies the sign when there is a fractional remainder.
+    f64::from_bits(rounded.unsigned_abs() | if floor < 0 { SIGN } else { 0 })
+}
+
 // Avoid overflow in the difference for opposite-signed finite endpoints.
 // For like signs the difference itself is finite, avoiding overflow in the
 // weighted sum. Exact endpoints retain their original signed-zero bits.
@@ -34,6 +79,8 @@ fn interpolate(lower: f64, upper: f64, fraction: f64) -> f64 {
             // both halves are exact and their sum is a finite midpoint.
             lower * 0.5 + upper * 0.5
         }
+    } else if lower != upper && lower.abs() < f64::MIN_POSITIVE && upper.abs() < f64::MIN_POSITIVE {
+        interpolate_subnormal(lower, upper, fraction)
     } else if lower.is_sign_negative() == upper.is_sign_negative() {
         lower + (upper - lower) * fraction
     } else {
