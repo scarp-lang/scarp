@@ -60,8 +60,10 @@ for their absolute magnitudes, not only the final answer's ULP.
 
 The slope on each interval is `(y[i+1] - y[i]) / (x[i+1] - x[i])`.
 If the ordinate subtraction overflows, the kernel tries dividing each
-ordinate by the width first, which can recover a finite quotient.
-It rejects a slope that cannot be represented as a finite float.
+ordinate by the width first, which can recover a finite quotient. If those
+separately rounded terms still overflow for a width between one and two,
+it retries with exact fixed-width quotient rounding before rejecting a
+nonfinite slope. This does not change the treatment of nonfinite widths.
 
 The kernels reject:
 
@@ -76,7 +78,8 @@ the usual trapezoidal discretization error. Secant slopes are interval
 averages, not exact point derivatives.
 
 The kernels scan only visible vector windows and never mutate input data.
-Each prepays **4 × (N − 1)** numerical work steps. `sample_area`
+Each prepays **4 × (N − 1)** numerical work steps. A wide secant retry
+precharges 16 additional steps for that interval. `sample_area`
 does not allocate a numeric output buffer. `sample_slopes` allocates
 `8 × (N − 1)` new payload bytes, charged against
 `ExecutionOptions.max_vector_bytes`. N is bounded to 65,536; neither

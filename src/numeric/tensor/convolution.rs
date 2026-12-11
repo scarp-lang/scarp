@@ -5,6 +5,8 @@
 //! by all batches. Padding is explicit zero padding. No expanded padded tensor,
 //! im2col matrix, or transposed gradient buffer is materialized.
 
+mod pooling_mean;
+
 use crate::{
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     limits::Budget,
@@ -891,7 +893,9 @@ pub(crate) fn conv2d_backward_with_budget(
 
 /// Average pooling over the final axis. Explicit padding contributes zeros and
 /// is included in the fixed window denominator, so the operation is linear and
-/// has an exact transpose-style backward pass.
+/// has an exact transpose-style backward pass. Forward pooling retries
+/// with an exact sum and once-rounded division when the ordinary
+/// compensated window sum is nonfinite; that retry consumes extra work.
 pub fn avg_pool1d(
     input: &NumericTensor,
     window: usize,
@@ -928,18 +932,16 @@ pub(crate) fn avg_pool1d_with_budget(
         4 + plan.rank as u64,
     )?;
     let mut output = buffer(plan.output_count(), budget, span)?;
-    let denominator = window as f64;
     for batch in 0..plan.batches {
         let input_base = batch * plan.input_len;
         for out in 0..plan.output_len {
-            let terms = (0..window).filter_map(|k| {
-                let source = plan.source_position(out, k)?;
-                Some(Ok(input.cells()[input_base + source].get()))
-            });
-            output.push(finite_number(
-                compensated(terms, span)? / denominator,
-                span,
-            )?);
+            let terms = || {
+                (0..window).filter_map(|k| {
+                    let source = plan.source_position(out, k)?;
+                    Some(input.cells()[input_base + source].get())
+                })
+            };
+            output.push(pooling_mean::average(terms, window, budget, span)?);
         }
     }
     finish(output, &shape[..rank])
@@ -1101,6 +1103,9 @@ pub(crate) fn max_pool1d_backward_with_budget(
     finish(output, input.shape())
 }
 
+/// Average pooling over the last two axes. Zero padding participates in
+/// the denominator, and nonfinite sums follow the same bounded exact retry
+/// as [`avg_pool1d`].
 #[allow(clippy::too_many_arguments)]
 pub fn avg_pool2d(
     input: &NumericTensor,
@@ -1161,25 +1166,22 @@ pub(crate) fn avg_pool2d_with_budget(
         &[plan.output_count(), window_height, window_width],
         5 + plan.rank as u64,
     )?;
-    let denominator = (window_height * window_width) as f64;
+    let denominator = window_height * window_width;
     let mut output = buffer(plan.output_count(), budget, span)?;
     for batch in 0..plan.batches {
         let input_base = batch * plan.input_plane();
         for oy in 0..plan.output_height {
             for ox in 0..plan.output_width {
-                let terms = (0..window_height).flat_map(|ky| {
-                    (0..window_width).filter_map(move |kx| {
-                        let iy = plan.source_y(oy, ky)?;
-                        let ix = plan.source_x(ox, kx)?;
-                        Some(Ok(
-                            input.cells()[input_base + iy * plan.input_width + ix].get()
-                        ))
+                let terms = || {
+                    (0..window_height).flat_map(|ky| {
+                        (0..window_width).filter_map(move |kx| {
+                            let iy = plan.source_y(oy, ky)?;
+                            let ix = plan.source_x(ox, kx)?;
+                            Some(input.cells()[input_base + iy * plan.input_width + ix].get())
+                        })
                     })
-                });
-                output.push(finite_number(
-                    compensated(terms, span)? / denominator,
-                    span,
-                )?);
+                };
+                output.push(pooling_mean::average(terms, denominator, budget, span)?);
             }
         }
     }

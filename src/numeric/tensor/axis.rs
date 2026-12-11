@@ -157,7 +157,7 @@ fn stable_mean(
     finite_number((normalized / denominator).clamp(-1.0, 1.0) * scale, span).map(FiniteFloat::get)
 }
 
-fn stable_l2_group(
+fn scaled_squares_group(
     cells: &[FiniteFloat],
     plan: AxisPlan,
     group: usize,
@@ -173,7 +173,17 @@ fn stable_l2_group(
         let normalized = cells[plan.input_index(group, axis)].get() / scale;
         Ok(normalized * normalized)
     });
-    Ok((scale, compensated(squares, span)?.sqrt()))
+    Ok((scale, compensated(squares, span)?))
+}
+
+fn stable_l2_group(
+    cells: &[FiniteFloat],
+    plan: AxisPlan,
+    group: usize,
+    span: Span,
+) -> Result<(f64, f64), Diagnostic> {
+    let (scale, squares) = scaled_squares_group(cells, plan, group, span)?;
+    Ok((scale, squares.sqrt()))
 }
 
 fn shifted_exp(value: f64, maximum: f64) -> f64 {
@@ -443,29 +453,32 @@ pub(crate) fn rms_axis_backward_with_budget(
     let span = Span::default();
     charge_work(budget, plan.groups, (4 + plan.rank) as u64)?;
     charge_work(budget, input.len(), 12)?;
-    let mut rms = buffer(plan.groups, budget, span)?;
-    for group in 0..plan.groups {
-        let (scale, normalized_norm) = stable_l2_group(input.cells(), plan, group, span)?;
-        let value = if scale == 0.0 {
-            0.0
-        } else {
-            let normalized_rms = normalized_norm / (plan.extent as f64).sqrt();
-            scale * normalized_rms
-        };
-        rms.push(finite_number(value, span)?);
-    }
-    let denominator = plan.extent as f64;
     let mut output = buffer(input.len(), budget, span)?;
-    for flat in 0..input.len() {
-        let reduced = plan.reduced_offset_from_input(flat);
-        let root = rms[reduced].get();
-        let value = if root == 0.0 {
-            0.0
+    output.resize(input.len(), finite_number(0.0, span)?);
+    let extent = plan.extent as f64;
+    let root_extent = extent.sqrt();
+    for group in 0..plan.groups {
+        let gradient = upstream.cells()[group].get();
+        let (scale, squares) = scaled_squares_group(input.cells(), plan, group, span)?;
+        if scale == 0.0 {
+            continue;
+        }
+        let root = scale * (squares.sqrt() / root_extent);
+        let (divisor, factor) = if root.is_normal() {
+            // Preserve operation order and rounding for ordinary groups.
+            (root, extent)
         } else {
-            let normalized = input.cells()[flat].get() / root;
-            upstream.cells()[reduced].get() * (normalized / denominator)
+            // The stored RMS may be subnormal or even zero although the
+            // group is nonzero. Evaluate x/(n*rms) as
+            // (x/scale)/sqrt(sum((cell/scale)^2)*n) without rounding
+            // the physical RMS. Both factors are bounded by the axis extent.
+            (scale, (squares * extent).sqrt())
         };
-        output.push(finite_number(value, span)?);
+        for offset in 0..plan.extent {
+            let index = plan.input_index(group, offset);
+            let direction = (input.cells()[index].get() / divisor) / factor;
+            output[index] = finite_number(gradient * direction, span)?;
+        }
     }
     finish(output, input.shape())
 }
@@ -1033,28 +1046,7 @@ pub(crate) fn cumulative_sum_axis_with_budget(
     budget: &mut Budget,
 ) -> Result<NumericTensor, Diagnostic> {
     let plan = AxisPlan::new(input.shape(), axis)?;
-    let span = Span::default();
-    charge_work(budget, input.len(), (5 + plan.rank) as u64)?;
-    let mut output = buffer(input.len(), budget, span)?;
-    output.resize(input.len(), finite_number(0.0, span)?);
-    for group in 0..plan.groups {
-        let mut sum = 0.0_f64;
-        let mut correction = 0.0_f64;
-        for axis_index in 0..plan.extent {
-            let index = plan.input_index(group, axis_index);
-            let value = input.cells()[index].get();
-            let next = finite_number(sum + value, span)?.get();
-            let delta = if sum.abs() >= value.abs() {
-                (sum - next) + value
-            } else {
-                (value - next) + sum
-            };
-            correction = finite_number(correction + delta, span)?.get();
-            sum = next;
-            output[index] = finite_number(sum + correction, span)?;
-        }
-    }
-    finish(output, input.shape())
+    cumulative_sum_axis_scan(input, plan, false, budget)
 }
 
 /// Reverse-mode derivative of an inclusive prefix sum is an inclusive suffix
@@ -1079,26 +1071,66 @@ pub(crate) fn cumulative_sum_axis_backward_with_budget(
         upstream,
         "tensor cumulative-sum backward requires upstream to match the input shape",
     )?;
+    cumulative_sum_axis_scan(upstream, plan, true, budget)
+}
+
+fn cumulative_sum_axis_scan(
+    input: &NumericTensor,
+    plan: AxisPlan,
+    reverse: bool,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    use crate::numeric::vector_sum::{ExactSum, ADD_WORK, FINISH_WORK, SNAPSHOT_WORK};
+
     let span = Span::default();
-    charge_work(budget, upstream.len(), (5 + plan.rank) as u64)?;
-    let mut output = buffer(upstream.len(), budget, span)?;
-    output.resize(upstream.len(), finite_number(0.0, span)?);
+    charge_work(budget, input.len(), (5 + plan.rank) as u64)?;
+    let mut output = buffer(input.len(), budget, span)?;
+    output.resize(input.len(), finite_number(0.0, span)?);
     for group in 0..plan.groups {
-        let mut sum = 0.0_f64;
-        let mut correction = 0.0_f64;
-        for axis_index in (0..plan.extent).rev() {
-            let index = plan.input_index(group, axis_index);
-            let value = upstream.cells()[index].get();
-            let next = finite_number(sum + value, span)?.get();
-            let delta = if sum.abs() >= value.abs() {
-                (sum - next) + value
-            } else {
-                (value - next) + sum
-            };
-            correction = finite_number(correction + delta, span)?.get();
-            sum = next;
-            output[index] = finite_number(sum + correction, span)?;
+        let indices = || {
+            (0..plan.extent).map(|offset| {
+                let axis_index = if reverse {
+                    plan.extent - 1 - offset
+                } else {
+                    offset
+                };
+                plan.input_index(group, axis_index)
+            })
+        };
+        if compensated_scan(input.cells(), indices(), &mut output, span).is_err() {
+            // Replay the entire affected group, including prefixes (or
+            // suffixes) tentatively written before the nonfinite stage.
+            // Snapshotting does not mutate the reusable accumulation bins.
+            charge_work(budget, plan.extent, ADD_WORK + FINISH_WORK + SNAPSHOT_WORK)?;
+            let mut exact = ExactSum::new();
+            for index in indices() {
+                exact.add(input.cells()[index]);
+                output[index] = exact.clone().finish(span)?;
+            }
         }
     }
-    finish(output, original_shape)
+    finish(output, input.shape())
+}
+
+fn compensated_scan(
+    cells: &[FiniteFloat],
+    indices: impl Iterator<Item = usize>,
+    output: &mut [FiniteFloat],
+    span: Span,
+) -> Result<(), Diagnostic> {
+    let mut sum = 0.0_f64;
+    let mut correction = 0.0_f64;
+    for index in indices {
+        let value = cells[index].get();
+        let next = finite_number(sum + value, span)?.get();
+        let delta = if sum.abs() >= value.abs() {
+            (sum - next) + value
+        } else {
+            (value - next) + sum
+        };
+        correction = finite_number(correction + delta, span)?.get();
+        sum = next;
+        output[index] = finite_number(sum + correction, span)?;
+    }
+    Ok(())
 }

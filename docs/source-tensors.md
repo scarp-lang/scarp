@@ -116,6 +116,14 @@ gradient back into its two input shapes. Contiguous slices share the
 upstream buffer. Other splits charge one work unit and eight bytes of
 new buffer payload per copied cell.
 
+The adjoint of `tensor_repeat_axis(input, axis, repeats)` sums the repeated
+upstream cells for each input position. It normally uses the established
+ordered compensated sum. If that sum encounters a nonfinite intermediate,
+an exact, fixed-scratch retry rounds the final signed sum to binary64.
+Thus a finite cancellation result can survive a prefix overflow; genuine
+overflow still fails. Each retried lane prepays `40 * repeats + 112`
+additional work steps, with no additional numerical payload.
+
 ## Optimizers and resource limits
 
 `tensor_sgd(weights, gradient, rate)` returns updated weights with the

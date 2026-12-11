@@ -335,20 +335,37 @@ fn exact_work_budget_and_mismatched_host_types_are_checked() {
 }
 
 #[test]
-fn no_new_native_lowering_is_implicitly_advertised() {
+fn scalar_bit_lowering_is_c11_only() {
     for source in [
         "print(bits_reverse(1));",
         "print(bits_count_ones(-1));",
+        "print(bits_leading_zeros(0));",
+        "print(bits_trailing_zeros(0));",
+        "print(bits_swap_bytes(-1));",
         "print(bits_rotate_left(1,63));",
+        "print(bits_rotate_right(1,63));",
     ] {
-        assert_eq!(
-            scarp::c_backend::emit_c(source).unwrap_err().kind,
-            Kind::NativeUnsupported
-        );
+        assert!(scarp::c_backend::emit_c(source).is_ok());
         assert_eq!(
             scarp::native_object::emit_elf64_integer_kernel(source)
                 .unwrap_err()
                 .kind,
+            Kind::NativeUnsupported
+        );
+        assert_eq!(
+            scarp::native_object::emit_elf64_checked_integer_kernel(source)
+                .unwrap_err()
+                .kind,
+            Kind::NativeUnsupported
+        );
+    }
+    for source in [
+        "pure funcra bits_rotate_left(n:integer,c:integer)->integer{return n+c;} print(bits_rotate_left(1,2));",
+        "pure funcra bits_reverse(n:integer)->integer{return n;} print(bits_reverse(1));",
+    ] {
+        assert!(scarp::compile(source).is_ok(), "{source}");
+        assert_eq!(
+            scarp::c_backend::emit_c(source).unwrap_err().kind,
             Kind::NativeUnsupported
         );
     }

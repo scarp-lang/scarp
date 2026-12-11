@@ -279,7 +279,10 @@ impl TemporaryLayout {
     pub(super) fn allocate_r11(&mut self, expression: &ScalarExpressionIr) {
         self.r11 = self.count != 0
             && expression.steps.iter().all(|step| match step.kind {
-                Operation::Call { .. } | Operation::Branch { .. } | Operation::Jump { .. } => false,
+                Operation::Call { .. }
+                | Operation::IntegerUtility { .. }
+                | Operation::Branch { .. }
+                | Operation::Jump { .. } => false,
                 Operation::Work
                 | Operation::Integer { .. }
                 | Operation::Boolean { .. }

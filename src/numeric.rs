@@ -1,5 +1,7 @@
 //! Checked pure built-ins and finite numerical kernels, independent of user frames.
 
+mod vector_sum;
+
 use crate::{
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     limits::Budget,
@@ -11,6 +13,7 @@ mod bigints;
 mod bits;
 mod correlation;
 pub(crate) mod decimals;
+mod dot;
 mod integer_scalar;
 mod integers;
 mod kernels;
@@ -33,6 +36,7 @@ mod text_matcher;
 mod tiles;
 mod topk;
 mod training;
+mod vector_normalize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Builtin {
@@ -1475,27 +1479,21 @@ pub(crate) fn evaluate_with_spans(
             }
             let mut values = buffer(left.len(), budget, span)?;
             for value in floats() {
-                values.push(finite_number((value / scale) / magnitude, span)?);
+                values.push(finite_number(
+                    vector_normalize::lane(value, scale, magnitude, budget, span)?,
+                    span,
+                )?);
             }
             vector(values, span)
         }
-        Builtin::Sum => compensated(floats().map(Ok), span)
-            .and_then(|v| finite_number(v, span))
-            .map(Value::Float),
+        Builtin::Sum => vector_sum::evaluate(left, budget, span).map(Value::Float),
         Builtin::Mean => mean(left, span)
             .and_then(|v| finite_number(v, span))
             .map(Value::Float),
         Builtin::Mse => mse(left, right.unwrap(), span)
             .and_then(|v| finite_number(v, span))
             .map(Value::Float),
-        Builtin::Dot => {
-            let products = floats()
-                .zip(right.unwrap().as_slice())
-                .map(|(a, b)| finite_number(a * b.get(), span).map(FiniteFloat::get));
-            compensated(products, span)
-                .and_then(|v| finite_number(v, span))
-                .map(Value::Float)
-        }
+        Builtin::Dot => dot::evaluate(left, right.unwrap(), budget, span).map(Value::Float),
         Builtin::Add | Builtin::VectorSub | Builtin::Hadamard | Builtin::Scale | Builtin::Clamp => {
             let factor = if function == Builtin::Scale {
                 args[1].require_float(span)?
@@ -1547,8 +1545,17 @@ pub(crate) fn evaluate_with_spans(
                 )?);
             }
             let normalizer = compensated(values.iter().map(|v| Ok(v.get())), span)?;
-            for value in &mut values {
-                *value = finite_number(value.get() / normalizer, span)?;
+            for (value, logit) in values.iter_mut().zip(floats()) {
+                *value = finite_number(
+                    temperature::normalized_probability(
+                        value.get(),
+                        normalizer,
+                        || logit - maximum,
+                        budget,
+                        span,
+                    )?,
+                    span,
+                )?;
             }
             vector(values, span)
         }

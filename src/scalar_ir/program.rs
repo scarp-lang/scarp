@@ -106,6 +106,7 @@ pub(in crate::scalar_ir) enum ProgramOp {
     },
     PrintLiteral {
         text: Vec<u8>,
+        visits: Vec<Span>,
     },
     NativeStatement(NativeStatement),
     Evaluate {
@@ -389,9 +390,31 @@ impl ScalarProgramIr {
                     target: OutputTarget::Stdout,
                     newline: true,
                 } if arguments.len() == 1 => match &arguments[0] {
-                    ResolvedArgument::Expression(value) => ProgramOp::PrintValue {
-                        value: lower_expression(value)?,
-                    },
+                    ResolvedArgument::Expression(value) => {
+                        if let Some(text) = (function_parameters.is_none())
+                            .then(|| crate::native_preflight::grouped_print_literal(value))
+                            .flatten()
+                        {
+                            literal_bytes = literal_bytes
+                                .checked_add(text.len())
+                                .filter(|&bytes| bytes <= MAX_LITERAL_BYTES)
+                                .ok_or_else(|| invalid(statement.span))?;
+                            ProgramOp::PrintLiteral {
+                                text: text.as_bytes().to_vec(),
+                                visits: value
+                                    .syntax
+                                    .nodes()
+                                    .iter()
+                                    .rev()
+                                    .map(|node| node.span)
+                                    .collect(),
+                            }
+                        } else {
+                            ProgramOp::PrintValue {
+                                value: lower_expression(value)?,
+                            }
+                        }
+                    }
                     ResolvedArgument::String(text) => {
                         if profile == NativeProfile::Firmware {
                             uefi_literal(text, statement.span)?;
@@ -404,6 +427,7 @@ impl ScalarProgramIr {
                         }
                         ProgramOp::PrintLiteral {
                             text: text.as_bytes().to_vec(),
+                            visits: Vec::new(),
                         }
                     }
                 },
@@ -416,7 +440,10 @@ impl ScalarProgramIr {
                 },
                 _ => return Err(invalid(statement.span)),
             };
-            let expression_nodes = kind.expression().map_or(0, |value| value.registers.len());
+            let expression_nodes = match &kind {
+                ProgramOp::PrintLiteral { visits, .. } => visits.len(),
+                _ => kind.expression().map_or(0, |value| value.registers.len()),
+            };
             total_nodes = total_nodes
                 .checked_add(expression_nodes)
                 .ok_or_else(|| invalid(statement.span))?;
@@ -706,7 +733,14 @@ impl ScalarProgramIr {
                     self.check_expression(value, None, span, call_arities)?;
                     Some(value)
                 }
-                ProgramOp::PrintLiteral { text } => {
+                ProgramOp::PrintLiteral { text, visits } => {
+                    if (function && !visits.is_empty()) || visits.iter().any(|s| s.start > s.end) {
+                        return Err(invalid(span));
+                    }
+                    total_nodes = total_nodes
+                        .checked_add(visits.len())
+                        .filter(|&count| count <= MAX_EXPRESSION_NODES)
+                        .ok_or_else(|| invalid(span))?;
                     literal_bytes = literal_bytes
                         .checked_add(text.len())
                         .ok_or_else(|| invalid(span))?;
@@ -891,7 +925,7 @@ mod tests {
             .any(|step| matches!(step.kind, ProgramOp::LoopControl { .. })));
         assert!(a.steps.iter().any(|step| matches!(
             &step.kind,
-            ProgramOp::PrintLiteral { text } if text == "नमस्ते".as_bytes()
+            ProgramOp::PrintLiteral { text, .. } if text == "नमस्ते".as_bytes()
         )));
         a.verify().unwrap();
     }
@@ -988,7 +1022,7 @@ mod tests {
     fn rejects_corrupted_print_payload_and_expression_registers() {
         let mut ir = program("print(\"é\");");
         for step in &mut ir.steps {
-            if let ProgramOp::PrintLiteral { text } = &mut step.kind {
+            if let ProgramOp::PrintLiteral { text, .. } = &mut step.kind {
                 text[0] = 0xff;
             }
         }

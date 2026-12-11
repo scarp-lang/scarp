@@ -1471,6 +1471,75 @@ mod last_use_runtime_tests {
     }
 
     #[test]
+    fn known_scalar_match_releases_dead_arm_payloads_before_nested_input() {
+        const USE: &str = "assert(text_len(payload) > 0);";
+        let cases = [
+            (
+                "((7))",
+                format!("case 7 {{}} case 8 {{ {USE} }} case _ {{}}"),
+                "",
+                false,
+            ),
+            ("9", format!("case 8 {{ {USE} }} case _ {{}}"), "", false),
+            (
+                r#"("नमस्ते")"#,
+                format!(r#"case "x" {{ {USE} }} case "नमस्ते" {{}} case _ {{}}"#),
+                "",
+                false,
+            ),
+            (
+                r#""é""#,
+                format!(r#"case "e\u{{301}}" {{ {USE} }} case _ {{}}"#),
+                "",
+                false,
+            ),
+            ("7", format!("case 7 {{ {USE} }} case _ {{}}"), "", true),
+            ("n", format!("case 7 {{ {USE} }} case _ {{}}"), "", true),
+            ("9", format!("case 8 {{}} case _ {{ {USE} }}"), "", true),
+            (
+                "9",
+                format!("case 8 {{ {USE} }} case _ {{}}"),
+                "ensures text_len(payload) > 0;",
+                true,
+            ),
+        ];
+        for (subject, cases, contract, retained) in cases {
+            let source = format!(
+                "funcra input() -> string {{ return read_line(); }}
+                 funcra f(payload: string, n: integer) -> string {contract} {{
+                     bind line = input();
+                     match on {subject} {{ {cases} }}
+                     return line;
+                 }}"
+            );
+            let program = crate::compile(&source).unwrap();
+            let lexical = without_plan(&program);
+            for (candidate, observed) in [(&program, retained), (&lexical, true)] {
+                let payload: Arc<str> = Arc::from("owned exclusively by the active frame");
+                let weak = Arc::downgrade(&payload);
+                let mut reader = Observer {
+                    reader: Cursor::new(b"ok\n"),
+                    watched: vec![weak.clone()],
+                    seen: None,
+                };
+                let (value, output) = prepare_named_call(
+                    candidate,
+                    1,
+                    vec![Some(Value::String(payload)), Some(Value::Integer(7))],
+                    true,
+                    ExecutionOptions::default(),
+                    &mut InputState::new(Some(&mut reader), InputLimits::default()),
+                )
+                .unwrap();
+                assert_eq!(reader.seen, Some(vec![observed]), "{source}");
+                assert_eq!(value.as_str(), Some("ok"));
+                assert!(output.is_empty());
+                assert!(weak.upgrade().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn actual_buffers_are_released_before_a_nested_input_call_on_either_path() {
         let source = r#"
             funcra input() -> string { return read_line(); }
@@ -1510,6 +1579,71 @@ mod last_use_runtime_tests {
                 assert_eq!(value.as_str(), Some("yes"));
                 assert!(events.is_empty());
                 assert!(reader.watched.iter().all(|value| value.upgrade().is_none()));
+            }
+        }
+    }
+
+    #[test]
+    fn literal_dead_arms_release_payloads_before_blocking_input() {
+        // These are ordinary source programs. Even a check known false stays
+        // in the interpreter; test the actual frame while read_line blocks.
+        for (condition, branch, release_before_input) in [
+            ("false", "if CONDITION { print(payload); }", true),
+            ("((true))", "if CONDITION {} else { print(payload); }", true),
+            ("false", "while CONDITION { print(payload); }", true),
+            (
+                "((false))",
+                "if CONDITION { print(payload); } elif true {}",
+                true,
+            ),
+            ("selected", "if CONDITION { print(payload); }", false),
+            ("not true", "if CONDITION { print(payload); }", false),
+            (
+                "true",
+                "if CONDITION { assert(text_len(payload) > 0); }",
+                false,
+            ),
+            (
+                "false",
+                "if CONDITION {} else { assert(text_len(payload) > 0); }",
+                false,
+            ),
+        ] {
+            let branch = branch.replace("CONDITION", condition);
+            let source = format!(
+                "funcra f(payload: string, selected: boolean) -> string {{
+                    bind response = read_line();
+                    {branch}
+                    return response;
+                }}"
+            );
+            let program = crate::compile(&source).unwrap();
+            let lexical = without_plan(&program);
+            for (candidate, expected) in [(&program, !release_before_input), (&lexical, true)] {
+                let owned: Arc<str> = Arc::from("referenced in only one arm");
+                let weak = Arc::downgrade(&owned);
+                let mut reader = Observer {
+                    reader: Cursor::new(b"answer\n"),
+                    watched: vec![weak.clone()],
+                    seen: None,
+                };
+                let (value, output) = prepare_named_call(
+                    candidate,
+                    0,
+                    vec![Some(Value::String(owned)), Some(Value::Boolean(false))],
+                    true,
+                    ExecutionOptions::default(),
+                    &mut InputState::new(Some(&mut reader), InputLimits::default()),
+                )
+                .unwrap();
+                assert_eq!(
+                    reader.seen.as_deref(),
+                    Some([expected].as_slice()),
+                    "{source}"
+                );
+                assert_eq!(value.as_str(), Some("answer"), "{source}");
+                assert!(output.is_empty(), "{source}");
+                assert!(weak.upgrade().is_none(), "{source}");
             }
         }
     }

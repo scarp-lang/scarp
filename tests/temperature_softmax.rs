@@ -13,7 +13,11 @@ fn values(scores: &[f64], temperature: f64) -> Vec<Value> {
 }
 
 fn numbers(function: Builtin, scores: &[f64], temperature: f64) -> Vec<f64> {
-    numeric::evaluate(function, &values(scores, temperature), 1_000_000)
+    let mut args = values(scores, temperature);
+    if function == Builtin::Softmax {
+        args.truncate(1);
+    }
+    numeric::evaluate(function, &args, 1_000_000)
         .unwrap()
         .as_vector()
         .unwrap()
@@ -188,4 +192,96 @@ fn tempered_logs_keep_tiny_tail_at_non_initial_maximum() {
     let ties = numbers(Builtin::LogSoftmaxTemp, &[0.0, -90.0, -0.0], 2.0);
     assert_eq!(ties[0], -2.0_f64.ln());
     assert_eq!(ties[2], ties[0]);
+}
+
+#[test]
+fn vector_softmax_rounds_small_probabilities_only_after_normalization() {
+    let tiny = f64::from_bits(1);
+    // Decimal exp(shift) / 2 is between one half and one minimum subnormal
+    // for -744.2, and between one and one and a half for -743.5.
+    for shift in [-744.2, -743.5] {
+        let scores = [shift, 0.0, -0.0];
+        let seeded = [shift * 2.0, 0.0, -0.0];
+        for values in [
+            numbers(Builtin::Softmax, &scores, 1.0),
+            numbers(Builtin::SoftmaxTemp, &scores, 1.0),
+            numbers(Builtin::SoftmaxTemp, &seeded, 2.0),
+        ] {
+            assert_eq!(values, [tiny, 0.5, 0.5]);
+        }
+    }
+    for function in [Builtin::Softmax, Builtin::SoftmaxTemp] {
+        let values = numbers(function, &[-744.8, 0.0, 0.0], 1.0);
+        assert_eq!(values[0].to_bits(), 0, "true normalized underflow");
+        let values = numbers(function, &[-744.2, 0.0], 1.0);
+        assert_eq!(values[0].to_bits(), 1, "no retry with unity normalizer");
+    }
+}
+
+#[test]
+fn exceptional_softmax_work_is_charged_without_changing_output_storage() {
+    for function in [Builtin::Softmax, Builtin::SoftmaxTemp] {
+        let mut extremes = values(&[-744.2, -743.5, 0.0, 0.0], 1.0);
+        let mut ordinary = values(&[-3.0, -1.0, 0.0, 0.0], 1.0);
+        if function == Builtin::Softmax {
+            extremes.truncate(1);
+            ordinary.truncate(1);
+        }
+        numeric::evaluate_with_vector_limit(function, &ordinary, 16, 32).unwrap();
+        assert_eq!(
+            numeric::evaluate_with_vector_limit(function, &extremes, 23, 32)
+                .unwrap_err()
+                .kind,
+            Kind::ExecutionLimit
+        );
+        let finished = numeric::evaluate_with_vector_limit(function, &extremes, 24, 32).unwrap();
+        assert_eq!(
+            finished.as_vector().unwrap().as_slice()[0].get().to_bits(),
+            1
+        );
+        assert_eq!(
+            finished.as_vector().unwrap().as_slice()[1].get().to_bits(),
+            1
+        );
+        assert_eq!(
+            numeric::evaluate_with_vector_limit(function, &extremes, 24, 31)
+                .unwrap_err()
+                .kind,
+            Kind::VectorBudget
+        );
+    }
+}
+
+#[test]
+fn subnormal_softmax_retry_keeps_the_fast_path_for_normal_weights() {
+    let mut scores = vec![0.0; 33];
+    scores[0] = -705.0;
+    let normal_weight = (-705.0_f64).exp();
+    let expected = normal_weight / 32.0;
+    assert!(normal_weight.is_normal() && expected.is_subnormal());
+    for function in [Builtin::Softmax, Builtin::SoftmaxTemp] {
+        let mut args = values(&scores, 1.0);
+        if function == Builtin::Softmax {
+            args.truncate(1);
+        }
+        let result = numeric::evaluate(function, &args, 132).unwrap();
+        assert_eq!(
+            result.as_vector().unwrap().as_slice()[0].get().to_bits(),
+            expected.to_bits()
+        );
+    }
+
+    // The same binary64 shift exercises both sides of a subnormal rounding
+    // threshold: dividing by seven rounds up, while dividing by eight
+    // rounds down. These integers are the 900-digit oracle's output units.
+    let mut scores = [0.0; 9];
+    scores[0] = -708.8;
+    for (length, expected_bits) in [(8, 429_722_931_817_289), (9, 376_007_565_340_127)] {
+        for function in [Builtin::Softmax, Builtin::SoftmaxTemp] {
+            let actual = numbers(function, &scores[..length], 1.0)[0].to_bits();
+            // The normal-range platform exponential can differ in its last
+            // bit. The separate Linux oracle checks these exact roundings.
+            assert!(actual.abs_diff(expected_bits) <= 1);
+        }
+    }
 }

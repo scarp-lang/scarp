@@ -252,6 +252,25 @@ fn explicit_variance_backward_has_zero_group_sum() {
 }
 
 #[test]
+fn rms_source_and_graph_gradients_survive_a_forward_root_rounded_to_zero() {
+    let source = r#"
+        bind x:tensor<float,5> = [5e-324,0.0,0.0,0.0,0.0];
+        bind unit:tensor<float,1> = [1.0];
+        bind g = tensor_reshape(unit);
+        bind explicit = tensor_rms_axis_backward(x,0,g);
+        bind automatic = tensor_value_grad(x,tensor_sum(tensor_rms_axis(x,0)));
+        print(tensor_item(tensor_rms_axis(x,0)), explicit[0], automatic[1][0]);
+    "#;
+    let actual = numbers(source);
+    assert_eq!(actual.len(), 3);
+    assert_eq!(actual[0], 0.0);
+    let expected = 1.0 / 5.0_f64.sqrt();
+    for value in &actual[1..] {
+        assert!((value - expected).abs() <= 2e-16, "{value} != {expected}");
+    }
+}
+
+#[test]
 fn explicit_softmax_backward_annihilates_constant_upstream() {
     let source = r#"
         bind x: tensor<float, 3> = [1.0,2.0,3.0];

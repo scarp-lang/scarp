@@ -200,6 +200,96 @@ fn native_batch(
 }
 
 #[test]
+fn grouped_text_literals_preserve_c_output_and_exact_work_positions() {
+    let Some(cc) = compiler() else { return };
+    let sources = [
+        "print((\"hello\"));",
+        "// नमस्ते 🌍\r\nprint(\"queued\"); print(( (\"नमस्ते 🌍\\u{0}\\n\")));",
+        "print(((\"\")));",
+        r##"print((r#"a"b"#));"##,
+        "repeat 2 as i { if i==1 {print((((\"selected\"))));} }",
+        "if false {print((\"skipped\"));} else {print(((\"taken\")));}",
+        "print(((\"buffered\"))); print(1 / 0);",
+    ];
+    let cases = sources
+        .iter()
+        .flat_map(|&source| {
+            (0..=24).map(move |max_steps| {
+                (
+                    source,
+                    ExecutionLimits {
+                        max_steps,
+                        max_prints: 3,
+                    },
+                )
+            })
+        })
+        .chain(
+            sources
+                .iter()
+                .map(|&source| (source, ExecutionLimits::default())),
+        )
+        .chain([(
+            "print(((\"unseen\")));",
+            ExecutionLimits {
+                max_steps: 100,
+                max_prints: 0,
+            },
+        )])
+        .collect::<Vec<_>>();
+    for optimization in ["-O0", "-O2"] {
+        let results = native_batch(&cc, &cases, optimization);
+        assert_eq!(results.len(), cases.len());
+        for ((source, limits), actual) in cases.iter().zip(results) {
+            assert_eq!(
+                actual,
+                reference(source, *limits, 1),
+                "{optimization}, {limits:?}: {source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn grouped_text_admission_preserves_the_closed_native_subset_and_payload_cap() {
+    for source in [
+        r#"print(("prefix" + "suffix"));"#,
+        r#"bind name = "text"; print((name));"#,
+        r#"eprint(("not stdout"));"#,
+        r#"print(("more"), ("arguments"));"#,
+        r#"print((if true { "text" } else { "other" }));"#,
+    ] {
+        assert!(scarp::compile(source).is_ok(), "{source}");
+        assert_eq!(
+            c_backend::emit_c(source).unwrap_err().kind,
+            DiagnosticKind::NativeUnsupported,
+            "{source}"
+        );
+    }
+    let large = "é".repeat(32768);
+    let source = format!(r#"print(("{large}"));"#);
+    let c = c_backend::emit_c(&source).unwrap();
+    assert!(c.contains("#define SCARP_TEMP_COUNT 1"));
+    assert_eq!(c, c_backend::emit_c(&source).unwrap());
+    for oversized in [
+        format!(r#"print(("{large}x"));"#),
+        format!(r#"print("{large}"); print(("x"));"#),
+    ] {
+        assert_eq!(
+            c_backend::emit_c(&oversized).unwrap_err().kind,
+            DiagnosticKind::NativeUnsupported
+        );
+    }
+    for failure in [
+        scarp::native_object::emit_elf64_integer_kernel(r#"bind n=42; print(("x"));"#).unwrap_err(),
+        scarp::native_object::emit_elf64_checked_integer_kernel(r#"bind n=42; print(("x"));"#)
+            .unwrap_err(),
+    ] {
+        assert_eq!(failure.kind, DiagnosticKind::NativeUnsupported);
+    }
+}
+
+#[test]
 fn scalar_preflight_keeps_exact_c_workspace_and_typed_plan_parity() {
     let source = "var count=7; print(count+1); print(\"é\");";
     let typed = scarp::compile(source).unwrap();
@@ -234,6 +324,8 @@ fn unsupported_modern_features_are_rejected_before_generating_c() {
         "bind x = 1.0;",
         "bind x = \"text\";",
         "print(1.0);",
+        "print(if true { 1.0 } else { 2.0 });",
+        "print(if true { 1 } else { to_integer(2.0) });",
         "print(1, 2);",
         "write(1);",
         "eprint(1);",
@@ -356,6 +448,100 @@ fn native_validation_precedes_io_and_scalar_retirement_does_not_consume_work() {
 }
 
 #[test]
+fn checked_integer_utilities_match_native_work_and_failures() {
+    let Some(cc) = compiler() else { return };
+    let sources = [
+        "print(integer_abs(-2));",
+        "print(integer_abs(9223372036854775807));",
+        "print(integer_sign(0));",
+        "print(integer_sign(-9223372036854775808));",
+        "print(integer_sign(9223372036854775807));",
+        "print(integer_sign(integer_abs(-17)));",
+        "// नमस्ते 🌍\r\nprint(11); print(integer_abs((-9223372036854775808)));",
+        "print(integer_sign(1 / 0));",
+        "print(false and integer_abs(-9223372036854775808) == 0);",
+        "var x=0; repeat 3 as i {x+=integer_abs(i-1);} print(integer_sign(x));",
+    ];
+    let cases = sources
+        .iter()
+        .flat_map(|&source| {
+            (0..=18).map(move |max_steps| {
+                (
+                    source,
+                    ExecutionLimits {
+                        max_steps,
+                        max_prints: 4,
+                    },
+                )
+            })
+        })
+        .chain(
+            sources
+                .iter()
+                .map(|&source| (source, ExecutionLimits::default())),
+        )
+        .chain([(
+            "print(integer_abs(-9223372036854775808));",
+            ExecutionLimits {
+                max_steps: 100,
+                max_prints: 0,
+            },
+        )])
+        .collect::<Vec<_>>();
+    for optimization in ["-O0", "-O2"] {
+        let actual = native_batch(&cc, &cases, optimization);
+        for ((source, limits), result) in cases.iter().zip(actual) {
+            assert_eq!(
+                result,
+                reference(source, *limits, 1),
+                "{optimization}, {limits:?}: {source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn native_integer_utilities_do_not_broaden_other_call_or_target_support() {
+    for source in [
+        "print(integer_abs(integer_gcd(4, 7, 2)));",
+        "print(integer_lcm(4, 7, 0));",
+        "pure funcra integer_abs(x:integer)->integer{return x+1;} print(integer_abs(-5));",
+    ] {
+        assert!(scarp::compile(source).is_ok());
+        assert_eq!(
+            c_backend::emit_c(source).unwrap_err().kind,
+            DiagnosticKind::NativeUnsupported
+        );
+    }
+    let source = "bind result=integer_abs(-2);";
+    assert_eq!(
+        scarp::native_object::emit_elf64_integer_kernel(source)
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::NativeUnsupported
+    );
+    assert_eq!(
+        scarp::native_object::emit_elf64_checked_integer_kernel(source)
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::NativeUnsupported
+    );
+    let source = "pure funcra f(x:integer)->integer{return integer_sign(x);}";
+    assert_eq!(
+        scarp::native_object::emit_elf64_checked_integer_function(source)
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::NativeUnsupported
+    );
+    assert_eq!(
+        scarp::native_object::emit_elf64_bounded_integer_function(source, 100)
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::NativeUnsupported
+    );
+}
+
+#[test]
 fn empty_string_output_never_calls_host_with_zero_bytes() {
     let Some(cc) = compiler() else { return };
     let directory = Directory::new();
@@ -462,5 +648,252 @@ fn freestanding_scalar_object_has_no_undefined_symbols_when_requested() {
         assert!(unresolved.is_empty(), "{target}: {unresolved:?}");
         let bytes = fs::read(object).unwrap();
         assert_eq!(&bytes[..4], b"\x7fELF");
+    }
+}
+
+#[test]
+fn scalar_conditional_expressions_match_selected_paths_and_exact_work() {
+    let Some(cc) = compiler() else { return };
+    let sources = [
+        (
+            "print(if true { 42 } elif 1 / 0 == 0 { 0 } else { 1 / 0 });",
+            12,
+        ),
+        (
+            "print(if false { 1 / 0 } elif true { 7 } else { 1 / 0 });",
+            12,
+        ),
+        ("print(if false { 0 } elif false { 1 } else { -5 });", 14),
+        (
+            "var ready = false; ready = if 1 < 2 { not ready } else { false }; print(ready);",
+            19,
+        ),
+        (
+            "print((if true { (if false { 1 / 0 } else { 3 }) } else { 4 }) + 5);",
+            19,
+        ),
+        (
+            "print((if false { true } else { false }) and (1 / 0 == 0));",
+            15,
+        ),
+        (
+            "var total=0; repeat (if true {2} else {1/0}) as i { total += if i==0 {2} else {3}; } print(total);",
+            55,
+        ),
+        (
+            "// नमस्ते 🌍\r\nprint(99); print(if false { 0 } elif 3 / 0 > 0 { 1 } else { 2 });",
+            20,
+        ),
+        (
+            "// नमस्ते 🌍\r\nprint(99); print(if true { 1 << 64 } else { 5 });",
+            16,
+        ),
+    ];
+    let cases = sources
+        .iter()
+        .flat_map(|&(source, max)| {
+            (0..=max).map(move |max_steps| {
+                (
+                    source,
+                    ExecutionLimits {
+                        max_steps,
+                        max_prints: 4,
+                    },
+                )
+            })
+        })
+        .chain([(
+            "print(if 1 / 0 == 0 { 1 } else { 2 });",
+            ExecutionLimits {
+                max_steps: 100,
+                max_prints: 0,
+            },
+        )])
+        .collect::<Vec<_>>();
+    for optimization in ["-O0", "-O2"] {
+        let results = native_batch(&cc, &cases, optimization);
+        assert_eq!(results.len(), cases.len());
+        for ((source, limits), actual) in cases.iter().zip(results) {
+            assert_eq!(
+                actual,
+                reference(source, *limits, 1),
+                "{optimization}, {} steps: {source}",
+                limits.max_steps
+            );
+        }
+    }
+}
+
+#[test]
+fn long_conditional_chains_do_not_need_deep_c_blocks() {
+    let Some(cc) = compiler() else { return };
+    let source = format!(
+        "print(if false {{ 1 / 0 }}{} else {{ 42 }});",
+        " elif false { 1 / 0 }".repeat(220)
+    );
+    let limits = ExecutionLimits::default();
+    let emitted = c_backend::emit_c(&source).unwrap();
+    assert_eq!(emitted, c_backend::emit_c(&source).unwrap());
+    let expected = "0:0:0:34320a";
+    assert_eq!(reference(&source, limits, 1), expected);
+    assert_eq!(native(&cc, &source, limits, "-O2", false, 1), expected);
+}
+
+#[test]
+fn unary_integer_bits_match_interpreter_in_checked_c11() {
+    let Some(cc) = compiler() else { return };
+    let sources = [
+        "print(bits_count_ones(-1)); print(bits_count_ones(0));",
+        "print(bits_leading_zeros(0)); print(bits_trailing_zeros(0));",
+        "print(bits_leading_zeros(1)); print(bits_trailing_zeros(-9223372036854775808));",
+        "print(bits_reverse(1)); print(bits_reverse(-9223372036854775808));",
+        "print(bits_swap_bytes(72623859790382856)); print(bits_swap_bytes(255));",
+        "print(bits_count_ones(bits_swap_bytes(bits_reverse(-9))));",
+        "var x=0; repeat 4 as i { x+=bits_count_ones(i); } print(x);",
+        "// नमस्ते 🌍\r\nprint(11); print(bits_reverse(1/0));",
+        "print(false and bits_reverse(1/0)==0);",
+    ];
+    let cases: Vec<_> = sources
+        .iter()
+        .flat_map(|&source| {
+            (0..=18).chain([1000]).map(move |max_steps| {
+                (
+                    source,
+                    ExecutionLimits {
+                        max_steps,
+                        max_prints: 4,
+                    },
+                )
+            })
+        })
+        .collect();
+    for priority in ["-O0", "-O2"] {
+        let actual = native_batch(&cc, &cases, priority);
+        for ((source, limits), result) in cases.iter().zip(actual) {
+            assert_eq!(
+                result,
+                reference(source, *limits, 1),
+                "{priority}, {limits:?}: {source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn scalar_bit_rotations_match_c11_at_shift_and_work_boundaries() {
+    let Some(cc) = compiler() else { return };
+    let sources = [
+        "print(bits_rotate_left(1,0)); print(bits_rotate_right(-1,0));",
+        "print(bits_rotate_left(-9223372036854775808,1)); print(bits_rotate_right(1,1));",
+        "print(bits_rotate_left(1,63)); print(bits_rotate_right(-9223372036854775808,63));",
+        "print(bits_rotate_right(bits_rotate_left(-123456,17),17));",
+        "// नमस्ते 🌍\r\nprint(9); print(bits_rotate_left(1,(64)));",
+        "print(9); print(bits_rotate_right(1,-1));",
+        "print(bits_rotate_left(1 / 0,64));",
+        "print(bits_rotate_right(0,1 / 0));",
+        "print(false and bits_rotate_right(1,64)==0);",
+    ];
+    let cases: Vec<_> = sources
+        .iter()
+        .flat_map(|&source| {
+            (0..=15).chain([1000]).map(move |max_steps| {
+                (
+                    source,
+                    ExecutionLimits {
+                        max_steps,
+                        max_prints: 3,
+                    },
+                )
+            })
+        })
+        .collect();
+    for optimization in ["-O0", "-O2"] {
+        let actual = native_batch(&cc, &cases, optimization);
+        for ((source, limits), result) in cases.iter().zip(actual) {
+            assert_eq!(
+                result,
+                reference(source, *limits, 1),
+                "{optimization}, {limits:?}: {source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn binary_gcd_and_lcm_lower_to_checked_c11() {
+    let source = "print(integer_gcd(-54,24)); print(integer_lcm(-54,24));";
+    assert!(scarp::compile(source).is_ok());
+    c_backend::emit_c(source).unwrap();
+    let Some(cc) = compiler() else { return };
+    let sources = [
+        (source, 26),
+        ("print(integer_gcd(0,0)); print(integer_lcm(0,0));", 15),
+        ("print(integer_lcm(-9223372036854775808,0)); print(integer_lcm(0,-9223372036854775808));", 20),
+        ("print(integer_gcd(-9223372036854775808,-3));", 15),
+        ("print(integer_gcd(-9223372036854775808,0));", 13),
+        ("print(integer_gcd(0,-9223372036854775808));", 13),
+        ("// नमस्ते 🌍\r\nprint(11); print(integer_lcm(9223372036854775807,2));", 17),
+        ("print(integer_lcm(-9223372036854775808,1));", 13),
+        ("print(integer_lcm(-9223372036854775808,-9223372036854775808));", 13),
+        ("print(integer_lcm(9223372036854775807,-1));", 13),
+        ("print(integer_gcd(7540113804746346429,4660046610375530309));", 100),
+        ("print(integer_gcd(1/0,2)); print(integer_lcm(1,1));", 15),
+        ("print(integer_lcm(0,1/0));", 13),
+        ("print(false and integer_gcd(-9223372036854775808,0)==1);", 13),
+        ("print(integer_abs(integer_gcd(-21, integer_lcm(3, 7))));", 30),
+    ];
+    let cases: Vec<_> = sources
+        .iter()
+        .flat_map(|&(source, end)| {
+            (0..=end).chain([1000]).map(move |max_steps| {
+                (
+                    source,
+                    ExecutionLimits {
+                        max_steps,
+                        max_prints: 3,
+                    },
+                )
+            })
+        })
+        .chain([(
+            "print(integer_gcd(0,-9223372036854775808));",
+            ExecutionLimits {
+                max_steps: 1000,
+                max_prints: 0,
+            },
+        )])
+        .collect();
+    for optimization in ["-O0", "-O2"] {
+        for batch in cases.chunks(48) {
+            let results = native_batch(&cc, batch, optimization);
+            assert_eq!(batch.len(), results.len());
+            for ((source, limits), result) in batch.iter().zip(results) {
+                assert_eq!(
+                    result,
+                    reference(source, *limits, 1),
+                    "{optimization}, {limits:?}: {source}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn native_gcd_lcm_do_not_change_elf64_or_accept_variadic_calls() {
+    for expression in ["integer_gcd(54,24)", "integer_lcm(-54,24)"] {
+        let source = format!("bind result = {expression};");
+        assert_eq!(
+            scarp::native_object::emit_elf64_checked_integer_kernel(&source)
+                .unwrap_err()
+                .kind,
+            DiagnosticKind::NativeUnsupported
+        );
+    }
+    for source in ["print(integer_gcd(54,24,6));", "print(integer_lcm(0,2,3));"] {
+        assert!(scarp::compile(source).is_ok());
+        assert_eq!(
+            c_backend::emit_c(source).unwrap_err().kind,
+            DiagnosticKind::NativeUnsupported
+        );
     }
 }

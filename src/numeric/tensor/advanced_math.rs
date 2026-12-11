@@ -6,7 +6,7 @@
 
 use super::{finish, TensorLimits};
 use crate::{
-    diagnostics::{Diagnostic, Span},
+    diagnostics::{Diagnostic, DiagnosticKind, Span},
     limits::Budget,
     numeric::{buffer, domain},
     value::{finite_number, FiniteFloat, NumericTensor},
@@ -58,6 +58,30 @@ impl TensorMathUnary {
     }
 }
 
+// The first binary64 value above 53 * ln(2) is where the
+// positive sigmoid starts saturating to one in the staged formula.
+const SWISH_SATURATION_START: f64 = 36.736_800_569_677_11;
+
+fn swish_saturated_weight(x: f64, g: f64) -> Option<f64> {
+    let z = (-x).exp();
+    let denominator = 1.0 + z;
+    if denominator != 1.0 {
+        return None;
+    }
+    // The exact slope is 1 + z * (x - 1 - z) / (1 + z)^2.
+    // Keep the correction separate until its weighted, fused sum.
+    let correction = z * (x - 1.0 - z) / (denominator * denominator);
+    const GUARD: f64 = 32.0 * f64::EPSILON;
+    let low = g.mul_add(correction * (1.0 - GUARD), g);
+    let high = g.mul_add(correction * (1.0 + GUARD), g);
+    // Leave ambiguous rounding and overflow to the published path.
+    if low.is_finite() && low.to_bits() == high.to_bits() {
+        Some(low)
+    } else {
+        None
+    }
+}
+
 fn charge(budget: &mut Budget, count: usize, per_cell: u64) -> Result<(), Diagnostic> {
     let work = (count as u64).checked_mul(per_cell).ok_or_else(|| {
         Diagnostic::new(
@@ -69,6 +93,27 @@ fn charge(budget: &mut Budget, count: usize, per_cell: u64) -> Result<(), Diagno
     budget.charge(work, Span::default())
 }
 
+// Below ln(MIN_POSITIVE), rounding the local derivative before weighting
+// can discard significant bits or the entire result. Keep each exponential
+// factor normal and combine the cotangent first.
+const EXP_TAIL_START: f64 = -708.396_418_532_264_1;
+const EXP_NEG_512: f64 = 4.377_491_037_053_051e-223;
+
+fn weighted_exp_tail(x: f64, weight: f64) -> f64 {
+    // Even f64::MAX * exp(-1500) is less than half a minimum subnormal.
+    if x < -1500.0 {
+        return weight * 0.0;
+    }
+    let scaled = weight * EXP_NEG_512;
+    if x >= -1024.0 {
+        scaled * (x + 512.0).exp()
+    } else {
+        // Keep the smallest fixed factor last so rounding a subnormal
+        // intermediate cannot erase or create a final minimum unit.
+        (scaled * (x + 1024.0).exp()) * EXP_NEG_512
+    }
+}
+
 fn sigmoid(x: f64) -> f64 {
     if x >= 0.0 {
         1.0 / (1.0 + (-x).exp())
@@ -78,18 +123,30 @@ fn sigmoid(x: f64) -> f64 {
     }
 }
 
+const GELU_A: f64 = 0.797_884_560_802_865_4; // sqrt(2/pi)
+const GELU_B: f64 = 0.044_715;
+
+fn gelu_negative_exponential(x: f64) -> f64 {
+    // (1 + tanh(u)) / 2 = exp(2u) / (1 + exp(2u)).
+    // This avoids subtracting two nearly equal numbers when u is negative.
+    let inner = GELU_A * (x + GELU_B * x * x * x);
+    (2.0 * inner).exp()
+}
+
 fn gelu_forward(x: f64) -> f64 {
-    // The tanh approximation is already saturated far before |x|=8. Taking
-    // its limiting branch there avoids cubing extreme finite inputs.
+    // Preserve the explicit saturation at |x| >= 8, which also keeps
+    // extreme finite inputs out of the cubic.
     if x >= 8.0 {
         return x;
     }
     if x <= -8.0 {
         return 0.0;
     }
-    const A: f64 = 0.797_884_560_802_865_4; // sqrt(2/pi)
-    const B: f64 = 0.044_715;
-    let inner = A * (x + B * x * x * x);
+    if x <= -4.0 {
+        let e = gelu_negative_exponential(x);
+        return x * (e / (1.0 + e));
+    }
+    let inner = GELU_A * (x + GELU_B * x * x * x);
     0.5 * x * (1.0 + inner.tanh())
 }
 
@@ -100,13 +157,54 @@ fn gelu_derivative(x: f64) -> f64 {
     if x <= -8.0 {
         return 0.0;
     }
-    const A: f64 = 0.797_884_560_802_865_4;
-    const B: f64 = 0.044_715;
     let x2 = x * x;
-    let inner = A * (x + B * x2 * x);
+    let inner = GELU_A * (x + GELU_B * x2 * x);
     let tanh = inner.tanh();
     let sech2 = 1.0 - tanh * tanh;
-    0.5 * (1.0 + tanh) + 0.5 * x * sech2 * A * (1.0 + 3.0 * B * x2)
+    0.5 * (1.0 + tanh) + 0.5 * x * sech2 * GELU_A * (1.0 + 3.0 * GELU_B * x2)
+}
+
+fn gelu_shoulder_backward(
+    input: &NumericTensor,
+    upstream: &NumericTensor,
+    budget: &mut Budget,
+) -> Result<NumericTensor, Diagnostic> {
+    let span = Span::default();
+    charge(budget, input.len(), 20)?;
+    let mut output = buffer(input.len(), budget, span)?;
+    for (value, cotangent) in input.cells().iter().zip(upstream.cells()) {
+        let x = value.get();
+        let g = cotangent.get();
+        let weighted = if g == 0.0 {
+            0.0
+        } else if x > -8.0 && x <= -4.0 {
+            let e = gelu_negative_exponential(x);
+            let denominator = 1.0 + e;
+            let inner_derivative = GELU_A * (1.0 + 3.0 * GELU_B * (x * x));
+            let slope = (e / denominator) * (1.0 + (2.0 * x * inner_derivative) / denominator);
+            let weighted = g * slope;
+            if weighted.abs().to_bits() <= 1 {
+                // The polynomial and exponential are rounded. Around the
+                // zero/minimum-subnormal tie they cannot reliably decide the
+                // correct number of units. Keep the published result there.
+                charge(budget, 1, 5)?;
+                const HALF_UNIT: f64 = f64::EPSILON * 0.5;
+                const TIE_MARGIN: f64 = 256.0 * f64::EPSILON * HALF_UNIT;
+                let scaled = (g * (1.0 / f64::MIN_POSITIVE)) * slope;
+                if (scaled.abs() - HALF_UNIT).abs() <= TIE_MARGIN {
+                    g * gelu_derivative(x)
+                } else {
+                    weighted
+                }
+            } else {
+                weighted
+            }
+        } else {
+            g * gelu_derivative(x)
+        };
+        output.push(finite_number(weighted, span)?);
+    }
+    finish(output, input.shape())
 }
 
 fn forward_cell(operation: TensorMathUnary, x: f64, span: Span) -> Result<FiniteFloat, Diagnostic> {
@@ -157,7 +255,18 @@ fn forward_cell(operation: TensorMathUnary, x: f64, span: Span) -> Result<Finite
             }
             1.0 / x
         }
-        TensorMathUnary::Swish => x * sigmoid(x),
+        TensorMathUnary::Swish => {
+            // Below ln(MIN_POSITIVE), rounding sigmoid before multiplying
+            // by x can erase the whole result. The sigmoid denominator
+            // rounds to one here. Split exp(x) into two normal factors
+            // for every representable tail, and let the final product round.
+            if x < -708.396_418_532_264_1 {
+                let half_exp = (0.5 * x).exp();
+                (x * half_exp) * half_exp
+            } else {
+                x * sigmoid(x)
+            }
+        }
         TensorMathUnary::Elu => {
             if x >= 0.0 {
                 x
@@ -279,6 +388,34 @@ fn derivative(
     finite_number(value, span).map(FiniteFloat::get)
 }
 
+// The failed unweighted slope implies 0 < x < 2^-1023, so
+// x = n * 2^-1074 with integer n < 2^51. At the round-to-nearest overflow
+// midpoint, |g| * 2^50 / n = (1 - 2^-54) * ln(base).
+fn log_vjp_overflows(x: f64, g: f64, base: TensorMathUnary) -> bool {
+    let weight_bits = g.abs().to_bits();
+    let exponent = ((weight_bits >> 52) as i32) - 1023;
+    let n = x.to_bits();
+    let n_exponent = (n.ilog2()) as i32;
+    if exponent < n_exponent - 52 {
+        return false;
+    }
+    if exponent > 2 {
+        return true;
+    }
+
+    // The exponent guards make g normal and put its exact scaled ratio
+    // over a denominator below 2^55. The two adjacent Farey bounds for
+    // each cutoff contain no such fraction; their mediant is a separator.
+    let significand = (weight_bits & ((1 << 52) - 1)) | (1 << 52);
+    let denominator = u128::from(n) << (2 - exponent);
+    let (p, q) = match base {
+        TensorMathUnary::Log2 => (38_854_312_860_172_234, 56_054_924_480_518_761),
+        TensorMathUnary::Log10 => (127_639_647_548_758_058, 55_433_194_602_501_551),
+        _ => unreachable!("only logarithms use the scaled cutoff"),
+    };
+    u128::from(significand) * q > denominator * p
+}
+
 /// Apply one additional shape-preserving mathematical operation.
 pub fn math_unary(
     operation: TensorMathUnary,
@@ -313,6 +450,38 @@ pub fn math_unary_backward(
     math_unary_backward_with_budget(operation, input, upstream, &mut limits.budget())
 }
 
+// Below the normal exponential range, the Swish slope is
+// exp(x) * (1 + x) to binary64 working precision. Although exp(x)
+// alone may round to zero, a large cotangent can recover the product.
+fn swish_weighted_tail(x: f64, g: f64) -> Option<f64> {
+    // Even MAX * |1 + x| * exp(x) is below half the smallest
+    // subnormal here; the magnitude decreases as x becomes smaller.
+    if x < -1500.0 {
+        return Some(-g * 0.0);
+    }
+    // Quartering is exact and keeps the exponential normal over this
+    // whole interval. The factor |1 + x| is applied before the remaining
+    // three attenuations. No intermediate can exceed MAX or discard
+    // a still-representable result merely by rounding exp(x) alone.
+    let quarter = (x * 0.25).exp();
+    let before_last = (((g * quarter) * (1.0 + x)) * quarter) * quarter;
+    let weighted = before_last * quarter;
+    if weighted.abs().to_bits() <= 1 {
+        // Compare before subnormal rounding, in units of MIN_POSITIVE.
+        // Around a half-unit tie these rounded exponential factors
+        // cannot decide which result is correct. Leave that narrow
+        // band to the ordinary backward path instead of inventing a
+        // difference at the last bit.
+        const HALF_SCALED_MINSUB: f64 = f64::EPSILON * 0.5;
+        const TIE_MARGIN: f64 = 32.0 * f64::EPSILON * HALF_SCALED_MINSUB;
+        let scaled = (before_last * (1.0 / f64::MIN_POSITIVE)) * quarter;
+        if (scaled.abs() - HALF_SCALED_MINSUB).abs() <= TIE_MARGIN {
+            return None;
+        }
+    }
+    Some(weighted)
+}
+
 pub(crate) fn math_unary_backward_with_budget(
     operation: TensorMathUnary,
     input: &NumericTensor,
@@ -324,19 +493,85 @@ pub(crate) fn math_unary_backward_with_budget(
             "tensor math backward requires equal input and upstream shapes",
         ));
     }
+    if operation == TensorMathUnary::Gelu {
+        // GELU has no forward-domain failures for finite input cells.
+        return gelu_shoulder_backward(input, upstream, budget);
+    }
     let span = Span::default();
     charge(budget, input.len(), 20)?;
     let mut output = buffer(input.len(), budget, span)?;
     for (value, cotangent) in input.cells().iter().zip(upstream.cells()) {
+        if operation == TensorMathUnary::Swish
+            && value.get() < -708.396_418_532_264_1
+            && cotangent.get() != 0.0
+        {
+            // Swish's forward domain is all finite inputs. This tail
+            // also cannot overflow forward, so no domain check is lost.
+            charge(budget, 1, 10)?;
+            if let Some(weighted) = swish_weighted_tail(value.get(), cotangent.get()) {
+                output.push(finite_number(weighted, span)?);
+                continue;
+            }
+        }
         let x = value.get();
         let g = cotangent.get();
         let forward = forward_cell(operation, x, span)?.get();
+        if g != 0.0
+            && x < EXP_TAIL_START
+            && matches!(operation, TensorMathUnary::Expm1 | TensorMathUnary::Elu)
+        {
+            // Preserve the fixed ordinary charge and prepay the tail path.
+            charge(budget, 1, 5)?;
+            output.push(finite_number(weighted_exp_tail(x, g), span)?);
+            continue;
+        }
         if g == 0.0 {
             output.push(finite_number(0.0, span)?);
             continue;
         }
-        let local = derivative(operation, x, forward, span)?;
-        output.push(finite_number(g * local, span)?);
+        // Beyond 44 the correction is too small to change even half an ulp
+        // of a nonzero weight. Charge only this positive transition.
+        if operation == TensorMathUnary::Swish && (SWISH_SATURATION_START..=44.0).contains(&x) {
+            charge(budget, 1, 10)?;
+            if let Some(weighted) = swish_saturated_weight(x, g) {
+                output.push(finite_number(weighted, span)?);
+                continue;
+            }
+        }
+        let weighted = match derivative(operation, x, forward, span) {
+            Ok(local) => g * local,
+            Err(error) if error.kind == DiagnosticKind::NonFiniteNumber => {
+                // The forward log was already checked. An overflowing
+                // local slope need not make a weighted adjoint overflow.
+                let inv_ln = match operation {
+                    TensorMathUnary::Log2 => std::f64::consts::LOG2_E,
+                    TensorMathUnary::Log10 => std::f64::consts::LOG10_E,
+                    _ => return Err(error),
+                };
+                charge(budget, 1, 16)?;
+                if log_vjp_overflows(x, g, operation) {
+                    return Err(error);
+                }
+                let quotient = g / x;
+                let approximate = if quotient.is_finite() {
+                    quotient * inv_ln
+                } else {
+                    // For log10 a quotient just above MAX can still be
+                    // rescued. At that magnitude, weighting first will
+                    // not flush a tiny cotangent to zero.
+                    (g * inv_ln) / x
+                };
+                // The exact cutoff check already proved the result rounds
+                // finite. Avoid a false infinity from the approximate path.
+                if approximate.is_finite() {
+                    approximate
+                } else {
+                    f64::MAX.copysign(g)
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        output.push(finite_number(weighted, span)?);
     }
     finish(output, input.shape())
 }

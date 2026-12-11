@@ -281,7 +281,7 @@ fn imported_functions_and_cached_module_diagnostics_keep_source_spans() {
 }
 
 #[test]
-fn constant_and_native_subsets_reject_conditional_expressions() {
+fn only_c11_accepts_scalar_conditionals_among_the_restricted_subsets() {
     let expression = "if true { 1 } else { 2 }";
     let mut loader = MemorySourceLoader::new();
     loader
@@ -302,11 +302,8 @@ fn constant_and_native_subsets_reject_conditional_expressions() {
     assert_eq!(&library[span.start..span.end], expression);
 
     let source = format!("bind number = {expression}; print(number);");
-    for error in [
-        scarp::c_backend::emit_c(&source).unwrap_err(),
-        scarp::native_object::emit_elf64_integer_kernel(&source).unwrap_err(),
-    ] {
-        assert_eq!(error.kind, Kind::NativeUnsupported);
-        assert_eq!(selected(&source, &error), expression);
-    }
+    assert!(scarp::c_backend::emit_c(&source).is_ok());
+    let error = scarp::native_object::emit_elf64_integer_kernel(&source).unwrap_err();
+    assert_eq!(error.kind, Kind::NativeUnsupported);
+    assert_eq!(selected(&source, &error), expression);
 }

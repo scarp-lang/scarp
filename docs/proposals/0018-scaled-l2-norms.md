@@ -55,7 +55,9 @@ For finite components `x_i`, compute `scale = max(abs(x_i))`.
 - `normalize` allocates a new vector whose elements are
   `(x_i / scale) / magnitude`. Division is deliberately performed in
   this order: it avoids computing the potentially overflowing norm.
-  Shared original inputs are not modified.
+  When the first quotient is nonzero and subnormal and the magnitude
+  exceeds one, round the lane divided by the exact product of the two computed norm
+  factors to the nearest-even binary64 result. Shared inputs are not modified.
 
 All vector entries are finite by construction. Very small results may
 underflow to signed zero; component signs and signed zero are preserved
@@ -68,6 +70,7 @@ precision or guaranteed cross-platform bitwise equality is implied.
 - Charge **4 * len(v)** steps up front for either operation, before
   reduction or allocating an output vector. Zero-length norm costs zero
   native kernel steps; ordinary dispatch still has its usual cost.
+  Before each targeted subnormal retry, charge 40 extra work steps.
 - `normalize` uses the existing fallible bounded buffer and returns
   an owned immutable vector. The maximum length remains 65,536.
 - E0015 reports type mismatches, E0024 reports arity or named-builtin

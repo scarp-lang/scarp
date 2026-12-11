@@ -222,6 +222,23 @@ fn scalar_source_graph_reuses_plan_with_new_inputs_and_respects_limits() {
 }
 
 #[test]
+fn scalar_source_aliases_cancel_before_rounding_or_overflow() {
+    let source = "
+        bind tiny = 5e-324;
+        print(value_grad(tiny, (tiny) / tiny));
+        bind x = 1.0;
+        print(value_grad(x, (x - x) * 1.7976931348623157e308 + x));
+        bind y = 1.0;
+        print(value_grad(x, x / y));
+        print(value_grad(x, x + x));
+    ";
+    assert_eq!(
+        output(source),
+        "(1.0, 0.0)\n(1.0, 1.0)\n(1.0, 1.0)\n(2.0, 2.0)\n"
+    );
+}
+
+#[test]
 fn source_gradient_matches_independent_centered_differences() {
     let reference = |x: f64| x.exp() / (1.0 + x * x);
     for x in [-1.5_f64, -0.25, 0.0, 0.5, 2.0] {

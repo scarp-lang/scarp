@@ -8,8 +8,9 @@
 //! never influences the program's memory semantics or execution budget.
 
 use super::{
-    retirement::RetirementPlan, DestructureStep, ResolvedArgument, ResolvedExpression,
-    ResolvedOperation, ResolvedProgram, ResolvedStatement,
+    retirement::{literal_condition, RetirementPlan},
+    DestructureStep, ResolvedArgument, ResolvedExpression, ResolvedOperation, ResolvedProgram,
+    ResolvedStatement,
 };
 use std::collections::VecDeque;
 
@@ -134,7 +135,13 @@ pub(super) fn audit_edges(
             ResolvedStatement::Jump { target } => successors.push(*target),
             ResolvedStatement::JumpIfFalse { condition, target } => {
                 read_slots(condition, &state)?;
-                successors.extend([*target, pc + 1]);
+                // Lexical scope checking is unchanged. The optional plan is
+                // evaluated on exactly the edges an original literal can take.
+                match schedule.and_then(|_| literal_condition(condition).0) {
+                    Some(true) => successors.push(pc + 1),
+                    Some(false) => successors.push(*target),
+                    None => successors.extend([*target, pc + 1]),
+                }
             }
             ResolvedStatement::Store { slot, value } => {
                 read_slots(value, &state)?;
@@ -162,10 +169,30 @@ pub(super) fn audit_edges(
                 otherwise,
             } => {
                 read_slots(value, &state)?;
-                // The wildcard is required by the resolver, but the audit
-                // conservatively checks every exact-case branch as reachable.
-                successors.extend(cases.iter().map(|(_, target)| *target));
-                successors.push(*otherwise);
+                // Validate every destination even when the optional schedule
+                // follows only one provably selected arm.
+                if let Some(target) = cases
+                    .iter()
+                    .map(|(_, target)| *target)
+                    .chain([*otherwise])
+                    .find(|&target| target > operations.len())
+                {
+                    return Err(format!(
+                        "control flow jumps outside operation stream to {target}"
+                    ));
+                }
+                let selected = schedule.and_then(|_| {
+                    super::retirement::literal_match::known_target(value, cases, *otherwise, |_| {
+                        Some(())
+                    })
+                    .flatten()
+                });
+                if let Some(selected) = selected {
+                    successors.push(selected);
+                } else {
+                    successors.extend(cases.iter().map(|(_, target)| *target));
+                    successors.push(*otherwise);
+                }
             }
             ResolvedStatement::Destructure { steps, value } => {
                 read_slots(value, &state)?;

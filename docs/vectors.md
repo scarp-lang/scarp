@@ -103,13 +103,23 @@ It is **not** included in the frozen alpha.4 source candidate. See the
 
 Every stored element and scalar result is finite. Invalid lengths, domains,
 indices and nonfinite results are diagnostics, with no pending program output.
+The finite-intermediate restriction for `sum` below describes published
+alpha.2. Development `sum` keeps the ordinary compensated path when it
+succeeds, and otherwise prepays 10n + 204 steps for a fixed-size exact sum
+of the stored binary64 values, rounded once to nearest-even. A true final
+overflow still reports E0031. The ordinary path is not an exact sum.
+
 Underflow to signed zero and subnormal values are accepted. Indexing/copying
 preserves zero signs; reductions start at +0.0 and can return positive zero.
 
-Sum and dot use ordered Neumaier compensation. For example,
-`sum([1e16, 1.0, -1e16])` retains 1.0. Products, running sum, correction and final
-result must remain finite, even when later terms could cancel an overflow.
-These algorithms are not exact, arbitrary precision or fully overflow-proof.
+Sum and dot ordinarily use ordered Neumaier compensation. For example,
+`sum([1e16, 1.0, -1e16])` retains 1.0. Sum still requires finite
+intermediate results. If a dot product or its compensated sum becomes
+nonfinite, dot retries with a fixed-size accumulator for the exact products
+of the stored binary64 values, then rounds once, to nearest with ties to even.
+This preserves cancellation across overflowing products and through
+subnormal residuals. A final result that rounds to infinity still fails
+with E0031. The ordinary, finite path is unchanged and is not exact.
 
 Mean keeps the compensated path when possible, then tries compensated termwise
 averaging and finally maximum-magnitude scaling when earlier sums overflow:
@@ -161,10 +171,12 @@ The option is **not available in the published alpha.2 binary**.
 ## Deterministic work and storage
 
 Keep all six existing execution options and CLI controls. Beyond dispatch tasks,
-each literal/fill/add/scale/clamp/sum charges n steps, dot 2n, and mean/mse/softmax
-4n. Length and indexing have constant dispatch cost. Equality charges the larger
-input length; selected output preparation charges n. Work is prepaid before
-kernel loops and payload allocation, including failing operations.
+each literal/fill/add/scale/clamp/sum charges n steps, ordinary dot 2n, and
+mean/mse/softmax 4n. Dot's overflow retry prepays an additional 82n + 396
+steps and uses fixed stack storage. Length and indexing have constant
+dispatch cost. Equality charges the larger input length; selected output
+preparation charges n. Work is prepaid before kernel loops and payload
+allocation, including failing operations.
 
 Each runtime-allocated element costs at least one step. Cumulative vector
 payload allocation is therefore bounded by 8 * max_steps bytes, excluding
@@ -382,16 +394,21 @@ logit vector, not the activated output. The second is the upstream gradient.
 
 Smooth derivatives are computed from the input rather than subtracting a
 rounded saturated activation from one; tails remain visible when representable.
-Derivatives are rounded to binary64 before multiplication by the upstream
-value. Softmax uses maximum-shifted exponentials, compensated weighted sums,
-a scaled fallback for overflowing sums, and a weighted-difference fallback
-when the unweighted difference overflows. Constant upstream gradients produce
+Elementwise derivatives are rounded to binary64 before multiplication by the
+upstream value. Softmax uses maximum-shifted exponentials, compensated weighted
+sums, a scaled fallback for overflowing sums, and a weighted-difference
+fallback when the unweighted difference overflows. When a probability rounds
+to zero or a subnormal and a finite multiplier has magnitude above one, the
+direct weighted terms may lift the exponential before multiplying and
+rescaling. This recovers representable deep tails without changing ordinary
+normal-probability products; it is not a general correctly rounded VJP. Constant upstream gradients produce
 exact positive zeros. Softmax rejects empty input; other functions accept two
 empty vectors. SGD rejects a nonfinite intermediate product or final result.
 
 Prepaid native work: `max(1,n)` for ReLU, `max(1,2*n)` for SGD,
 `max(1,6*n)` for smooth elementwise backward calls, and `12*n` for softmax
-backward. Every call materializes exactly 8*n logical numerical payload bytes;
+backward, plus 10 per lifted tail product. Every call materializes exactly
+8*n logical numerical payload bytes;
 no temporary vector or Jacobian is allocated. Inputs remain immutable.
 
 [Two-layer training](../examples/two_layer_training.srp) combines these calls

@@ -918,7 +918,7 @@ fn append_function(
                 // Scalar slots own no heap payload. Definite initialization
                 // prevents any read following their lexical retirement.
             }
-            ProgramOp::PrintLiteral { text } if code.console.is_some() => {
+            ProgramOp::PrintLiteral { text, .. } if code.console.is_some() => {
                 code.firmware_print(text, step.span)?;
             }
             ProgramOp::NativeStatement(op)

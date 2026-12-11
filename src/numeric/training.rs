@@ -3,7 +3,7 @@
 
 use super::{buffer, compensated, domain, length_error, vector, Builtin};
 use crate::{
-    diagnostics::{Diagnostic, Span},
+    diagnostics::{Diagnostic, DiagnosticKind, Span},
     limits::Budget,
     value::{finite_number, NumericVector, Value},
 };
@@ -46,6 +46,52 @@ fn derivative(function: Builtin, x: f64) -> f64 {
     }
 }
 
+/// Delay rounding a deep-tail probability until after weighting by a large
+/// scalar. Normal probabilities (and ordinary small multipliers) keep the
+/// established multiply path; this is not a general correctly rounded VJP.
+fn weighted_probability(
+    shift: f64,
+    probability: f64,
+    total: f64,
+    scalar: f64,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<f64, Diagnostic> {
+    // A larger negative shift is below half a minimum subnormal even
+    // multiplied by the largest finite binary64 value. Reject -infinity here
+    // too; finite logits can have an overflowing negative difference.
+    if probability.is_normal() || scalar.abs() <= 1.0 || shift <= -1500.0 {
+        return Ok(probability * scalar);
+    }
+    budget.charge(10, span)?;
+    // Split ln(2) avoids losing its low bits when lifting a large negative
+    // exponent. The high part has enough trailing zero bits that multiplying
+    // it by either small integer power is exact.
+    const LN2_HI: f64 = 0.693_147_180_369_123_8;
+    const LN2_LO: f64 = 1.908_214_929_270_587_7e-10;
+    let lifted = |power: f64| {
+        let base = power.mul_add(LN2_HI, shift);
+        let correction = power * LN2_LO;
+        let exponent = base + correction;
+        // The discarded correction is tiny. Incorporate its first-order
+        // effect after exp instead of rounding the large exponent twice.
+        let residual = (base - exponent) + correction;
+        let weight = exponent.exp();
+        weight.mul_add(residual, weight)
+    };
+    if shift >= -1350.0 {
+        // Both scaled factors are normal even with the maximum denominator.
+        let small = scalar * f64::MIN_POSITIVE;
+        Ok((lifted(1022.0) / total) * small)
+    } else {
+        // The far end needs a larger lift to retain exp's significand before
+        // producing a subnormal result. When the result can be nonzero, the
+        // scalar here is large enough to be scaled to a normal coefficient.
+        let small = scalar * f64::from_bits(1);
+        Ok(lifted(1074.0) * (small / total))
+    }
+}
+
 fn softmax_backward(
     logits: &NumericVector,
     gradient: &NumericVector,
@@ -77,10 +123,22 @@ fn softmax_backward(
     let probability = |value: f64| weight(value) / total;
     let pairs = || logits.as_slice().iter().zip(gradient.as_slice());
     let center = match compensated(
-        pairs().map(|(x, g)| Ok(probability(x.get()) * g.get())),
+        pairs().map(|(x, g)| {
+            weighted_probability(
+                x.get() - maximum,
+                probability(x.get()),
+                total,
+                g.get(),
+                budget,
+                span,
+            )
+        }),
         span,
     ) {
         Ok(value) => value,
+        // The numerical fallback must not turn a metering failure into a
+        // successful result (or a different diagnostic).
+        Err(error) if error.kind == DiagnosticKind::ExecutionLimit => return Err(error),
         Err(_) => {
             // Weighted sums are mathematically within the gradient range.
             // Scale when intermediate accumulation would overflow.
@@ -101,10 +159,12 @@ fn softmax_backward(
         let difference = g.get() - center;
         // A finite weighted difference can exist even when the unweighted
         // difference overflows; scale each term before subtracting then.
+        let mut weighted =
+            |scalar| weighted_probability(x.get() - maximum, p, total, scalar, budget, span);
         let value = if difference.is_finite() {
-            p * difference
+            weighted(difference)?
         } else {
-            p * g.get() - p * center
+            weighted(g.get())? - weighted(center)?
         };
         output.push(finite_number(value, span)?);
     }

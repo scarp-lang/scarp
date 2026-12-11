@@ -40,6 +40,39 @@ impl ScalarExpressionIr {
                 super::super::Operation::Move { dst, src } => {
                     values[*dst] = register(&values, *src, span)?;
                 }
+                super::super::Operation::IntegerUtility {
+                    dst,
+                    src,
+                    kind,
+                    argument_span,
+                    count,
+                } => {
+                    let value = register(&values, *src, span)?;
+                    values[*dst] = if let Some((count, count_span)) = *count {
+                        let count = register(&values, count, span)?;
+                        crate::numeric::evaluate_with_spans(
+                            kind.builtin(),
+                            &[value, count],
+                            budget,
+                            span,
+                            |index| {
+                                if index == 0 {
+                                    *argument_span
+                                } else {
+                                    count_span
+                                }
+                            },
+                        )?
+                    } else {
+                        crate::numeric::evaluate_with_spans(
+                            kind.builtin(),
+                            &[value],
+                            budget,
+                            span,
+                            |_| *argument_span,
+                        )?
+                    };
+                }
                 super::super::Operation::Unary { dst, src, op } => {
                     let input = register(&values, *src, span)?;
                     values[*dst] = match op {
@@ -128,7 +161,8 @@ impl ScalarProgramIr {
                 "check recursion and frame size, or raise --max-live-slots / ExecutionOptions.max_live_slots",
             ));
         }
-        let mut budget = Budget::new(options.limits.max_steps);
+        let mut budget =
+            Budget::new(options.limits.max_steps).with_text_bytes(options.max_text_bytes);
         let mut storage = vec![Value::Unit; self.slots.len()];
         let mut output = Vec::new();
         let mut captured = 0usize;
@@ -231,11 +265,17 @@ impl ScalarProgramIr {
                     output.extend_from_slice(value.to_string().as_bytes());
                     output.push(b'\n');
                 }
-                ProgramOp::PrintLiteral { text } => {
+                ProgramOp::PrintLiteral { text, visits } => {
                     if prints >= options.limits.max_prints {
                         return Err(print_limit(span, options.limits.max_prints));
                     }
                     prints += 1;
+                    for &visit in visits {
+                        budget.charge(1, visit)?;
+                    }
+                    if let Some(&literal) = visits.last() {
+                        budget.charge_text_allocation(text.len(), literal)?;
+                    }
                     charge_snapshot(&mut captured, text.len(), options, span)?;
                     output.extend_from_slice(text);
                     output.push(b'\n');
@@ -324,6 +364,37 @@ mod tests {
     }
 
     #[test]
+    fn grouped_text_literal_keeps_work_and_logical_text_charges_in_ir() {
+        let source = "print(\"queued\"); print(((\"नमस्ते 🌍\")));";
+        for max_steps in 0..=10 {
+            same(
+                source,
+                ExecutionOptions {
+                    limits: ExecutionLimits {
+                        max_steps,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+        same(
+            source,
+            ExecutionOptions {
+                max_text_bytes: 3,
+                ..Default::default()
+            },
+        );
+        same(
+            source,
+            ExecutionOptions {
+                max_capture_bytes: 8,
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
     fn differential_success_including_repeated_work_and_short_circuit() {
         for source in [
             "",
@@ -343,6 +414,52 @@ mod tests {
             "print(\"\"); print(\"é\tदेवनागरी\");",
         ] {
             same(source, ExecutionOptions::default());
+        }
+    }
+
+    #[test]
+    fn checked_integer_utilities_keep_call_and_argument_diagnostics_in_ir() {
+        for source in [
+            "print(integer_sign(integer_abs(-23)));",
+            "print(integer_sign(-9223372036854775808));",
+            "print(3); print(integer_abs((-9223372036854775808)));",
+            "print(integer_abs(integer_sign(1 / 0)));",
+        ] {
+            for max_steps in 0..=18 {
+                same(
+                    source,
+                    ExecutionOptions {
+                        limits: ExecutionLimits {
+                            max_steps,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_ir_bit_rotations_preserve_operand_order_and_error_spans() {
+        for source in [
+            "print(bits_rotate_left(-9223372036854775808, 1));",
+            "print(bits_rotate_right(1, 63));",
+            "// नमस्ते 🌍\r\nprint(3); print(bits_rotate_left(4, (64)));",
+            "print(bits_rotate_right(1, -1));",
+            "print(bits_rotate_left(1 / 0, -1));",
+            "print(bits_rotate_right(0, 1 / 0));",
+        ] {
+            for max_steps in 0..=24 {
+                let options = ExecutionOptions {
+                    limits: ExecutionLimits {
+                        max_steps,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                same(source, options);
+            }
         }
     }
 

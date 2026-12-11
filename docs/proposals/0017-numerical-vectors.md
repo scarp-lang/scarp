@@ -36,7 +36,7 @@ Kernel calls do not consume user-call depth/count or add user call-graph edges.
 | scale(v, factor) | vector | Float factor; empty allowed | n |
 | clamp(v, low, high) | vector | Float bounds low <= high, including empty | n |
 | fill(value, count) | vector | Float value, integer count 0..65536 | count |
-| softmax(v) | vector | Nonempty | 4n |
+| softmax(v) | vector | Nonempty | 4n, plus 4 per subnormal-weight retry |
 
 Sum and dot use ordered Neumaier compensation, checking products, running sum,
 correction and result; a nonfinite intermediate is an error even if later terms
