@@ -447,3 +447,40 @@ fn partial_selection_preserves_signed_zeros_at_interior_integer_ranks() {
     assert_eq!(result(&values, 0.5).to_bits(), (-0.0_f64).to_bits());
     assert_eq!(result(&values, 0.75).to_bits(), 0.0_f64.to_bits());
 }
+
+#[test]
+fn non_midpoint_subnormal_quantiles_round_the_interpolated_value_once() {
+    let u = f64::from_bits(1);
+    assert_eq!(result(&[u, 3.0 * u], 0.25).to_bits(), 2);
+    assert_eq!(result(&[-u, 2.0 * u], 0.25).to_bits(), (-0.0f64).to_bits());
+    assert_eq!(result(&[-3.0 * u, u], 0.75).to_bits(), 0);
+    assert_eq!(result(&[0.0, 2.0 * u], f64::from_bits(1)).to_bits(), 0);
+    assert_eq!(
+        result(&[-u, 0.0], f64::from_bits(0.5_f64.to_bits() + 1)).to_bits(),
+        (-0.0f64).to_bits()
+    );
+    assert_eq!(result(&[3.0 * u, u], 0.25).to_bits(), 2);
+}
+
+#[test]
+fn small_subnormal_quantiles_match_an_exact_signed_integer_reference() {
+    let unit = f64::from_bits(1);
+    for lower in -18..=18_i64 {
+        for upper in lower + 1..=18 {
+            for k in (1..16).filter(|&k| k != 8) {
+                let numerator = lower * (16 - k) + upper * k;
+                let magnitude = numerator.unsigned_abs();
+                let rounded = magnitude / 16;
+                let tail = magnitude % 16;
+                let increment = tail > 8 || (tail == 8 && rounded % 2 == 1);
+                let expected = (u64::from(numerator < 0) << 63) | (rounded + u64::from(increment));
+                let endpoints = [lower as f64 * unit, upper as f64 * unit];
+                assert_eq!(
+                    result(&endpoints, k as f64 / 16.0).to_bits(),
+                    expected,
+                    "{lower}..{upper} at {k}/16",
+                );
+            }
+        }
+    }
+}
