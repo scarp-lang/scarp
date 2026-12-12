@@ -6,6 +6,7 @@ use crate::{
     ast::OutputTarget,
     diagnostics::{Diagnostic, DiagnosticKind as Kind, Span},
     limits::Budget,
+    managed_output::OutputSink,
     numeric::{self, Builtin},
     types::SourceType,
     value::{Value, ValueType, MAX_TEXT_BYTES},
@@ -177,6 +178,8 @@ pub(crate) struct InputState<'a> {
     prompt_writer: Option<&'a mut dyn Write>,
     error_writer: Option<&'a mut dyn Write>,
     limits: InputLimits,
+    sink: Option<&'a mut dyn OutputSink>,
+    sink_error: Option<io::Error>,
     consumed: usize,
     reads: usize,
 }
@@ -188,6 +191,8 @@ impl<'a> InputState<'a> {
             prompt_writer: None,
             error_writer: None,
             limits,
+            sink: None,
+            sink_error: None,
             consumed: 0,
             reads: 0,
         }
@@ -205,6 +210,8 @@ impl<'a> InputState<'a> {
             prompt_writer: Some(prompt_writer),
             error_writer: None,
             limits,
+            sink: None,
+            sink_error: None,
             consumed: 0,
             reads: 0,
         }
@@ -213,6 +220,53 @@ impl<'a> InputState<'a> {
     pub(crate) fn with_error_writer(mut self, writer: &'a mut dyn Write) -> Self {
         self.error_writer = Some(writer);
         self
+    }
+
+    pub(crate) fn managed(
+        reader: Option<&'a mut dyn BufRead>,
+        sink: &'a mut dyn OutputSink,
+        limits: InputLimits,
+    ) -> Self {
+        let mut state = Self::new(reader, limits);
+        state.sink = Some(sink);
+        state
+    }
+
+    pub(crate) fn has_sink(&self) -> bool {
+        self.sink.is_some()
+    }
+
+    pub(crate) fn take_sink_error(&mut self) -> Option<io::Error> {
+        self.sink_error.take()
+    }
+
+    pub(crate) fn managed_checkpoint(&mut self) -> Result<(), Diagnostic> {
+        let sink = self.sink.as_deref_mut().expect("managed execution sink");
+        sink.checkpoint().map_err(|error| {
+            self.sink_error = Some(error);
+            Diagnostic::new(
+                Kind::StreamFlush,
+                Span::default(),
+                "managed execution checkpoint stopped",
+            )
+        })
+    }
+
+    pub(crate) fn emit_managed(
+        &mut self,
+        target: OutputTarget,
+        text: Option<&str>,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let sink = self.sink.as_deref_mut().expect("managed execution sink");
+        let result = match text {
+            Some(text) => sink.statement(target, text),
+            None => sink.flush(target),
+        };
+        result.map_err(|error| {
+            self.sink_error = Some(error);
+            Diagnostic::new(Kind::StreamFlush, span, "managed output delivery stopped")
+        })
     }
 
     /// Per-execution read attempts and actual raw reader consumption.
@@ -227,11 +281,16 @@ impl<'a> InputState<'a> {
         }
     }
 
-    fn check_read_limits(&self, span: Span) -> Result<(), Diagnostic> {
-        if self.reads >= self.limits.max_reads {
+    fn check_read_limits(
+        limits: InputLimits,
+        reads: usize,
+        consumed: usize,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        if reads >= limits.max_reads {
             return Err(limit(span, "input line-read quota exceeded"));
         }
-        if self.consumed >= self.limits.max_total_bytes || self.limits.max_line_bytes == 0 {
+        if consumed >= limits.max_total_bytes || limits.max_line_bytes == 0 {
             return Err(limit(span, "input byte quota exhausted before line read"));
         }
         Ok(())
@@ -245,19 +304,32 @@ impl<'a> InputState<'a> {
         budget: &mut Budget,
         span: Span,
     ) -> Result<Value, Diagnostic> {
-        if self.reader.is_none() || self.prompt_writer.is_none() {
+        let legacy = self.reader.is_some() && self.prompt_writer.is_some();
+        if !legacy
+            && (self.reader.is_some()
+                || self
+                    .sink
+                    .as_deref_mut()
+                    .and_then(OutputSink::interactive_io)
+                    .is_none())
+        {
             return Err(prompt_unavailable(span));
         }
-        self.check_read_limits(span)?;
+        Self::check_read_limits(self.limits, self.reads, self.consumed, span)?;
         budget.charge(prompt.len() as u64, span)?;
         // A selected read must be able to pay for its first buffer probe.
         // Preflight it before the prompt becomes irrevocably visible, without
         // changing the established work charge when the read actually starts.
         budget.preflight_steps(1, span)?;
-        let writer = self
-            .prompt_writer
-            .as_deref_mut()
-            .expect("checked prompt writer");
+        let writer: &mut dyn Write = if legacy {
+            &mut **self.prompt_writer.as_mut().expect("checked prompt writer")
+        } else {
+            let sink = self.sink.as_deref_mut().expect("checked managed sink");
+            sink.prepare_prompt().map_err(|_| prompt_io(span))?;
+            sink.interactive_io()
+                .map(|(_, writer)| writer)
+                .ok_or_else(|| prompt_unavailable(span))?
+        };
         let mut remaining = prompt.as_bytes();
         while !remaining.is_empty() {
             match writer.write(remaining) {
@@ -292,11 +364,16 @@ impl<'a> InputState<'a> {
         budget: &mut Budget,
         span: Span,
     ) -> Result<Value, Diagnostic> {
-        if self.reader.is_none() {
-            return Err(unavailable(span));
-        }
-        self.check_read_limits(span)?;
-        let reader = self.reader.as_mut().expect("checked input reader");
+        let reader: &mut dyn BufRead = match self.reader.as_mut() {
+            Some(reader) => &mut **reader,
+            None => self
+                .sink
+                .as_deref_mut()
+                .and_then(OutputSink::interactive_io)
+                .map(|(reader, _)| reader)
+                .ok_or_else(|| unavailable(span))?,
+        };
+        Self::check_read_limits(self.limits, self.reads, self.consumed, span)?;
         self.reads += 1;
         let line_limit = self.limits.max_line_bytes.min(MAX_TEXT_BYTES);
         let mut bytes = Vec::new();

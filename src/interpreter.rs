@@ -302,6 +302,25 @@ pub fn execute_with_interactive_input_and_options(
     replay(events, stdout, stderr)
 }
 
+/// Execute once with explicit irreversible output. No process streams are
+/// acquired here. Plain line input can use a separate reader. With no
+/// separate reader, an opted-in sink can supply dedicated interactive I/O;
+/// visible prompts never enter managed program output.
+pub fn execute_managed<'a>(
+    program: &ResolvedProgram,
+    reader: Option<&'a mut dyn io::BufRead>,
+    sink: &'a mut dyn crate::managed_output::OutputSink,
+    options: ExecutionOptions,
+    input_limits: InputLimits,
+) -> Result<(), RunError> {
+    let mut state = InputState::managed(reader, sink, input_limits);
+    let result = machine::prepare(program, true, options, &mut state);
+    match state.take_sink_error() {
+        Some(error) => Err(RunError::Output(error)),
+        None => result.map(|_| ()).map_err(RunError::Diagnostic),
+    }
+}
+
 fn replay(
     events: Vec<OutputEvent<'_>>,
     stdout: &mut impl Write,

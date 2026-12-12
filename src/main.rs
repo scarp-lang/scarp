@@ -1,5 +1,6 @@
 mod bigint_cli;
 mod object_cli;
+mod output_cli;
 mod project;
 mod project_info;
 mod project_manifest;
@@ -155,6 +156,15 @@ src/main.srp, then main.srp. No parent-directory or arbitrary-file search.
 Explicit source paths and project directories remain supported. An explicit
 directory must contain a valid project manifest; it is not searched for main.srp.
 Terminal prompts and typed input work by default; no --interactive needed.
+Opt-in managed output: --output-mode limited|full|save|cancel|ask
+  --max-output-bytes N and --max-output-lines N set display limits (64 KiB and 1000).
+  Save: --output-file PATH, optional --max-output-file-bytes N. Does not overwrite.
+  Save/ask: --output-min-free-bytes N opts into Linux GNU df free-space check.
+  Managed: --output-cancel-file PATH cooperatively stops when this file appears.
+  Managed --interactive: stdin and stderr terminals required; prompts go to stderr.
+  Ask needs a terminal. Managed output does not execute visible input prompts.
+--estimate-output: show JSON for proven literal or positive counter output, or unavailable,
+without running the source. Not a resource or completion prediction.
 A selected input call can wait for user input. Use Ctrl+C to cancel.
 --diagnostic-format=json is available for real compiler errors.
 Execution-limit options: --max-steps, --max-prints, --max-call-depth, --max-calls,
@@ -799,6 +809,8 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         input_limits,
         input_file,
         interactive,
+        output_choices,
+        estimate_output,
         json,
         json_diagnostics,
     } = match invocation(&args) {
@@ -888,6 +900,18 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                 return report_module_diagnostic(&error, errors, json_diagnostics);
             }
         };
+        if estimate_output {
+            let result = match scarp::managed_output::estimate(program.program()) {
+                Some(count) => writeln!(
+                    output,
+                    r#"{{"schema_version":1,"status":"exact_if_completed","bytes":{},"lines":{}}}"#,
+                    count.bytes(),
+                    count.lines()
+                ),
+                None => writeln!(output, r#"{{"schema_version":1,"status":"unavailable"}}"#),
+            };
+            return write_formatted_output(result, errors, json_diagnostics);
+        }
         return if command == "modules" {
             write_formatted_output(
                 if json {
@@ -909,6 +933,76 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             }
         } else {
             let stdin = io::stdin();
+            if let Some(mode) = output_choices.mode {
+                if interactive && (!stdin.is_terminal() || !io::stderr().is_terminal()) {
+                    return write_formatted_output(
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "managed --interactive requires stdin and stderr terminals",
+                        )),
+                        errors,
+                        json_diagnostics,
+                    );
+                }
+                let terminal = interactive.then(|| stdin.lock());
+                let mut redirected = match input_file.map(fs::File::open).transpose() {
+                    Ok(file) => file.map(BufReader::new),
+                    Err(error) => {
+                        return write_formatted_output(Err(error), errors, json_diagnostics)
+                    }
+                };
+                let mut redirected_stdin = if mode != output_cli::Mode::Ask
+                    && !stdin.is_terminal()
+                    && redirected.is_none()
+                {
+                    Some(stdin.lock())
+                } else {
+                    None
+                };
+                let reader = redirected
+                    .as_mut()
+                    .map(|r| r as &mut dyn io::BufRead)
+                    .or_else(|| redirected_stdin.as_mut().map(|r| r as &mut dyn io::BufRead));
+                let session = output_cli::Session::new(
+                    &output_choices,
+                    output,
+                    errors,
+                    json_diagnostics,
+                    terminal,
+                );
+                // Consume the failed result before reborrowing the diagnostic
+                // writer. A live Session owns a terminal lock with Drop.
+                if session.is_err() {
+                    let error = session.err().expect("checked initialization failure");
+                    return write_formatted_output(Err(error), errors, json_diagnostics);
+                }
+                let mut session = session.expect("checked managed session");
+                let result = program.execute_managed(reader, &mut session, options, input_limits);
+                if let Err(error) = result {
+                    let cancelled = session.cancelled;
+                    let _ = session.failure_notice();
+                    drop(session);
+                    match error {
+                        ModuleRunError::Diagnostic(error) => {
+                            return report_module_diagnostic(&error, errors, json_diagnostics);
+                        }
+                        ModuleRunError::Output(error) => {
+                            let reported =
+                                write_formatted_output(Err(error), errors, json_diagnostics);
+                            return if cancelled { 130 } else { reported };
+                        }
+                    }
+                }
+                let result = session.finish();
+                let cancelled = session.cancelled;
+                if result.is_err() {
+                    let _ = session.failure_notice();
+                }
+                drop(session);
+                let reported = write_formatted_output(result, errors, json_diagnostics);
+                return if cancelled { 130 } else { reported };
+            }
+            let interactive = interactive || command == "exec";
             let result = if let Some(input_path) = input_file {
                 // Explicit file selection never touches ambient stdin. Open
                 // only after source graph compilation and static checks pass.
@@ -1106,6 +1200,19 @@ fn execution_limit_flag(flag: &str) -> bool {
     )
 }
 
+fn output_policy_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--output-mode"
+            | "--max-output-bytes"
+            | "--max-output-lines"
+            | "--output-file"
+            | "--max-output-file-bytes"
+            | "--output-min-free-bytes"
+            | "--output-cancel-file"
+    )
+}
+
 // Usage errors can occur before a complete invocation exists. Respect a JSON
 // request only in the option prefix; filenames and arguments after -- are opaque.
 fn diagnostic_format_hint(args: &[OsString]) -> bool {
@@ -1122,9 +1229,12 @@ fn diagnostic_format_hint(args: &[OsString]) -> bool {
         };
         if let Some(value) = argument.strip_prefix("--diagnostic-format=") {
             json |= value == "json";
-        } else if argument == "--interactive" {
+        } else if argument == "--interactive" || argument == "--estimate-output" {
             continue;
-        } else if argument == "--input-file" || execution_limit_flag(argument) {
+        } else if argument == "--input-file"
+            || execution_limit_flag(argument)
+            || output_policy_flag(argument)
+        {
             args.next();
         } else if argument != "--json" {
             break;
@@ -1140,6 +1250,8 @@ struct Invocation<'a> {
     input_limits: InputLimits,
     input_file: Option<&'a OsStr>,
     interactive: bool,
+    output_choices: output_cli::Choices<'a>,
+    estimate_output: bool,
     json: bool,
     json_diagnostics: bool,
 }
@@ -1150,6 +1262,9 @@ fn invocation(args: &[OsString]) -> Result<Invocation<'_>, &'static str> {
     let mut input_limits = InputLimits::default();
     let mut input_file = None;
     let mut interactive = false;
+    let mut output_choices = output_cli::Choices::default();
+    let mut estimate_output = false;
+    let mut output_seen = Vec::new();
     let mut index = 1;
     let mut seen = Vec::new();
     let mut separator = false;
@@ -1215,6 +1330,66 @@ fn invocation(args: &[OsString]) -> Result<Invocation<'_>, &'static str> {
             index += 2;
             continue;
         }
+        if argument == "--estimate-output" {
+            if !execution_command(command) || estimate_output {
+                return Err("--estimate-output is available once on source execution commands");
+            }
+            estimate_output = true;
+            index += 1;
+            continue;
+        }
+        if let Some(flag) = argument.to_str().filter(|flag| output_policy_flag(flag)) {
+            if !execution_command(command) {
+                return Err("managed output options require a source execution command");
+            }
+            if output_seen.contains(&flag) {
+                return Err("managed output options cannot be repeated");
+            }
+            let value = args
+                .get(index + 1)
+                .ok_or("managed output option requires a value")?;
+            match flag {
+                "--output-mode" => {
+                    output_choices.mode = Some(
+                        value
+                            .to_str()
+                            .and_then(output_cli::Mode::parse)
+                            .ok_or("output mode must be limited, full, save, cancel or ask")?,
+                    );
+                }
+                "--output-file" => {
+                    if value.is_empty() || value.to_string_lossy().starts_with("--") {
+                        return Err("--output-file requires a path");
+                    }
+                    output_choices.file = Some(value);
+                }
+                "--output-cancel-file" => {
+                    if value.is_empty() || value.to_string_lossy().starts_with("--") {
+                        return Err("--output-cancel-file requires a path");
+                    }
+                    output_choices.cancel_file = Some(value);
+                }
+                _ => {
+                    let text = value.to_str().ok_or("expected a decimal output limit")?;
+                    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return Err("output limits must contain decimal digits only");
+                    }
+                    let value = text
+                        .parse::<u64>()
+                        .map_err(|_| "output limit is too large")?;
+                    match flag {
+                        "--max-output-bytes" => output_choices.bytes = Some(value),
+                        "--max-output-lines" => output_choices.lines = Some(value),
+                        "--max-output-file-bytes" => output_choices.file_bytes = Some(value),
+                        "--output-min-free-bytes" => output_choices.min_free_bytes = Some(value),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            output_seen.push(flag);
+            index += 2;
+            continue;
+        }
         let flag = match argument.to_str() {
             Some(flag) if execution_limit_flag(flag) => flag,
             _ => break,
@@ -1272,13 +1447,26 @@ fn invocation(args: &[OsString]) -> Result<Invocation<'_>, &'static str> {
     }) {
         return Err("expected a command and a file path");
     }
+    output_choices.validate(json_diagnostics)?;
+    if estimate_output && (output_choices.mode.is_some() || input_file.is_some() || interactive) {
+        return Err(
+            "--estimate-output does not run a program and cannot use input/managed output options",
+        );
+    }
+    if output_choices.mode.is_some() && interactive && (input_file.is_some() || json_diagnostics) {
+        return Err(
+            "managed --interactive requires terminal input and text diagnostics; omit --input-file and JSON diagnostics",
+        );
+    }
     Ok(Invocation {
         command: command.as_os_str(),
         filename,
         options,
         input_limits,
         input_file,
-        interactive: interactive || command == "exec",
+        interactive,
+        output_choices,
+        estimate_output,
         json,
         json_diagnostics,
     })
