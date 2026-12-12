@@ -16,6 +16,11 @@ identifies the published version behind each guide. This repository keeps the
 compiler source, runnable examples, design records and release verification.
 See the [compiler documentation index](docs/README.md) for those records.
 
+## Scarp AI Data
+
+- [ScarpLang on Hugging Face](https://huggingface.co/ScarpLang)
+- [Scarp AI Data dataset listing](https://huggingface.co/datasets/ScarpLang/scarp-ai-data) (early development preview, not a validated training dataset)
+
 ## Compiler releases
 
 The latest published prerelease is
