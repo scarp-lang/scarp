@@ -338,6 +338,8 @@ pub(crate) enum ResolvedCall {
         parameters: Vec<usize>,
     },
     Builtin(Builtin),
+    /// Canonical static type text; the operand is never evaluated.
+    TypeOf(String),
     BigIntTuple(BigIntTupleIntrinsic),
     Array(ArrayIntrinsic),
     List(ListIntrinsic),
@@ -387,7 +389,8 @@ impl BigIntTupleIntrinsic {
 
 pub(crate) fn is_builtin_name(name: &str) -> bool {
     use crate::numeric::source_autodiff;
-    BigIntTupleIntrinsic::named(name).is_some()
+    name == "type_of"
+        || BigIntTupleIntrinsic::named(name).is_some()
         || crate::value::fixed_integer::named_cast(name).is_some()
         || crate::value::fixed_integer::intrinsics::Intrinsic::named(name).is_some()
         || name == source_autodiff::VALUE_GRAD
@@ -2451,6 +2454,20 @@ fn resolve_expression(
                         argument.span,
                         format!("builtin {name:?} does not accept explicit type arguments"),
                     ));
+                }
+                if name == "type_of" && !names.contains_key(name) {
+                    if arguments.len() != 1 || arguments[0].label.is_some() {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::CallArguments,
+                            *function_span,
+                            "type_of requires exactly one positional expression",
+                        ));
+                    }
+                    let operand_type = &types[arguments[0].expression];
+                    slots.push(None);
+                    calls.push(Some(ResolvedCall::TypeOf(operand_type.to_string())));
+                    types.push(ValueType::String.into());
+                    continue;
                 }
                 // Preserve existing user function names; kernels occupy call
                 // position only when no user declaration has this name.

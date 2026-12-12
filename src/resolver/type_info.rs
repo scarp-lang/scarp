@@ -96,7 +96,8 @@ impl TypedExpression<'_> {
                         | ResolvedCall::ScalarUnary(_)
                         | ResolvedCall::ScalarGraph(_)
                         | ResolvedCall::TensorGraph(_)
-                        | ResolvedCall::Native(_),
+                        | ResolvedCall::Native(_)
+                        | ResolvedCall::TypeOf(_),
                     ) => None,
                     None => None,
                 };

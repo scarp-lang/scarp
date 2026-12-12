@@ -249,6 +249,11 @@ impl Workspace {
                     let node = &expression.syntax.nodes()[index];
                     match &node.kind {
                         ExpressionKind::UserCall { arguments, .. } => {
+                            if let Some(ResolvedCall::TypeOf(text)) = &expression.calls[index] {
+                                budget.charge_text_allocation(text.len(), node.span)?;
+                                values.push(Value::from(text.as_str()));
+                                continue;
+                            }
                             if let Some(ResolvedCall::ScalarGraph(graph)) = &expression.calls[index]
                             {
                                 values.push(graph.evaluate(environment, budget, node.span)?);
