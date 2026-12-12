@@ -12,6 +12,7 @@ pub(crate) mod retirement;
 mod variants;
 pub(crate) use variants::MatchTarget;
 mod type_info;
+mod unevaluated;
 
 use crate::types::{SourceType, TypeConstraint, TypeId, TypeLimits, TypeRegistryBuilder};
 pub use callable::{
@@ -193,10 +194,22 @@ pub(crate) enum ResolvedArgument {
 pub(crate) struct ResolvedExpression {
     pub syntax: Expression,
     pub slots: Vec<Option<usize>>,
+    // Only present when a compile-time-only operand can differ from slots.
+    runtime_reads: Option<Box<[usize]>>,
     pub kind: SourceType,
     pub types: Vec<TypeId>,
     pub calls: Vec<Option<ResolvedCall>>,
     pub node_metadata: std::collections::BTreeMap<usize, NodeMetadata>,
+}
+
+impl ResolvedExpression {
+    fn runtime_read_slots(&self) -> impl Iterator<Item = usize> + '_ {
+        let (syntax_slots, filtered) = match self.runtime_reads.as_deref() {
+            Some(reads) => (&[][..], reads),
+            None => (self.slots.as_slice(), &[][..]),
+        };
+        syntax_slots.iter().flatten().chain(filtered).copied()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2065,6 +2078,7 @@ fn resolve_expression(
     };
     let mut slots = Vec::with_capacity(syntax.nodes().len());
     let mut calls = Vec::with_capacity(syntax.nodes().len());
+    let mut has_type_query = false;
     let mut types: Vec<SourceType> = Vec::with_capacity(syntax.nodes().len());
     let mut node_metadata = std::collections::BTreeMap::new();
     for index in 0..syntax.nodes.len() {
@@ -2482,6 +2496,7 @@ fn resolve_expression(
                         })
                         .map_err(|error| type_info::failure(error, *function_span))?;
                     slots.push(None);
+                    has_type_query = true;
                     calls.push(Some(ResolvedCall::TypeOf {
                         text: operand_type.to_string(),
                         signature,
@@ -3001,9 +3016,11 @@ fn resolve_expression(
                 .map_err(|e| type_info::failure(e, node.span))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let runtime_reads = has_type_query.then(|| unevaluated::runtime_reads(&syntax, &slots, &calls));
     Ok(ResolvedExpression {
         syntax,
         slots,
+        runtime_reads,
         kind,
         types,
         calls,

@@ -93,6 +93,43 @@ class InspectionJsonTests(unittest.TestCase):
         self.assertEqual(parameter["type"], "array<string, 2>")
         self.assertTrue(parameter["has_default"])
 
+    def test_type_introspection_package_fixture_keeps_generic_schema_and_spans(self):
+        path = ROOT / "examples/type_introspection.srp"
+        inventory = self.parse(str(path))
+        self.assertEqual((inventory["schema_version"], inventory["entry"]), (2, 0))
+        module, = inventory["modules"]
+        self.assertEqual(module["id"], 0)
+        describe, = [
+            item for item in module["symbols"]
+            if item["name"] == "describe" and item["kind"] == "function"
+        ]
+        self.assertEqual(describe["result"], "string")
+        parameter, = describe["parameters"]
+        type_parameter, = describe["type_parameters"]
+        self.assertEqual((parameter["name"], parameter["type"]), ("value", "T"))
+        self.assertEqual(type_parameter["name"], "T")
+        self.assertIn("constraint", type_parameter)
+        self.assertIsNone(type_parameter["constraint"])
+        raw = path.read_bytes()
+        self.assertEqual(raw[slice(*parameter["span"])], b"value")
+        self.assertEqual(raw[slice(*type_parameter["span"])], b"T")
+
+    def test_type_of_does_not_upgrade_primitive_inventory_schema(self):
+        with tempfile.TemporaryDirectory(prefix="scarp-type-of-primitive-") as folder:
+            root = Path(folder)
+            (root / "primitive.srp").write_text(
+                "pub pure funcra describe(value: integer) -> string { "
+                "return type_of([array: value]); } print(describe(1));",
+                encoding="utf-8",
+            )
+            inventory = self.parse("primitive.srp", cwd=root)
+        self.assertEqual((inventory["schema_version"], inventory["entry"]), (1, 0))
+        describe, = inventory["modules"][0]["symbols"]
+        self.assertEqual(describe["result"], "string")
+        self.assertEqual(describe["parameters"][0]["type"], "integer")
+        self.assertNotIn("type_parameters", describe)
+        self.assertEqual(self.parse("examples/hello.srp")["schema_version"], 1)
+
     def test_structured_signatures_and_nominal_symbols_keep_file_local_spans(self):
         with tempfile.TemporaryDirectory(prefix="scarp-structured-json-") as folder:
             root = Path(folder)
