@@ -1,6 +1,8 @@
 {
-  "version": "0.0.8-alpha.1",
-  "source_commit": "c3896d60f46f7372faf4765f50b7ac805e8fc162",
+  "version": "0.0.8-alpha.3",
+  "source_commit": "92c61ddb592aba61acbfc334f52a3e428a34e32e",
   "tagger_name": "Sanskar",
-  "tagger_email": "sanskarin@outlook.in"
+  "tagger_email": "sanskarin@outlook.in",
+  "not_before": "2026-12-12T06:56:25Z",
+  "not_after": "2026-12-12T18:30:00Z"
 }

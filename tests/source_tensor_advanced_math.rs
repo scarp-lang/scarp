@@ -316,3 +316,27 @@ fn bindings_can_reuse_advanced_math_names_without_calling_them() {
     "#;
     assert_eq!(output(source), "1 2 3 4\n");
 }
+
+#[test]
+fn positive_gelu_shoulder_retains_weighted_residual_after_tanh_saturates() {
+    let source = r#"
+        bind x: tensor<float, 4> = [7.25, 7.4, 7.5, 8.0];
+        bind g: tensor<float, 4> = [1.0, -1.0, 1.0, 1.0];
+        bind direct = tensor_gelu_backward(x,g);
+        bind graph = tensor_value_grad(x,tensor_sum(tensor_gelu(x) * g));
+        print(direct[0],direct[1],direct[2],direct[3]);
+        print(graph[1][0],graph[1][1],graph[1][2],graph[1][3]);
+    "#;
+    let values = numbers(source);
+    assert_eq!(&values[..4], &values[4..]);
+    // Binary64 outputs from the independently evaluated weighted formula.
+    assert_eq!(
+        values[..4].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        [
+            0x3ff0_0000_0000_0006,
+            0xbff0_0000_0000_0001,
+            0x3ff0_0000_0000_0000,
+            0x3ff0_0000_0000_0000,
+        ]
+    );
+}

@@ -12,6 +12,7 @@ pub(crate) mod retirement;
 mod variants;
 pub(crate) use variants::MatchTarget;
 mod type_info;
+mod unevaluated;
 
 use crate::types::{SourceType, TypeConstraint, TypeId, TypeLimits, TypeRegistryBuilder};
 pub use callable::{
@@ -193,10 +194,22 @@ pub(crate) enum ResolvedArgument {
 pub(crate) struct ResolvedExpression {
     pub syntax: Expression,
     pub slots: Vec<Option<usize>>,
+    // Only present when a compile-time-only operand can differ from slots.
+    runtime_reads: Option<Box<[usize]>>,
     pub kind: SourceType,
     pub types: Vec<TypeId>,
     pub calls: Vec<Option<ResolvedCall>>,
     pub node_metadata: std::collections::BTreeMap<usize, NodeMetadata>,
+}
+
+impl ResolvedExpression {
+    fn runtime_read_slots(&self) -> impl Iterator<Item = usize> + '_ {
+        let (syntax_slots, filtered) = match self.runtime_reads.as_deref() {
+            Some(reads) => (&[][..], reads),
+            None => (self.slots.as_slice(), &[][..]),
+        };
+        syntax_slots.iter().flatten().chain(filtered).copied()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -338,6 +351,11 @@ pub(crate) enum ResolvedCall {
         parameters: Vec<usize>,
     },
     Builtin(Builtin),
+    /// Canonical static type text; the operand is never evaluated.
+    TypeOf {
+        text: String,
+        signature: TypeId,
+    },
     BigIntTuple(BigIntTupleIntrinsic),
     Array(ArrayIntrinsic),
     List(ListIntrinsic),
@@ -387,7 +405,8 @@ impl BigIntTupleIntrinsic {
 
 pub(crate) fn is_builtin_name(name: &str) -> bool {
     use crate::numeric::source_autodiff;
-    BigIntTupleIntrinsic::named(name).is_some()
+    name == "type_of"
+        || BigIntTupleIntrinsic::named(name).is_some()
         || crate::value::fixed_integer::named_cast(name).is_some()
         || crate::value::fixed_integer::intrinsics::Intrinsic::named(name).is_some()
         || name == source_autodiff::VALUE_GRAD
@@ -2059,6 +2078,7 @@ fn resolve_expression(
     };
     let mut slots = Vec::with_capacity(syntax.nodes().len());
     let mut calls = Vec::with_capacity(syntax.nodes().len());
+    let mut has_type_query = false;
     let mut types: Vec<SourceType> = Vec::with_capacity(syntax.nodes().len());
     let mut node_metadata = std::collections::BTreeMap::new();
     for index in 0..syntax.nodes.len() {
@@ -2451,6 +2471,38 @@ fn resolve_expression(
                         argument.span,
                         format!("builtin {name:?} does not accept explicit type arguments"),
                     ));
+                }
+                if name == "type_of" && !names.contains_key(name) {
+                    if arguments.len() != 1 || arguments[0].label.is_some() {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::CallArguments,
+                            *function_span,
+                            "type_of requires exactly one positional expression",
+                        ));
+                    }
+                    let operand = arguments[0].expression;
+                    let operand_type = &types[operand];
+                    let operand_span = syntax.nodes()[operand].span;
+                    require_value(operand_type, operand_span)?;
+                    let parameter = operand_type
+                        .intern(resolver.registry)
+                        .map_err(|error| type_info::failure(error, operand_span))?;
+                    let signature = resolver
+                        .registry
+                        .intern(crate::types::TypeKind::Function {
+                            parameters: vec![parameter].into(),
+                            result: ValueType::String.id(),
+                            effect: crate::types::FunctionEffect::Pure,
+                        })
+                        .map_err(|error| type_info::failure(error, *function_span))?;
+                    slots.push(None);
+                    has_type_query = true;
+                    calls.push(Some(ResolvedCall::TypeOf {
+                        text: operand_type.to_string(),
+                        signature,
+                    }));
+                    types.push(ValueType::String.into());
+                    continue;
                 }
                 // Preserve existing user function names; kernels occupy call
                 // position only when no user declaration has this name.
@@ -2964,9 +3016,11 @@ fn resolve_expression(
                 .map_err(|e| type_info::failure(e, node.span))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let runtime_reads = has_type_query.then(|| unevaluated::runtime_reads(&syntax, &slots, &calls));
     Ok(ResolvedExpression {
         syntax,
         slots,
+        runtime_reads,
         kind,
         types,
         calls,

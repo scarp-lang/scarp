@@ -184,8 +184,22 @@ impl BigInt {
         }
         // Overshifting a signed value is defined by sign extension, without
         // constructing an enormous power of two.
-        let width = self.bit_length(budget, span)?;
-        if count >= width {
+        // A decimal lower limb has fewer than 2^30 states. The top limb
+        // gives an inexpensive conservative upper bound on bit length.
+        // A proved overshift needs neither a division scan nor scratch.
+        // Keep the existing cheap exact path for one- and two-limb values.
+        let provably_past_end = if self.limbs.len() > 2 {
+            let upper_per_lower_limb = i64::from(u64::BITS - BASE.leading_zeros());
+            let upper_top = i64::from(u32::BITS - self.limbs.last().unwrap().leading_zeros());
+            let upper = i64::try_from(self.limbs.len() - 1)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(upper_per_lower_limb)
+                .saturating_add(upper_top);
+            count >= upper
+        } else {
+            false
+        };
+        if provably_past_end || count >= self.bit_length(budget, span)? {
             return Self::from_integer(if self.negative { -1 } else { 0 }, budget, span);
         }
         let two = Self::from_integer(2, budget, span)?;
