@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.8-alpha.3 - candidate under validation
+
+- Correct near-one sigmoid values and positive-shoulder GELU derivatives within tested ranges.
+- Improve parser grouping diagnostics and adjacent-swap import spelling hints.
+- Short-circuit provably oversized BigInt right shifts.
+- Avoid needless new allocations for eligible contiguous pad adjoints and equal-count tensor broadcasts.
+
 ## 0.0.8-alpha.2 - candidate under validation
 
 - Preserve actionable project-manifest lookup errors instead of silently falling back.
