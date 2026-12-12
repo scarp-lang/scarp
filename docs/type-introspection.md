@@ -33,4 +33,10 @@ print(describe(true));       // boolean
 - The existing native scalar subset and module-constant restrictions are
   unchanged. Native emission of this builtin is not supported.
 
+See the [executable example](../examples/type_introspection.srp) and its
+[expected output](../examples/type_introspection.stdout). The regression suite
+also checks imported generic functions, defaults, contracts, unevaluated input,
+and cumulative text payload accounting. This feature does not change the
+existing purity rules or introduce general compile-time execution.
+
 Focused regression tests: `cargo test --locked --test type_introspection`.

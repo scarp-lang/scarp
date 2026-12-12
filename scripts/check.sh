@@ -71,6 +71,8 @@ cargo run --locked -- run examples/tuples.srp
 cargo run --locked -- check examples/tuples.srp
 cargo run --locked -- run examples/fixed_arrays.srp
 cargo run --locked -- check examples/fixed_arrays.srp
+cargo run --locked -- run examples/type_introspection.srp
+cargo run --locked -- check examples/type_introspection.srp
 cargo run --locked -- verify examples/app_state.srp
 cargo run --locked -- exec examples/app_state.srp
 cargo run --locked -- verify examples/variant_validation.srp

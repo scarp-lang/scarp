@@ -55,10 +55,9 @@ fn does_not_evaluate_the_operand() {
                 return 7;
             }
             print(type_of(effect()));
-            print(type_of(read_line()));
         "#,
         ),
-        "integer\nstring\n"
+        "integer\n"
     );
 }
 
@@ -80,7 +79,11 @@ fn specializes_generic_type_names() {
 
 #[test]
 fn validates_arity_and_still_checks_the_operand() {
-    for source in ["print(type_of());", "print(type_of(1, 2));"] {
+    for source in [
+        "print(type_of());",
+        "print(type_of(1, 2));",
+        "print(type_of(value: 1));",
+    ] {
         assert_eq!(
             scarp::check(source).unwrap_err().kind,
             DiagnosticKind::CallArguments
@@ -132,14 +135,18 @@ fn typed_metadata_exposes_the_static_signature() {
 
 #[test]
 fn retains_effect_and_unit_restrictions_during_static_resolution() {
-    assert!(scarp::check(
-        "pure funcra describe() -> string { return type_of(read_line()); }"
-    )
-    .is_err());
-    assert!(scarp::check(
-        "funcra empty() -> unit { return; } print(type_of(empty()));"
-    )
-    .is_err());
+    assert_eq!(
+        scarp::compile("pure funcra describe() -> string { return type_of(read_line()); }")
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::ImpureFunction
+    );
+    assert_eq!(
+        scarp::compile("funcra empty() -> unit { return; } print(type_of(empty()));")
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::InvalidReturn
+    );
 }
 
 #[test]
@@ -149,5 +156,112 @@ fn native_subset_rejects_string_valued_introspection() {
             .unwrap_err()
             .kind,
         DiagnosticKind::NativeUnsupported
+    );
+}
+
+#[test]
+fn input_operand_is_not_read() {
+    let mut input = std::io::Cursor::new(b"Scarp\n");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    scarp::run_with_input(
+        "print(type_of(read_line()));",
+        &mut input,
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    assert_eq!(out, b"string\n");
+    assert!(err.is_empty());
+    assert_eq!(input.position(), 0);
+}
+
+#[test]
+fn introspection_works_in_defaults_contracts_and_mutable_bindings() {
+    assert_eq!(
+        output(
+            r#"
+            pure funcra describe(n: integer, label: string = type_of(n)) -> string
+                needs type_of(n) == "integer";
+                ensures type_of(result) == "string";
+            {
+                return label;
+            }
+            var n = 1;
+            n = 2;
+            print(describe(n));
+            print(describe(n, "explicit"));
+            print(type_of(n));
+        "#,
+        ),
+        "integer\nexplicit\ninteger\n"
+    );
+}
+
+#[test]
+fn imported_generic_function_and_entry_operand_use_linked_types() {
+    use scarp::modules::{self, MemorySourceLoader, ModuleLimits};
+
+    let mut loader = MemorySourceLoader::new();
+    loader
+        .insert(
+            "main.srp",
+            r#"
+                import "lib.srp" as lib;
+                print(lib.describe(7));
+                print(lib.describe("Scarp"));
+                print(type_of(lib.number()));
+            "#,
+        )
+        .unwrap();
+    loader
+        .insert(
+            "lib.srp",
+            r#"
+                pub pure funcra describe<T>(value: T) -> string {
+                    return type_of(value);
+                }
+                pub pure funcra number() -> integer { return 5; }
+            "#,
+        )
+        .unwrap();
+    let program =
+        modules::compile_with_loader("main.srp", &loader, ModuleLimits::default()).unwrap();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    program
+        .execute(&mut out, &mut err, scarp::ExecutionOptions::default())
+        .unwrap();
+    assert_eq!(out, b"integer\nstring\ninteger\n");
+    assert!(err.is_empty());
+}
+
+#[test]
+fn type_name_obeys_cumulative_text_budget() {
+    use scarp::{ExecutionOptions, RunError};
+
+    let source = "print(type_of(10)); print(type_of(true));";
+    let options = ExecutionOptions {
+        max_text_bytes: 13,
+        ..ExecutionOptions::default()
+    };
+    let mut out = Vec::new();
+    let error = scarp::run_with_options(source, &mut out, options).unwrap_err();
+    assert!(matches!(
+        error,
+        RunError::Diagnostic(diagnostic) if diagnostic.kind == DiagnosticKind::TextConstruction
+    ));
+    assert!(out.is_empty());
+    let options = ExecutionOptions {
+        max_text_bytes: 14,
+        ..ExecutionOptions::default()
+    };
+    scarp::run_with_options(source, &mut out, options).unwrap();
+    assert_eq!(out, b"integer\nboolean\n");
+}
+
+#[test]
+fn example_matches_its_golden_output() {
+    assert_eq!(
+        output(include_str!("../examples/type_introspection.srp")),
+        include_str!("../examples/type_introspection.stdout")
     );
 }
