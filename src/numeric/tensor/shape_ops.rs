@@ -171,17 +171,27 @@ pub(crate) fn pad_axis_backward_with_budget(
         return Ok(upstream.clone());
     }
     charge_work(budget, count, 2)?;
-    let mut output = buffer(count, budget, span)?;
     if count == 0 {
-        return finish(output, original_shape);
+        return finish(Vec::new(), original_shape);
     }
 
     let inner = product(&original_shape[axis + 1..]);
     let outer = product(&original_shape[..axis]);
+    let offset = before * inner;
+    if outer == 1 {
+        // The requested cells form one contiguous interval in the visible
+        // upstream window, so an immutable view needs no extra payload.
+        let window = upstream
+            .as_vector()
+            .window(offset, count)
+            .expect("validated padding interval");
+        return Ok(NumericTensor::from_vector(window, original_shape)
+            .expect("validated padding gradient shape"));
+    }
+    let mut output = buffer(count, budget, span)?;
     let source_axis = expected[axis];
     let source_block = source_axis * inner;
     let copied_block = original_shape[axis] * inner;
-    let offset = before * inner;
     for group in 0..outer {
         let start = group * source_block + offset;
         output.extend_from_slice(&upstream.cells()[start..start + copied_block]);
