@@ -1515,6 +1515,48 @@ mod last_use_runtime_tests {
     }
 
     #[test]
+    fn type_introspection_does_not_keep_payload_live_across_input() {
+        let body = r#"
+            funcra f(payload: string, live: string) -> string {
+                bind incoming = read_line();
+                assert(type_of((payload, (live, type_of(payload)))) ==
+                    "tuple<string, tuple<string, string>>");
+                return incoming + live;
+            }
+        "#;
+        let ensures = r#"
+            funcra f(payload: string, live: string) -> string
+                ensures type_of(payload) == "string";
+            {
+                bind incoming = read_line();
+                return incoming + live;
+            }
+        "#;
+        for source in [body, ensures] {
+            let program = crate::compile(source).unwrap();
+            let retired: Arc<str> = Arc::from("only mentioned in type_of");
+            let live: Arc<str> = Arc::from("used at runtime");
+            let mut reader = Observer {
+                reader: Cursor::new(b"input: "),
+                watched: vec![Arc::downgrade(&retired), Arc::downgrade(&live)],
+                seen: None,
+            };
+            let (value, events) = prepare_named_call(
+                &program,
+                0,
+                vec![Some(Value::String(retired)), Some(Value::String(live))],
+                true,
+                ExecutionOptions::default(),
+                &mut InputState::new(Some(&mut reader), InputLimits::default()),
+            )
+            .unwrap();
+            assert_eq!(reader.seen.as_deref(), Some([false, true].as_slice()));
+            assert_eq!(value.as_str(), Some("input: used at runtime"));
+            assert!(events.is_empty());
+        }
+    }
+
+    #[test]
     fn captured_output_keeps_an_independent_reference_to_a_retired_value() {
         let program = crate::compile(
             "funcra f(payload: string) -> string { print(payload); return read_line(); }",

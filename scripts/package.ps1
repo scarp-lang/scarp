@@ -506,14 +506,37 @@ try {
         }
         $json = Invoke-ScarpProcess -Executable $executable -Arguments @('modules', '--json', $source)
         if ($json.ExitCode -ne 0 -or $json.Stderr.Length -ne 0) { throw "Packaged $example JSON inspection failed" }
-        $metadata = [System.Text.Encoding]::UTF8.GetString($json.Stdout) | ConvertFrom-Json -AsHashtable
+        $metadata = [System.Text.Encoding]::UTF8.GetString($json.Stdout) | ConvertFrom-Json -AsHashtable -NoEnumerate
+        # Inspect serialized signatures, not types inferred only inside a body.
+        # In type_introspection, describe<T>(value: T) exposes a nonprimitive
+        # type parameter even though its result is string and the array is local.
         $expectedSchema = if ($example -in @('variant_validation', 'ui_event_patterns', 'typed_submission', 'typed_propagation', 'task_panel_state', 'structured_pattern_coverage')) { 5 }
         elseif ($example -in @('app_state', 'typed_dynamic_lists', 'persistent_list_updates', 'native_aggregate_locals', 'native_nested_aggregate_locals')) { 4 }
         elseif ($example -in @('fixed_arrays', 'array_updates', 'array_concat', 'array_reordering', 'list_reordering', 'typed_maps', 'persistent_maps', 'map_projections', 'core_collections')) { 3 }
-        elseif ($example -in @('tuples', 'core_input_tuple', 'data_destructure', 'tensor_learning')) { 2 }
+        elseif ($example -in @('tuples', 'core_input_tuple', 'data_destructure', 'tensor_learning', 'type_introspection')) { 2 }
         else { 1 }
-        if ($metadata.schema_version -ne $expectedSchema -or $metadata.entry -ne 0 -or $metadata.modules.Count -lt 1) {
+        if ($metadata -isnot [System.Collections.IDictionary] -or
+            ($metadata.schema_version -isnot [int] -and $metadata.schema_version -isnot [long]) -or
+            $metadata.schema_version -ne $expectedSchema -or
+            ($metadata.entry -isnot [int] -and $metadata.entry -isnot [long]) -or $metadata.entry -ne 0 -or
+            $metadata.modules -isnot [array] -or $metadata.modules.Count -lt 1) {
             throw "Packaged $example JSON schema failed: expected schema $expectedSchema, entry 0 and at least one module; got schema $($metadata.schema_version), entry $($metadata.entry) and $($metadata.modules.Count) modules"
+        }
+        if ($example -ceq 'type_introspection') {
+            $module = $metadata.modules[0]
+            if ($metadata.modules.Count -ne 1 -or $module.id -ne 0 -or $module.symbols -isnot [array]) {
+                throw 'Packaged type_introspection module inventory differs'
+            }
+            $describeSymbols = @($module.symbols | Where-Object { $_.name -ceq 'describe' -and $_.kind -ceq 'function' })
+            if ($describeSymbols.Count -ne 1 -or $describeSymbols[0].result -cne 'string' -or
+                $describeSymbols[0].parameters -isnot [array] -or $describeSymbols[0].parameters.Count -ne 1 -or
+                $describeSymbols[0].parameters[0].name -cne 'value' -or $describeSymbols[0].parameters[0].type -cne 'T' -or
+                $describeSymbols[0].type_parameters -isnot [array] -or $describeSymbols[0].type_parameters.Count -ne 1 -or
+                $describeSymbols[0].type_parameters[0].name -cne 'T' -or
+                -not $describeSymbols[0].type_parameters[0].Contains('constraint') -or
+                $null -ne $describeSymbols[0].type_parameters[0].constraint) {
+                throw 'Packaged type_introspection generic signature differs'
+            }
         }
     }
     $interactiveExamples = @('typed_calculator', 'exact_integer')

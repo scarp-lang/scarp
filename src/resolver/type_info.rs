@@ -85,6 +85,7 @@ impl TypedExpression<'_> {
                     Some(ResolvedCall::BigIntTuple(op)) => {
                         self.types.bigint_tuples.get(&op).copied()
                     }
+                    Some(ResolvedCall::TypeOf { signature, .. }) => Some(signature),
                     Some(
                         ResolvedCall::Array(_)
                         | ResolvedCall::List(_)

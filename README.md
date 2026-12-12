@@ -232,7 +232,8 @@ booleans, conditionals, while/repeat loops, and explicit output streams.
 [Typed `funcra` functions](docs/functions.md) support named/default arguments,
 recursion, unit returns, purity, contracts, and bounded heap call frames.
 The current source also supports [generic functions](docs/generic-functions.md)
-in the interpreter.
+in the interpreter. The development-only [type introspection builtin](docs/type-introspection.md)
+reports an expression's resolved static type without evaluating it.
 See the [migration guide](docs/syntax-migration.md) for older declaration syntax.
 
 ```scarp
