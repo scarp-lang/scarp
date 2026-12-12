@@ -86,6 +86,14 @@ impl BigInt {
         if self.is_zero() || other.is_zero() {
             return Self::from_integer(0, budget, span);
         }
+        // A unit needs no Euclid/division/multiplication intermediates.
+        // Shared limbs also prove equal magnitudes, even for opposite signs.
+        if self.limbs.as_slice() == [1] {
+            return Ok(other.absolute());
+        }
+        if other.limbs.as_slice() == [1] || Arc::ptr_eq(&self.limbs, &other.limbs) {
+            return Ok(self.absolute());
+        }
         let a = self.absolute();
         let b = other.absolute();
         let divisor = a.gcd(&b, budget, span)?;

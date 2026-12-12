@@ -77,7 +77,7 @@ runtime binding, not a folded library constant.
 | `bigint_to_text(x)` | Canonical signed decimal text. |
 | `bigint_from_radix(text, base)` / `bigint_to_radix(x, base)` | Exact signed conversion for integer bases 2 through 36. Input accepts ASCII digits and letters in either case. Output uses lowercase. |
 | `bigint_and(a,b)`, `bigint_or(a,b)`, `bigint_xor(a,b)`, `bigint_not(x)` | Signed infinite two’s-complement semantics. |
-| `bigint_shl(x,n)` / `bigint_shr(x,n)` | Exact left shift and sign-extending right shift. Shift counts are nonnegative integers. |
+| `bigint_shl(x,n)` / `bigint_shr(x,n)` | Exact left shift and sign-extending right shift. Shift counts are nonnegative integers; a provably oversized right shift needs no magnitude scratch. |
 | `bigint_pow_mod(x, exponent, modulus)` | Nonnegative residue for a nonnegative integer exponent and strictly positive BigInt modulus. Uses variable-time arithmetic. |
 | `bigint_pow_mod_big(x, exponent, modulus)` | Nonnegative residue for a nonnegative BigInt exponent and strictly positive BigInt modulus. Uses variable-time arithmetic. |
 | `bigint_divmod(a,b)` | `tuple<bigint,bigint>` with truncating quotient and dividend-signed remainder. Divisor must be nonzero. |

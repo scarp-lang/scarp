@@ -19,19 +19,20 @@ HISTORICAL_ALPHA2 = "0.0.6-alpha.2"
 HISTORICAL_ALPHA1 = "0.0.6-alpha.1"
 HISTORICAL_ALPHA4 = "0.0.5-alpha.4"
 HISTORICAL_ALPHA5 = "0.0.5-alpha.5"
-PACKAGE_VERSION = "0.0.8-alpha.2"
-PREVIOUS_PACKAGE_VERSION = "0.0.8-alpha.1"
+PACKAGE_VERSION = "0.0.8-alpha.3"
+PREVIOUS_PACKAGE_VERSION = "0.0.8-alpha.2"
+RETIRED_REQUEST_VERSION = "0.0.8-alpha.1"
 # Known exact retired control request; an arbitrary wrong-version request is
 # still rejected. Normalize only platform line endings on the local checkout.
 PREVIOUS_REQUEST_SHA256 = "3b6cb2abce76d9341214de902ef9172acc179e4aef96796a500fd163fb640f40"
-PREVIOUS_PUBLICATION_NOTES_SHA256 = "08bd25f209c6057ed7f22d4c23c9879407e4fd38f53100a21f3b9d4d9913a24d"
+PREVIOUS_PUBLICATION_NOTES_SHA256 = "5a53b040da7c36312dbafd2e515e10f47ff48b294d6c3bcb46e6704e2dd9fd9c"
 
 
 def validate_staged_release_request(text, version):
     """Validate either a request for this version or the known retired file."""
     request = json.loads(text)
     if version == PACKAGE_VERSION and sha256(text.encode("utf-8")).hexdigest() == PREVIOUS_REQUEST_SHA256:
-        validate_release_request_document(request, PREVIOUS_PACKAGE_VERSION)
+        validate_release_request_document(request, RETIRED_REQUEST_VERSION)
         # This stale file is allowed in a non-publishing candidate checkout,
         # but its contents must never validate as a request for the candidate.
         try:
@@ -427,7 +428,7 @@ class ReleaseDocConsistencyTests(unittest.TestCase):
             # This is structural validation only, not release authorization.
             validate_staged_release_request(request_path.read_text(encoding="utf-8"), version)
 
-    def test_alpha2_staging_preserves_immutable_alpha1_publication_notes(self):
+    def test_alpha3_staging_preserves_immutable_alpha2_publication_notes(self):
         historical = (ROOT / f"docs/releases/v{PREVIOUS_PACKAGE_VERSION}-publication.md").read_text(encoding="utf-8")
         self.assertEqual(sha256(historical.encode("utf-8")).hexdigest(), PREVIOUS_PUBLICATION_NOTES_SHA256)
         candidate = (ROOT / f"docs/releases/v{PACKAGE_VERSION}.md").read_text(encoding="utf-8")
@@ -435,7 +436,7 @@ class ReleaseDocConsistencyTests(unittest.TestCase):
         self.assertNotIn("published GitHub release", candidate)
         self.assertIn(f"/releases/tag/v{PREVIOUS_PACKAGE_VERSION}", candidate)
 
-    def test_unknown_old_request_cannot_stage_for_alpha2(self):
+    def test_unknown_old_request_cannot_stage_for_alpha3(self):
         request = {
             "version": PREVIOUS_PACKAGE_VERSION,
             "source_commit": "a" * 40,

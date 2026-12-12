@@ -109,6 +109,26 @@ fn gelu_derivative(x: f64) -> f64 {
     0.5 * (1.0 + tanh) + 0.5 * x * sech2 * A * (1.0 + 3.0 * B * x2)
 }
 
+// The positive shoulder can have a slope just above one even after tanh
+// rounds to one. Keep the small correction separate until multiplying by
+// the cotangent, or rounding an intermediate slope can erase it again.
+fn gelu_positive_shoulder(x: f64, g: f64) -> Option<f64> {
+    const A: f64 = 0.797_884_560_802_865_4;
+    const B: f64 = 0.044_715;
+    let square = x * x;
+    let inner = A * (x + B * square * x);
+    let z = (-2.0 * inner).exp();
+    let denominator = 1.0 + z;
+    let inner_prime = A * (1.0 + 3.0 * B * square);
+    let correction = z * (2.0 * x * inner_prime - 1.0 - z) / (denominator * denominator);
+    // The exponential and polynomial are rounded. If a conservative
+    // perturbation straddles a rounding boundary, preserve the old result.
+    const GUARD: f64 = 256.0 * f64::EPSILON;
+    let low = g.mul_add(correction * (1.0 - GUARD), g);
+    let high = g.mul_add(correction * (1.0 + GUARD), g);
+    (low.to_bits() == high.to_bits()).then_some(low)
+}
+
 fn forward_cell(operation: TensorMathUnary, x: f64, span: Span) -> Result<FiniteFloat, Diagnostic> {
     let value = match operation {
         TensorMathUnary::Abs => x.abs(),
@@ -334,6 +354,13 @@ pub(crate) fn math_unary_backward_with_budget(
         if g == 0.0 {
             output.push(finite_number(0.0, span)?);
             continue;
+        }
+        if operation == TensorMathUnary::Gelu && (7.25..8.0).contains(&x) {
+            charge(budget, 1, 14)?;
+            if let Some(weighted) = gelu_positive_shoulder(x, g) {
+                output.push(finite_number(weighted, span)?);
+                continue;
+            }
         }
         let local = derivative(operation, x, forward, span)?;
         output.push(finite_number(g * local, span)?);

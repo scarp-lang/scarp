@@ -21,6 +21,52 @@ fn close(actual: f64, expected: f64, tolerance: f64) {
 }
 
 #[test]
+fn vector_sigmoid_rounds_to_the_last_value_below_one_at_exact_boundaries() {
+    let first = 0x4042_2a69_334d_b8ca;
+    let one = 0x4042_b708_8723_20e2;
+    let almost_one = 1.0_f64.to_bits() - 1;
+    let values = [
+        f64::from_bits(first - 1),
+        f64::from_bits(first),
+        f64::from_bits(first + 1),
+        37.0,
+        f64::from_bits(one - 1),
+        f64::from_bits(one),
+        f64::from_bits(one + 1),
+        f64::MAX,
+    ];
+    let expected = [
+        almost_one - 1,
+        almost_one,
+        almost_one,
+        almost_one,
+        almost_one,
+        1.0_f64.to_bits(),
+        1.0_f64.to_bits(),
+        1.0_f64.to_bits(),
+    ];
+    let result = call(Builtin::Sigmoid, &values);
+    assert!(result
+        .as_vector()
+        .unwrap()
+        .as_slice()
+        .iter()
+        .zip(expected)
+        .all(|(actual, expected)| actual.get().to_bits() == expected));
+}
+
+#[test]
+fn source_vector_sigmoid_preserves_the_predecessor_of_one() {
+    let mut output = Vec::new();
+    scarp::run(
+        "print(sigmoid([37.0, 37.42994775023704, 37.42994775023705]));",
+        &mut output,
+    )
+    .unwrap();
+    assert_eq!(output, b"[0.9999999999999999, 0.9999999999999999, 1.0]\n");
+}
+
+#[test]
 fn statistics_are_population_reductions_and_accept_singletons() {
     close(
         scalar(Builtin::Variance, &[1.0, 2.0, 3.0, 4.0]),

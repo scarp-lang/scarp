@@ -758,3 +758,48 @@ fn repeated_transform_calls_leave_all_input_snapshots_unchanged() {
     }
     assert_eq!(input, snapshot);
 }
+
+#[test]
+fn contiguous_pad_gradient_reuses_a_visible_upstream_window() {
+    let original = [1, 2, 2];
+    let backing =
+        NumericVector::new(&[100.0, 9.0, 9.0, -0.0, 2.0, 3.0, 4.0, 8.0, 8.0, 101.0]).unwrap();
+    let upstream = NumericTensor::from_vector(backing.window(1, 8).unwrap(), &[1, 4, 2]).unwrap();
+    let no_payload = TensorLimits {
+        max_steps: 8,
+        max_vector_bytes: 0,
+    };
+    let gradient = pad_axis_backward(&original, 1, 1, 1, &upstream, no_payload).unwrap();
+    assert_eq!(gradient.shape(), &original);
+    assert_eq!(values(&gradient), vec![-0.0, 2.0, 3.0, 4.0]);
+    assert_eq!(gradient.cells()[0].get().to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(gradient.cells().as_ptr(), upstream.cells()[2..].as_ptr());
+    let no_work = TensorLimits {
+        max_steps: 7,
+        ..no_payload
+    };
+    assert_eq!(
+        pad_axis_backward(&original, 1, 1, 1, &upstream, no_work)
+            .unwrap_err()
+            .kind,
+        Kind::ExecutionLimit
+    );
+}
+
+#[test]
+fn strided_pad_gradient_still_charges_for_copied_cells() {
+    let upstream = t(&[9.0, 1.0, 2.0, 8.0, 9.0, 3.0, 4.0, 8.0], &[2, 4]);
+    let limits = TensorLimits {
+        max_steps: 8,
+        max_vector_bytes: 32,
+    };
+    assert_eq!(
+        values(&pad_axis_backward(&[2, 2], 1, 1, 1, &upstream, limits).unwrap()),
+        vec![1.0, 2.0, 3.0, 4.0]
+    );
+    let low = TensorLimits {
+        max_vector_bytes: 31,
+        ..limits
+    };
+    assert!(pad_axis_backward(&[2, 2], 1, 1, 1, &upstream, low).is_err());
+}

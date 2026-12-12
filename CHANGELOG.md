@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.0.8-alpha.3 - candidate under validation
+
+- Correct near-one sigmoid values and positive-shoulder GELU derivatives within tested ranges.
+- Improve parser grouping diagnostics and adjacent-swap import spelling hints.
+- Short-circuit provably oversized BigInt right shifts.
+- Avoid needless new allocations for eligible contiguous pad adjoints and equal-count tensor broadcasts.
+- Speed up long ASCII text reversal without changing its Unicode, byte quota, or work contract.
+- Reuse the absolute operand for unit and shared-magnitude BigInt LCM identities.
+- Reuse immutable storage for eligible forward contiguous tensor axis slices.
+- Reject partial aggregate retirement before native stack-slot reuse.
+
 ## 0.0.8-alpha.2 - candidate under validation
 
 - Preserve actionable project-manifest lookup errors instead of silently falling back.
