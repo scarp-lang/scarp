@@ -17,11 +17,15 @@ pure funcra describe<T>(value: T) -> string {
 print(describe(true));       // boolean
 ```
 
-- Exactly one positional argument; explicit type arguments are not accepted.
+- Exactly one positional value expression; unit operands and explicit type
+  arguments are not accepted.
 - The operand must pass ordinary name resolution, type checking, generic
   inference and effect restrictions. It is not evaluated: for example,
   `type_of(1 / 0)` produces `"integer"` without executing division.
-- Concrete generic specializations use their substituted type.
+- Concrete generic specializations use their substituted type. Typed expression
+  metadata exposes the interned pure operand-type-to-string signature.
+- Static analysis still traverses the operand; effect restrictions and conservative
+  call-graph metadata are retained even when evaluation is skipped.
 - Structural types use the compiler's existing display spelling, not a new
   type serialization format or stable reflection ABI.
 - Like other builtins, a user-defined function with the same name takes priority.

@@ -339,7 +339,10 @@ pub(crate) enum ResolvedCall {
     },
     Builtin(Builtin),
     /// Canonical static type text; the operand is never evaluated.
-    TypeOf(String),
+    TypeOf {
+        text: String,
+        signature: TypeId,
+    },
     BigIntTuple(BigIntTupleIntrinsic),
     Array(ArrayIntrinsic),
     List(ListIntrinsic),
@@ -2463,9 +2466,26 @@ fn resolve_expression(
                             "type_of requires exactly one positional expression",
                         ));
                     }
-                    let operand_type = &types[arguments[0].expression];
+                    let operand = arguments[0].expression;
+                    let operand_type = &types[operand];
+                    let operand_span = syntax.nodes()[operand].span;
+                    require_value(operand_type, operand_span)?;
+                    let parameter = operand_type
+                        .intern(resolver.registry)
+                        .map_err(|error| type_info::failure(error, operand_span))?;
+                    let signature = resolver
+                        .registry
+                        .intern(crate::types::TypeKind::Function {
+                            parameters: vec![parameter].into(),
+                            result: ValueType::String.id(),
+                            effect: crate::types::FunctionEffect::Pure,
+                        })
+                        .map_err(|error| type_info::failure(error, *function_span))?;
                     slots.push(None);
-                    calls.push(Some(ResolvedCall::TypeOf(operand_type.to_string())));
+                    calls.push(Some(ResolvedCall::TypeOf {
+                        text: operand_type.to_string(),
+                        signature,
+                    }));
                     types.push(ValueType::String.into());
                     continue;
                 }
