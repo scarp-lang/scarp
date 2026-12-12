@@ -218,3 +218,37 @@ fn rejects_symlinked_manifests_and_outside_entrypoints() {
     assert_eq!(linked.status.code(), Some(1), "{linked:?}");
     assert!(linked.stdout.is_empty());
 }
+
+#[test]
+fn accepts_utf8_bom_in_modern_and_legacy_projects() {
+    let ws = Workspace::new();
+    let modern = init(&ws, "utf8-bom");
+    let modern_manifest = modern.join("scarp.project");
+    let plain = cli(&["project", "info", "--json"], &modern);
+    assert!(plain.status.success(), "{plain:?}");
+    let content = fs::read_to_string(&modern_manifest).unwrap();
+    fs::write(&modern_manifest, format!("\u{feff}{content}")).unwrap();
+    let bom = cli(&["project", "info", "--json"], &modern);
+    assert!(bom.status.success(), "{bom:?}");
+    assert_eq!(bom.stdout, plain.stdout);
+
+    let legacy = ws.child("legacy-utf8-bom");
+    fs::create_dir(&legacy).unwrap();
+    fs::write(
+        legacy.join("Scarp.project"),
+        "\u{feff}scarp-project: 1\r\nname: legacy\r\nentry: main.srp\r\n",
+    )
+    .unwrap();
+    fs::write(legacy.join("main.srp"), "print(42);\n").unwrap();
+    let info = cli(&["project", "info", "--json"], &legacy);
+    assert!(info.status.success(), "{info:?}");
+    assert!(String::from_utf8_lossy(&info.stdout).contains("\"format\":\"legacy-v1\""));
+    let run = cli(&["run"], &legacy);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(run.stdout, b"42\n");
+
+    // Only one leading UTF-8 marker is special; an interior marker is invalid.
+    fs::write(&modern_manifest, format!("\u{feff}\u{feff}{content}")).unwrap();
+    let duplicate = cli(&["project", "info", "--json"], &modern);
+    assert!(!duplicate.status.success(), "{duplicate:?}");
+}
