@@ -39,4 +39,18 @@ also checks imported generic functions, defaults, contracts, unevaluated input,
 and cumulative text payload accounting. This feature does not change the
 existing purity rules or introduce general compile-time execution.
 
+### Input is not consumed
+
+For the built-in form, an input expression only contributes its type. The
+following program prints the word `string` and then the **first** input line:
+
+```scarp
+print(type_of(read_line()));
+print(read_line());
+```
+
+Whether input comes from the terminal or from a file, only the second line
+uses an input read. For file input, save the program as `first_line.srp` and run
+`scarp run --max-input-reads 1 --input-file input.txt first_line.srp`.
+
 Focused regression tests: `cargo test --locked --test type_introspection`.

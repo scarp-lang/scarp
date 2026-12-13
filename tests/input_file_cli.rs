@@ -155,3 +155,30 @@ fn project_execution_accepts_the_same_explicit_input_file() {
         assert!(result.stderr.is_empty());
     }
 }
+
+#[test]
+fn type_introspection_neither_consumes_input_nor_spends_a_read() {
+    let fixture = Fixture::new();
+    let type_only = fixture.file("type only.srp", b"print(type_of(read_line()));");
+    let then_read = fixture.file(
+        "type then read.srp",
+        b"print(type_of(read_line())); print(read_line());",
+    );
+    let input = fixture.file("two lines.txt", b"first\r\nsecond\r\n");
+    for mode in ["exec", "run"] {
+        for (source, reads, expected) in [
+            (&type_only, "0", b"string\n".as_slice()),
+            (&then_read, "1", b"string\nfirst\n".as_slice()),
+        ] {
+            let result = Command::new(env!("CARGO_BIN_EXE_scarp"))
+                .args([mode, "--max-input-reads", reads, "--input-file"])
+                .arg(&input)
+                .arg(source)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{mode}: {result:?}");
+            assert_eq!(result.stdout, expected, "{mode}");
+            assert!(result.stderr.is_empty(), "{mode}: {result:?}");
+        }
+    }
+}
