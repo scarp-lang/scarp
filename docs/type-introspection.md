@@ -51,6 +51,6 @@ print(read_line());
 
 Whether input comes from the terminal or from a file, only the second line
 uses an input read. For file input, save the program as `first_line.srp` and run
-`scarp run --max-input-reads 1 --input-file input.txt first_line.srp`.
+`scarp exec --max-input-reads 1 --input-file input.txt first_line.srp`.
 
 Focused regression tests: `cargo test --locked --test type_introspection`.
