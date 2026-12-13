@@ -52,10 +52,8 @@ fn count(shape: &[usize]) -> Result<usize, Diagnostic> {
     crate::value::tensor_element_count(shape).ok_or_else(|| length_error(Span::default()))
 }
 
-fn outer_inner(shape: &[usize], axis: usize) -> Result<(usize, usize, usize), Diagnostic> {
-    let outer = count(&shape[..axis])?;
-    let inner = count(&shape[axis + 1..])?;
-    Ok((outer, shape[axis], inner))
+fn outer_inner(shape: &[usize], axis: usize) -> Result<(usize, usize), Diagnostic> {
+    Ok((count(&shape[..axis])?, count(&shape[axis + 1..])?))
 }
 
 fn charge_work(
@@ -104,18 +102,21 @@ pub(crate) fn reduce_axis_with_budget(
     let (shape, rank) = output_shape(input, axis, keep_dims)?;
     let shape = &shape[..rank];
     let output_count = count(shape)?;
-    let (outer, extent, inner) = outer_inner(input.shape(), axis)?;
-    if extent == 0 && output_count != 0 {
+    if output_count == 0 {
+        // A non-reduced zero axis leaves no slices to visit. An unused
+        // prefix or suffix product can exceed the nonempty tensor limit.
+        return finish(Vec::new(), shape);
+    }
+    let extent = input.shape()[axis];
+    if extent == 0 {
         return Err(domain(
             Span::default(),
             "maximum, minimum and norm reductions require a nonempty reduced axis",
         ));
     }
+    let (outer, inner) = outer_inner(input.shape(), axis)?;
     charge_work(budget, output_count, extent, operation)?;
     let mut output = buffer(output_count, budget, Span::default())?;
-    if output_count == 0 {
-        return finish(output, shape);
-    }
     debug_assert_eq!(output_count, outer * inner);
     for outer_index in 0..outer {
         for inner_index in 0..inner {
@@ -248,22 +249,25 @@ pub(crate) fn reduce_axis_backward_with_budget(
             "tensor reduction backward requires the exact forward output shape",
         ));
     }
-    let (outer, extent, inner) = outer_inner(input.shape(), axis)?;
     let output_count = upstream.len();
-    if extent == 0 && output_count != 0 {
+    if output_count == 0 {
+        // The exact upstream shape has a non-reduced zero axis, so
+        // the original gradient shape is empty too.
+        return finish(Vec::new(), input.shape());
+    }
+    let extent = input.shape()[axis];
+    if extent == 0 {
         return Err(domain(
             Span::default(),
             "maximum, minimum and norm reductions require a nonempty reduced axis",
         ));
     }
+    let (outer, inner) = outer_inner(input.shape(), axis)?;
     // One full input pass plus the forward-style scan needed for extrema/norms.
     charge_work(budget, output_count, extent, operation)?;
     budget.charge(input.len() as u64 * 4, Span::default())?;
     let mut gradient = buffer(input.len(), budget, Span::default())?;
     gradient.resize(input.len(), finite_number(0.0, Span::default())?);
-    if input.is_empty() {
-        return finish(gradient, input.shape());
-    }
     debug_assert_eq!(output_count, outer * inner);
     for outer_index in 0..outer {
         for inner_index in 0..inner {
