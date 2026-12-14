@@ -1112,6 +1112,15 @@ pub(crate) fn emit_linux_executable(
     elf64::emit_linux_executable(&ir, max_work, max_stack_bytes)
 }
 
+pub(crate) fn emit_windows_executable(
+    source: &str,
+    max_work: u32,
+    max_stack_bytes: u32,
+) -> Result<crate::native_object::WindowsExecutable, Diagnostic> {
+    let ir = lower_platform(source, "main", NativeProfile::Windows)?;
+    elf64::emit_windows_executable(&ir, max_work, max_stack_bytes)
+}
+
 pub(crate) fn emit_uefi_application(
     source: &str,
     entry: &str,

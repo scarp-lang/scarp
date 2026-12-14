@@ -8,6 +8,7 @@ mod layout;
 mod temporaries;
 mod uefi;
 mod uefi_kernel;
+mod windows;
 
 use self::layout::{
     frame_bytes, slot_offset, stack_argument_offset, FileRegion, ObjectLayout, ELF_HEADER_BYTES,
@@ -1104,6 +1105,25 @@ pub(super) fn emit_linux_executable(
     }
     Ok(LinuxExecutable {
         image: executable::image(&lowered.code.data)?,
+        max_active_frames: lowered.stack.frames,
+        peak_stack_bytes: lowered.stack.bytes,
+    })
+}
+
+pub(super) fn emit_windows_executable(
+    graph: &ScalarCallGraph,
+    max_work: u32,
+    max_stack_bytes: u32,
+) -> Result<crate::native_object::WindowsExecutable, Diagnostic> {
+    let lowered = bounded_entry_text(
+        graph,
+        max_work,
+        max_stack_bytes,
+        NativeProfile::Windows,
+        windows::ENTRY_FRAME_BYTES,
+    )?;
+    Ok(crate::native_object::WindowsExecutable {
+        image: windows::image(&lowered.code.data)?,
         max_active_frames: lowered.stack.frames,
         peak_stack_bytes: lowered.stack.bytes,
     })
