@@ -182,8 +182,8 @@ pub(super) fn image(machine: &[u8]) -> Result<Vec<u8>, Diagnostic> {
 
     let mut start = START;
     let next_ip = TEXT_RVA + IAT_DISPLACEMENT + 4;
-    let delta = i32::try_from((imports.rva + IAT) as i64 - next_ip as i64)
-        .map_err(|_| failure())?;
+    let delta =
+        i32::try_from((imports.rva + IAT) as i64 - next_ip as i64).map_err(|_| failure())?;
     put(&mut start, IAT_DISPLACEMENT, &delta.to_le_bytes())?;
     text.write(&mut result, 0, &start)?;
     put(&mut result, text.offset + start.len(), machine)?;
