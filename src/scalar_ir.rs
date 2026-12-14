@@ -446,8 +446,9 @@ impl ScalarExpressionIr {
                             let [argument] = arguments.as_slice() else {
                                 return Err(invalid(node.span));
                             };
-                            if !call_targets.is_some_and(|targets| targets.profile.native_addresses()) {
-
+                            if !call_targets
+                                .is_some_and(|targets| targets.profile.native_addresses())
+                            {
                                 return Err(invalid(node.span));
                             }
                             let operand = argument.expression;

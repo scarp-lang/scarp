@@ -5,6 +5,7 @@ use crate::{
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     input::IoBuiltin,
     limits::Budget,
+    native_platform::{NativeIntrinsic, NativeValueOp},
     numeric::{
         self,
         source_tensor::{self, TensorCall},
@@ -16,8 +17,8 @@ use crate::{
     },
     types::{SourceType, MAX_LIST_LENGTH, MAX_MAP_ENTRIES},
     value::{
-        finite_number, key_compare, key_work, type_mismatch, ArrayValue, ListValue, MapValue,
-        RecordValue, TupleValue, Value, ValueType, VariantValue,
+        finite_number, key_compare, key_work, type_mismatch, ArrayValue, FixedInteger, ListValue,
+        MapValue, RecordValue, TupleValue, Value, ValueType, VariantValue,
     },
 };
 
@@ -279,11 +280,9 @@ impl Workspace {
                             }
                             if matches!(
                                 expression.calls[index],
-                                Some(ResolvedCall::Native(
-                                    crate::native_platform::NativeIntrinsic::Value(
-                                        crate::native_platform::NativeValueOp::AddressOf
-                                    )
-                                ))
+                                Some(ResolvedCall::Native(NativeIntrinsic::Value(
+                                    NativeValueOp::AddressOf
+                                )))
                             ) {
                                 let [argument] = arguments.as_slice() else {
                                     unreachable!("resolved address operand");
@@ -304,15 +303,14 @@ impl Workspace {
                                     ));
                                 };
                                 let address = integer as *const i64 as usize;
-                                let result = crate::value::FixedInteger::new(
-                                    ValueType::Usize,
-                                    address as i128,
-                                )
-                                .ok_or_else(|| Diagnostic::new(
-                                    DiagnosticKind::NativeUnsupported,
-                                    operand_span,
-                                    "address cannot be represented as usize",
-                                ))?;
+                                let result = FixedInteger::new(ValueType::Usize, address as i128)
+                                    .ok_or_else(|| {
+                                        Diagnostic::new(
+                                            DiagnosticKind::NativeUnsupported,
+                                            operand_span,
+                                            "address cannot be represented as usize",
+                                        )
+                                    })?;
                                 values.push(Value::FixedInteger(result));
                                 continue;
                             }

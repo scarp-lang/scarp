@@ -37,7 +37,10 @@ fn default_execution_and_invalid_operands_are_rejected() {
     );
     for (source, kind) in [
         ("print(address_of(42));", DiagnosticKind::CallArguments),
-        ("bind x = 1; print(address_of(x + 1));", DiagnosticKind::CallArguments),
+        (
+            "bind x = 1; print(address_of(x + 1));",
+            DiagnosticKind::CallArguments,
+        ),
         ("bind x = true; print(address_of(x));", DiagnosticKind::TypeMismatch),
         ("print(address_of());", DiagnosticKind::CallArguments),
         (
@@ -75,7 +78,14 @@ fn explicit_cli_mode_prints_an_address_but_default_execution_does_not() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{:?}", output.stderr);
-    assert!(String::from_utf8(output.stdout).unwrap().trim().parse::<u64>().unwrap() > 0);
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
     let default = std::process::Command::new(env!("CARGO_BIN_EXE_scarp"))
         .arg("exec")
         .arg(&path)
@@ -83,4 +93,27 @@ fn explicit_cli_mode_prints_an_address_but_default_execution_does_not() {
         .unwrap();
     assert!(!default.status.success());
     assert!(default.stdout.is_empty());
+}
+
+#[test]
+fn parameters_and_shadowed_bindings_keep_separate_live_addresses() {
+    let output = run(
+        r#"
+        funcra inspect(value: integer) -> boolean {
+            bind parameter_address = address_of(value);
+            bind copy = value;
+            return parameter_address != address_of(copy);
+        }
+        var x = 17;
+        bind outer = address_of(x);
+        if true {
+            bind x = 17;
+            print(outer != address_of(x));
+        }
+        print(outer == address_of(x));
+        print(inspect(x));
+        "#,
+    )
+    .unwrap();
+    assert_eq!(output, "true\ntrue\ntrue\n");
 }

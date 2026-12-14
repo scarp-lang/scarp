@@ -77,12 +77,7 @@ pub fn run_local_address_inspection(
     // or the normal embedding API. Full logical slots are retained.
     let program = resolver::resolve_native(syntax, native_platform::NativeProfile::LocalInspection)
         .map_err(RunError::Diagnostic)?;
-    interpreter::execute_with_io_and_options(
-        &program,
-        stdout,
-        stderr,
-        ExecutionOptions::default(),
-    )
+    interpreter::execute_with_io_and_options(&program, stdout, stderr, ExecutionOptions::default())
 }
 
 pub fn compile_with_type_limits(

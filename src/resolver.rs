@@ -30,7 +30,7 @@ use crate::{
         FunctionDeclaration, OutputTarget, PatternKind, PrintArgument, Program, Statement,
     },
     diagnostics::{Diagnostic, DiagnosticKind, Span},
-    native_platform::{NativeIntrinsic, NativeProfile},
+    native_platform::{NativeIntrinsic, NativeProfile, NativeValueOp},
     numeric::Builtin,
     parser::MAX_BLOCK_DEPTH,
     value::{type_mismatch, ValueType},
@@ -2448,7 +2448,7 @@ fn resolve_expression(
                         let result = match intrinsic {
                             NativeIntrinsic::Statement(_) => ValueType::Unit,
                             NativeIntrinsic::Value(op) => {
-                                if op == crate::native_platform::NativeValueOp::AddressOf {
+                                if op == NativeValueOp::AddressOf {
                                     let operand = arguments[0].expression;
                                     if !matches!(
                                         &syntax.nodes()[operand].kind,
@@ -3093,11 +3093,13 @@ fn check_native_intrinsic(
             span,
             "this intrinsic is unavailable in the selected execution environment",
         )
-        .with_help(if intrinsic == NativeIntrinsic::Value(crate::native_platform::NativeValueOp::AddressOf) {
-            "use explicit local address inspection or a compatible native Linux/kernel target"
-        } else {
-            "use a compatible x86-64 UEFI firmware or kernel target"
-        }));
+        .with_help(
+            if intrinsic == NativeIntrinsic::Value(NativeValueOp::AddressOf) {
+                "use explicit local address inspection or a compatible native Linux/kernel target"
+            } else {
+                "use a compatible x86-64 UEFI firmware or kernel target"
+            },
+        ));
     }
     if !has_no_type_arguments
         || arguments.len() != intrinsic.arity()

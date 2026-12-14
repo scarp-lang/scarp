@@ -429,6 +429,12 @@ fn native_local_addresses_preserve_identity_and_distinct_storage() {
     use std::process::Command;
 
     let source = r#"
+        funcra check_parameter(value: integer) -> integer {
+            bind duplicate = value;
+            if address_of(value) == address_of(duplicate) { return 5; }
+            return 0;
+        }
+
         funcra main() -> integer {
             var x = 42;
             bind first = address_of(x);
@@ -438,7 +444,7 @@ fn native_local_addresses_preserve_identity_and_distinct_storage() {
             if first == address_of(y) { return 2; }
             if first == to_usize(0) { return 3; }
             if first % to_usize(8) != to_usize(0) { return 4; }
-            return 0;
+            return check_parameter(x);
         }
     "#;
     let directory = NativeProcessTest::new("native-address");
