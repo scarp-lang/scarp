@@ -547,7 +547,11 @@ impl ScalarProgramIr {
     ) -> Result<(), Diagnostic> {
         expression.verify_with_calls(call_arities)?;
         for instruction in &expression.steps {
-            if instruction.span.start < span.start || instruction.span.end > span.end {
+            if instruction.span.start < span.start
+                || instruction.span.end > span.end
+                || (matches!(instruction.kind, super::Operation::AddressOf { .. })
+                    && self.profile != NativeProfile::Kernel)
+            {
                 return Err(invalid(instruction.span));
             }
         }

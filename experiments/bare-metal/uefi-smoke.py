@@ -246,6 +246,21 @@ def main():
         kernel = HERE / "uefi-kernel.srp"
         outcome = boot_kernel(work / "kernel", compiler, loader, kernel, code, variables, 0, KERNEL_PASSED)
         print(f"atomic kernel, typed memory, overlap-safe moves and CPU queries: {outcome}", flush=True)
+        address_probe = work / "address-of.srp"
+        address_probe.write_text(
+            "funcra kernel() -> integer { "
+            "var x = 42; bind first = address_of(x); x = 99; "
+            "bind y = 42; "
+            "if first != address_of(x) { return 1; } "
+            "if first == address_of(y) { return 2; } "
+            "if first == to_usize(0) { return 3; } "
+            "if (first % to_usize(8)) != to_usize(0) { return 4; } "
+            "return 0; }\n",
+            encoding="utf-8",
+        )
+        outcome = boot_kernel(work / "address-of", compiler, loader, address_probe,
+                              code, variables, 0, KERNEL_PASSED)
+        print(f"native local address identity: {outcome}", flush=True)
         for name, body, status in [
             ("unaligned", "return kernel_load64(1);", 9),
             ("outside-region", "return kernel_exchange64(4096, 10);", 9),

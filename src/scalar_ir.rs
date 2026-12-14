@@ -69,6 +69,11 @@ enum Operation {
         dst: usize,
         slot: usize,
     },
+    /// Address of an initialized, non-reused native integer local.
+    AddressOf {
+        dst: usize,
+        slot: usize,
+    },
     Move {
         dst: usize,
         src: usize,
@@ -131,7 +136,10 @@ impl Operation {
     fn register_accesses(&self) -> ([Option<usize>; 2], [Option<usize>; 2], &[usize]) {
         match *self {
             Self::Work | Self::Jump { .. } => ([None, None], [None, None], &[]),
-            Self::Integer { dst, .. } | Self::Boolean { dst, .. } | Self::Load { dst, .. } => {
+            Self::Integer { dst, .. }
+            | Self::Boolean { dst, .. }
+            | Self::Load { dst, .. }
+            | Self::AddressOf { dst, .. } => {
                 ([Some(dst), None], [None, None], &[])
             }
             Self::Move { dst, src }
@@ -426,6 +434,47 @@ impl ScalarExpressionIr {
                             tasks.push(Task::Finish(index));
                             tasks.push(Task::Visit(*subscript));
                             tasks.push(Task::Visit(*vector));
+                        }
+                        ExpressionKind::UserCall { arguments, .. }
+                            if matches!(
+                                expression.calls[index],
+                                Some(ResolvedCall::Native(NativeIntrinsic::Value(
+                                    NativeValueOp::AddressOf
+                                )))
+                            ) =>
+                        {
+                            let [argument] = arguments.as_slice() else {
+                                return Err(invalid(node.span));
+                            };
+                            if call_targets.map(|targets| targets.profile)
+                                != Some(NativeProfile::Kernel)
+                            {
+                                return Err(invalid(node.span));
+                            }
+                            let operand = argument.expression;
+                            if !matches!(&nodes[operand].kind, ExpressionKind::Name(_)) {
+                                return Err(invalid(node.span));
+                            }
+                            let logical = expression.slots[operand]
+                                .ok_or_else(|| invalid(node.span))?;
+                            let (locals, _) = frame.ok_or_else(|| invalid(node.span))?;
+                            let local = locals.get(logical).ok_or_else(|| invalid(node.span))?;
+                            if local.len() != 1
+                                || slots.get(local.start) != Some(&ValueType::Integer)
+                            {
+                                return Err(invalid(node.span));
+                            }
+                            // Preserve the ordinary call and operand work charges,
+                            // but never load or copy the operand's value.
+                            ir.emit(nodes[operand].span, Operation::Work)?;
+                            ir.emit(node.span, Operation::Work)?;
+                            ir.emit(
+                                node.span,
+                                Operation::AddressOf {
+                                    dst: index,
+                                    slot: local.start,
+                                },
+                            )?;
                         }
                         ExpressionKind::UserCall { arguments, .. }
                             if frame.is_some()
@@ -807,6 +856,13 @@ impl ScalarExpressionIr {
                     register_type(types, *dst, kind, span)?;
                     initialized[*dst] = true;
                 }
+                Operation::AddressOf { dst, slot } => {
+                    if self.slots.get(*slot) != Some(&ValueType::Integer) {
+                        return Err(invalid(span));
+                    }
+                    register_type(types, *dst, ValueType::Usize, span)?;
+                    initialized[*dst] = true;
+                }
                 Operation::Move { dst, src } => {
                     let kind = *types.get(*dst).ok_or_else(|| invalid(span))?;
                     require_read(&initialized, types, *src, kind, span)?;
@@ -928,7 +984,7 @@ impl ScalarExpressionIr {
                     initialized[*dst] = true;
                 }
                 Operation::Native { dst, op, arguments } => {
-                    if arguments.len() != op.arity() {
+                    if *op == NativeValueOp::AddressOf || arguments.len() != op.arity() {
                         return Err(invalid(span));
                     }
                     for (index, &argument) in arguments.iter().enumerate() {

@@ -41,6 +41,8 @@ impl Code {
 
     pub(super) fn kernel_value(&mut self, op: NativeValueOp, span: Span) -> Result<(), Diagnostic> {
         match op {
+            // AddressOf must be lowered to a verified local-slot operation.
+            NativeValueOp::AddressOf => Err(failure()),
             NativeValueOp::Load64
             | NativeValueOp::Exchange64
             | NativeValueOp::CompareExchange64 => {

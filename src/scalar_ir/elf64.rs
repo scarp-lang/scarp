@@ -567,6 +567,12 @@ fn expression(
                 code.load_rax(slots.local(slot)?)?;
                 code.store_temporary(home(dst)?)?;
             }
+            Operation::AddressOf { dst, slot } if code.profile == NativeProfile::Kernel => {
+                // LEA computes the original local's effective address without
+                // dereferencing it. Use the same stack mapping as local loads.
+                code.stack_operand(0x8d, 0, slot_offset(slots.local(slot)?)?)?;
+                code.store_temporary(home(dst)?)?;
+            }
             Operation::Move { dst, src } => {
                 code.load_temporary(home(src)?, 0)?;
                 code.store_temporary(home(dst)?)?;

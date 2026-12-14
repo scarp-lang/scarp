@@ -2447,6 +2447,18 @@ fn resolve_expression(
                         let result = match intrinsic {
                             NativeIntrinsic::Statement(_) => ValueType::Unit,
                             NativeIntrinsic::Value(op) => {
+                                if op == crate::native_platform::NativeValueOp::AddressOf {
+                                    let operand = arguments[0].expression;
+                                    if !matches!(&syntax.nodes()[operand].kind, ExpressionKind::Name(_))
+                                        || slots[operand].is_none()
+                                    {
+                                        return Err(Diagnostic::new(
+                                            DiagnosticKind::CallArguments,
+                                            syntax.nodes()[operand].span,
+                                            "address_of requires a named integer binding, not a temporary",
+                                        ));
+                                    }
+                                }
                                 for (index, argument) in arguments.iter().enumerate() {
                                     require_type(
                                         &types[argument.expression],

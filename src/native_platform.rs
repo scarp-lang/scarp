@@ -55,6 +55,7 @@ impl RegionWidth {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeValueOp {
+    AddressOf,
     Load64,
     Exchange64,
     CompareExchange64,
@@ -72,7 +73,7 @@ pub(crate) enum NativeValueOp {
 impl NativeValueOp {
     pub(crate) const fn arity(self) -> usize {
         match self {
-            Self::Load64 | Self::VolatileLoad(_) | Self::Map(_) | Self::DebugByte => 1,
+            Self::AddressOf | Self::Load64 | Self::VolatileLoad(_) | Self::Map(_) | Self::DebugByte => 1,
             Self::Exchange64 | Self::VolatileStore(_) => 2,
             Self::CompareExchange64 | Self::MoveBytes | Self::CpuId => 3,
             Self::MapCount | Self::Timestamp | Self::ReadCr3 => 0,
@@ -90,7 +91,7 @@ impl NativeValueOp {
     pub(crate) const fn result_type(self) -> ValueType {
         match self {
             Self::VolatileLoad(width) => width.value_type(),
-            Self::MoveBytes => ValueType::Usize,
+            Self::AddressOf | Self::MoveBytes => ValueType::Usize,
             _ => ValueType::Integer,
         }
     }
@@ -111,6 +112,7 @@ impl NativeIntrinsic {
             "kernel_fence" => Statement(NativeStatement::Fence),
             "x86_breakpoint" => Statement(NativeStatement::Breakpoint),
             "qemu_debug_byte" => Value(NativeValueOp::DebugByte),
+            "address_of" => Value(NativeValueOp::AddressOf),
             "kernel_load64" => Value(NativeValueOp::Load64),
             "kernel_exchange64" => Value(NativeValueOp::Exchange64),
             "kernel_compare_exchange64" => Value(NativeValueOp::CompareExchange64),
