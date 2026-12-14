@@ -565,6 +565,9 @@ fn expression(
                 code.store_temporary(home(dst)?)?;
             }
             Operation::Load { dst, slot } => {
+                if layout.and_then(|layout| layout.borrowed_local(dst)) == Some(slot) {
+                    continue;
+                }
                 code.load_rax(slots.local(slot)?)?;
                 code.store_temporary(home(dst)?)?;
             }
@@ -649,7 +652,10 @@ fn expression(
                 let mut homes = [TemporaryHome::R11; super::aggregates::MAX_AGGREGATE_LANES];
                 let homes = homes.get_mut(..elements.len()).ok_or_else(failure)?;
                 for (physical, &element) in homes.iter_mut().zip(elements) {
-                    *physical = home(element)?;
+                    *physical = match layout.and_then(|layout| layout.borrowed_local(element)) {
+                        Some(local) => TemporaryHome::Stack(slots.local(local)?),
+                        None => home(element)?,
+                    };
                 }
                 code.load_indexed_lane(homes)?;
                 code.store_temporary(home(dst)?)?;
