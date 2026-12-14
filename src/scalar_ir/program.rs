@@ -208,7 +208,8 @@ impl ScalarProgramIr {
                 invalid(span)
                     .with_help("use bounded integer functions and supported kernel intrinsics")
             } else if profile.native_addresses() {
-                invalid(span).with_help("use bounded integer functions and supported address observations")
+                invalid(span)
+                    .with_help("use bounded integer functions and supported address observations")
             } else if call_targets.is_some() {
                 invalid(span).with_help("use pure integer functions with required integer parameters, bounded locals and integer returns")
             } else {

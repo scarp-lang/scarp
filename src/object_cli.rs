@@ -65,7 +65,9 @@ pub(super) fn run_executable(
             return run_kernel(rest, errors);
         }
     }
-    let windows = args.first().is_some_and(|target| target == "windows-x86_64");
+    let windows = args
+        .first()
+        .is_some_and(|target| target == "windows-x86_64");
     let (entry, work, stack, source, destination) = match args {
         [target, work, stack, source, flag, destination]
             if (target == "linux-x86_64" || target == "windows-x86_64") && flag == "-o" =>
