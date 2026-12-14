@@ -446,9 +446,8 @@ impl ScalarExpressionIr {
                             let [argument] = arguments.as_slice() else {
                                 return Err(invalid(node.span));
                             };
-                            if call_targets.map(|targets| targets.profile)
-                                != Some(NativeProfile::Kernel)
-                            {
+                            if !call_targets.is_some_and(|targets| targets.profile.native_addresses()) {
+
                                 return Err(invalid(node.span));
                             }
                             let operand = argument.expression;
@@ -1110,7 +1109,7 @@ pub(crate) fn emit_linux_executable(
     max_work: u32,
     max_stack_bytes: u32,
 ) -> Result<crate::native_object::LinuxExecutable, Diagnostic> {
-    let ir = lower_entry(source, "main", None)?;
+    let ir = lower_platform(source, "main", NativeProfile::Linux)?;
     elf64::emit_linux_executable(&ir, max_work, max_stack_bytes)
 }
 

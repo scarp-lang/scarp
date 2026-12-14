@@ -406,6 +406,7 @@ impl BigIntTupleIntrinsic {
 pub(crate) fn is_builtin_name(name: &str) -> bool {
     use crate::numeric::source_autodiff;
     name == "type_of"
+        || name == "address_of"
         || BigIntTupleIntrinsic::named(name).is_some()
         || crate::value::fixed_integer::named_cast(name).is_some()
         || crate::value::fixed_integer::intrinsics::Intrinsic::named(name).is_some()
@@ -3092,7 +3093,11 @@ fn check_native_intrinsic(
             span,
             "this intrinsic is unavailable in the selected execution environment",
         )
-        .with_help("use a compatible x86-64 UEFI firmware or kernel target"));
+        .with_help(if intrinsic == NativeIntrinsic::Value(crate::native_platform::NativeValueOp::AddressOf) {
+            "use explicit local address inspection or a compatible native Linux/kernel target"
+        } else {
+            "use a compatible x86-64 UEFI firmware or kernel target"
+        }));
     }
     if !has_no_type_arguments
         || arguments.len() != intrinsic.arity()

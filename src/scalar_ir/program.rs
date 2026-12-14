@@ -550,7 +550,7 @@ impl ScalarProgramIr {
             if instruction.span.start < span.start
                 || instruction.span.end > span.end
                 || (matches!(instruction.kind, super::Operation::AddressOf { .. })
-                    && self.profile != NativeProfile::Kernel)
+                    && !self.profile.native_addresses())
             {
                 return Err(invalid(instruction.span));
             }
@@ -634,7 +634,7 @@ impl ScalarProgramIr {
                     ProgramOp::PrintLiteral { .. } if self.profile == NativeProfile::Firmware => {}
                     ProgramOp::NativeStatement(op)
                         if NativeIntrinsic::Statement(*op).available(self.profile) => {}
-                    ProgramOp::Evaluate { .. } if self.profile == NativeProfile::Kernel => {}
+                    ProgramOp::Evaluate { .. } if self.profile.native_addresses() => {}
                     _ => return Err(invalid(span)),
                 }
             }

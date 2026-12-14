@@ -7,6 +7,14 @@ pub(crate) enum NativeProfile {
     Scalar,
     Firmware,
     Kernel,
+    Linux,
+    LocalInspection,
+}
+
+impl NativeProfile {
+    pub(crate) const fn native_addresses(self) -> bool {
+        matches!(self, Self::Linux | Self::Kernel)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +151,9 @@ impl NativeIntrinsic {
     }
 
     pub(crate) const fn available(self, profile: NativeProfile) -> bool {
+        if matches!(self, Self::Value(NativeValueOp::AddressOf)) {
+            return profile.native_addresses() || matches!(profile, NativeProfile::LocalInspection);
+        }
         matches!(profile, NativeProfile::Kernel)
             || matches!(
                 (self, profile),

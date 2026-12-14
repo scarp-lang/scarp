@@ -277,6 +277,45 @@ impl Workspace {
                                 }
                                 continue;
                             }
+                            if matches!(
+                                expression.calls[index],
+                                Some(ResolvedCall::Native(
+                                    crate::native_platform::NativeIntrinsic::Value(
+                                        crate::native_platform::NativeValueOp::AddressOf
+                                    )
+                                ))
+                            ) {
+                                let [argument] = arguments.as_slice() else {
+                                    unreachable!("resolved address operand");
+                                };
+                                let operand = argument.expression;
+                                let operand_span = expression.syntax.nodes()[operand].span;
+                                // Observe the integer payload in the original live binding,
+                                // not a cloned Value or a formatted temporary.
+                                budget.charge(1, operand_span)?;
+                                budget.charge(1, node.span)?;
+                                let Some(Value::Integer(integer)) = expression.slots[operand]
+                                    .and_then(|slot| environment.get(slot))
+                                else {
+                                    return Err(Diagnostic::new(
+                                        DiagnosticKind::NativeUnsupported,
+                                        operand_span,
+                                        "address_of requires a live integer binding",
+                                    ));
+                                };
+                                let address = integer as *const i64 as usize;
+                                let result = crate::value::FixedInteger::new(
+                                    ValueType::Usize,
+                                    address as i128,
+                                )
+                                .ok_or_else(|| Diagnostic::new(
+                                    DiagnosticKind::NativeUnsupported,
+                                    operand_span,
+                                    "address cannot be represented as usize",
+                                ))?;
+                                values.push(Value::FixedInteger(result));
+                                continue;
+                            }
                             tasks.push(match &expression.calls[index] {
                                 Some(ResolvedCall::Native(_)) => {
                                     return Err(Diagnostic::new(

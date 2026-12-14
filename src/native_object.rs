@@ -24,7 +24,7 @@ pub struct LinuxExecutable {
     pub peak_stack_bytes: u32,
 }
 
-/// Compile a file of supported pure integer functions with a zero-argument
+/// Compile a file of supported integer functions with a zero-argument
 /// `main` entry to an ET_EXEC image without a linker or libc. A successful
 /// result in 0..=125 becomes the exit status. Other values yield 126. A
 /// checked runtime failure yields 128 plus the nonzero native error status.

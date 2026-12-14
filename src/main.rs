@@ -162,6 +162,8 @@ Execution-limit options: --max-steps, --max-prints, --max-call-depth, --max-call
 --max-tuple-bytes, --max-array-bytes, --max-bigint-digits, --max-bigint-bytes,
 --max-input-line-bytes, --max-input-bytes, --max-input-reads.
 --input-file PATH uses an explicit file instead of stdin for program input.
+For trusted standalone code only: scarp exec --inspect-addresses <file.srp>
+This opt-in mode uses default budgets and disables imports and program input.
 --interactive is accepted for compatibility but not required for exec.
 Prompts are flushed before reading stdin or --input-file.
 Options precede the source path. -- permits filenames beginning with a dash.
@@ -404,6 +406,9 @@ fn default_exec_target() -> Option<&'static str> {
 fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl Write) -> u8 {
     if args.is_empty() {
         return write_output(output.write_all(HELP.as_bytes()), errors);
+    }
+    if args[0] == "exec" && args.get(1).is_some_and(|arg| arg == "--inspect-addresses") {
+        return inspect_local_addresses(&args[2..], output, errors);
     }
     if args[0] == "native-exe" {
         return object_cli::run_executable(&args[1..], output, errors);
@@ -1012,6 +1017,36 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         }
     } else {
         unreachable!("run/check handled by the module compiler")
+    }
+}
+
+fn inspect_local_addresses(
+    args: &[OsString],
+    output: &mut impl Write,
+    errors: &mut impl Write,
+) -> u8 {
+    let [filename] = args else {
+        return file_usage_error(
+            "expected exactly one trusted standalone source file",
+            EXEC_HELP,
+            errors,
+            false,
+        );
+    };
+    let path = Path::new(filename);
+    let source = match read_frontend_source(path) {
+        Ok(source) => source,
+        Err(error) => {
+            let _ = writeln!(errors, "error: could not read '{}': {error}", path.display());
+            return 1;
+        }
+    };
+    match scarp::run_local_address_inspection(&source, output, errors) {
+        Ok(()) => 0,
+        Err(scarp::RunError::Diagnostic(error)) => {
+            report_diagnostic(&error, path, &source, errors, false)
+        }
+        Err(scarp::RunError::Output(error)) => write_output(Err(error), errors),
     }
 }
 
