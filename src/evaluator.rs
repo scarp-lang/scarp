@@ -305,12 +305,12 @@ impl Workspace {
                                 let address = integer as *const i64 as usize;
                                 let result = FixedInteger::new(ValueType::Usize, address as i128)
                                     .ok_or_else(|| {
-                                        Diagnostic::new(
-                                            DiagnosticKind::NativeUnsupported,
-                                            operand_span,
-                                            "address cannot be represented as usize",
-                                        )
-                                    })?;
+                                    Diagnostic::new(
+                                        DiagnosticKind::NativeUnsupported,
+                                        operand_span,
+                                        "address cannot be represented as usize",
+                                    )
+                                })?;
                                 values.push(Value::FixedInteger(result));
                                 continue;
                             }

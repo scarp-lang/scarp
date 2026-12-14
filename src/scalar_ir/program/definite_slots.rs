@@ -152,8 +152,7 @@ fn needs_slot(known: SlotSet, slot: usize, span: Span) -> Result<(), Diagnostic>
 
 fn needs_expression(known: SlotSet, expression: &ScalarExpressionIr) -> Result<(), Diagnostic> {
     for instruction in &expression.steps {
-        if let Operation::Load { slot, .. } | Operation::AddressOf { slot, .. } = instruction.kind
-        {
+        if let Operation::Load { slot, .. } | Operation::AddressOf { slot, .. } = instruction.kind {
             needs_slot(known, slot, instruction.span)?;
         }
     }

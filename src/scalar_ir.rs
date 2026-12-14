@@ -139,9 +139,7 @@ impl Operation {
             Self::Integer { dst, .. }
             | Self::Boolean { dst, .. }
             | Self::Load { dst, .. }
-            | Self::AddressOf { dst, .. } => {
-                ([Some(dst), None], [None, None], &[])
-            }
+            | Self::AddressOf { dst, .. } => ([Some(dst), None], [None, None], &[]),
             Self::Move { dst, src }
             | Self::FixedCast { dst, src }
             | Self::Unary { dst, src, .. } => ([Some(dst), None], [Some(src), None], &[]),
@@ -455,8 +453,8 @@ impl ScalarExpressionIr {
                             if !matches!(&nodes[operand].kind, ExpressionKind::Name(_)) {
                                 return Err(invalid(node.span));
                             }
-                            let logical = expression.slots[operand]
-                                .ok_or_else(|| invalid(node.span))?;
+                            let logical =
+                                expression.slots[operand].ok_or_else(|| invalid(node.span))?;
                             let (locals, _) = frame.ok_or_else(|| invalid(node.span))?;
                             let local = locals.get(logical).ok_or_else(|| invalid(node.span))?;
                             if local.len() != 1

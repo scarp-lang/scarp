@@ -41,13 +41,19 @@ fn default_execution_and_invalid_operands_are_rejected() {
             "bind x = 1; print(address_of(x + 1));",
             DiagnosticKind::CallArguments,
         ),
-        ("bind x = true; print(address_of(x));", DiagnosticKind::TypeMismatch),
+        (
+            "bind x = true; print(address_of(x));",
+            DiagnosticKind::TypeMismatch,
+        ),
         ("print(address_of());", DiagnosticKind::CallArguments),
         (
             "pure funcra f(x: integer) -> usize { return address_of(x); }",
             DiagnosticKind::ImpureFunction,
         ),
-        ("print(kernel_load64(0));", DiagnosticKind::NativeUnsupported),
+        (
+            "print(kernel_load64(0));",
+            DiagnosticKind::NativeUnsupported,
+        ),
     ] {
         assert!(
             matches!(run(source), Err(RunError::Diagnostic(error)) if error.kind == kind),
@@ -97,8 +103,7 @@ fn explicit_cli_mode_prints_an_address_but_default_execution_does_not() {
 
 #[test]
 fn parameters_and_shadowed_bindings_keep_separate_live_addresses() {
-    let output = run(
-        r#"
+    let output = run(r#"
         funcra inspect(value: integer) -> boolean {
             bind parameter_address = address_of(value);
             bind copy = value;
@@ -112,8 +117,7 @@ fn parameters_and_shadowed_bindings_keep_separate_live_addresses() {
         }
         print(outer == address_of(x));
         print(inspect(x));
-        "#,
-    )
+        "#)
     .unwrap();
     assert_eq!(output, "true\ntrue\ntrue\n");
 }

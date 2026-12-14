@@ -1037,7 +1037,11 @@ fn inspect_local_addresses(
     let source = match read_frontend_source(path) {
         Ok(source) => source,
         Err(error) => {
-            let _ = writeln!(errors, "error: could not read '{}': {error}", path.display());
+            let _ = writeln!(
+                errors,
+                "error: could not read '{}': {error}",
+                path.display()
+            );
             return 1;
         }
     };
