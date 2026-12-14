@@ -250,8 +250,8 @@ def main():
         address_probe.write_text(
             "funcra kernel() -> integer { "
             "var x = 42; bind first = address_of(x); x = 99; "
-            "bind y = 42; "
             "if first != address_of(x) { return 1; } "
+            "bind y = 99; "
             "if first == address_of(y) { return 2; } "
             "if first == to_usize(0) { return 3; } "
             "if (first % to_usize(8)) != to_usize(0) { return 4; } "
@@ -259,7 +259,7 @@ def main():
             encoding="utf-8",
         )
         outcome = boot_kernel(work / "address-of", compiler, loader, address_probe,
-                              code, variables, 0, KERNEL_PASSED)
+                              code, variables, 0)
         print(f"native local address identity: {outcome}", flush=True)
         for name, body, status in [
             ("unaligned", "return kernel_load64(1);", 9),

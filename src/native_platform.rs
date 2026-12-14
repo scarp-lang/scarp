@@ -73,7 +73,11 @@ pub(crate) enum NativeValueOp {
 impl NativeValueOp {
     pub(crate) const fn arity(self) -> usize {
         match self {
-            Self::AddressOf | Self::Load64 | Self::VolatileLoad(_) | Self::Map(_) | Self::DebugByte => 1,
+            Self::AddressOf
+            | Self::Load64
+            | Self::VolatileLoad(_)
+            | Self::Map(_)
+            | Self::DebugByte => 1,
             Self::Exchange64 | Self::VolatileStore(_) => 2,
             Self::CompareExchange64 | Self::MoveBytes | Self::CpuId => 3,
             Self::MapCount | Self::Timestamp | Self::ReadCr3 => 0,

@@ -466,8 +466,9 @@ fn native_address_of_is_limited_to_named_integer_kernel_bindings() {
             var x = 42;
             bind first = address_of(x);
             x = 99;
-            bind y = 42;
             if first != address_of(x) { return 1; }
+            // x has no remaining source reads, so ordinary packing could reuse its lane.
+            bind y = 99;
             if first == address_of(y) { return 2; }
             if first == to_usize(0) { return 3; }
             return 0;
@@ -505,10 +506,13 @@ fn native_address_of_is_limited_to_named_integer_kernel_bindings() {
             DiagnosticKind::CallArguments,
         ),
     ] {
-        assert!(matches!(
-            emit_pe32plus_uefi_kernel(LOADER, "boot", source, "kernel", 1000, 4096),
-            Err(UefiKernelError::Kernel(error)) if error.kind == kind
-        ), "{source}");
+        assert!(
+            matches!(
+                emit_pe32plus_uefi_kernel(LOADER, "boot", source, "kernel", 1000, 4096),
+                Err(UefiKernelError::Kernel(error)) if error.kind == kind
+            ),
+            "{source}"
+        );
     }
     assert_eq!(
         scarp::compile(source).unwrap_err().kind,

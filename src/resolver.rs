@@ -2076,7 +2076,7 @@ fn resolve_expression(
     } else {
         std::collections::BTreeMap::new()
     };
-    let mut slots = Vec::with_capacity(syntax.nodes().len());
+    let mut slots: Vec<Option<usize>> = Vec::with_capacity(syntax.nodes().len());
     let mut calls = Vec::with_capacity(syntax.nodes().len());
     let mut has_type_query = false;
     let mut types: Vec<SourceType> = Vec::with_capacity(syntax.nodes().len());
@@ -2449,8 +2449,10 @@ fn resolve_expression(
                             NativeIntrinsic::Value(op) => {
                                 if op == crate::native_platform::NativeValueOp::AddressOf {
                                     let operand = arguments[0].expression;
-                                    if !matches!(&syntax.nodes()[operand].kind, ExpressionKind::Name(_))
-                                        || slots[operand].is_none()
+                                    if !matches!(
+                                        &syntax.nodes()[operand].kind,
+                                        ExpressionKind::Name(_)
+                                    ) || slots[operand].is_none()
                                     {
                                         return Err(Diagnostic::new(
                                             DiagnosticKind::CallArguments,

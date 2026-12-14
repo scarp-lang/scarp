@@ -22,7 +22,9 @@ impl Access {
         let mut retired = SlotSet::empty();
         if let Some(expression) = op.expression() {
             for instruction in &expression.steps {
-                if let Operation::Load { slot, .. } | Operation::AddressOf { slot, .. } = instruction.kind {
+                if let Operation::Load { slot, .. } | Operation::AddressOf { slot, .. } =
+                    instruction.kind
+                {
                     reads.insert(group[slot]);
                 }
             }
@@ -77,9 +79,10 @@ impl LocalStorage {
         // bindings in a function with address-taking. Frame budgets still apply.
         if program.steps.iter().any(|step| {
             step.kind.expression().is_some_and(|expression| {
-                expression.steps.iter().any(|instruction| {
-                    matches!(instruction.kind, Operation::AddressOf { .. })
-                })
+                expression
+                    .steps
+                    .iter()
+                    .any(|instruction| matches!(instruction.kind, Operation::AddressOf { .. }))
             })
         }) {
             return Self {
