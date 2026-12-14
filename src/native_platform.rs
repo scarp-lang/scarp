@@ -8,12 +8,13 @@ pub(crate) enum NativeProfile {
     Firmware,
     Kernel,
     Linux,
+    Windows,
     LocalInspection,
 }
 
 impl NativeProfile {
     pub(crate) const fn native_addresses(self) -> bool {
-        matches!(self, Self::Linux | Self::Kernel)
+        matches!(self, Self::Linux | Self::Windows | Self::Kernel)
     }
 }
 

@@ -39,7 +39,7 @@ Commands:
   test [--json|--json=v2] [--list] [--require-tests] [--filter SUBSTRING] [directory]  Project tests
   bigint add|sub|mul|div|div-wide [options] <left> <right> <new-output>  Calculate with decimal files
   bigint encode|decode [options] <input> <new-output>  Convert a BigInt file
-  native-exe <target> ... -o <file>  Emit bounded x86-64 Linux, UEFI or kernel images
+  native-exe <target> ... -o <file>  Emit bounded x86-64 Linux, Windows, UEFI or kernel images
   native-object [--json] <target> <mode> ... -o <file>  Emit an experimental relocatable object
   inspect ast <file.srp>           Show the parsed syntax tree (development)
   inspect modules [--json] <file.srp|directory>  Inspect statically checked modules
@@ -74,7 +74,7 @@ Examples:
 
 The original run, check, tokens and modules commands remain available during
 migration. The old check command evaluates selected paths; it is not static-only
-verification. Experimental native-exe targets Linux and UEFI x86-64. Package management is unavailable.
+verification. Experimental native-exe targets Linux, Windows and UEFI x86-64. Package management is unavailable.
 ";
 
 const VERIFY_HELP: &str =
@@ -275,7 +275,7 @@ fn diagnose(output: &mut impl Write, errors: &mut impl Write, json: bool) -> u8 
         write_output(
             writeln!(
                 output,
-                "Scarp compiler: {version}\nHost: {os}/{arch}\nExecution: interpreter\nStatic verification: available\nModule inspection: available\nProject create/launch: available\nNative executable emission: experimental (Linux x86-64)\nPackage management: unavailable"
+                "Scarp compiler: {version}\nHost: {os}/{arch}\nExecution: interpreter\nStatic verification: available\nModule inspection: available\nProject create/launch: available\nNative executable emission: experimental (Linux and Windows x86-64)\nPackage management: unavailable"
             ),
             errors,
         )

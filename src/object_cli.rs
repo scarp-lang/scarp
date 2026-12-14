@@ -4,9 +4,10 @@ use scarp::diagnostics::{Diagnostic, Span};
 use scarp::native_object::{
     emit_elf64_bounded_integer_entry_with_layout, emit_elf64_linux_executable,
     emit_freestanding_function, emit_pe32plus_uefi_application, emit_pe32plus_uefi_kernel,
-    emit_x86_64_flat_entry, write_elf64_linux_executable_new, write_elf64_object_new,
-    write_flat_entry_new, write_pe32plus_uefi_application_new, FreestandingCallLayout,
-    FreestandingFunctionMode, FreestandingTarget, UefiKernelError,
+    emit_pe32plus_windows_executable, emit_x86_64_flat_entry, write_elf64_linux_executable_new,
+    write_elf64_object_new, write_flat_entry_new, write_pe32plus_uefi_application_new,
+    write_pe32plus_windows_executable_new, FreestandingCallLayout, FreestandingFunctionMode,
+    FreestandingTarget, UefiKernelError,
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -34,10 +35,11 @@ The -o destination must be new and its parent directory must exist.
 
 pub(super) const EXECUTABLE_HELP: &str = "Usage:
   scarp native-exe linux-x86_64 <max-work> <max-stack-bytes> <source.srp> -o <new-executable>
+  scarp native-exe windows-x86_64 <max-work> <max-stack-bytes> <source.srp> -o <new-executable.exe>
   scarp native-exe uefi-x86_64 <entry> <max-work> <max-stack-bytes> <source.srp> -o <new-app.efi>
   scarp native-exe uefi-kernel-x86_64 <loader-entry> <kernel-entry> <max-work> <max-stack-bytes> <loader.srp> <kernel.srp> -o <new-kernel.efi>
 
-The Linux ELF64 target uses a parameterless pure funcra main() -> integer.
+The Linux ELF64 and Windows PE32+ targets use a parameterless funcra main() -> integer.
 Results 0 through 125 become process exit statuses, other results yield 126,
 and checked runtime failures yield 128 plus their native status.
 
@@ -63,9 +65,10 @@ pub(super) fn run_executable(
             return run_kernel(rest, errors);
         }
     }
+    let windows = args.first().is_some_and(|target| target == "windows-x86_64");
     let (entry, work, stack, source, destination) = match args {
         [target, work, stack, source, flag, destination]
-            if target == "linux-x86_64" && flag == "-o" =>
+            if (target == "linux-x86_64" || target == "windows-x86_64") && flag == "-o" =>
         {
             (None, work, stack, source, destination)
         }
@@ -97,6 +100,7 @@ pub(super) fn run_executable(
         Some(entry) => {
             emit_pe32plus_uefi_application(&text, entry, work, stack).map(|app| app.image)
         }
+        None if windows => emit_pe32plus_windows_executable(&text, work, stack).map(|exe| exe.image),
         None => emit_elf64_linux_executable(&text, work, stack).map(|exe| exe.image),
     };
     let image = match image {
@@ -106,6 +110,8 @@ pub(super) fn run_executable(
     let destination = Path::new(destination);
     let written = if entry.is_some() {
         write_pe32plus_uefi_application_new(destination, &image)
+    } else if windows {
+        write_pe32plus_windows_executable_new(destination, &image)
     } else {
         write_elf64_linux_executable_new(destination, &image)
     };
