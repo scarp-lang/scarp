@@ -10,7 +10,9 @@ const OPTIONAL_HEADER: usize = PE_OFFSET + 24;
 const OPTIONAL_SIZE: usize = 240;
 const SECTION_TABLE: usize = OPTIONAL_HEADER + OPTIONAL_SIZE;
 const SECTION_HEADER_BYTES: usize = 40;
+const SECTION_COUNT: usize = 3;
 const HEADERS: usize = FILE_ALIGNMENT;
+const _: () = assert!(SECTION_TABLE + SECTION_COUNT * SECTION_HEADER_BYTES <= HEADERS);
 const TEXT_RVA: usize = SECTION_ALIGNMENT;
 const IMAGE_BASE: u64 = 0x0000_0001_4000_0000;
 
@@ -134,7 +136,7 @@ pub(super) fn image(machine: &[u8]) -> Result<Vec<u8>, Diagnostic> {
     u32at(&mut result, 0x3c, PE_OFFSET as u32)?;
     put(&mut result, PE_OFFSET, b"PE\0\0")?;
     u16at(&mut result, PE_OFFSET + 4, 0x8664)?; // AMD64
-    u16at(&mut result, PE_OFFSET + 6, 3)?;
+    u16at(&mut result, PE_OFFSET + 6, SECTION_COUNT as u16)?;
     u16at(&mut result, PE_OFFSET + 20, OPTIONAL_SIZE as u16)?;
     u16at(&mut result, PE_OFFSET + 22, 0x0022)?; // executable, large address aware
 
@@ -152,7 +154,7 @@ pub(super) fn image(machine: &[u8]) -> Result<Vec<u8>, Diagnostic> {
     u32at(optional, 56, relocation.next_rva()? as u32)?;
     u32at(optional, 60, HEADERS as u32)?;
     u16at(optional, 68, 3)?; // Windows console subsystem
-    u16at(optional, 70, 0x0140)?; // dynamic base, NX compatible
+    u16at(optional, 70, 0x0160)?; // high-entropy ASLR, dynamic base, NX compatible
     u64at(optional, 72, STACK_RESERVE)?;
     u64at(optional, 80, STACK_COMMIT)?;
     u64at(optional, 88, 1024 * 1024)?;

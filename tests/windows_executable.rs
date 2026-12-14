@@ -47,11 +47,14 @@ fn deterministic_pe_has_console_subsystem_and_bounded_imports() {
     let opt = pe + 24;
     assert_eq!(u16_at(b, opt), 0x20b);
     assert_eq!(u16_at(b, opt + 68), 3);
-    assert_eq!(u16_at(b, opt + 70), 0x0140);
+    assert_eq!(u16_at(b, opt + 70), 0x0160);
     let table = opt + 240;
     let text_rva = u32_at(b, table + 12);
     let text_raw = u32_at(b, table + 20) as usize;
     assert_eq!(u32_at(b, opt + 16), text_rva);
+    assert_eq!(u32_at(b, table + 36), 0x6000_0020);
+    assert_eq!(u32_at(b, table + 40 + 36), 0xc000_0040);
+    assert_eq!(u32_at(b, table + 80 + 36), 0x4200_0040);
     let import_rva = u32_at(b, table + 40 + 12);
     let import_raw = u32_at(b, table + 40 + 20) as usize;
     assert_eq!(u32_at(b, opt + 120), import_rva);
@@ -59,8 +62,22 @@ fn deterministic_pe_has_console_subsystem_and_bounded_imports() {
     let iat = u32_at(b, opt + 208);
     assert_eq!(iat, import_rva + 56);
     assert_eq!(u32_at(b, import_raw + 16), iat);
+    assert_eq!(u32_at(b, import_raw), import_rva + 40);
+    assert_eq!(u32_at(b, import_raw + 12), import_rva + 86);
+    assert_eq!(&b[import_raw + 20..import_raw + 40], &[0; 20]);
+    assert_eq!(u32_at(b, import_raw + 40), import_rva + 72);
+    assert_eq!(u32_at(b, import_raw + 56), import_rva + 72);
+    assert_eq!(&b[import_raw + 48..import_raw + 56], &[0; 8]);
+    assert_eq!(&b[import_raw + 64..import_raw + 72], &[0; 8]);
     assert_eq!(&b[import_raw + 74..import_raw + 86], b"ExitProcess\0");
     assert_eq!(&b[import_raw + 86..import_raw + 99], b"KERNEL32.dll\0");
+    let reloc_rva = u32_at(b, table + 80 + 12);
+    let reloc_raw = u32_at(b, table + 80 + 20) as usize;
+    assert_eq!(u32_at(b, opt + 152), reloc_rva);
+    assert_eq!(u32_at(b, opt + 156), 12);
+    assert_eq!(u32_at(b, reloc_raw), text_rva);
+    assert_eq!(u32_at(b, reloc_raw + 4), 12);
+    assert_eq!(&b[reloc_raw + 8..reloc_raw + 12], &[0; 4]);
     let displacement = u32_at(b, text_raw + 40) as i32;
     assert_eq!(
         i64::from(text_rva) + 44 + i64::from(displacement),
@@ -157,5 +174,52 @@ fn windows_process_exit_status_matches_checked_native_contract() {
         let output = std::process::Command::new(path).output().unwrap();
         assert_eq!(output.status.code(), Some(expected), "{source}");
         assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    }
+}
+
+#[test]
+fn exact_stack_budget_is_enforced_for_windows_image() {
+    let exe = emit_pe32plus_windows_executable(SOURCE, 1000, 4096).unwrap();
+    let required = exe.peak_stack_bytes;
+    assert_eq!(
+        exe,
+        emit_pe32plus_windows_executable(SOURCE, 1000, required).unwrap()
+    );
+    assert!(emit_pe32plus_windows_executable(SOURCE, 1000, required - 1).is_err());
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[test]
+fn windows_native_call_chain_and_work_meter_match_scalar_contract() {
+    let source = r#"
+        pure funcra sum(a: integer, b: integer, c: integer, d: integer,
+                        e: integer, f: integer, g: integer, h: integer) -> integer {
+            return a + b + c + d + e + f + g + h;
+        }
+        funcra main() -> integer {
+            var total = 0;
+            repeat 2 as i {
+                total += sum(i, 1, 2, 3, 4, 5, 6, 7);
+            }
+            return total;
+        }
+    "#;
+    let directory = std::env::temp_dir().join(format!("scarp-windows-abi-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(directory.clone());
+    for (work, expected) in [(1000, 57), (0, 132)] {
+        let artifact = emit_pe32plus_windows_executable(source, work, 4096).unwrap();
+        let path = directory.join(format!("work-{work}.exe"));
+        write_pe32plus_windows_executable_new(&path, &artifact.image).unwrap();
+        assert_eq!(
+            std::process::Command::new(path).status().unwrap().code(),
+            Some(expected)
+        );
     }
 }
