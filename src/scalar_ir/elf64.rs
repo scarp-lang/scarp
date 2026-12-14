@@ -182,20 +182,28 @@ impl Code {
         self.store_rax(index)
     }
 
-    /// MOV does not change arithmetic flags. Writing EAX zero-extends; C7
-    /// with REX.W sign-extends its immediate. All other values need imm64.
     fn integer_rax(&mut self, value: i64) -> Result<(), Diagnostic> {
+        self.compact_immediate(0, value as u64)
+    }
+
+    /// MOV does not change arithmetic flags. A 32-bit destination zero-extends;
+    /// C7 with REX.W sign-extends its immediate. Other values need imm64.
+    fn compact_immediate(&mut self, register: u8, value: u64) -> Result<(), Diagnostic> {
+        debug_assert!(register < 16);
         if self.compact_function {
             if let Ok(unsigned) = u32::try_from(value) {
-                self.push(&[0xb8])?; // mov eax, imm32
+                if register >= 8 {
+                    self.push(&[0x41])?; // REX.B
+                }
+                self.push(&[0xb8 + (register & 7)])?; // mov r32, imm32
                 return self.push(&unsigned.to_le_bytes());
             }
-            if let Ok(signed) = i32::try_from(value) {
-                self.push(&[0x48, 0xc7, 0xc0])?; // mov rax, sign-extended imm32
+            if let Ok(signed) = i32::try_from(value as i64) {
+                self.push(&[0x48 | (register >> 3), 0xc7, 0xc0 | (register & 7)])?;
                 return self.push(&signed.to_le_bytes());
             }
         }
-        self.immediate64(0, value as u64)
+        self.immediate64(register, value)
     }
 
     fn immediate64(&mut self, register: u8, value: u64) -> Result<(), Diagnostic> {

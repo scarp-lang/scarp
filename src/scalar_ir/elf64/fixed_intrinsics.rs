@@ -78,7 +78,7 @@ impl Code {
                 self.push(&[0x49, 0x31, 0xc8])?; // xor r8, rcx
             }
             self.push(&[0x49, 0xc1, 0xf8, 63])?; // sar r8, 63
-            self.immediate64(9, (i64::MAX >> padding) as u64)?;
+            self.compact_immediate(9, (i64::MAX >> padding) as u64)?;
             self.push(&[0x4d, 0x31, 0xc8]) // xor r8, r9
         } else {
             let endpoint = if op == BinaryOperator::Subtract {
@@ -86,7 +86,7 @@ impl Code {
             } else {
                 u64::MAX >> padding
             };
-            self.immediate64(8, endpoint)
+            self.compact_immediate(8, endpoint)
         }
     }
 
@@ -114,7 +114,7 @@ impl Code {
             Bits::LeadingZeros => {
                 self.push(&[0x48, 0x0f, 0xbd, 0xc8])?; // bsr rcx, rax
                 self.integer_rax(i64::from(width.bits - 1))?;
-                self.immediate64(2, u64::MAX)?;
+                self.compact_immediate(2, u64::MAX)?;
                 // BSR leaves RCX unspecified for zero. Replace it with -1
                 // while ZF is still valid so the count becomes the width.
                 self.push(&[0x48, 0x0f, 0x44, 0xca])?; // cmovz rcx, rdx
@@ -179,5 +179,75 @@ impl Code {
             self.push(&[0x48, 0x09, 0xc8])?; // or rax, rcx
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod encoding_tests {
+    use super::*;
+
+    #[test]
+    fn saturation_bounds_use_short_moves_only_in_compact_functions() {
+        for (width, op, register, expected) in [
+            (
+                IntegerWidth {
+                    bits: 8,
+                    signed: false,
+                },
+                BinaryOperator::Add,
+                8,
+                &[0x41, 0xb8, 0xff, 0, 0, 0][..],
+            ),
+            (
+                IntegerWidth {
+                    bits: 64,
+                    signed: false,
+                },
+                BinaryOperator::Multiply,
+                8,
+                &[0x49, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff][..],
+            ),
+            (
+                IntegerWidth {
+                    bits: 32,
+                    signed: true,
+                },
+                BinaryOperator::Add,
+                9,
+                &[0x41, 0xb9, 0xff, 0xff, 0xff, 0x7f][..],
+            ),
+        ] {
+            let mut compact = Code::new(1, true).unwrap();
+            let mut legacy = Code::new(1, false).unwrap();
+            compact.saturation_endpoint(op, width).unwrap();
+            legacy.saturation_endpoint(op, width).unwrap();
+            assert!(compact.data.windows(expected.len()).any(|w| w == expected));
+            let movabs = [0x49, 0xb8 + (register & 7)];
+            assert!(legacy.data.windows(movabs.len()).any(|w| w == movabs));
+            assert_eq!(legacy.data.len() - compact.data.len(), 10 - expected.len());
+        }
+    }
+
+    #[test]
+    fn leading_zero_sentinel_preserves_bsr_to_cmovz_flag_chain() {
+        for compact in [false, true] {
+            let width = IntegerWidth {
+                bits: 64,
+                signed: false,
+            };
+            let mut code = Code::new(1, compact).unwrap();
+            code.fixed_bits(Bits::LeadingZeros, width, Span::default())
+                .unwrap();
+            let mut expected = vec![0x48, 0x0f, 0xbd, 0xc8]; // bsr rcx, rax
+            if compact {
+                expected.extend([0xb8, 63, 0, 0, 0]); // mov eax, 63
+                expected.extend([0x48, 0xc7, 0xc2, 0xff, 0xff, 0xff, 0xff]);
+            } else {
+                expected.extend([0x48, 0xb8, 63, 0, 0, 0, 0, 0, 0, 0]);
+                expected.extend([0x48, 0xba, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+            }
+            expected.extend([0x48, 0x0f, 0x44, 0xca]); // cmovz rcx, rdx
+            assert!(code.data.windows(expected.len()).any(|w| w == expected));
+        }
     }
 }
