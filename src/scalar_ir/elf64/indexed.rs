@@ -7,7 +7,7 @@ const MAX_LANES: usize = super::super::aggregates::MAX_AGGREGATE_LANES;
 #[derive(Debug, PartialEq, Eq)]
 enum Dispatch {
     Linear,
-    Contiguous([u8; 4]),
+    Affine { base: i32, stride: i32 },
     Table,
 }
 
@@ -21,12 +21,19 @@ fn plan(homes: &[TemporaryHome]) -> Result<Dispatch, Diagnostic> {
         return Ok(Dispatch::Linear);
     }
     let base = stack_offset(*first)?;
-    let mut contiguous = true;
+    // Stack offsets are nonnegative i32 multiples of a slot, so their
+    // difference fits i32. Verify the progression without overflow.
+    let stride_bytes = stack_offset(tail[0])? - base;
+    let stride = stride_bytes / SLOT_BYTES;
+    let mut affine = true;
     let mut table = true;
     let mut linear_bytes = 0;
     for (lane, &home) in homes.iter().enumerate() {
         let offset = stack_offset(home)?;
-        contiguous &= base.checked_add(lane as i32 * SLOT_BYTES) == Some(offset);
+        affine &= stride_bytes
+            .checked_mul(lane as i32)
+            .and_then(|delta| base.checked_add(delta))
+            == Some(offset);
         table &= u16::try_from(offset).is_ok();
         // Compact RSP MOV plus CMP/CMOVE for every lane except the first.
         linear_bytes += match offset {
@@ -35,8 +42,8 @@ fn plan(homes: &[TemporaryHome]) -> Result<Dispatch, Diagnostic> {
             _ => 8,
         } + if lane == 0 { 0 } else { 8 };
     }
-    if contiguous {
-        Ok(Dispatch::Contiguous(base.to_le_bytes()))
+    if affine {
+        Ok(Dispatch::Affine { base, stride })
     } else if table && 17 + 2 * homes.len() < linear_bytes {
         Ok(Dispatch::Table)
     } else {
@@ -52,10 +59,18 @@ impl Code {
             return Err(failure());
         }
         match plan(homes)? {
-            Dispatch::Contiguous(base) => {
-                // mov rax, [rsp + rcx*8 + disp32]
-                self.push(&[0x48, 0x8b, 0x84, 0xcc])?;
-                self.push(&base)
+            Dispatch::Affine { stride: 0, .. } => self.load_temporary(homes[0], 0),
+            Dispatch::Affine { base, stride: 1 } => self.indexed_stack_load(base, 1),
+            Dispatch::Affine { base, stride } => {
+                // rdx = rcx * stride (in slots). Use signed 64-bit IMUL
+                // so reversed layouts address slots before the first lane.
+                if let Ok(short) = i8::try_from(stride) {
+                    self.push(&[0x48, 0x6b, 0xd1, short as u8])?;
+                } else {
+                    self.push(&[0x48, 0x69, 0xd1])?;
+                    self.push(&stride.to_le_bytes())?;
+                }
+                self.indexed_stack_load(base, 2)
             }
             Dispatch::Table => {
                 let mut offsets = [0; MAX_LANES * 2];
@@ -84,7 +99,7 @@ impl Code {
                     0x04,
                     0x14,
                     0xeb,
-                    u8::try_from(bytes).map_err(|_| failure())?,
+                    i8::try_from(bytes).map_err(|_| failure())? as u8,
                 ])?;
                 self.push(&offsets[..bytes])
             }
@@ -99,6 +114,19 @@ impl Code {
             }
         }
     }
+    // MOV RAX, [RSP + index*8 + signed displacement] with a mandatory SIB
+    // byte. The only callers supply RCX or RDX (never the no-index code).
+    fn indexed_stack_load(&mut self, base: i32, index: u8) -> Result<(), Diagnostic> {
+        let sib = 0xc4 | (index << 3);
+        if base == 0 {
+            return self.push(&[0x48, 0x8b, 0x04, sib]);
+        }
+        if let Ok(short) = i8::try_from(base) {
+            return self.push(&[0x48, 0x8b, 0x44, sib, short as u8]);
+        }
+        self.push(&[0x48, 0x8b, 0x84, sib])?;
+        self.push(&base.to_le_bytes())
+    }
 }
 
 #[cfg(test)]
@@ -109,10 +137,19 @@ mod tests {
     #[test]
     fn selects_dense_scattered_and_unsupported_homes() {
         assert_eq!(plan(&[Stack(0)]).unwrap(), Dispatch::Linear);
-        assert_eq!(plan(&[Stack(1), Stack(0)]).unwrap(), Dispatch::Linear);
+        assert_eq!(
+            plan(&[Stack(1), Stack(0)]).unwrap(),
+            Dispatch::Affine {
+                base: 8,
+                stride: -1
+            }
+        );
         assert_eq!(
             plan(&[Stack(12), Stack(13), Stack(14)]).unwrap(),
-            Dispatch::Contiguous(96i32.to_le_bytes())
+            Dispatch::Affine {
+                base: 96,
+                stride: 1
+            }
         );
         assert_eq!(
             plan(&[Stack(12), Stack(14), Stack(13)]).unwrap(),
@@ -130,8 +167,34 @@ mod tests {
     }
 
     #[test]
+    fn affine_operands_cover_short_large_and_negative_displacements() {
+        for (homes, expected) in [
+            ([Stack(0), Stack(1)], &[0x48, 0x8b, 0x04, 0xcc][..]),
+            ([Stack(15), Stack(16)], &[0x48, 0x8b, 0x44, 0xcc, 120][..]),
+            (
+                [Stack(16), Stack(17)],
+                &[0x48, 0x8b, 0x84, 0xcc, 128, 0, 0, 0][..],
+            ),
+            (
+                [Stack(2), Stack(0)],
+                &[0x48, 0x6b, 0xd1, 0xfe, 0x48, 0x8b, 0x44, 0xd4, 16][..],
+            ),
+            (
+                [Stack(0), Stack(128)],
+                &[0x48, 0x69, 0xd1, 128, 0, 0, 0, 0x48, 0x8b, 0x04, 0xd4][..],
+            ),
+        ] {
+            let mut code = Code::new(1, true).unwrap();
+            code.load_indexed_lane(&homes).unwrap();
+            assert_eq!(code.data, expected);
+        }
+    }
+
+    #[test]
     fn table_address_and_branch_skip_are_exact_at_maximum_width() {
-        let homes: Vec<_> = (0..MAX_LANES).rev().map(|i| Stack(511 + i)).collect();
+        let homes: Vec<_> = (0..MAX_LANES)
+            .map(|i| Stack(511 + (i * 13) % MAX_LANES))
+            .collect();
         let mut code = Code::new(1, true).unwrap();
         code.push(&[0x90]).unwrap(); // ensure addressing doesn't assume origin zero
         code.load_indexed_lane(&homes).unwrap();
