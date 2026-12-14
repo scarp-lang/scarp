@@ -4,6 +4,7 @@
 mod executable;
 mod fixed_intrinsics;
 mod fixed_width;
+mod indexed;
 mod layout;
 mod temporaries;
 mod uefi;
@@ -645,12 +646,12 @@ fn expression(
                 code.push(&[0x48, 0x83, 0xf9, elements.len() as u8])?; // cmp rcx, len
                 let span_id = code.record_failure_span(step.span)?;
                 code.branch_to_failure(Condition::AboveEqual, CHECKED_KERNEL_ARRAY_INDEX, span_id)?;
-                code.load_temporary(home(elements[0])?, 0)?;
-                for (position, &element) in elements.iter().enumerate().skip(1) {
-                    code.load_temporary(home(element)?, 2)?;
-                    code.push(&[0x48, 0x83, 0xf9, position as u8])?; // cmp rcx, position
-                    code.push(&[0x48, 0x0f, 0x44, 0xc2])?; // cmove rax, rdx
+                let mut homes = [TemporaryHome::R11; super::aggregates::MAX_AGGREGATE_LANES];
+                let homes = homes.get_mut(..elements.len()).ok_or_else(failure)?;
+                for (physical, &element) in homes.iter_mut().zip(elements) {
+                    *physical = home(element)?;
                 }
+                code.load_indexed_lane(homes)?;
                 code.store_temporary(home(dst)?)?;
             }
             Operation::Branch {
