@@ -1,8 +1,6 @@
 use scarp::{
     diagnostics::DiagnosticKind,
-    native_object::{
-        emit_pe32plus_windows_executable, write_pe32plus_windows_executable_new,
-    },
+    native_object::{emit_pe32plus_windows_executable, write_pe32plus_windows_executable_new},
 };
 
 const SOURCE: &str = r#"
@@ -34,7 +32,10 @@ fn u32_at(bytes: &[u8], offset: usize) -> u32 {
 #[test]
 fn deterministic_pe_has_console_subsystem_and_bounded_imports() {
     let exe = emit_pe32plus_windows_executable(SOURCE, 1000, 4096).unwrap();
-    assert_eq!(exe, emit_pe32plus_windows_executable(SOURCE, 1000, 4096).unwrap());
+    assert_eq!(
+        exe,
+        emit_pe32plus_windows_executable(SOURCE, 1000, 4096).unwrap()
+    );
     assert_eq!(exe.max_active_frames, 2);
     assert!(exe.peak_stack_bytes <= 4096);
     let b = &exe.image;
@@ -61,7 +62,10 @@ fn deterministic_pe_has_console_subsystem_and_bounded_imports() {
     assert_eq!(&b[import_raw + 74..import_raw + 86], b"ExitProcess\0");
     assert_eq!(&b[import_raw + 86..import_raw + 99], b"KERNEL32.dll\0");
     let displacement = u32_at(b, text_raw + 40) as i32;
-    assert_eq!(i64::from(text_rva) + 44 + i64::from(displacement), i64::from(iat));
+    assert_eq!(
+        i64::from(text_rva) + 44 + i64::from(displacement),
+        i64::from(iat)
+    );
 }
 
 #[test]
@@ -107,12 +111,20 @@ fn cli_emits_pe_and_preserves_existing_destination() {
     let first = build();
     assert!(first.status.success(), "{:?}", first.stderr);
     let bytes = std::fs::read(&target).unwrap();
-    assert_eq!(bytes, emit_pe32plus_windows_executable(SOURCE, 1000, 4096).unwrap().image);
+    assert_eq!(
+        bytes,
+        emit_pe32plus_windows_executable(SOURCE, 1000, 4096)
+            .unwrap()
+            .image
+    );
     assert!(!build().status.success());
     assert_eq!(std::fs::read(&target).unwrap(), bytes);
     assert!(write_pe32plus_windows_executable_new(directory.join("invalid.exe"), b"MZ").is_err());
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    assert_eq!(std::process::Command::new(&target).status().unwrap().code(), Some(0));
+    assert_eq!(
+        std::process::Command::new(&target).status().unwrap().code(),
+        Some(0)
+    );
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -131,7 +143,10 @@ fn windows_process_exit_status_matches_checked_native_contract() {
         ("pure funcra main() -> integer { return 42; }", 42),
         ("pure funcra main() -> integer { return -1; }", 126),
         ("pure funcra main() -> integer { return 126; }", 126),
-        ("pure funcra main() -> integer { var x = 0; return 1 / x; }", 130),
+        (
+            "pure funcra main() -> integer { var x = 0; return 1 / x; }",
+            130,
+        ),
     ]
     .into_iter()
     .enumerate()

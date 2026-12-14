@@ -3095,7 +3095,7 @@ fn check_native_intrinsic(
         )
         .with_help(
             if intrinsic == NativeIntrinsic::Value(NativeValueOp::AddressOf) {
-                "use explicit local address inspection or a compatible native Linux/kernel target"
+                "use explicit local address inspection or a compatible native Linux/Windows/kernel target"
             } else {
                 "use a compatible x86-64 UEFI firmware or kernel target"
             },

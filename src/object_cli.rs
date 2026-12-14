@@ -100,7 +100,9 @@ pub(super) fn run_executable(
         Some(entry) => {
             emit_pe32plus_uefi_application(&text, entry, work, stack).map(|app| app.image)
         }
-        None if windows => emit_pe32plus_windows_executable(&text, work, stack).map(|exe| exe.image),
+        None if windows => {
+            emit_pe32plus_windows_executable(&text, work, stack).map(|exe| exe.image)
+        }
         None => emit_elf64_linux_executable(&text, work, stack).map(|exe| exe.image),
     };
     let image = match image {
