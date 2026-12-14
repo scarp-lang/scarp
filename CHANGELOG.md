@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.8-alpha.4 - candidate under validation
+
+- Add `type_of(expression)` for statically typed, unevaluated operands, including specialized generic contexts.
+- Accept a leading UTF-8 BOM in Scarp project manifests.
+- Update checkout in the BigInt capacity workflow; this does not change compiler behavior.
+
 ## 0.0.8-alpha.3 - candidate under validation
 
 - Correct near-one sigmoid values and positive-shoulder GELU derivatives within tested ranges.
