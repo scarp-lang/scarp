@@ -1392,6 +1392,73 @@ mod encoding_tests {
     use super::*;
 
     #[test]
+    fn compact_immediates_round_trip_across_registers_and_encoding_boundaries() {
+        let mut compact = Code::new(1, true).unwrap();
+        let mut legacy = Code::new(1, false).unwrap();
+        let mut state = 0x7cd3_527f_5b80_21adu64;
+        for _ in 0..1024 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let offset = state & 0xffff;
+            for value in [
+                offset,
+                0x8000_0000 | offset,
+                0xffff_ffff - offset,
+                0x1_0000_0000 + offset,
+                0xffff_ffff_8000_0000 - 1 - offset,
+                0xffff_ffff_8000_0000 + offset,
+                u64::MAX - offset,
+                state,
+            ] {
+                for register in 0..16u8 {
+                    compact.data.clear();
+                    legacy.data.clear();
+                    compact.compact_immediate(register, value).unwrap();
+                    legacy.compact_immediate(register, value).unwrap();
+
+                    // Decode the actual emitted bytes with the architectural MOV
+                    // rules. No Rust copy of the emitter's signed-conversion test.
+                    for (bytes, enabled) in [(&compact.data, true), (&legacy.data, false)] {
+                        let (destination, loaded) = match bytes.as_slice() {
+                            [op, a, b, c, d] if (0xb8..=0xbf).contains(op) => {
+                                (op - 0xb8, u32::from_le_bytes([*a, *b, *c, *d]) as u64)
+                            }
+                            [0x41, op, a, b, c, d] if (0xb8..=0xbf).contains(op) => {
+                                (op - 0xb8 + 8, u32::from_le_bytes([*a, *b, *c, *d]) as u64)
+                            }
+                            [rex @ (0x48 | 0x49), 0xc7, modrm, a, b, c, d]
+                                if (0xc0..=0xc7).contains(modrm) =>
+                            {
+                                (
+                                    modrm - 0xc0 + (rex & 1) * 8,
+                                    i32::from_le_bytes([*a, *b, *c, *d]) as i64 as u64,
+                                )
+                            }
+                            [rex @ (0x48 | 0x49), op, rest @ ..]
+                                if (0xb8..=0xbf).contains(op) && rest.len() == 8 =>
+                            {
+                                (
+                                    op - 0xb8 + (rex & 1) * 8,
+                                    u64::from_le_bytes(rest.try_into().unwrap()),
+                                )
+                            }
+                            _ => panic!("not a single register MOV: {bytes:02x?}"),
+                        };
+                        assert_eq!((destination, loaded), (register, value));
+                        let shortest = match value {
+                            0..=0xffff_ffff => 5 + usize::from(register >= 8),
+                            0xffff_ffff_8000_0000..=u64::MAX => 7,
+                            _ => 10,
+                        };
+                        assert_eq!(bytes.len(), if enabled { shortest } else { 10 });
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn compact_prologue_probes_all_full_pages_and_restores_the_entire_frame() {
         let mut code = Code::new(0, true).unwrap();
         let size = 2 * STACK_PROBE_INTERVAL + 24;
