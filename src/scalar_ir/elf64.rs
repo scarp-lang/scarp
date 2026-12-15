@@ -30,7 +30,7 @@ use crate::{
         CHECKED_KERNEL_INTEGER_OVERFLOW, CHECKED_KERNEL_INVALID_SHIFT, CHECKED_KERNEL_REPEAT_COUNT,
         CHECKED_KERNEL_WORK_LIMIT,
     },
-    native_platform::{NativeIntrinsic, NativeProfile, NativeStatement},
+    native_platform::{NativeIntrinsic, NativeProfile, NativeStatement, NativeValueOp},
 };
 use std::borrow::Cow;
 

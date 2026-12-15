@@ -475,8 +475,14 @@ fn native_linux_cpuid_returns_cpu_leaf_and_preserves_rbx() {
         emit_elf64_linux_executable(source, 1000, 4096).unwrap(),
     );
     assert!(compiled.image.windows(2).any(|bytes| bytes == [0x0f, 0xa2]));
-    assert!(compiled.image.windows(3).any(|bytes| bytes == [0x49, 0x89, 0xd9]));
-    assert!(compiled.image.windows(3).any(|bytes| bytes == [0x4c, 0x89, 0xcb]));
+    assert!(compiled
+        .image
+        .windows(3)
+        .any(|bytes| bytes == [0x49, 0x89, 0xd9]));
+    assert!(compiled
+        .image
+        .windows(3)
+        .any(|bytes| bytes == [0x4c, 0x89, 0xcb]));
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {

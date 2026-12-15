@@ -269,7 +269,10 @@ fn native_windows_cpuid_returns_cpu_leaf_and_preserves_rbx() {
         let executable = directory.join("cpuid.exe");
         write_pe32plus_windows_executable_new(&executable, &compiled.image).unwrap();
         assert_eq!(
-            std::process::Command::new(executable).status().unwrap().code(),
+            std::process::Command::new(executable)
+                .status()
+                .unwrap()
+                .code(),
             Some(0),
         );
     }
