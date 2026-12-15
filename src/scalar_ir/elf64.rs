@@ -156,6 +156,7 @@ impl Code {
             TemporaryHome::Stack(slot) => self.stack_operand(0x8b, register, slot_offset(slot)?),
             TemporaryHome::R11 => self.move_register(register, TEMPORARY_REGISTER),
             TemporaryHome::R9 => self.move_register(register, 9),
+            TemporaryHome::R8 => self.move_register(register, 8),
         }
     }
 
@@ -164,6 +165,7 @@ impl Code {
             TemporaryHome::Stack(slot) => self.store_rax(slot),
             TemporaryHome::R11 => self.move_register(TEMPORARY_REGISTER, 0),
             TemporaryHome::R9 => self.move_register(9, 0),
+            TemporaryHome::R8 => self.move_register(8, 0),
         }
     }
 
@@ -549,7 +551,7 @@ fn expression(
         };
         match home {
             TemporaryHome::Stack(slot) => Ok(TemporaryHome::Stack(slots.temporary(slot)?)),
-            TemporaryHome::R11 | TemporaryHome::R9 => Ok(home),
+            TemporaryHome::R11 | TemporaryHome::R9 | TemporaryHome::R8 => Ok(home),
         }
     };
     for step in &expr.steps {

@@ -692,6 +692,26 @@ int main(int argc, char **argv) {{
         assert_eq!(row, ((input + 2) * (input - 3), 0, 0));
     }
 
+    // A deeper expression simultaneously needs three register homes.
+    // Verify execution and the actual R8 physical-register encoding.
+    let deep = "pure funcra f(n: integer) -> integer {
+        return ((n + 2) * (n - 3)) + ((n + 4) * (n - 5));
+    }";
+    let artifact = emit_elf64_bounded_integer_entry(deep, "f", 100).unwrap();
+    let bytes = &artifact.object;
+    let read = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
+    let header = read(40) + 64;
+    let start = read(header + 24);
+    let code = &bytes[start..start + read(header + 32)];
+    assert!(
+        code.windows(3).any(|bytes| bytes == [0x49, 0x89, 0xc0]),
+        "expected an R8 temporary in the emitted native code",
+    );
+    for input in [-10, -3, -1, 0, 1, 3, 7, 25] {
+        let expected = ((input + 2) * (input - 3)) + ((input + 4) * (input - 5));
+        assert_eq!(invoke(&artifact, 1, &[input]), [(expected, 0, 0)]);
+    }
+
     check_integer_constraint_specializations(invoke);
     check_recursive_execution(invoke);
 }

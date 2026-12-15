@@ -9,6 +9,7 @@ pub(super) struct TemporaryLayout {
     count: usize,
     r11: Option<usize>,
     r9: Option<usize>,
+    r8: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,13 +17,14 @@ pub(super) enum TemporaryHome {
     Stack(usize),
     R11,
     R9,
+    R8,
 }
 
 impl TemporaryHome {
     pub(super) fn stack_slot(self) -> Result<usize, Diagnostic> {
         match self {
             Self::Stack(slot) => Ok(slot),
-            Self::R11 | Self::R9 => Err(failure()),
+            Self::R11 | Self::R9 | Self::R8 => Err(failure()),
         }
     }
 }
@@ -162,6 +164,7 @@ impl TemporaryLayout {
             count,
             r11: None,
             r9: None,
+            r8: None,
         })
     }
 
@@ -274,6 +277,7 @@ impl TemporaryLayout {
             count,
             r11: None,
             r9: None,
+            r8: None,
         })
     }
 
@@ -284,6 +288,7 @@ impl TemporaryLayout {
     pub(super) fn allocate_registers(&mut self, expression: &ScalarExpressionIr) {
         self.r11 = None;
         self.r9 = None;
+        self.r8 = None;
         if self.count == 0 {
             return;
         }
@@ -319,6 +324,15 @@ impl TemporaryLayout {
         }
         blocked.insert(first);
         self.r9 = blocked.first_free().filter(|&slot| slot < self.count);
+        if let Some(second) = self.r9 {
+            blocked.insert(second);
+            // One extra volatile ABI register can hold a third temporary
+            // without requiring callee-saved prologue/epilogue changes.
+            // The same conservative operation whitelist protects R8 and R9.
+            if self.count >= 4 {
+                self.r8 = blocked.first_free().filter(|&slot| slot < self.count);
+            }
+        }
     }
 
     fn call_blocked_slots(&self, expression: &ScalarExpressionIr) -> Option<RegisterSet> {
@@ -389,7 +403,10 @@ impl TemporaryLayout {
     }
 
     pub(super) fn count(&self) -> usize {
-        self.count - usize::from(self.r11.is_some()) - usize::from(self.r9.is_some())
+        self.count
+            - usize::from(self.r11.is_some())
+            - usize::from(self.r9.is_some())
+            - usize::from(self.r8.is_some())
     }
 
     fn slot(&self, register: usize) -> Result<usize, Diagnostic> {
@@ -408,8 +425,12 @@ impl TemporaryLayout {
         if self.r9 == Some(slot) {
             return Ok(TemporaryHome::R9);
         }
+        if self.r8 == Some(slot) {
+            return Ok(TemporaryHome::R8);
+        }
         let removed = usize::from(self.r11.is_some_and(|promoted| promoted < slot))
-            + usize::from(self.r9.is_some_and(|promoted| promoted < slot));
+            + usize::from(self.r9.is_some_and(|promoted| promoted < slot))
+            + usize::from(self.r8.is_some_and(|promoted| promoted < slot));
         Ok(TemporaryHome::Stack(slot - removed))
     }
 }
@@ -491,10 +512,12 @@ mod tests {
             expression("pure funcra f(x: integer) -> integer { return (x + 2) * (x - 3); }");
         let mut layout = plan(&expression).unwrap();
         layout.allocate_registers(&expression);
-        assert_eq!(layout.count(), 2);
+        assert_eq!(layout.count(), 1);
         assert_eq!(layout.home(0).unwrap(), TemporaryHome::R11);
         assert!((0..expression.registers.len())
             .any(|register| layout.home(register).ok() == Some(TemporaryHome::R9)));
+        assert!((0..expression.registers.len())
+            .any(|register| layout.home(register).ok() == Some(TemporaryHome::R8)));
         for step in expression.steps {
             if let Operation::Binary {
                 dst, left, right, ..
