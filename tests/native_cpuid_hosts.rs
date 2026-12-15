@@ -1,9 +1,7 @@
 //! Native x86 CPUID qualification on Linux and Windows executable images.
 //! This dedicated test target avoids touching unrelated platform test suites.
 
-use scarp::native_object::{
-    emit_elf64_linux_executable, emit_pe32plus_windows_executable,
-};
+use scarp::native_object::{emit_elf64_linux_executable, emit_pe32plus_windows_executable};
 
 fn u32_at(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
