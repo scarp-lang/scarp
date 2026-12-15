@@ -579,8 +579,12 @@ fn expression(
                 code.store_temporary(home(dst)?)?;
             }
             Operation::Move { dst, src } => {
-                code.load_temporary(home(src)?, 0)?;
-                code.store_temporary(home(dst)?)?;
+                let source = home(src)?;
+                let target = home(dst)?;
+                if source != target {
+                    code.load_temporary(source, 0)?;
+                    code.store_temporary(target)?;
+                }
             }
             Operation::FixedCast { dst, src } if code.metered => {
                 let from =

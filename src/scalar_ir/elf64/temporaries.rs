@@ -50,6 +50,10 @@ impl RegisterSet {
         self.0[register / 64] &= !(1 << (register % 64));
     }
 
+    fn contains(self, register: usize) -> bool {
+        self.0[register / 64] & (1 << (register % 64)) != 0
+    }
+
     fn union(&mut self, other: Self) {
         for (word, other_word) in self.0.iter_mut().zip(other.0) {
             *word |= other_word;
@@ -149,6 +153,21 @@ impl TemporaryLayout {
                 active.remove(&(last, slot));
                 available.insert(slot);
             }
+            // A dead source may pass its physical home directly to a Move
+            // destination. All other instructions retain conservative
+            // read/write overlap, even when their input dies at dispatch.
+            if let Operation::Move { dst, src } = expression.steps[interval.first].kind {
+                if dst == interval.register && src != dst {
+                    let source_slot = slots[src];
+                    if source_slot != usize::MAX
+                        && active.remove(&(interval.first, source_slot))
+                    {
+                        slots[interval.register] = source_slot;
+                        active.insert((interval.last, source_slot));
+                        continue;
+                    }
+                }
+            }
             let slot = if let Some(slot) = available.pop_first() {
                 slot
             } else {
@@ -212,6 +231,10 @@ impl TemporaryLayout {
 
             let (writes, reads, arguments) = step.kind.register_accesses();
             let inputs = reads.into_iter().flatten().chain(arguments.iter().copied());
+            let coalescible_source = match step.kind {
+                Operation::Move { src, .. } if !outgoing.contains(src) => Some(src),
+                _ => None,
+            };
             for dst in writes.into_iter().flatten() {
                 written.insert(dst);
                 outgoing.remove(dst);
@@ -221,7 +244,10 @@ impl TemporaryLayout {
                 // Keep the two destinations and all operands separate at dispatch.
                 let mut neighbors = outgoing;
                 for src in inputs.clone().chain(writes.into_iter().flatten()) {
-                    if src != dst {
+                    // A Move reads before writing. If the old source is
+                    // dead on every successor, its storage can become the
+                    // destination's without corrupting a live value.
+                    if src != dst && Some(src) != coalescible_source {
                         neighbors.insert(src);
                     }
                 }
@@ -528,6 +554,73 @@ mod tests {
                 assert_ne!(layout.home(left).unwrap(), layout.home(right).unwrap());
             }
         }
+    }
+
+    #[test]
+    fn dead_move_sources_reuse_physical_slots() {
+        let ir = straight_line_calls(
+            vec![
+                Operation::Integer { dst: 0, value: 7 },
+                Operation::Move { dst: 1, src: 0 },
+                Operation::Move { dst: 2, src: 1 },
+            ],
+            2,
+        );
+        let layout = plan(&ir).unwrap();
+        assert_eq!(layout.count(), 1);
+        assert_eq!(layout.slot(0), layout.slot(1));
+        assert_eq!(layout.slot(1), layout.slot(2));
+        let mut allocated = plan(&ir).unwrap();
+        allocated.allocate_registers(&ir);
+        assert_eq!(allocated.count(), 0);
+        assert_eq!(allocated.home(0).unwrap(), TemporaryHome::R11);
+        assert_eq!(allocated.home(2).unwrap(), TemporaryHome::R11);
+    }
+
+    #[test]
+    fn live_move_sources_must_not_alias_their_destinations() {
+        let ir = straight_line_calls(
+            vec![
+                Operation::Integer { dst: 0, value: 7 },
+                Operation::Move { dst: 1, src: 0 },
+                Operation::Binary {
+                    dst: 2,
+                    left: 0,
+                    right: 1,
+                    op: crate::ast::BinaryOperator::Add,
+                },
+            ],
+            2,
+        );
+        let layout = plan(&ir).unwrap();
+        assert_ne!(layout.slot(0), layout.slot(1));
+    }
+
+    #[test]
+    fn conditional_move_coalescing_respects_successor_liveness() {
+        let mut ir = straight_line_calls(
+            vec![
+                Operation::Boolean {
+                    dst: 0,
+                    value: true,
+                },
+                Operation::Integer { dst: 1, value: 7 },
+                Operation::Branch {
+                    condition: 0,
+                    when_true: true,
+                    target: 5,
+                },
+                Operation::Move { dst: 2, src: 1 },
+                Operation::Jump { target: 6 },
+                Operation::Move { dst: 2, src: 1 },
+                Operation::Move { dst: 3, src: 2 },
+            ],
+            3,
+        );
+        ir.registers[0] = ValueType::Boolean;
+        let layout = plan(&ir).unwrap();
+        assert_eq!(layout.slot(2), layout.slot(3));
+        assert_ne!(layout.slot(0), layout.slot(1));
     }
 
     fn straight_line_calls(operations: Vec<Operation>, root: usize) -> ScalarExpressionIr {
