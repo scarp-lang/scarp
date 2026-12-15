@@ -160,7 +160,7 @@ impl NativeIntrinsic {
                 (self, profile),
                 (
                     Self::Statement(NativeStatement::Pause),
-                    NativeProfile::Firmware
+                    NativeProfile::Firmware | NativeProfile::Linux | NativeProfile::Windows
                 )
             )
     }

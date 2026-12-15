@@ -453,3 +453,32 @@ fn native_local_addresses_preserve_identity_and_distinct_storage() {
     write_elf64_linux_executable_new(&path, &image.image).unwrap();
     assert_eq!(Command::new(path).status().unwrap().code(), Some(0));
 }
+
+#[test]
+fn x86_pause_emits_native_linux_instruction_without_a_runtime_library() {
+    let source = "funcra main() -> integer {
+        repeat 3 as step { x86_pause(); }
+        return 7;
+    }";
+    let compiled = emit_elf64_linux_executable(source, 1000, 4096).unwrap();
+    assert_eq!(
+        compiled,
+        emit_elf64_linux_executable(source, 1000, 4096).unwrap(),
+    );
+    assert!(
+        compiled.image.windows(2).any(|bytes| bytes == [0xf3, 0x90]),
+        "the standalone ELF must contain the x86 PAUSE encoding",
+    );
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use scarp::native_object::write_elf64_linux_executable_new;
+        let directory = NativeProcessTest::new("native-pause");
+        let binary = directory.path.join("pause");
+        write_elf64_linux_executable_new(&binary, &compiled.image).unwrap();
+        assert_eq!(
+            std::process::Command::new(binary).status().unwrap().code(),
+            Some(7)
+        );
+    }
+}
