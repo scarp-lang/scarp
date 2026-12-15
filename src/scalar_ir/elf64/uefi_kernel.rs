@@ -65,7 +65,8 @@ impl Code {
                 // memory value, making the next iteration retry correctly.
                 // This is lock-free but may retry under sustained contention.
                 self.guard_scratch_cell(RegionWidth::Qword, span)?;
-                self.move_register(8, 0)?; // mov r8, rax
+                // Preserve the bitwise operand while RAX holds the expected value.
+                self.move_register(8, 0)?;
                 // Load the initial observed value before the retry loop.
                 self.push(&[0x49, 0x8b, 0x04, 0x0f])?;
                 // Retry begins at mov rdx, rax; all branches are local.
