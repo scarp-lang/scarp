@@ -1,0 +1,79 @@
+name: Atomic bitwise kernel qualification
+
+on:
+  push:
+    branches: [feature/native-kernel-atomic-bitops64]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: atomic-bitops-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  stable:
+    name: Atomic bitops / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Compiler lint
+        run: cargo clippy --locked --offline --all-targets --all-features -- -D warnings
+      - name: Native kernel ABI and image tests
+        run: cargo test --locked --offline --test uefi_application
+      - name: Full compiler regression
+        run: cargo test --locked --offline --no-fail-fast
+
+  qemu:
+    name: QEMU atomic bitwise boot and guards
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+      - name: Install QEMU and UEFI firmware
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends grub-pc-bin grub-common xorriso mtools qemu-system-x86 ovmf
+      - name: Execute bare-metal boot test
+        run: python3 experiments/bare-metal/uefi-smoke.py
+
+  msrv:
+    name: Atomic bitops Rust 1.74 / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.74.0
+      - name: Native kernel ABI
+        run: cargo test --locked --offline --test uefi_application
