@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 pub(super) struct TemporaryLayout {
     slots: Vec<usize>,
     count: usize,
-    r11: bool,
+    r11: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,7 +158,7 @@ impl TemporaryLayout {
         Ok(Self {
             slots,
             count,
-            r11: false,
+            r11: None,
         })
     }
 
@@ -269,34 +269,61 @@ impl TemporaryLayout {
         Ok(Self {
             slots,
             count,
-            r11: false,
+            r11: None,
         })
     }
 
-    /// Move slot zero's noninterfering lifetimes into caller-saved R11.
-    /// Scalar operations use RAX, RCX, RDX and the R10 meter. The emitter
-    /// hands the root back in RAX, so R11 is dead at statement boundaries.
+    /// Promote one noninterfering stack-slot group into caller-saved R11.
+    /// Call operands and results remain stack-backed because the call emitter
+    /// uses stack-only homes and recursive depth preparation clobbers R11.
+    /// Values live across a call must also remain stack-backed. Branching
+    /// expressions retain their existing conservative all-stack layout.
     pub(super) fn allocate_r11(&mut self, expression: &ScalarExpressionIr) {
-        self.r11 = self.count != 0
-            && expression.steps.iter().all(|step| match step.kind {
-                Operation::Call { .. } | Operation::Branch { .. } | Operation::Jump { .. } => false,
-                Operation::Work
-                | Operation::Integer { .. }
-                | Operation::Boolean { .. }
-                | Operation::Load { .. }
-                | Operation::AddressOf { .. }
-                | Operation::Move { .. }
-                | Operation::FixedCast { .. }
-                | Operation::FixedIntrinsic { .. }
-                | Operation::Unary { .. }
-                | Operation::Binary { .. }
-                | Operation::Index { .. }
-                | Operation::Native { .. } => true,
-            });
+        self.r11 = None;
+        if self.count == 0
+            || expression.steps.iter().any(|step| {
+                matches!(step.kind, Operation::Branch { .. } | Operation::Jump { .. })
+            })
+        {
+            return;
+        }
+
+        let mut live = RegisterSet::EMPTY;
+        let mut blocked = RegisterSet::EMPTY;
+        for register in expression.results() {
+            live.insert(register);
+        }
+        for step in expression.steps.iter().rev() {
+            let (writes, reads, arguments) = step.kind.register_accesses();
+            // Kill definitions before testing the call boundary: the newly
+            // defined result is not a value surviving the call itself.
+            for dst in writes.into_iter().flatten() {
+                live.remove(dst);
+            }
+            let inputs = reads.into_iter().flatten().chain(arguments.iter().copied());
+            if matches!(step.kind, Operation::Call { .. }) {
+                // Block entire physical slot groups, not only virtual values.
+                // A different lifetime sharing the slot must not promote it.
+                for register in live
+                    .members()
+                    .chain(inputs.clone())
+                    .chain(writes.into_iter().flatten())
+                {
+                    let Ok(slot) = self.slot(register) else {
+                        return;
+                    };
+                    blocked.insert(slot);
+                }
+            }
+            for src in inputs {
+                live.insert(src);
+            }
+        }
+        self.r11 = blocked.first_free().filter(|&slot| slot < self.count);
     }
 
     pub(super) fn count(&self) -> usize {
-        self.count - usize::from(self.r11)
+        self.count - usize::from(self.r11.is_some())
     }
 
     fn slot(&self, register: usize) -> Result<usize, Diagnostic> {
@@ -309,10 +336,10 @@ impl TemporaryLayout {
 
     pub(super) fn home(&self, register: usize) -> Result<TemporaryHome, Diagnostic> {
         let slot = self.slot(register)?;
-        Ok(match (self.r11, slot) {
-            (true, 0) => TemporaryHome::R11,
-            (true, slot) => TemporaryHome::Stack(slot - 1),
-            (false, slot) => TemporaryHome::Stack(slot),
+        Ok(match self.r11 {
+            Some(promoted) if slot == promoted => TemporaryHome::R11,
+            Some(promoted) if slot > promoted => TemporaryHome::Stack(slot - 1),
+            _ => TemporaryHome::Stack(slot),
         })
     }
 }
@@ -405,6 +432,118 @@ mod tests {
                 assert_ne!(layout.home(left).unwrap(), layout.home(right).unwrap());
             }
         }
+    }
+
+    fn straight_line_calls(operations: Vec<Operation>, root: usize) -> ScalarExpressionIr {
+        ScalarExpressionIr {
+            registers: vec![ValueType::Integer; root + 1],
+            slots: Vec::new(),
+            root,
+            result_width: 1,
+            steps: operations
+                .into_iter()
+                .map(|kind| Instruction {
+                    kind,
+                    span: Span::default(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn call_aware_allocation_can_promote_a_nonzero_slot() {
+        let ir = straight_line_calls(
+            vec![
+                Operation::Integer { dst: 0, value: 7 },
+                Operation::Call {
+                    dst: 1,
+                    callee: 0,
+                    arguments: vec![0],
+                },
+                Operation::Integer { dst: 2, value: 5 },
+                Operation::Binary {
+                    dst: 3,
+                    left: 1,
+                    right: 2,
+                    op: crate::ast::BinaryOperator::Add,
+                },
+            ],
+            3,
+        );
+        let mut layout = TemporaryLayout::plan_verified(&ir).unwrap();
+        assert_eq!(layout.count(), 3);
+        layout.allocate_r11(&ir);
+        assert_eq!(layout.count(), 2);
+        assert_eq!(layout.home(0).unwrap(), TemporaryHome::Stack(0));
+        assert_eq!(layout.home(1).unwrap(), TemporaryHome::Stack(1));
+        assert_eq!(layout.home(2).unwrap(), TemporaryHome::Stack(0));
+        assert_eq!(layout.home(3).unwrap(), TemporaryHome::R11);
+        layout.allocate_r11(&ir);
+        assert_eq!(layout.count(), 2);
+    }
+
+    #[test]
+    fn call_aware_allocation_preserves_values_live_across_call() {
+        let ir = straight_line_calls(
+            vec![
+                Operation::Integer { dst: 0, value: 7 },
+                Operation::Integer { dst: 1, value: 5 },
+                Operation::Call {
+                    dst: 2,
+                    callee: 0,
+                    arguments: vec![1],
+                },
+                Operation::Binary {
+                    dst: 3,
+                    left: 0,
+                    right: 2,
+                    op: crate::ast::BinaryOperator::Add,
+                },
+            ],
+            3,
+        );
+        let mut layout = TemporaryLayout::plan_verified(&ir).unwrap();
+        assert_eq!(layout.count(), 3);
+        layout.allocate_r11(&ir);
+        // Every slot group contains a call operand, result or survivor.
+        assert_eq!(layout.count(), 3);
+        for register in 0..4 {
+            assert!(matches!(
+                layout.home(register).unwrap(),
+                TemporaryHome::Stack(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn multiple_calls_accumulate_slot_restrictions() {
+        let ir = straight_line_calls(
+            vec![
+                Operation::Call {
+                    dst: 0,
+                    callee: 0,
+                    arguments: vec![],
+                },
+                Operation::Call {
+                    dst: 1,
+                    callee: 0,
+                    arguments: vec![],
+                },
+                Operation::Binary {
+                    dst: 2,
+                    left: 0,
+                    right: 1,
+                    op: crate::ast::BinaryOperator::Add,
+                },
+            ],
+            2,
+        );
+        let mut layout = TemporaryLayout::plan_verified(&ir).unwrap();
+        layout.allocate_r11(&ir);
+        assert_eq!(layout.count(), 2);
+        assert_eq!(layout.home(0).unwrap(), TemporaryHome::Stack(0));
+        assert_eq!(layout.home(1).unwrap(), TemporaryHome::Stack(1));
+        assert_eq!(layout.home(2).unwrap(), TemporaryHome::R11);
     }
 
     #[test]
