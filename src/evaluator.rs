@@ -5,6 +5,7 @@ use crate::{
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     input::IoBuiltin,
     limits::Budget,
+    native_platform::{NativeIntrinsic, NativeValueOp},
     numeric::{
         self,
         source_tensor::{self, TensorCall},
@@ -16,8 +17,8 @@ use crate::{
     },
     types::{SourceType, MAX_LIST_LENGTH, MAX_MAP_ENTRIES},
     value::{
-        finite_number, key_compare, key_work, type_mismatch, ArrayValue, ListValue, MapValue,
-        RecordValue, TupleValue, Value, ValueType, VariantValue,
+        finite_number, key_compare, key_work, type_mismatch, ArrayValue, FixedInteger, ListValue,
+        MapValue, RecordValue, TupleValue, Value, ValueType, VariantValue,
     },
 };
 
@@ -275,6 +276,42 @@ impl Workspace {
                                         None,
                                     )?);
                                 }
+                                continue;
+                            }
+                            if matches!(
+                                expression.calls[index],
+                                Some(ResolvedCall::Native(NativeIntrinsic::Value(
+                                    NativeValueOp::AddressOf
+                                )))
+                            ) {
+                                let [argument] = arguments.as_slice() else {
+                                    unreachable!("resolved address operand");
+                                };
+                                let operand = argument.expression;
+                                let operand_span = expression.syntax.nodes()[operand].span;
+                                // Observe the integer payload in the original live binding,
+                                // not a cloned Value or a formatted temporary.
+                                budget.charge(1, operand_span)?;
+                                budget.charge(1, node.span)?;
+                                let Some(Value::Integer(integer)) = expression.slots[operand]
+                                    .and_then(|slot| environment.get(slot))
+                                else {
+                                    return Err(Diagnostic::new(
+                                        DiagnosticKind::NativeUnsupported,
+                                        operand_span,
+                                        "address_of requires a live integer binding",
+                                    ));
+                                };
+                                let address = integer as *const i64 as usize;
+                                let result = FixedInteger::new(ValueType::Usize, address as i128)
+                                    .ok_or_else(|| {
+                                    Diagnostic::new(
+                                        DiagnosticKind::NativeUnsupported,
+                                        operand_span,
+                                        "address cannot be represented as usize",
+                                    )
+                                })?;
+                                values.push(Value::FixedInteger(result));
                                 continue;
                             }
                             tasks.push(match &expression.calls[index] {

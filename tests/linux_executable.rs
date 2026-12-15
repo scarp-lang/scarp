@@ -421,3 +421,35 @@ fn linux_process_results_match_interpreter_and_checked_failures() {
     );
     assert_eq!(fs::read(&binary).unwrap(), bytes);
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn native_local_addresses_preserve_identity_and_distinct_storage() {
+    use scarp::native_object::write_elf64_linux_executable_new;
+    use std::process::Command;
+
+    let source = r#"
+        funcra check_parameter(value: integer) -> integer {
+            bind duplicate = value;
+            if address_of(value) == address_of(duplicate) { return 5; }
+            return 0;
+        }
+
+        funcra main() -> integer {
+            var x = 42;
+            bind first = address_of(x);
+            x = 99;
+            if first != address_of(x) { return 1; }
+            bind y = 99;
+            if first == address_of(y) { return 2; }
+            if first == to_usize(0) { return 3; }
+            if first % to_usize(8) != to_usize(0) { return 4; }
+            return check_parameter(x);
+        }
+    "#;
+    let directory = NativeProcessTest::new("native-address");
+    let image = emit_elf64_linux_executable(source, 1000, 4096).unwrap();
+    let path = directory.path.join("program");
+    write_elf64_linux_executable_new(&path, &image.image).unwrap();
+    assert_eq!(Command::new(path).status().unwrap().code(), Some(0));
+}

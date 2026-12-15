@@ -458,3 +458,68 @@ fn firmware_retry_stops_at_the_correct_privilege_boundary() {
         assert!(result.status.success(), "mode {case}: {result:?}");
     }
 }
+
+#[test]
+fn native_address_of_is_limited_to_named_integer_kernel_bindings() {
+    let source = r#"
+        funcra kernel() -> integer {
+            var x = 42;
+            bind first = address_of(x);
+            x = 99;
+            if first != address_of(x) { return 1; }
+            // x has no remaining source reads, so ordinary packing could reuse its lane.
+            bind y = 99;
+            if first == address_of(y) { return 2; }
+            if first == to_usize(0) { return 3; }
+            return 0;
+        }
+    "#;
+    let image = emit_pe32plus_uefi_kernel(LOADER, "boot", source, "kernel", 1000, 4096)
+        .unwrap()
+        .image;
+    // REX.W LEA RAX, [RSP + displacement], using a SIB byte.
+    assert!(image.windows(4).any(|bytes| {
+        bytes[0] == 0x48
+            && bytes[1] == 0x8d
+            && matches!(bytes[2], 0x04 | 0x44 | 0x84)
+            && bytes[3] == 0x24
+    }));
+    for (source, kind) in [
+        (
+            "funcra kernel() -> integer { bind a = address_of(42); return 0; }",
+            DiagnosticKind::CallArguments,
+        ),
+        (
+            "funcra kernel() -> integer { bind x = 42; bind a = address_of(x + 1); return 0; }",
+            DiagnosticKind::CallArguments,
+        ),
+        (
+            "funcra kernel() -> integer { bind x = true; bind a = address_of(x); return 0; }",
+            DiagnosticKind::TypeMismatch,
+        ),
+        (
+            "pure funcra kernel() -> integer { bind x = 42; bind a = address_of(x); return 0; }",
+            DiagnosticKind::ImpureFunction,
+        ),
+        (
+            "funcra kernel() -> integer { bind x = 42; bind a = address_of(); return 0; }",
+            DiagnosticKind::CallArguments,
+        ),
+    ] {
+        assert!(
+            matches!(
+                emit_pe32plus_uefi_kernel(LOADER, "boot", source, "kernel", 1000, 4096),
+                Err(UefiKernelError::Kernel(error)) if error.kind == kind
+            ),
+            "{source}"
+        );
+    }
+    assert_eq!(
+        scarp::compile(source).unwrap_err().kind,
+        DiagnosticKind::NativeUnsupported
+    );
+    assert!(matches!(
+        emit_pe32plus_uefi_kernel(source, "kernel", KERNEL, "kernel", 1000, 4096),
+        Err(UefiKernelError::Loader(error)) if error.kind == DiagnosticKind::NativeUnsupported
+    ));
+}
