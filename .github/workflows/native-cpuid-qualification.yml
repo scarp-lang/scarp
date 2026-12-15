@@ -1,0 +1,61 @@
+name: Native CPUID pre-PR qualification
+
+on:
+  push:
+    branches: [feature/native-x86-cpuid-hosts]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-cpuid-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  stable:
+    name: Native CPUID / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-26]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Check compiler lints
+        run: cargo clippy --locked --offline --all-targets --all-features -- -D warnings
+      - name: Execute native Linux and Windows object tests
+        run: cargo test --locked --offline --test native_cpuid_hosts --test linux_executable --test windows_executable
+      - name: Run complete compiler regression
+        run: cargo test --locked --offline --no-fail-fast
+
+  msrv:
+    name: CPUID Rust 1.74 / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.74.0
+      - name: Validate native CPUID
+        run: cargo test --locked --offline --test native_cpuid_hosts --test linux_executable --test windows_executable
