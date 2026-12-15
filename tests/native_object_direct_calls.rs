@@ -657,7 +657,11 @@ int main(int argc, char **argv) {{
                 &mut expected,
             )
             .unwrap();
-            assert_eq!(format!("{}\n", row.0).as_bytes(), expected, "{entry}({input})");
+            assert_eq!(
+                format!("{}\n", row.0).as_bytes(),
+                expected,
+                "{entry}({input})"
+            );
             assert_eq!((row.1, row.2), (0, 0), "{entry}({input})");
         }
     }

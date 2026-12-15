@@ -814,11 +814,7 @@ mod tests {
                     }
                 }
             }
-            let actual: BTreeSet<_> = layout
-                .call_blocked_slots(&ir)
-                .unwrap()
-                .members()
-                .collect();
+            let actual: BTreeSet<_> = layout.call_blocked_slots(&ir).unwrap().members().collect();
             assert_eq!(actual, expected, "case {case}");
             layout.allocate_registers(&ir);
             let mut stack = BTreeSet::new();
