@@ -49,8 +49,8 @@ try {
         throw 'Expected a three-part package version'
     }
     # Current packages retain the extracted-package checks introduced in alpha.14.
-    # Alpha.4 retains the full alpha.3 package smoke scope without changing package identity.
-    $coverageVersion = if ($version -ceq '0.0.8-alpha.4') { '0.0.8-alpha.3' } else { $version }
+    # Alpha.4 and alpha.5 retain the full alpha.3 package smoke scope without changing package identity.
+    $coverageVersion = if ($version -cin @('0.0.8-alpha.4', '0.0.8-alpha.5')) { '0.0.8-alpha.3' } else { $version }
     $contractVersion = if ($coverageVersion -in @('0.0.6-alpha.15', '0.0.6-alpha.16', '0.0.6-alpha.17', '0.0.6-alpha.18', '0.0.6-alpha.19', '0.0.6-alpha.20', '0.0.7-alpha.1', '0.0.7-alpha.2', '0.0.7-alpha.3', '0.0.7-alpha.4', '0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1', '0.0.8-alpha.2', '0.0.8-alpha.3')) { '0.0.6-alpha.14' } else { $version }
     $compiler = & rustc --version
     if ($LASTEXITCODE -ne 0) { throw 'Could not read compiler version' }
