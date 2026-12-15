@@ -1,0 +1,73 @@
+name: Native register allocator qualification
+
+# Scope the qualification to this development branch. It does not modify
+# release workflows or the default branch.
+on:
+  push:
+    branches: [feature/native-call-aware-register-allocation]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-register-allocator-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  stable:
+    name: Allocator and native integration / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-26]
+    steps:
+      - name: Check out feature branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust with formatting and lint components
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Verify Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Check all targets with warnings denied
+        run: cargo clippy --locked --offline --all-targets --all-features -- -D warnings
+      - name: Run allocator unit tests
+        run: cargo test --locked --offline --lib scalar_ir::elf64::temporaries::tests
+      - name: Run direct-call native object integration tests
+        env:
+          SCARP_REQUIRE_C: "1"
+        run: cargo test --locked --offline --test native_object_direct_calls
+      - name: Run complete compiler regression suite
+        env:
+          SCARP_REQUIRE_C: "1"
+        run: cargo test --locked --offline --no-fail-fast
+
+  msrv:
+    name: Rust 1.74 compatibility / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.74.0
+      - name: Minimum-supported compiler regression
+        run: cargo test --locked --offline --lib scalar_ir::elf64::temporaries::tests
+      - name: Minimum-supported native direct call qualification
+        run: cargo test --locked --offline --test native_object_direct_calls
