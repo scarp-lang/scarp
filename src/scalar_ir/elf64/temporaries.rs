@@ -8,19 +8,21 @@ pub(super) struct TemporaryLayout {
     slots: Vec<usize>,
     count: usize,
     r11: Option<usize>,
+    r9: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TemporaryHome {
     Stack(usize),
     R11,
+    R9,
 }
 
 impl TemporaryHome {
     pub(super) fn stack_slot(self) -> Result<usize, Diagnostic> {
         match self {
             Self::Stack(slot) => Ok(slot),
-            Self::R11 => Err(failure()),
+            Self::R11 | Self::R9 => Err(failure()),
         }
     }
 }
@@ -159,6 +161,7 @@ impl TemporaryLayout {
             slots,
             count,
             r11: None,
+            r9: None,
         })
     }
 
@@ -270,19 +273,55 @@ impl TemporaryLayout {
             slots,
             count,
             r11: None,
+            r9: None,
         })
     }
 
-    /// Promote one noninterfering stack-slot group into caller-saved R11.
-    /// Call operands and results remain stack-backed because the call emitter
-    /// uses stack-only homes and recursive depth preparation clobbers R11.
-    /// Values live across a call must also remain stack-backed, including
-    /// values live only along one successor of a conditional expression.
-    pub(super) fn allocate_r11(&mut self, expression: &ScalarExpressionIr) {
+    /// Promote noninterfering stack-slot groups into volatile registers.
+    /// R11 is reserved from scratch use except at calls. R9 is also an ABI
+    /// argument register, so both homes exclude call operands and survivors.
+    /// Keep call results on the stack for the existing call emitter.
+    pub(super) fn allocate_registers(&mut self, expression: &ScalarExpressionIr) {
         self.r11 = None;
+        self.r9 = None;
         if self.count == 0 {
             return;
         }
+        let Some(mut blocked) = self.call_blocked_slots(expression) else {
+            return;
+        };
+        self.r11 = blocked.first_free().filter(|&slot| slot < self.count);
+        let Some(first) = self.r11 else {
+            return;
+        };
+        // Keep the established small-expression encoding. R9 is not
+        // available to fixed-width or platform-specific operations, whose
+        // emitter may use it as scratch. Ordinary integer/boolean operations
+        // use RAX, RCX and RDX; the work meter uses R10.
+        if self.count < 3
+            || !expression.registers.iter().all(|kind| {
+                matches!(
+                    kind,
+                    crate::value::ValueType::Integer | crate::value::ValueType::Boolean
+                )
+            })
+            || expression.steps.iter().any(|step| {
+                matches!(
+                    step.kind,
+                    Operation::Native { .. }
+                        | Operation::FixedCast { .. }
+                        | Operation::FixedIntrinsic { .. }
+                        | Operation::AddressOf { .. }
+                )
+            })
+        {
+            return;
+        }
+        blocked.insert(first);
+        self.r9 = blocked.first_free().filter(|&slot| slot < self.count);
+    }
+
+    fn call_blocked_slots(&self, expression: &ScalarExpressionIr) -> Option<RegisterSet> {
         if !expression
             .steps
             .iter()
@@ -290,8 +329,7 @@ impl TemporaryLayout {
         {
             // The verified stack-coloring already separates simultaneous
             // lifetimes. Without calls, the emitter preserves R11.
-            self.r11 = Some(0);
-            return;
+            return Some(RegisterSet::EMPTY);
         }
 
         let mut live = RegisterSet::EMPTY;
@@ -307,9 +345,7 @@ impl TemporaryLayout {
             .iter()
             .any(|step| matches!(step.kind, Operation::Branch { .. } | Operation::Jump { .. }))
         {
-            let Ok(mut states) = register_sets(expression.steps.len() + 1) else {
-                return;
-            };
+            let mut states = register_sets(expression.steps.len() + 1).ok()?;
             states[expression.steps.len()] = live;
             Some(states)
         } else {
@@ -339,10 +375,7 @@ impl TemporaryLayout {
                     .chain(inputs.clone())
                     .chain(writes.into_iter().flatten())
                 {
-                    let Ok(slot) = self.slot(register) else {
-                        return;
-                    };
-                    blocked.insert(slot);
+                    blocked.insert(self.slot(register).ok()?);
                 }
             }
             for src in inputs {
@@ -352,11 +385,11 @@ impl TemporaryLayout {
                 states[pc] = live;
             }
         }
-        self.r11 = blocked.first_free().filter(|&slot| slot < self.count);
+        Some(blocked)
     }
 
     pub(super) fn count(&self) -> usize {
-        self.count - usize::from(self.r11.is_some())
+        self.count - usize::from(self.r11.is_some()) - usize::from(self.r9.is_some())
     }
 
     fn slot(&self, register: usize) -> Result<usize, Diagnostic> {
@@ -369,11 +402,15 @@ impl TemporaryLayout {
 
     pub(super) fn home(&self, register: usize) -> Result<TemporaryHome, Diagnostic> {
         let slot = self.slot(register)?;
-        Ok(match self.r11 {
-            Some(promoted) if slot == promoted => TemporaryHome::R11,
-            Some(promoted) if slot > promoted => TemporaryHome::Stack(slot - 1),
-            _ => TemporaryHome::Stack(slot),
-        })
+        if self.r11 == Some(slot) {
+            return Ok(TemporaryHome::R11);
+        }
+        if self.r9 == Some(slot) {
+            return Ok(TemporaryHome::R9);
+        }
+        let removed = usize::from(self.r11.is_some_and(|promoted| promoted < slot))
+            + usize::from(self.r9.is_some_and(|promoted| promoted < slot));
+        Ok(TemporaryHome::Stack(slot - removed))
     }
 }
 
@@ -443,8 +480,8 @@ mod tests {
         assert_eq!(layout.count(), 3);
         assert_eq!(layout, plan(expression).unwrap());
         let mut allocated = plan(expression).unwrap();
-        allocated.allocate_r11(expression);
-        assert_eq!(allocated.count(), layout.count() - 1);
+        allocated.allocate_registers(expression);
+        assert_eq!(allocated.count(), layout.count() - 2);
         assert_eq!(allocated.home(0).unwrap(), TemporaryHome::R11);
     }
 
@@ -453,9 +490,10 @@ mod tests {
         let expression =
             expression("pure funcra f(x: integer) -> integer { return (x + 2) * (x - 3); }");
         let mut layout = plan(&expression).unwrap();
-        layout.allocate_r11(&expression);
-        assert_eq!(layout.count(), 3);
+        layout.allocate_registers(&expression);
+        assert_eq!(layout.count(), 2);
         assert_eq!(layout.home(0).unwrap(), TemporaryHome::R11);
+        assert_eq!(layout.home(1).unwrap(), TemporaryHome::R9);
         for step in expression.steps {
             if let Operation::Binary {
                 dst, left, right, ..
@@ -506,13 +544,13 @@ mod tests {
         );
         let mut layout = TemporaryLayout::plan_verified(&ir).unwrap();
         assert_eq!(layout.count(), 3);
-        layout.allocate_r11(&ir);
+        layout.allocate_registers(&ir);
         assert_eq!(layout.count(), 2);
         assert_eq!(layout.home(0).unwrap(), TemporaryHome::Stack(0));
         assert_eq!(layout.home(1).unwrap(), TemporaryHome::Stack(1));
         assert_eq!(layout.home(2).unwrap(), TemporaryHome::Stack(0));
         assert_eq!(layout.home(3).unwrap(), TemporaryHome::R11);
-        layout.allocate_r11(&ir);
+        layout.allocate_registers(&ir);
         assert_eq!(layout.count(), 2);
     }
 
@@ -538,7 +576,7 @@ mod tests {
         );
         let mut layout = TemporaryLayout::plan_verified(&ir).unwrap();
         assert_eq!(layout.count(), 3);
-        layout.allocate_r11(&ir);
+        layout.allocate_registers(&ir);
         // Every slot group contains a call operand, result or survivor.
         assert_eq!(layout.count(), 3);
         for register in 0..4 {
@@ -573,7 +611,7 @@ mod tests {
             2,
         );
         let mut layout = TemporaryLayout::plan_verified(&ir).unwrap();
-        layout.allocate_r11(&ir);
+        layout.allocate_registers(&ir);
         assert_eq!(layout.count(), 2);
         assert_eq!(layout.home(0).unwrap(), TemporaryHome::Stack(0));
         assert_eq!(layout.home(1).unwrap(), TemporaryHome::Stack(1));
@@ -613,7 +651,7 @@ mod tests {
         ir.registers[1] = ValueType::Boolean;
         let mut layout = TemporaryLayout::plan_verified(&ir).unwrap();
         let count = layout.count();
-        layout.allocate_r11(&ir);
+        layout.allocate_registers(&ir);
         assert_eq!(layout.count(), count - 1);
         assert!(matches!(layout.home(0).unwrap(), TemporaryHome::Stack(_)));
         assert!(matches!(layout.home(2).unwrap(), TemporaryHome::Stack(_)));
@@ -655,10 +693,11 @@ mod tests {
         let mut layout = TemporaryLayout::plan_verified(&ir).unwrap();
         assert_ne!(layout.slot(0).unwrap(), layout.slot(2).unwrap());
         let count = layout.count();
-        layout.allocate_r11(&ir);
-        assert_eq!(layout.count(), count - 1);
+        layout.allocate_registers(&ir);
+        assert_eq!(layout.count(), count - 2);
         assert_eq!(layout.home(0).unwrap(), TemporaryHome::R11);
         assert!(matches!(layout.home(2).unwrap(), TemporaryHome::Stack(_)));
+        assert_eq!(layout.home(4).unwrap(), TemporaryHome::R9);
     }
 
     #[test]

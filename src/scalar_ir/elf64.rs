@@ -155,6 +155,7 @@ impl Code {
         match home {
             TemporaryHome::Stack(slot) => self.stack_operand(0x8b, register, slot_offset(slot)?),
             TemporaryHome::R11 => self.move_register(register, TEMPORARY_REGISTER),
+            TemporaryHome::R9 => self.move_register(register, 9),
         }
     }
 
@@ -162,6 +163,7 @@ impl Code {
         match home {
             TemporaryHome::Stack(slot) => self.store_rax(slot),
             TemporaryHome::R11 => self.move_register(TEMPORARY_REGISTER, 0),
+            TemporaryHome::R9 => self.move_register(9, 0),
         }
     }
 
@@ -547,7 +549,7 @@ fn expression(
         };
         match home {
             TemporaryHome::Stack(slot) => Ok(TemporaryHome::Stack(slots.temporary(slot)?)),
-            TemporaryHome::R11 => Ok(TemporaryHome::R11),
+            TemporaryHome::R11 | TemporaryHome::R9 => Ok(home),
         }
     };
     for step in &expr.steps {
@@ -779,7 +781,7 @@ fn plan_function<'a>(
         let value = value.optimize_verified(call_arities)?;
         let mut layout = TemporaryLayout::plan_verified(&value)?;
         if call_arities.is_some() {
-            layout.allocate_r11(&value);
+            layout.allocate_registers(&value);
         }
         max_registers = max_registers.max(layout.count());
         for instruction in &value.steps {

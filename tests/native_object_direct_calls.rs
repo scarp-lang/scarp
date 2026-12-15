@@ -675,6 +675,23 @@ int main(int argc, char **argv) {{
     let span = artifact.failure_spans[rows[1].2];
     assert_eq!(&failure[span.start..span.end], "/");
 
+    let wide_arithmetic = "pure funcra f(n: integer) -> integer {
+        return (n + 2) * (n - 3);
+    }";
+    let artifact = emit_elf64_bounded_integer_entry(wide_arithmetic, "f", 100).unwrap();
+    // Confirm both physical homes actually reach the machine-code emitter.
+    let bytes = &artifact.object;
+    let read = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
+    let header = read(40) + 64;
+    let start = read(header + 24);
+    let code = &bytes[start..start + read(header + 32)];
+    assert!(code.windows(3).any(|bytes| bytes == [0x49, 0x89, 0xc3]));
+    assert!(code.windows(3).any(|bytes| bytes == [0x49, 0x89, 0xc1]));
+    let inputs = [-9, -3, 0, 2, 3, 7, 100];
+    for (input, row) in inputs.into_iter().zip(invoke(&artifact, 1, &inputs)) {
+        assert_eq!(row, ((input + 2) * (input - 3), 0, 0));
+    }
+
     check_integer_constraint_specializations(invoke);
     check_recursive_execution(invoke);
 }
