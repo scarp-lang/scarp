@@ -342,9 +342,10 @@ fn kernel_layout_has_its_own_uninitialized_nonexecutable_storage() {
         "kernel_fetch_or64(0, 32)",
         "kernel_fetch_xor64(0, 63)",
     ] {
-        assert!(kernel.kernel_failure_spans.iter().any(|span| {
-            KERNEL.get(span.start..span.end) == Some(intrinsic)
-        }));
+        assert!(kernel
+            .kernel_failure_spans
+            .iter()
+            .any(|span| { KERNEL.get(span.start..span.end) == Some(intrinsic) }));
     }
     for opcode in [
         [0x4c, 0x21, 0xc2], // and rdx, r8
@@ -353,9 +354,10 @@ fn kernel_layout_has_its_own_uninitialized_nonexecutable_storage() {
     ] {
         assert!(kernel.image.windows(3).any(|bytes| bytes == opcode));
     }
-    assert!(kernel.image.windows(8).any(|bytes| {
-        bytes == [0xf0, 0x49, 0x0f, 0xb1, 0x14, 0x0f, 0x75, 0xf2]
-    }));
+    assert!(kernel
+        .image
+        .windows(8)
+        .any(|bytes| { bytes == [0xf0, 0x49, 0x0f, 0xb1, 0x14, 0x0f, 0x75, 0xf2] }));
     let (table, count) = section_table(&kernel.image);
     assert_eq!(count, 4);
     let bss = table + 80;

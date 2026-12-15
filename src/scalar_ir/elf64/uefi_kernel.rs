@@ -54,9 +54,7 @@ impl Code {
                     _ => self.push(&[0xf0, 0x4d, 0x0f, 0xb1, 0x04, 0x0f]),
                 }
             }
-            NativeValueOp::FetchAnd64
-            | NativeValueOp::FetchOr64
-            | NativeValueOp::FetchXor64 => {
+            NativeValueOp::FetchAnd64 | NativeValueOp::FetchOr64 | NativeValueOp::FetchXor64 => {
                 // Input: RCX=validated scratch offset; RAX=bit mask.
                 // The hardware has no fetch-returning locked AND/OR/XOR.
                 // Preserve the mask in R8, then retry a genuine 64-bit
@@ -68,7 +66,8 @@ impl Code {
                 // This is lock-free but may retry under sustained contention.
                 self.guard_scratch_cell(RegionWidth::Qword, span)?;
                 self.move_register(8, 0)?; // mov r8, rax
-                self.push(&[0x49, 0x8b, 0x04, 0x0f])?; // mov rax, [r15 + rcx]
+                // Load the initial observed value before the retry loop.
+                self.push(&[0x49, 0x8b, 0x04, 0x0f])?;
                 // Retry begins at mov rdx, rax; all branches are local.
                 self.push(&[0x48, 0x89, 0xc2])?; // mov rdx, rax
                 self.push(match op {
