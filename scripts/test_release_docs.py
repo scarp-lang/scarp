@@ -19,13 +19,13 @@ HISTORICAL_ALPHA2 = "0.0.6-alpha.2"
 HISTORICAL_ALPHA1 = "0.0.6-alpha.1"
 HISTORICAL_ALPHA4 = "0.0.5-alpha.4"
 HISTORICAL_ALPHA5 = "0.0.5-alpha.5"
-PACKAGE_VERSION = "0.0.8-alpha.4"
-PREVIOUS_PACKAGE_VERSION = "0.0.8-alpha.3"
-RETIRED_REQUEST_VERSION = "0.0.8-alpha.3"
+PACKAGE_VERSION = "0.0.8-alpha.5"
+PREVIOUS_PACKAGE_VERSION = "0.0.8-alpha.4"
+RETIRED_REQUEST_VERSION = "0.0.8-alpha.4"
 # Known exact retired control request; an arbitrary wrong-version request is
 # still rejected. Normalize only platform line endings on the local checkout.
-PREVIOUS_REQUEST_SHA256 = "8084cf8fe32707f3b9df49c2124decc3fed12d1b5df70869a2b9f06431e17ad5"
-PREVIOUS_PUBLICATION_NOTES_SHA256 = "392bb2ee49adb92e940f5248b19a4a2d1890907c2100d455eb18ba63d8b1a44a"
+PREVIOUS_REQUEST_SHA256 = "de31ea12616a3f5be55be4ff2243065ca9ff0776bc40e3b560b79c9bd9a65497"
+PREVIOUS_PUBLICATION_NOTES_SHA256 = "122a65769b96e7a71e6f9538ffbc776b919e0aafb59e135b2fd3c55ec1c40233"
 
 
 def validate_staged_release_request(text, version):
