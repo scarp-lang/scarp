@@ -159,9 +159,7 @@ impl TemporaryLayout {
             if let Operation::Move { dst, src } = expression.steps[interval.first].kind {
                 if dst == interval.register && src != dst {
                     let source_slot = slots[src];
-                    if source_slot != usize::MAX
-                        && active.remove(&(interval.first, source_slot))
-                    {
+                    if source_slot != usize::MAX && active.remove(&(interval.first, source_slot)) {
                         slots[interval.register] = source_slot;
                         active.insert((interval.last, source_slot));
                         continue;
@@ -808,11 +806,16 @@ mod tests {
         );
         ir.registers[1] = ValueType::Boolean;
         let mut layout = TemporaryLayout::plan_verified(&ir).unwrap();
-        assert_ne!(layout.slot(0).unwrap(), layout.slot(2).unwrap());
+        // The source dies when the selected branch copies it. Coalescing
+        // may share the source and call-result slot, but any slot holding
+        // a call result must stay in memory at the call site.
+        assert_eq!(layout.slot(0).unwrap(), layout.slot(2).unwrap());
+        let blocked = layout.call_blocked_slots(&ir).unwrap();
+        assert!(blocked.contains(layout.slot(2).unwrap()));
         let count = layout.count();
         layout.allocate_registers(&ir);
         assert_eq!(layout.count(), count - 2);
-        assert_eq!(layout.home(0).unwrap(), TemporaryHome::R11);
+        assert!(matches!(layout.home(0).unwrap(), TemporaryHome::Stack(_)));
         assert!(matches!(layout.home(2).unwrap(), TemporaryHome::Stack(_)));
         assert_eq!(layout.home(4).unwrap(), TemporaryHome::R9);
     }
@@ -971,7 +974,9 @@ mod tests {
         // it is overwritten before the final read, so this dead store may
         // borrow its slot.
         assert_eq!(layout.slot(0).unwrap(), layout.slot(2).unwrap());
-        assert_ne!(layout.slot(0).unwrap(), layout.slot(3).unwrap());
+        // The final move consumes source 3. It may therefore reuse the
+        // destination's home without changing either execution path.
+        assert_eq!(layout.slot(0).unwrap(), layout.slot(3).unwrap());
 
         ir.steps[5].kind = Operation::Move { dst: 4, src: 3 };
         let layout = plan(&ir).unwrap();
