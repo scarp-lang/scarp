@@ -263,6 +263,8 @@ def main():
         print(f"native local address identity: {outcome}", flush=True)
         for name, body, status in [
             ("unaligned", "return kernel_load64(1);", 9),
+            ("atomic-unaligned", "return kernel_fetch_add64(1, 2);", 9),
+            ("atomic-outside-region", "return kernel_fetch_add64(4096, 2);", 9),
             ("outside-region", "return kernel_exchange64(4096, 10);", 9),
             ("outside-map", "return kernel_map_pages(kernel_map_count());", 10),
             ("invalid-debug-byte", "return qemu_debug_byte(-1);", 11),
