@@ -677,6 +677,17 @@ fn expression(
             Operation::Jump { target } if control_flow => {
                 branches.push((code.jump()?, target));
             }
+            // The host timestamp has zero operands. Keep its lowering in
+            // an independent match arm so CPU-query and other host intrinsic
+            // features can be developed and merged separately.
+            Operation::Native {
+                dst,
+                op: NativeValueOp::Timestamp,
+                ..
+            } if matches!(code.profile, NativeProfile::Linux | NativeProfile::Windows) => {
+                code.kernel_value(NativeValueOp::Timestamp, step.span)?;
+                code.store_temporary(home(dst)?)?;
+            }
             Operation::Call {
                 dst,
                 callee,
@@ -713,14 +724,7 @@ fn expression(
                 dst,
                 op,
                 ref arguments,
-            } if code.profile == NativeProfile::Kernel
-                || (matches!(code.profile, NativeProfile::Linux | NativeProfile::Windows)
-                    && op == NativeValueOp::Timestamp) =>
-            {
-                // The existing timestamp emission checks the CPU TSC feature
-                // via CPUID, preserves RBX, serializes with LFENCE and then
-                // combines the RDX:RAX cycle counter. No privileged register
-                // accesses or external runtime libraries are involved.
+            } if code.profile == NativeProfile::Kernel => {
                 for (&argument, register) in arguments.iter().zip([1, 0, 8]) {
                     code.load_temporary(home(argument)?, register)?;
                 }
