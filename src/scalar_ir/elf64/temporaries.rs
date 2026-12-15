@@ -276,15 +276,21 @@ impl TemporaryLayout {
     /// Promote one noninterfering stack-slot group into caller-saved R11.
     /// Call operands and results remain stack-backed because the call emitter
     /// uses stack-only homes and recursive depth preparation clobbers R11.
-    /// Values live across a call must also remain stack-backed. Branching
-    /// expressions retain their existing conservative all-stack layout.
+    /// Values live across a call must also remain stack-backed, including
+    /// values live only along one successor of a conditional expression.
     pub(super) fn allocate_r11(&mut self, expression: &ScalarExpressionIr) {
         self.r11 = None;
-        if self.count == 0
-            || expression.steps.iter().any(|step| {
-                matches!(step.kind, Operation::Branch { .. } | Operation::Jump { .. })
-            })
+        if self.count == 0 {
+            return;
+        }
+        if !expression
+            .steps
+            .iter()
+            .any(|step| matches!(step.kind, Operation::Call { .. }))
         {
+            // The verified stack-coloring already separates simultaneous
+            // lifetimes. Without calls, the emitter preserves R11.
+            self.r11 = Some(0);
             return;
         }
 
@@ -293,7 +299,31 @@ impl TemporaryLayout {
         for register in expression.results() {
             live.insert(register);
         }
-        for step in expression.steps.iter().rev() {
+        // Forward-only verified IR permits a single reverse pass. Save the
+        // entry liveness of each instruction only for branching expressions.
+        // Allocation failure retains the original stack-only layout.
+        let mut states = if expression
+            .steps
+            .iter()
+            .any(|step| matches!(step.kind, Operation::Branch { .. } | Operation::Jump { .. }))
+        {
+            let Ok(mut states) = register_sets(expression.steps.len() + 1) else {
+                return;
+            };
+            states[expression.steps.len()] = live;
+            Some(states)
+        } else {
+            None
+        };
+
+        for (pc, step) in expression.steps.iter().enumerate().rev() {
+            if let Some(states) = &states {
+                let (next, alternative) = step.kind.successors(pc);
+                live = states[next];
+                if let Some(target) = alternative {
+                    live.union(states[target]);
+                }
+            }
             let (writes, reads, arguments) = step.kind.register_accesses();
             // Kill definitions before testing the call boundary: the newly
             // defined result is not a value surviving the call itself.
@@ -317,6 +347,9 @@ impl TemporaryLayout {
             }
             for src in inputs {
                 live.insert(src);
+            }
+            if let Some(states) = &mut states {
+                states[pc] = live;
             }
         }
         self.r11 = blocked.first_free().filter(|&slot| slot < self.count);
@@ -411,7 +444,8 @@ mod tests {
         assert_eq!(layout, plan(expression).unwrap());
         let mut allocated = plan(expression).unwrap();
         allocated.allocate_r11(expression);
-        assert_eq!(allocated, layout);
+        assert_eq!(allocated.count(), layout.count() - 1);
+        assert_eq!(allocated.home(0).unwrap(), TemporaryHome::R11);
     }
 
     #[test]
@@ -544,6 +578,87 @@ mod tests {
         assert_eq!(layout.home(0).unwrap(), TemporaryHome::Stack(0));
         assert_eq!(layout.home(1).unwrap(), TemporaryHome::Stack(1));
         assert_eq!(layout.home(2).unwrap(), TemporaryHome::R11);
+    }
+
+    #[test]
+    fn branch_call_restrictions_include_live_values_at_the_join() {
+        let mut ir = straight_line_calls(
+            vec![
+                Operation::Integer { dst: 0, value: 7 },
+                Operation::Boolean {
+                    dst: 1,
+                    value: true,
+                },
+                Operation::Branch {
+                    condition: 1,
+                    when_true: true,
+                    target: 5,
+                },
+                Operation::Integer { dst: 2, value: 3 },
+                Operation::Jump { target: 6 },
+                Operation::Call {
+                    dst: 2,
+                    callee: 0,
+                    arguments: vec![],
+                },
+                Operation::Binary {
+                    dst: 3,
+                    left: 0,
+                    right: 2,
+                    op: crate::ast::BinaryOperator::Add,
+                },
+            ],
+            3,
+        );
+        ir.registers[1] = ValueType::Boolean;
+        let mut layout = TemporaryLayout::plan_verified(&ir).unwrap();
+        let count = layout.count();
+        layout.allocate_r11(&ir);
+        assert_eq!(layout.count(), count - 1);
+        assert!(matches!(layout.home(0).unwrap(), TemporaryHome::Stack(_)));
+        assert!(matches!(layout.home(2).unwrap(), TemporaryHome::Stack(_)));
+        assert_eq!(layout.home(3).unwrap(), TemporaryHome::R11);
+    }
+
+    #[test]
+    fn branch_call_does_not_block_a_value_killed_before_the_join() {
+        let mut ir = straight_line_calls(
+            vec![
+                Operation::Integer { dst: 0, value: 7 },
+                Operation::Boolean {
+                    dst: 1,
+                    value: true,
+                },
+                Operation::Branch {
+                    condition: 1,
+                    when_true: true,
+                    target: 5,
+                },
+                Operation::Call {
+                    dst: 2,
+                    callee: 0,
+                    arguments: vec![],
+                },
+                Operation::Jump { target: 6 },
+                Operation::Move { dst: 2, src: 0 },
+                Operation::Integer { dst: 3, value: 4 },
+                Operation::Binary {
+                    dst: 4,
+                    left: 2,
+                    right: 3,
+                    op: crate::ast::BinaryOperator::Add,
+                },
+            ],
+            4,
+        );
+        ir.registers[1] = ValueType::Boolean;
+        let mut layout = TemporaryLayout::plan_verified(&ir).unwrap();
+        assert_ne!(layout.slot(0).unwrap(), layout.slot(2).unwrap());
+        let count = layout.count();
+        layout.allocate_r11(&ir);
+        assert_eq!(layout.count(), count - 1);
+        assert_eq!(layout.home(0).unwrap(), TemporaryHome::R11);
+        assert!(matches!(layout.home(2).unwrap(), TemporaryHome::Stack(_)));
     }
 
     #[test]
