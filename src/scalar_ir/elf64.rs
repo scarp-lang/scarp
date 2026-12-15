@@ -713,7 +713,10 @@ fn expression(
                 dst,
                 op,
                 ref arguments,
-            } if code.profile == NativeProfile::Kernel => {
+            } if code.profile == NativeProfile::Kernel
+                || (matches!(code.profile, NativeProfile::Linux | NativeProfile::Windows)
+                    && op == NativeValueOp::CpuId) =>
+            {
                 for (&argument, register) in arguments.iter().zip([1, 0, 8]) {
                     code.load_temporary(home(argument)?, register)?;
                 }

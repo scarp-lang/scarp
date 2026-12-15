@@ -162,6 +162,10 @@ impl NativeIntrinsic {
                     Self::Statement(NativeStatement::Pause),
                     NativeProfile::Firmware
                 )
+                    | (
+                        Self::Value(NativeValueOp::CpuId),
+                        NativeProfile::Linux | NativeProfile::Windows
+                    )
             )
     }
 

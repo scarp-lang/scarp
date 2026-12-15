@@ -453,3 +453,43 @@ fn native_local_addresses_preserve_identity_and_distinct_storage() {
     write_elf64_linux_executable_new(&path, &image.image).unwrap();
     assert_eq!(Command::new(path).status().unwrap().code(), Some(0));
 }
+
+#[test]
+fn native_linux_cpuid_returns_cpu_leaf_and_preserves_rbx() {
+    let source = r#"
+        funcra probe() -> integer {
+            bind maximum = x86_cpuid(0, 0, 0);
+            bind vendor_b = x86_cpuid(0, 0, 1);
+            bind vendor_c = x86_cpuid(0, 0, 2);
+            bind vendor_d = x86_cpuid(0, 0, 3);
+            if maximum < 1 or (vendor_b | vendor_c | vendor_d) == 0 {
+                return 4;
+            }
+            return 0;
+        }
+        funcra main() -> integer { return probe(); }
+    "#;
+    let compiled = emit_elf64_linux_executable(source, 1000, 4096).unwrap();
+    assert_eq!(
+        compiled,
+        emit_elf64_linux_executable(source, 1000, 4096).unwrap(),
+    );
+    assert!(compiled.image.windows(2).any(|bytes| bytes == [0x0f, 0xa2]));
+    assert!(compiled.image.windows(3).any(|bytes| bytes == [0x49, 0x89, 0xd9]));
+    assert!(compiled.image.windows(3).any(|bytes| bytes == [0x4c, 0x89, 0xcb]));
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use scarp::native_object::write_elf64_linux_executable_new;
+        let directory = NativeProcessTest::new("native-cpuid");
+        let executable = directory.path.join("cpuid");
+        write_elf64_linux_executable_new(&executable, &compiled.image).unwrap();
+        assert_eq!(
+            std::process::Command::new(executable)
+                .status()
+                .unwrap()
+                .code(),
+            Some(0),
+        );
+    }
+}
