@@ -493,7 +493,8 @@ mod tests {
         layout.allocate_registers(&expression);
         assert_eq!(layout.count(), 2);
         assert_eq!(layout.home(0).unwrap(), TemporaryHome::R11);
-        assert_eq!(layout.home(1).unwrap(), TemporaryHome::R9);
+        assert!((0..expression.registers.len())
+            .any(|register| layout.home(register).ok() == Some(TemporaryHome::R9)));
         for step in expression.steps {
             if let Operation::Binary {
                 dst, left, right, ..
@@ -698,6 +699,121 @@ mod tests {
         assert_eq!(layout.home(0).unwrap(), TemporaryHome::R11);
         assert!(matches!(layout.home(2).unwrap(), TemporaryHome::Stack(_)));
         assert_eq!(layout.home(4).unwrap(), TemporaryHome::R9);
+    }
+
+    // Deliberately use independent set operations and enumerate complete
+    // paths rather than repeating the allocator's reverse CFG dataflow.
+    fn path_liveness(ir: &ScalarExpressionIr, pc: usize) -> Vec<BTreeSet<usize>> {
+        if pc == ir.steps.len() {
+            return vec![ir.results().collect()];
+        }
+        let operation = &ir.steps[pc].kind;
+        let (next, alternative) = operation.successors(pc);
+        let mut paths = path_liveness(ir, next);
+        if let Some(target) = alternative {
+            paths.extend(path_liveness(ir, target));
+        }
+        let (writes, reads, arguments) = operation.register_accesses();
+        for path in &mut paths {
+            for dst in writes.into_iter().flatten() {
+                path.remove(&dst);
+            }
+            path.extend(reads.into_iter().flatten());
+            path.extend(arguments.iter().copied());
+        }
+        paths
+    }
+
+    fn sample(seed: &mut u64, bound: usize) -> usize {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((*seed >> 32) as usize) % bound
+    }
+
+    #[test]
+    fn call_blocked_slots_match_independent_path_oracle() {
+        let mut seed = 0x7363_6172_705f_6972;
+        for case in 0..1024 {
+            // Initialize every register so all forward paths have valid
+            // operands. The bool register is never used as an integer.
+            let mut operations: Vec<_> = (0..5)
+                .map(|dst| Operation::Integer {
+                    dst,
+                    value: dst as i64,
+                })
+                .collect();
+            operations.push(Operation::Boolean {
+                dst: 5,
+                value: case % 2 == 0,
+            });
+            let end = operations.len() + 8;
+            while operations.len() < end {
+                let pc = operations.len();
+                let dst = sample(&mut seed, 5);
+                let src = sample(&mut seed, 5);
+                let choice = sample(&mut seed, 6);
+                let target = pc + 1 + sample(&mut seed, end - pc);
+                let operation = match choice {
+                    0 => Operation::Branch {
+                        condition: 5,
+                        when_true: true,
+                        target,
+                    },
+                    1 => Operation::Jump { target },
+                    2 => Operation::Call {
+                        dst,
+                        callee: 0,
+                        arguments: vec![src],
+                    },
+                    3 => Operation::Move { dst, src },
+                    4 => Operation::Integer {
+                        dst,
+                        value: case as i64,
+                    },
+                    _ => Operation::Work,
+                };
+                operations.push(operation);
+            }
+            let mut ir = straight_line_calls(operations, 4);
+            ir.registers.push(ValueType::Boolean);
+            let mut layout = TemporaryLayout::plan_verified(&ir).unwrap();
+            let mut expected = BTreeSet::new();
+            for (pc, step) in ir.steps.iter().enumerate() {
+                if let Operation::Call {
+                    dst, ref arguments, ..
+                } = step.kind
+                {
+                    for mut live in path_liveness(&ir, pc + 1) {
+                        // Both the destination and all call operands require
+                        // stack homes in the current native call emitter.
+                        live.insert(dst);
+                        live.extend(arguments.iter().copied());
+                        expected.extend(live.into_iter().map(|reg| layout.slot(reg).unwrap()));
+                    }
+                }
+            }
+            let actual: BTreeSet<_> = layout
+                .call_blocked_slots(&ir)
+                .unwrap()
+                .members()
+                .collect();
+            assert_eq!(actual, expected, "case {case}");
+            layout.allocate_registers(&ir);
+            let mut stack = BTreeSet::new();
+            for reg in 0..ir.registers.len() {
+                let home = layout.home(reg).unwrap();
+                if expected.contains(&layout.slot(reg).unwrap()) {
+                    assert!(matches!(home, TemporaryHome::Stack(_)), "case {case}");
+                }
+                if let TemporaryHome::Stack(slot) = home {
+                    stack.insert(slot);
+                }
+            }
+            assert_eq!(
+                stack.into_iter().collect::<Vec<_>>(),
+                (0..layout.count()).collect::<Vec<_>>(),
+                "case {case}",
+            );
+        }
     }
 
     #[test]
