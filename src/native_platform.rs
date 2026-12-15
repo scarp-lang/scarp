@@ -152,6 +152,14 @@ impl NativeIntrinsic {
     }
 
     pub(crate) const fn available(self, profile: NativeProfile) -> bool {
+        // Reading the timestamp counter is an unprivileged host operation,
+        // but its feature check and serialization remain in the native
+        // machine-code emitter. Do not expose privileged kernel primitives.
+        if matches!(self, Self::Value(NativeValueOp::Timestamp))
+            && matches!(profile, NativeProfile::Linux | NativeProfile::Windows)
+        {
+            return true;
+        }
         if matches!(self, Self::Value(NativeValueOp::AddressOf)) {
             return profile.native_addresses() || matches!(profile, NativeProfile::LocalInspection);
         }

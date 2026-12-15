@@ -30,7 +30,7 @@ use crate::{
         CHECKED_KERNEL_INTEGER_OVERFLOW, CHECKED_KERNEL_INVALID_SHIFT, CHECKED_KERNEL_REPEAT_COUNT,
         CHECKED_KERNEL_WORK_LIMIT,
     },
-    native_platform::{NativeIntrinsic, NativeProfile, NativeStatement},
+    native_platform::{NativeIntrinsic, NativeProfile, NativeStatement, NativeValueOp},
 };
 use std::borrow::Cow;
 
@@ -713,7 +713,14 @@ fn expression(
                 dst,
                 op,
                 ref arguments,
-            } if code.profile == NativeProfile::Kernel => {
+            } if code.profile == NativeProfile::Kernel
+                || (matches!(code.profile, NativeProfile::Linux | NativeProfile::Windows)
+                    && op == NativeValueOp::Timestamp) =>
+            {
+                // The existing timestamp emission checks the CPU TSC feature
+                // via CPUID, preserves RBX, serializes with LFENCE and then
+                // combines the RDX:RAX cycle counter. No privileged register
+                // accesses or external runtime libraries are involved.
                 for (&argument, register) in arguments.iter().zip([1, 0, 8]) {
                     code.load_temporary(home(argument)?, register)?;
                 }
