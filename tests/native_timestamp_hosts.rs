@@ -20,11 +20,26 @@ fn u32_at(bytes: &[u8], offset: usize) -> u32 {
 }
 
 fn assert_native_counter_instructions(code: &[u8]) {
-    assert!(code.windows(2).any(|bytes| bytes == [0x0f, 0x31]), "missing RDTSC opcode");
-    assert!(code.windows(2).any(|bytes| bytes == [0x0f, 0xa2]), "missing CPUID feature query");
-    assert!(code.windows(3).any(|bytes| bytes == [0x0f, 0xae, 0xe8]), "missing LFENCE");
-    assert!(code.windows(3).any(|bytes| bytes == [0x49, 0x89, 0xd9]), "missing RBX save");
-    assert!(code.windows(3).any(|bytes| bytes == [0x4c, 0x89, 0xcb]), "missing RBX restore");
+    assert!(
+        code.windows(2).any(|bytes| bytes == [0x0f, 0x31]),
+        "missing RDTSC opcode"
+    );
+    assert!(
+        code.windows(2).any(|bytes| bytes == [0x0f, 0xa2]),
+        "missing CPUID feature query"
+    );
+    assert!(
+        code.windows(3).any(|bytes| bytes == [0x0f, 0xae, 0xe8]),
+        "missing LFENCE"
+    );
+    assert!(
+        code.windows(3).any(|bytes| bytes == [0x49, 0x89, 0xd9]),
+        "missing RBX save"
+    );
+    assert!(
+        code.windows(3).any(|bytes| bytes == [0x4c, 0x89, 0xcb]),
+        "missing RBX restore"
+    );
 }
 
 #[test]
