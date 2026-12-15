@@ -1,0 +1,61 @@
+name: Native x86 pause qualification
+
+on:
+  push:
+    branches: [feature/native-x86-pause-hosts]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-x86-pause-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  native:
+    name: PAUSE native executable / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-26]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Verify formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy for every target
+        run: cargo clippy --locked --offline --all-targets --all-features -- -D warnings
+      - name: Validate Linux and Windows native executable PAUSE
+        run: cargo test --locked --offline --test linux_executable --test windows_executable
+      - name: Validate full compiler
+        run: cargo test --locked --offline --no-fail-fast
+
+  msrv:
+    name: Rust 1.74 x86 pause / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.74.0
+      - name: Validate native executable PAUSE
+        run: cargo test --locked --offline --test linux_executable --test windows_executable
