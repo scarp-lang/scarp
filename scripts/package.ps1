@@ -286,8 +286,12 @@ try {
         if ($entry.ExitCode -ne 0 -or $entry.Stderr.Length -ne 0) { throw 'Packaged native object command failed' }
         $abi = [Text.Encoding]::UTF8.GetString($entry.Stdout) | ConvertFrom-Json -ErrorAction Stop
         $objectBytes = [IO.File]::ReadAllBytes($nativeObject)
+        # Optimized temporary register allocation can shrink the stack frame.
+        # Keep 304 bytes as the established maximum budget rather than
+        # requiring a historical, unoptimized exact stack size.
         if ($abi.schema_version -ne 1 -or $abi.symbol -cne 'scarp_bounded_integer_entry' -or
-            $abi.peak_stack_bytes -ne 304 -or $abi.max_active_frames -ne 3 -or
+            $abi.peak_stack_bytes -le 0 -or $abi.peak_stack_bytes -gt 304 -or
+            $abi.max_active_frames -ne 3 -or
             $objectBytes.Length -lt 64 -or [BitConverter]::ToString($objectBytes, 0, 7) -cne '7F-45-4C-46-02-01-01') {
             throw 'Packaged native object ABI or ELF64 header differs'
         }
