@@ -152,6 +152,13 @@ impl NativeIntrinsic {
     }
 
     pub(crate) const fn available(self, profile: NativeProfile) -> bool {
+        // Query the host CPU on native desktop targets without enabling
+        // privileged kernel-only intrinsics on those platforms.
+        if matches!(self, Self::Value(NativeValueOp::CpuId))
+            && matches!(profile, NativeProfile::Linux | NativeProfile::Windows)
+        {
+            return true;
+        }
         if matches!(self, Self::Value(NativeValueOp::AddressOf)) {
             return profile.native_addresses() || matches!(profile, NativeProfile::LocalInspection);
         }
