@@ -511,3 +511,23 @@ The [nested aggregate example](../examples/native_nested_aggregate_locals.srp)
 demonstrates projection, snapshot copies, and reassignment. The native
 differential test emits its function declarations and compares each checked
 result, work-limit boundary, and failing index with the interpreter.
+
+### Compact immediate moves
+
+Compact x86-64 emission loads constants with the shortest supported register
+`MOV`: a zero-extending imm32, a sign-extending imm32, or a full imm64.
+Non-compact emission keeps the full imm64 encoding. The compact forms do not
+write arithmetic flags, so a load between `BSR` and `CMOVZ` does not change
+the zero-input behavior of `bits_leading_zeros`.
+
+To replay the constant-sweep regression against the actual Scarp emitter:
+
+```sh
+cargo test --locked --lib compact_immediates_round_trip_across_registers_and_encoding_boundaries
+```
+
+The test decodes emitted instructions for all 16 registers in both modes,
+with deterministic values around the 32-bit extension boundaries. It checks
+encoding, destination, decoded value, and length without executing machine
+code. On Linux x86-64, `cargo test --locked --test linux_executable` also
+executes Scarp-generated artifacts. The sweep is not a runtime benchmark.
