@@ -1,20 +1,44 @@
 //! Stable finite-temperature score normalization for model inference.
 //!
 //! The score maximum is subtracted before scaling by temperature. If that
-//! subtraction overflows, scaling the two finite operands first recovers
-//! representable differences for large temperatures.
+//! subtraction overflows, a power-of-two rescaling recovers finite shifts.
 
 use super::*;
+
+const FRACTION_MASK: u64 = (1 << 52) - 1;
+const HIDDEN_BIT: u64 = 1 << 52;
+
+// Only called for opposite-sign scores whose difference overflowed and a
+// temperature in (1, 2). Finite |score| <= MAX implies both magnitudes are
+// at least 2^970, or their sum could not reach the overflow midpoint.
+fn scaled_difference_overflows(value: f64, maximum: f64, temperature: f64) -> bool {
+    let units = |magnitude: f64| {
+        let bits = magnitude.to_bits();
+        let exponent = (bits >> 52) - (1023 + 970);
+        u128::from((bits & FRACTION_MASK) | HIDDEN_BIT) << exponent
+    };
+    // Measure both sides in units of 2^918. The overflow midpoint is
+    // (2^54 - 1) * 2^970 and the temperature mantissa is scaled by 2^-52.
+    // At equality, round-to-nearest-even overflows too.
+    let temperature_mantissa = (temperature.to_bits() & FRACTION_MASK) | HIDDEN_BIT;
+    let cutoff = ((1u128 << 54) - 1) * u128::from(temperature_mantissa);
+    units(-value) + units(maximum) >= cutoff
+}
 
 fn shifted(value: f64, maximum: f64, temperature: f64) -> f64 {
     let difference = value - maximum;
     if difference.is_finite() {
-        difference / temperature
-    } else {
-        // Opposite-sign binary64 extremes overflow their difference, even
-        // though the temperature-scaled difference may be representable.
-        value / temperature - maximum / temperature
+        return difference / temperature;
     }
+    if temperature <= 1.0
+        || (temperature < 2.0 && scaled_difference_overflows(value, maximum, temperature))
+    {
+        return f64::NEG_INFINITY;
+    }
+    // The halves are exact here and their difference stays finite. The
+    // rounded intermediate can still cross the cutoff, but the integer
+    // comparison above has established that the exact result rounds finite.
+    ((value * 0.5 - maximum * 0.5) / (temperature * 0.5)).max(-f64::MAX)
 }
 
 fn exponential(value: f64) -> f64 {
