@@ -76,7 +76,7 @@ impl BigInt {
         self.bit_length(budget, span).map(|bits| bits - 1)
     }
 
-    /// Floor of the real nonnegative nth root, using a bounded binary search.
+    /// Floor of the real nonnegative nth root without floating-point estimates.
     pub(crate) fn integer_root(
         &self,
         degree: i64,
@@ -110,6 +110,12 @@ impl BigInt {
             let ten = Self::from_integer(10, budget, span)?;
             high = ten.pow(d as i64, budget, span)?;
         }
+        // Newton converges rapidly for large inputs and small fixed degrees.
+        // Retain binary search for high degrees: a coarse initial estimate
+        // can take many Newton steps when each step shrinks it by only 1/k.
+        if self.decimal_digits() >= 30 && degree <= 8 {
+            return newton_root(self, degree, high, budget, span);
+        }
         loop {
             let delta = add(&high, &low.negated(), budget, span)?;
             if delta.is_zero() || (delta.limbs.len() == 1 && delta.limbs[0] == 1) {
@@ -117,7 +123,7 @@ impl BigInt {
             }
             let half = quotient(&delta, &two, budget, span)?;
             let mid = add(&low, &half, budget, span)?;
-            if power_at_most(&mid, degree as u64, self, budget, span)? {
+            if bounded_power(&mid, degree as u64, self, budget, span)?.is_some() {
                 low = mid;
             } else {
                 high = mid;
@@ -261,31 +267,65 @@ fn bounded_product(
     multiply(a, b, budget, span).map(Some)
 }
 
-fn power_at_most(
+fn bounded_power(
     base: &BigInt,
     mut exponent: u64,
     limit: &BigInt,
     budget: &mut Budget,
     span: Span,
-) -> Result<bool, Diagnostic> {
+) -> Result<Option<BigInt>, Diagnostic> {
     let mut result = BigInt::from_integer(1, budget, span)?;
     let mut factor = base.clone();
     while exponent != 0 {
         if exponent & 1 != 0 {
             let Some(next) = bounded_product(&result, &factor, limit, budget, span)? else {
-                return Ok(false);
+                return Ok(None);
             };
             result = next;
         }
         exponent >>= 1;
         if exponent != 0 {
             let Some(next) = bounded_product(&factor, &factor, limit, budget, span)? else {
-                return Ok(false);
+                return Ok(None);
             };
             factor = next;
         }
     }
-    Ok(true)
+    Ok(Some(result))
+}
+
+fn newton_root(
+    n: &BigInt,
+    degree: i64,
+    mut current: BigInt,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<BigInt, Diagnostic> {
+    let k = BigInt::from_integer(degree, budget, span)?;
+    let one = BigInt::from_integer(1, budget, span)?;
+    let zero = BigInt::from_integer(0, budget, span)?;
+    loop {
+        // If x^(k-1) exceeds n, the quotient is exactly zero; do not
+        // materialize that power and exceed the caller's digit limit.
+        let ratio = match bounded_power(&current, degree as u64 - 1, n, budget, span)? {
+            Some(power) => quotient(n, &power, budget, span)?,
+            None => zero.clone(),
+        };
+        budget.charge(current.limbs.len().max(ratio.limbs.len()) as u64, span)?;
+        if ratio >= current {
+            return Ok(current);
+        }
+        // The floor of the Newton update is x - ceil((x - ratio) / k).
+        // Using a difference avoids constructing the larger (k-1)*x.
+        // AM-GM bounds the real update below by the true root, so each
+        // strictly descending integer iterate is at least floor(root).
+        let delta = add(&current, &ratio.negated(), budget, span)?;
+        let (mut step, rem) = divmod(&delta, &k, budget, span)?;
+        if !rem.is_zero() {
+            step = add(&step, &one, budget, span)?;
+        }
+        current = add(&current, &step.negated(), budget, span)?;
+    }
 }
 
 fn pow_mod_big_exponent(
