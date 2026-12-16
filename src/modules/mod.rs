@@ -386,6 +386,25 @@ pub struct ModuleGraph {
     completion_order: Vec<SourceId>,
 }
 impl ModuleGraph {
+    // Keep the primary span on the failing source/import. Add only distinct
+    // ancestor import sites so nested loads can be followed back to the entry.
+    fn annotate_import_error(
+        &self,
+        stack: &[(SourceId, usize)],
+        mut error: Diagnostic,
+    ) -> Diagnostic {
+        for &(module, next) in stack.iter().rev() {
+            if next == 0 {
+                continue;
+            }
+            let span = self.modules[module].imports[next - 1].span;
+            if span != error.span && !error.related.iter().any(|note| note.span == span) {
+                error = error.with_related(span, "imported from here");
+            }
+        }
+        error
+    }
+
     pub fn sources(&self) -> &SourceMap {
         &self.sources
     }
@@ -501,7 +520,7 @@ impl ModuleGraph {
             let import = self.modules[id].imports[index].clone();
             let identity = loader
                 .resolve(Some(&self.modules[id].identity), &import.path)
-                .map_err(|e| load_error(e, import.span))?;
+                .map_err(|e| self.annotate_import_error(&stack, load_error(e, import.span)))?;
             let child = if let Some(&child) = known.get(&identity) {
                 if active[child] {
                     let mut error = Diagnostic::new(
@@ -531,14 +550,16 @@ impl ModuleGraph {
                 if stack.len() > self.limits.max_depth {
                     return Err(limit(import.span, "import depth"));
                 }
-                let child = self.load_one(
-                    loader,
-                    identity.clone(),
-                    loader.display_name(&identity),
-                    import.span,
-                    token_cache.as_deref_mut(),
-                    syntax_cache.as_deref_mut(),
-                )?;
+                let child = self
+                    .load_one(
+                        loader,
+                        identity.clone(),
+                        loader.display_name(&identity),
+                        import.span,
+                        token_cache.as_deref_mut(),
+                        syntax_cache.as_deref_mut(),
+                    )
+                    .map_err(|error| self.annotate_import_error(&stack, error))?;
                 known.insert(identity, child);
                 active.push(true);
                 stack.push((child, 0));
