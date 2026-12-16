@@ -337,6 +337,17 @@ fn kernel_layout_has_its_own_uninitialized_nonexecutable_storage() {
         .kernel_failure_spans
         .iter()
         .any(|span| { KERNEL.get(span.start..span.end) == Some("kernel_exchange64(0, 41)") }));
+    assert!(kernel
+        .kernel_failure_spans
+        .iter()
+        .any(|span| { KERNEL.get(span.start..span.end) == Some("kernel_fetch_add64(0, 5)") }));
+    assert!(
+        kernel
+            .image
+            .windows(6)
+            .any(|bytes| bytes == [0xf0, 0x49, 0x0f, 0xc1, 0x04, 0x0f]),
+        "the kernel must contain the atomic locked 64-bit XADD instruction"
+    );
     let (table, count) = section_table(&kernel.image);
     assert_eq!(count, 4);
     let bss = table + 80;
@@ -366,6 +377,18 @@ fn kernel_semantics_separate_firmware_and_privileged_code() {
         (
             "funcra kernel() -> integer { return kernel_load64(true); }",
             DiagnosticKind::TypeMismatch,
+        ),
+        (
+            "funcra kernel() -> integer { return kernel_fetch_add64(0); }",
+            DiagnosticKind::CallArguments,
+        ),
+        (
+            "funcra kernel() -> integer { return kernel_fetch_add64(0, true); }",
+            DiagnosticKind::TypeMismatch,
+        ),
+        (
+            "pure funcra kernel() -> integer { return kernel_fetch_add64(0, 1); }",
+            DiagnosticKind::ImpureFunction,
         ),
         (
             "funcra kernel() -> integer { return to_integer(kernel_volatile_load_u8(0)); }",

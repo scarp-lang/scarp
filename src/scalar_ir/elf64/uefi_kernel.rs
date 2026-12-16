@@ -45,13 +45,21 @@ impl Code {
             NativeValueOp::AddressOf => Err(failure()),
             NativeValueOp::Load64
             | NativeValueOp::Exchange64
+            | NativeValueOp::FetchAdd64
             | NativeValueOp::CompareExchange64 => {
                 self.guard_scratch_cell(RegionWidth::Qword, span)?;
                 match op {
                     NativeValueOp::Load64 => self.push(&[0x49, 0x8b, 0x04, 0x0f]),
                     NativeValueOp::Exchange64 => self.push(&[0x49, 0x87, 0x04, 0x0f]),
+                    // lock xadd qword [r15 + rcx], rax; return old bits.
+                    // The locked operation is atomic and orders memory
+                    // accesses on x86-64. Addition wraps modulo 2^64.
+                    NativeValueOp::FetchAdd64 => self.push(&[0xf0, 0x49, 0x0f, 0xc1, 0x04, 0x0f]),
                     // lock cmpxchg [r15 + rcx], r8, with expected and observed in RAX
-                    _ => self.push(&[0xf0, 0x4d, 0x0f, 0xb1, 0x04, 0x0f]),
+                    NativeValueOp::CompareExchange64 => {
+                        self.push(&[0xf0, 0x4d, 0x0f, 0xb1, 0x04, 0x0f])
+                    }
+                    _ => Err(failure()),
                 }
             }
             NativeValueOp::VolatileLoad(width) => {
