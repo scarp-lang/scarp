@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct TemporaryLayout {
     slots: Vec<usize>,
+    local_lanes: Vec<Option<usize>>,
     count: usize,
     r11: bool,
 }
@@ -82,6 +83,65 @@ fn register_sets(len: usize) -> Result<Vec<RegisterSet>, Diagnostic> {
     Ok(sets)
 }
 
+/// An Index lane can borrow a verified local instead of making a temporary
+/// copy. The frame's local region is unchanged until the expression completes.
+/// Only unique Load definitions with no uses outside lane selection qualify.
+fn borrowed_index_lanes(expression: &ScalarExpressionIr) -> Vec<Option<usize>> {
+    if !expression
+        .steps
+        .iter()
+        .any(|step| matches!(step.kind, Operation::Index { .. }))
+        || expression
+            .steps
+            .iter()
+            .any(|step| matches!(step.kind, Operation::Native { .. }))
+    {
+        return Vec::new();
+    }
+    #[derive(Clone, Copy, Default)]
+    struct Usage {
+        defined: bool,
+        local: Option<usize>,
+        lane: bool,
+        other: bool,
+    }
+    let mut uses = vec![Usage::default(); expression.registers.len()];
+    for step in &expression.steps {
+        let (writes, reads, args) = step.kind.register_accesses();
+        let lanes = matches!(step.kind, Operation::Index { .. });
+        for register in writes.into_iter().flatten() {
+            let use_ = &mut uses[register];
+            use_.local = match step.kind {
+                Operation::Load { slot, .. } if !use_.defined => Some(slot),
+                _ => None,
+            };
+            use_.defined = true;
+        }
+        for register in reads.into_iter().flatten() {
+            uses[register].other = true;
+        }
+        for &register in args {
+            if lanes {
+                uses[register].lane = true;
+            } else {
+                uses[register].other = true;
+            }
+        }
+    }
+    for register in expression.results() {
+        uses[register].other = true;
+    }
+    uses.into_iter()
+        .map(|use_| {
+            if use_.lane && !use_.other {
+                use_.local
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 impl TemporaryLayout {
     /// The containing program has already verified the expression's indices,
     /// definite initialization and forward-only edges.
@@ -94,9 +154,13 @@ impl TemporaryLayout {
             return Self::plan_branches(expression);
         }
 
+        let local_lanes = borrowed_index_lanes(expression);
         let mut intervals = vec![None; expression.registers.len()];
         for (pc, step) in expression.steps.iter().enumerate() {
             let mut touch = |register: usize| -> Result<(), Diagnostic> {
+                if local_lanes.get(register).is_some_and(Option::is_some) {
+                    return Ok(());
+                }
                 let interval = intervals.get_mut(register).ok_or_else(failure)?;
                 match interval {
                     Some(Interval { last, .. }) => *last = pc,
@@ -157,6 +221,7 @@ impl TemporaryLayout {
         }
         Ok(Self {
             slots,
+            local_lanes,
             count,
             r11: false,
         })
@@ -268,6 +333,7 @@ impl TemporaryLayout {
         }
         Ok(Self {
             slots,
+            local_lanes: Vec::new(),
             count,
             r11: false,
         })
@@ -307,6 +373,10 @@ impl TemporaryLayout {
             .ok_or_else(failure)
     }
 
+    pub(super) fn borrowed_local(&self, register: usize) -> Option<usize> {
+        self.local_lanes.get(register).copied().flatten()
+    }
+
     pub(super) fn home(&self, register: usize) -> Result<TemporaryHome, Diagnostic> {
         let slot = self.slot(register)?;
         Ok(match (self.r11, slot) {
@@ -344,6 +414,60 @@ mod tests {
                 _ => None,
             })
             .unwrap()
+    }
+
+    #[test]
+    fn borrowed_lanes_do_not_consume_temporary_slots() {
+        let mut ir = ScalarExpressionIr {
+            registers: vec![ValueType::Integer; 4],
+            slots: vec![ValueType::Integer; 3],
+            root: 3,
+            result_width: 1,
+            steps: [
+                Operation::Load { dst: 0, slot: 0 },
+                Operation::Load { dst: 1, slot: 1 },
+                Operation::Work,
+                Operation::Load { dst: 2, slot: 2 },
+                Operation::Index {
+                    dst: 3,
+                    index: 0,
+                    elements: vec![1, 2],
+                },
+            ]
+            .into_iter()
+            .map(|kind| Instruction {
+                kind,
+                span: Span::default(),
+            })
+            .collect(),
+        };
+        let layout = plan(&ir).unwrap();
+        assert_eq!(layout.count(), 2);
+        assert_eq!(layout.borrowed_local(0), None);
+        assert_eq!(layout.borrowed_local(1), Some(1));
+        assert_eq!(layout.borrowed_local(2), Some(2));
+        assert!(layout.home(1).is_err());
+        assert!(layout.home(2).is_err());
+
+        ir.steps.insert(
+            4,
+            Instruction {
+                kind: Operation::Load { dst: 1, slot: 0 },
+                span: Span::default(),
+            },
+        );
+        let layout = plan(&ir).unwrap();
+        assert_eq!(layout.borrowed_local(1), None);
+        assert_eq!(layout.borrowed_local(2), Some(2));
+        assert_eq!(layout.count(), 3);
+
+        let Operation::Index { index, .. } = &mut ir.steps[5].kind else {
+            unreachable!()
+        };
+        *index = 2;
+        let layout = plan(&ir).unwrap();
+        assert_eq!(layout.borrowed_local(2), None);
+        assert!(layout.home(2).is_ok());
     }
 
     #[test]
