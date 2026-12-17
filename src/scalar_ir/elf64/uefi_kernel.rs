@@ -45,11 +45,18 @@ impl Code {
             NativeValueOp::AddressOf => Err(failure()),
             NativeValueOp::Load64
             | NativeValueOp::Exchange64
+            | NativeValueOp::FetchSub64
             | NativeValueOp::CompareExchange64 => {
                 self.guard_scratch_cell(RegionWidth::Qword, span)?;
                 match op {
                     NativeValueOp::Load64 => self.push(&[0x49, 0x8b, 0x04, 0x0f]),
                     NativeValueOp::Exchange64 => self.push(&[0x49, 0x87, 0x04, 0x0f]),
+                    // Negate the delta modulo 2^64, then atomically add it.
+                    // LOCK XADD returns the previous cell value in RAX.
+                    NativeValueOp::FetchSub64 => {
+                        self.push(&[0x48, 0xf7, 0xd8])?; // neg rax
+                        self.push(&[0xf0, 0x49, 0x0f, 0xc1, 0x04, 0x0f])
+                    }
                     // lock cmpxchg [r15 + rcx], r8, with expected and observed in RAX
                     _ => self.push(&[0xf0, 0x4d, 0x0f, 0xb1, 0x04, 0x0f]),
                 }
