@@ -61,9 +61,17 @@ funcra kernel() -> integer {
     bind wrong = kernel_compare_exchange64(0, 40, 0);
     bind observed = kernel_compare_exchange64(0, 41, 42);
     bind boundary = kernel_exchange64(4088, pages);
+    bind before_sub = kernel_exchange64(16, 50);
+    bind sub_old = kernel_fetch_sub64(16, 8);
+    bind sub_new = kernel_load64(16);
+    bind underflow_old = kernel_exchange64(24, 0);
+    bind underflow_result = kernel_fetch_sub64(24, 1);
+    bind underflow_new = kernel_load64(24);
     kernel_fence();
     x86_pause();
-    if original != 0 or wrong != 41 or observed != 41 or boundary != 0 {
+    if original != 0 or wrong != 41 or observed != 41 or boundary != 0
+        or before_sub != 0 or sub_old != 50 or sub_new != 42
+        or underflow_old != 0 or underflow_result != 0 or underflow_new != -1 {
         return 2;
     }
     bind answer = overflowing_add(to_u8(40), to_u8(2));
