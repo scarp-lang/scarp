@@ -414,10 +414,21 @@ fn kernel_semantics_separate_firmware_and_privileged_code() {
         );
     }
     let loader = "funcra boot() -> integer { return kernel_load64(0); }";
+    let atomic_loader = "funcra boot() -> integer { return kernel_fetch_sub64(0, 1); }";
     assert!(matches!(
         emit_pe32plus_uefi_kernel(loader, "boot", KERNEL, "kernel", 100, 4096),
         Err(UefiKernelError::Loader(error)) if error.kind == DiagnosticKind::NativeUnsupported
     ));
+    assert!(matches!(
+        emit_pe32plus_uefi_kernel(atomic_loader, "boot", KERNEL, "kernel", 100, 4096),
+        Err(UefiKernelError::Loader(error)) if error.kind == DiagnosticKind::NativeUnsupported
+    ));
+    assert_eq!(
+        scarp::compile("funcra boot() -> integer { return kernel_fetch_sub64(0, 1); }")
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::NativeUnsupported
+    );
     assert_eq!(
         scarp::compile("funcra boot() -> integer { return x86_read_cr3(); }")
             .unwrap_err()
