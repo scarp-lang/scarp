@@ -337,6 +337,13 @@ fn kernel_layout_has_its_own_uninitialized_nonexecutable_storage() {
         .kernel_failure_spans
         .iter()
         .any(|span| { KERNEL.get(span.start..span.end) == Some("kernel_exchange64(0, 41)") }));
+    assert!(kernel
+        .kernel_failure_spans
+        .iter()
+        .any(|span| { KERNEL.get(span.start..span.end) == Some("kernel_fetch_sub64(16, 8)") }));
+    assert!(kernel.image.windows(9).any(|bytes| {
+        bytes == [0x48, 0xf7, 0xd8, 0xf0, 0x49, 0x0f, 0xc1, 0x04, 0x0f]
+    }), "fetch-sub must negate the delta and use locked 64-bit XADD");
     let (table, count) = section_table(&kernel.image);
     assert_eq!(count, 4);
     let bss = table + 80;
@@ -362,6 +369,18 @@ fn kernel_semantics_separate_firmware_and_privileged_code() {
         (
             "funcra kernel() -> integer { return kernel_map_count(0); }",
             DiagnosticKind::CallArguments,
+        ),
+        (
+            "funcra kernel() -> integer { return kernel_fetch_sub64(0); }",
+            DiagnosticKind::CallArguments,
+        ),
+        (
+            "funcra kernel() -> integer { return kernel_fetch_sub64(0, true); }",
+            DiagnosticKind::TypeMismatch,
+        ),
+        (
+            "pure funcra kernel() -> integer { return kernel_fetch_sub64(0, 1); }",
+            DiagnosticKind::ImpureFunction,
         ),
         (
             "funcra kernel() -> integer { return kernel_load64(true); }",
