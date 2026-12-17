@@ -67,6 +67,7 @@ pub(crate) enum NativeValueOp {
     AddressOf,
     Load64,
     Exchange64,
+    FetchSub64,
     CompareExchange64,
     VolatileLoad(RegionWidth),
     VolatileStore(RegionWidth),
@@ -87,7 +88,7 @@ impl NativeValueOp {
             | Self::VolatileLoad(_)
             | Self::Map(_)
             | Self::DebugByte => 1,
-            Self::Exchange64 | Self::VolatileStore(_) => 2,
+            Self::Exchange64 | Self::FetchSub64 | Self::VolatileStore(_) => 2,
             Self::CompareExchange64 | Self::MoveBytes | Self::CpuId => 3,
             Self::MapCount | Self::Timestamp | Self::ReadCr3 => 0,
         }
@@ -128,6 +129,7 @@ impl NativeIntrinsic {
             "address_of" => Value(NativeValueOp::AddressOf),
             "kernel_load64" => Value(NativeValueOp::Load64),
             "kernel_exchange64" => Value(NativeValueOp::Exchange64),
+            "kernel_fetch_sub64" => Value(NativeValueOp::FetchSub64),
             "kernel_compare_exchange64" => Value(NativeValueOp::CompareExchange64),
             "kernel_volatile_load_u8" => Value(NativeValueOp::VolatileLoad(Byte)),
             "kernel_volatile_load_u16" => Value(NativeValueOp::VolatileLoad(Word)),
