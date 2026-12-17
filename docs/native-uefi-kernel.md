@@ -63,6 +63,7 @@ preserves the order of its memory effects.
 | --- | --- |
 | `kernel_load64(offset)` | Read one aligned 64-bit integer from coherent RAM with x86 acquire ordering. |
 | `kernel_exchange64(offset, value)` | Atomically replace the aligned cell and return its previous bits using a locked exchange. |
+| `kernel_fetch_sub64(offset, delta)` | Atomically subtract `delta` modulo 2^64 from the aligned cell and return the previous 64-bit pattern. The backend negates the delta and uses locked `XADD`; alignment and range checks are identical to the other 64-bit atomics. |
 | `kernel_compare_exchange64(offset, expected, replacement)` | Atomically replace the cell only when it matches. Return the previously observed bits on either outcome. The locked operation orders preceding and following accesses. |
 | `kernel_volatile_load_u8/16/32/64(offset)` | Issue one little-endian load of the named unsigned type and return that type. |
 | `kernel_volatile_store_u8/16/32/64(offset, value)` | Issue one little-endian store of the named unsigned type. The value must have that exact type. Return the integer 1. |
@@ -93,6 +94,8 @@ scratch page. A compare-and-exchange publishes each cursor change.
 The example checks alignment, disjoint placement, capacity exhaustion,
 and independent reads from two allocated ranges. Its reserved page is
 retained for the life of this kernel invocation.
+
+Atomic subtraction uses modulo-2^64 bit-pattern arithmetic, so subtracting one from zero produces all one bits (represented by `-1` in the signed Scarp integer view). It is a fetch operation: the returned value is the value observed before the update.
 
 Native failure status 9 covers an invalid region offset, 10 covers a map
 index, 11 covers a debug byte, and 13 covers a CPU query operand or an
