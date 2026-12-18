@@ -30,7 +30,7 @@ use crate::{
         CHECKED_KERNEL_INTEGER_OVERFLOW, CHECKED_KERNEL_INVALID_SHIFT, CHECKED_KERNEL_REPEAT_COUNT,
         CHECKED_KERNEL_WORK_LIMIT,
     },
-    native_platform::{NativeIntrinsic, NativeProfile, NativeStatement},
+    native_platform::{NativeIntrinsic, NativeProfile, NativeStatement, NativeValueOp},
 };
 use std::borrow::Cow;
 
@@ -676,6 +676,17 @@ fn expression(
             }
             Operation::Jump { target } if control_flow => {
                 branches.push((code.jump()?, target));
+            }
+            // The host timestamp has zero operands. Keep its lowering in
+            // an independent match arm so CPU-query and other host intrinsic
+            // features can be developed and merged separately.
+            Operation::Native {
+                dst,
+                op: NativeValueOp::Timestamp,
+                ..
+            } if matches!(code.profile, NativeProfile::Linux | NativeProfile::Windows) => {
+                code.kernel_value(NativeValueOp::Timestamp, step.span)?;
+                code.store_temporary(home(dst)?)?;
             }
             Operation::Call {
                 dst,
