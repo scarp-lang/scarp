@@ -223,3 +223,46 @@ fn windows_native_call_chain_and_work_meter_match_scalar_contract() {
         );
     }
 }
+
+#[test]
+fn x86_pause_emits_native_windows_instruction_without_imports() {
+    let source = "funcra main() -> integer {
+        repeat 3 as step { x86_pause(); }
+        return 7;
+    }";
+    let compiled = emit_pe32plus_windows_executable(source, 1000, 4096).unwrap();
+    assert_eq!(
+        compiled,
+        emit_pe32plus_windows_executable(source, 1000, 4096).unwrap(),
+    );
+    let bytes = &compiled.image;
+    let pe = u32_at(bytes, 0x3c) as usize;
+    let text = pe + 24 + 240;
+    let text_offset = u32_at(bytes, text + 20) as usize;
+    let text_bytes = u32_at(bytes, text + 16) as usize;
+    assert!(
+        bytes[text_offset..text_offset + text_bytes]
+            .windows(2)
+            .any(|bytes| bytes == [0xf3, 0x90]),
+        "the standalone PE32+ must contain the x86 PAUSE encoding",
+    );
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        let directory =
+            std::env::temp_dir().join(format!("scarp-windows-pause-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let binary = directory.join("pause.exe");
+        write_pe32plus_windows_executable_new(&binary, &compiled.image).unwrap();
+        assert_eq!(
+            std::process::Command::new(binary).status().unwrap().code(),
+            Some(7)
+        );
+    }
+}
