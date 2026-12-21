@@ -10,6 +10,11 @@
 use crate::diagnostics::{Diagnostic, Span};
 
 mod artifact;
+mod image_validation;
+
+pub use image_validation::{
+    validate_native_image, NativeImageError, NativeImageInfo, NativeImageKind,
+};
 
 pub use artifact::{
     write_elf64_linux_executable_new, write_elf64_object_new, write_flat_entry_new,

@@ -1,0 +1,74 @@
+{
+  "elf64_object_valid.bin": {
+    "sha256": "baf6e457f90641ada2743c3f91693a3107407a8f8a89d34dc34d8624277c2677",
+    "bytes": 256,
+    "should_validate": true,
+    "note": "inert file-format fixture; not runnable code"
+  },
+  "elf64_executable_valid.bin": {
+    "sha256": "50426cdd2d079c93ac30f8e0e9f3b916765c87dcfaa9903bfa50352264976ba8",
+    "bytes": 192,
+    "should_validate": true,
+    "note": "inert file-format fixture; not runnable code"
+  },
+  "pe32plus_console_valid.bin": {
+    "sha256": "bf5bbde815f3af16b99584245280e74bef52c809b68746abeb21f6aff58d0a28",
+    "bytes": 1024,
+    "should_validate": true,
+    "note": "inert file-format fixture; not runnable code"
+  },
+  "pe32plus_uefi_valid.bin": {
+    "sha256": "2224b05a0e050c160b39af2cd446544d94b6477b6def9c11c5f8d8ffaebe1e60",
+    "bytes": 1024,
+    "should_validate": true,
+    "note": "inert file-format fixture; not runnable code"
+  },
+  "pe32plus_console_multisection_valid.bin": {
+    "sha256": "c4a99ada5e2c1170bbeb28732e431873e7f8c80dd190a4d89c2ed39f0d029621",
+    "bytes": 2048,
+    "should_validate": true,
+    "note": "inert file-format fixture; not runnable code"
+  },
+  "pe32plus_uefi_bss_valid.bin": {
+    "sha256": "c799feb3bc82d8dd87b7211cce457e3244a6d1f220df71b261f82bde01593b54",
+    "bytes": 1536,
+    "should_validate": true,
+    "note": "inert file-format fixture; not runnable code"
+  },
+  "elf64_object_bad_shoff.bin": {
+    "sha256": "46d9debdd7bf9b36278c49e4e03ff57c738843f154c5e0e5e6e77dcc78437ef2",
+    "bytes": 256,
+    "should_validate": false,
+    "note": "inert file-format fixture; not runnable code"
+  },
+  "elf64_executable_bad_entry.bin": {
+    "sha256": "44f78286dfdd96e2dddfab1441a2ec7109cee6ea9b96a2ad6fb9e9c50a3cf218",
+    "bytes": 192,
+    "should_validate": false,
+    "note": "inert file-format fixture; not runnable code"
+  },
+  "pe32plus_console_bad_raw.bin": {
+    "sha256": "87651bb4a334084b1773c5a113824d88b748eab3b1b1cc480e8b1b83b99630a9",
+    "bytes": 1024,
+    "should_validate": false,
+    "note": "inert file-format fixture; not runnable code"
+  },
+  "pe32plus_uefi_bad_subsystem.bin": {
+    "sha256": "bf5bbde815f3af16b99584245280e74bef52c809b68746abeb21f6aff58d0a28",
+    "bytes": 1024,
+    "should_validate": false,
+    "note": "inert file-format fixture; not runnable code"
+  },
+  "pe32plus_console_bad_import_directory.bin": {
+    "sha256": "c2735dbf83853593fc81c1488e1b415b14e6c655f912a2ce38f142bfefc83576",
+    "bytes": 2048,
+    "should_validate": false,
+    "note": "inert file-format fixture; not runnable code"
+  },
+  "pe32plus_uefi_bad_relocation_directory.bin": {
+    "sha256": "804885de13230341345188819629c517df8d96792fefe63f5bf53485e101464b",
+    "bytes": 1536,
+    "should_validate": false,
+    "note": "inert file-format fixture; not runnable code"
+  }
+}

@@ -10,7 +10,7 @@ scarp::native_object::write_elf64_object_new("value.o", &object)?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-The writer checks the Linux x86-64 relocatable header, writes and flushes
+The writer validates the Linux x86-64 relocatable envelope, writes and flushes
 the bytes in a scratch directory beside the destination, and publishes
 them with a no-overwrite hard link. The output appears after the full
 object is written. Existing regular files, directories and symlinks keep
@@ -19,6 +19,13 @@ on normal return and I/O error. The destination parent must already
 exist and its filesystem must support hard links. The caller controls
 that directory. Directory durability after a crash and reaping staging
 paths left by process termination are separate concerns.
+
+ELF64 Linux executables, PE32+ Windows console executables and PE32+ UEFI
+images also pass a structural envelope check before staging. It checks file
+extents and backing for executable entrypoints, without changing the bytes
+or interpreting instructions. This is intentionally limited to Scarp's
+generated formats. It is not a general loader or a verifier for running
+untrusted machine code.
 
 ## Experimental CLI
 

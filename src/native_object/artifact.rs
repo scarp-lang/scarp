@@ -6,27 +6,19 @@ use std::{
     path::Path,
 };
 
+use super::{validate_native_image, NativeImageKind};
 use crate::output_stage::OutputStage;
 
 /// Write an emitted Linux x86-64 ELF64 relocatable object at a new path.
 ///
-/// After the header check, the writer stages the complete object in the
+/// After checking the native envelope, the writer stages the complete object in the
 /// output directory and publishes it with an atomic no-overwrite hard link.
 /// An existing file, directory or symlink at the output path is preserved.
 /// A filesystem that does not support hard links returns an I/O error.
-/// The header check recognizes the target envelope. The compiler emitters
-/// are responsible for validating structural layout and machine code.
+/// Envelope checks cover container structure, not instruction semantics.
 pub fn write_elf64_object_new(destination: impl AsRef<Path>, object: &[u8]) -> io::Result<()> {
-    if object.len() < 64
-        || !object.starts_with(b"\x7fELF\x02\x01\x01")
-        || object[16..20] != [1, 0, 62, 0]
-    // ET_REL, EM_X86_64
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a Linux x86-64 ELF64 relocatable object",
-        ));
-    }
+    validate_native_image(object, NativeImageKind::ElfRelocatable)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     publish_object(destination.as_ref(), |file| file.write_all(object))
 }
 
@@ -47,15 +39,8 @@ pub fn write_elf64_linux_executable_new(
     destination: impl AsRef<Path>,
     image: &[u8],
 ) -> io::Result<()> {
-    if image.len() < 64
-        || !image.starts_with(b"\x7fELF\x02\x01\x01")
-        || image[16..20] != [2, 0, 62, 0]
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a Linux x86-64 ELF64 executable",
-        ));
-    }
+    validate_native_image(image, NativeImageKind::ElfExecutable)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     publish_object(destination.as_ref(), |file| {
         file.write_all(image)?;
         #[cfg(unix)]
@@ -72,48 +57,19 @@ pub fn write_pe32plus_windows_executable_new(
     destination: impl AsRef<Path>,
     image: &[u8],
 ) -> io::Result<()> {
-    let valid = image.starts_with(b"MZ")
-        && image
-            .get(0x3c..0x40)
-            .and_then(|field| u32::from_le_bytes(field.try_into().ok()?).try_into().ok())
-            .and_then(|offset: usize| image.get(offset..))
-            .is_some_and(|pe| {
-                pe.starts_with(b"PE\0\0\x64\x86")
-                    && pe.get(24..26) == Some(&[0x0b, 0x02])
-                    && pe.get(92..94) == Some(&[3, 0])
-            });
-    if !valid {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected an x86-64 PE32+ Windows console executable",
-        ));
-    }
+    validate_native_image(image, NativeImageKind::WindowsConsole)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     publish_object(destination.as_ref(), |file| file.write_all(image))
 }
 
 /// Publish an emitted x86-64 PE32+ UEFI application at a new path.
-/// The header check recognizes the envelope. Structural validation is the
-/// responsibility of the compiler emitter.
+/// The envelope check does not validate firmware behavior or permit execution.
 pub fn write_pe32plus_uefi_application_new(
     destination: impl AsRef<Path>,
     image: &[u8],
 ) -> io::Result<()> {
-    let valid = image.starts_with(b"MZ")
-        && image
-            .get(0x3c..0x40)
-            .and_then(|field| u32::from_le_bytes(field.try_into().ok()?).try_into().ok())
-            .and_then(|offset: usize| image.get(offset..))
-            .is_some_and(|pe| {
-                pe.starts_with(b"PE\0\0\x64\x86")
-                    && pe.get(24..26) == Some(&[0x0b, 0x02])
-                    && pe.get(92..94) == Some(&[10, 0])
-            });
-    if !valid {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected an x86-64 PE32+ UEFI application",
-        ));
-    }
+    validate_native_image(image, NativeImageKind::UefiApplication)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     publish_object(destination.as_ref(), |file| file.write_all(image))
 }
 
