@@ -319,13 +319,22 @@ impl Lexer<'_> {
                     .next()
                     .is_some_and(|ch| ch.is_ascii_digit()) =>
                 {
-                    self.number(start)?;
-                    return Err(Diagnostic::new(
-                        DiagnosticKind::InvalidFloat,
-                        Span::new(start, self.cursor),
-                        "a float literal requires digits before the point",
-                    )
-                    .with_help("write 0.5 instead of .5"));
+                    let (kind, message, help) = match self.number(start)? {
+                        TokenKind::Decimal(_) => (
+                            DiagnosticKind::InvalidDecimal,
+                            "an exact decimal literal requires digits before the point",
+                            "write 0.5d instead of .5d",
+                        ),
+                        _ => (
+                            DiagnosticKind::InvalidFloat,
+                            "a float literal requires digits before the point",
+                            "write 0.5 instead of .5",
+                        ),
+                    };
+                    return Err(
+                        Diagnostic::new(kind, Span::new(start, self.cursor), message)
+                            .with_help(help),
+                    );
                 }
                 '.' => {
                     self.bump();
