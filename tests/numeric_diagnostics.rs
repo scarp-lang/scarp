@@ -69,3 +69,30 @@ fn tile_argument_spans_keep_utf8_and_crlf_locations() {
         assert_eq!(location(&source, error.span.start).line, 2);
     }
 }
+
+#[test]
+fn leading_point_help_preserves_the_requested_numeric_kind() {
+    for (invalid, corrected, kind, help) in [
+        (
+            ".5d",
+            "0.5d",
+            Kind::InvalidDecimal,
+            "write 0.5d instead of .5d",
+        ),
+        (".5", "0.5", Kind::InvalidFloat, "write 0.5 instead of .5"),
+        (
+            ".5e2",
+            "0.5e2",
+            Kind::InvalidFloat,
+            "write 0.5 instead of .5",
+        ),
+    ] {
+        let source = format!("// café\r\nbind value = {invalid};\r\n");
+        let diagnostic = scarp::check(&source).unwrap_err();
+        assert_eq!(diagnostic.kind, kind, "{invalid}");
+        assert_eq!(&source[diagnostic.span.start..diagnostic.span.end], invalid);
+        assert_eq!(location(&source, diagnostic.span.start).line, 2);
+        assert!(diagnostic.render("number.srp", &source).contains(help));
+        scarp::check(&format!("bind value = {corrected};")).unwrap();
+    }
+}

@@ -19,13 +19,13 @@ HISTORICAL_ALPHA2 = "0.0.6-alpha.2"
 HISTORICAL_ALPHA1 = "0.0.6-alpha.1"
 HISTORICAL_ALPHA4 = "0.0.5-alpha.4"
 HISTORICAL_ALPHA5 = "0.0.5-alpha.5"
-PACKAGE_VERSION = "0.0.8-alpha.5"
-PREVIOUS_PACKAGE_VERSION = "0.0.8-alpha.4"
-RETIRED_REQUEST_VERSION = "0.0.8-alpha.4"
+PACKAGE_VERSION = "0.0.8-alpha.6"
+PREVIOUS_PACKAGE_VERSION = "0.0.8-alpha.5"
+RETIRED_REQUEST_VERSION = "0.0.8-alpha.5"
 # Known exact retired control request; an arbitrary wrong-version request is
 # still rejected. Normalize only platform line endings on the local checkout.
-PREVIOUS_REQUEST_SHA256 = "de31ea12616a3f5be55be4ff2243065ca9ff0776bc40e3b560b79c9bd9a65497"
-PREVIOUS_PUBLICATION_NOTES_SHA256 = "122a65769b96e7a71e6f9538ffbc776b919e0aafb59e135b2fd3c55ec1c40233"
+PREVIOUS_REQUEST_SHA256 = "8d5a9a98f1c5d8348c3e50c1bf7f08f6f8cfa4adebbc0297908e0eb61947f906"
+PREVIOUS_PUBLICATION_NOTES_SHA256 = "3fc742e78841fdd96ff509a4e328800633da9287a41b88f8748d185315855531"
 
 
 def validate_staged_release_request(text, version):
@@ -100,8 +100,8 @@ class ReleaseDocConsistencyTests(unittest.TestCase):
         validate_staged_release_request(text, PACKAGE_VERSION)
         self.assertNotEqual(
             request.get("source_commit"),
-            "f04be0758cbce405ddcdb229699b0ff83c09d207",
-            "alpha.4 source approval cannot authorize alpha.5",
+            "d92650a5590825f3b377d5687227623f30e159d3",
+            "alpha.5 source approval cannot authorize alpha.6",
         )
 
     def test_current_release_anchors(self):
