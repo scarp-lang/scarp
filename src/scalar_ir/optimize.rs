@@ -2,7 +2,12 @@
 
 use super::{invalid, Diagnostic, Operation, ScalarExpressionIr, Span, Unary};
 use crate::{evaluator, value::Value};
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashMap};
+
+// Limit pending forward-branch facts, not programs. The optimizer is
+// optional: when snapshots exceed this budget the verified original is
+// emitted instead, preserving its work charges and diagnostics exactly.
+const MAX_PENDING_CONSTANT_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Constant {
@@ -99,15 +104,64 @@ fn constant_branch_target(
     Some(if value == when_true { target } else { pc + 1 })
 }
 
-fn join(destination: &mut Option<Vec<Option<Constant>>>, incoming: Cow<'_, [Option<Constant>]>) {
-    if let Some(existing) = destination {
-        for (value, other) in existing.iter_mut().zip(incoming.iter()) {
-            if value != other {
-                *value = None;
-            }
+fn merge_constants(existing: &mut [Option<Constant>], incoming: &[Option<Constant>]) {
+    for (value, other) in existing.iter_mut().zip(incoming) {
+        if value != other {
+            *value = None;
         }
-    } else {
-        *destination = Some(incoming.into_owned());
+    }
+}
+
+struct PendingConstants {
+    // Store only branch targets that have received facts. Reserving one slot
+    // per instruction would grow with unrelated straight-line code.
+    targets: HashMap<usize, Vec<Option<Constant>>>,
+    bytes: usize,
+    entry_cost: usize,
+    limit: usize,
+}
+
+impl PendingConstants {
+    fn new(registers: usize, limit: usize) -> Option<Self> {
+        let entry_cost = registers
+            .checked_mul(std::mem::size_of::<Option<Constant>>())?
+            .checked_add(std::mem::size_of::<(usize, Vec<Option<Constant>>)>())?;
+        Some(Self {
+            targets: HashMap::new(),
+            bytes: 0,
+            entry_cost,
+            limit,
+        })
+    }
+
+    fn take(&mut self, target: usize) -> Option<Vec<Option<Constant>>> {
+        let facts = self.targets.remove(&target)?;
+        self.bytes -= self.entry_cost;
+        Some(facts)
+    }
+
+    fn add(&mut self, target: usize, facts: Cow<'_, [Option<Constant>]>) -> Option<()> {
+        if let Some(existing) = self.targets.get_mut(&target) {
+            merge_constants(existing, &facts);
+            return Some(());
+        }
+        let total = self.bytes.checked_add(self.entry_cost)?;
+        if total > self.limit {
+            return None;
+        }
+        self.targets.try_reserve(1).ok()?;
+        let facts = match facts {
+            Cow::Owned(facts) => facts,
+            Cow::Borrowed(facts) => {
+                let mut snapshot = Vec::new();
+                snapshot.try_reserve_exact(facts.len()).ok()?;
+                snapshot.extend_from_slice(facts);
+                snapshot
+            }
+        };
+        self.targets.insert(target, facts);
+        self.bytes = total;
+        Some(())
     }
 }
 
@@ -119,18 +173,38 @@ impl ScalarExpressionIr {
         &self,
         call_arities: Option<&[usize]>,
     ) -> Result<Cow<'_, Self>, Diagnostic> {
+        self.optimize_with_snapshot_limit(call_arities, MAX_PENDING_CONSTANT_BYTES)
+    }
+
+    fn optimize_with_snapshot_limit(
+        &self,
+        call_arities: Option<&[usize]>,
+        snapshot_limit: usize,
+    ) -> Result<Cow<'_, Self>, Diagnostic> {
         if self.steps.len() <= 2 || !self.steps.iter().any(|step| literal(&step.kind)) {
             return Ok(Cow::Borrowed(self));
         }
 
-        let mut branch_inputs: Vec<Option<Vec<Option<Constant>>>> = Vec::new();
-        let mut fallthrough = Some(vec![None; self.registers.len()]);
+        let Some(mut branch_inputs) = PendingConstants::new(self.registers.len(), snapshot_limit)
+        else {
+            return Ok(Cow::Borrowed(self));
+        };
+        let mut initial = Vec::new();
+        if initial.try_reserve_exact(self.registers.len()).is_err() {
+            return Ok(Cow::Borrowed(self));
+        }
+        initial.resize(self.registers.len(), None);
+        let mut fallthrough = Some(initial);
         let mut rewrites = Vec::new();
         for (pc, step) in self.steps.iter().enumerate() {
             // Every edge moves forward, so all incoming branch facts are
             // available here. Carry straight-line facts without snapshots.
-            if let Some(incoming) = branch_inputs.get_mut(pc).and_then(Option::take) {
-                join(&mut fallthrough, Cow::Owned(incoming));
+            if let Some(incoming) = branch_inputs.take(pc) {
+                if let Some(known) = fallthrough.as_mut() {
+                    merge_constants(known, &incoming);
+                } else {
+                    fallthrough = Some(incoming);
+                }
             }
             let known = fallthrough.as_mut().ok_or_else(|| invalid(step.span))?;
             let (writes, _, _) = step.kind.register_accesses();
@@ -169,14 +243,17 @@ impl ScalarExpressionIr {
             if next == pc + 1 && alternative.is_none() {
                 continue;
             }
-            branch_inputs.resize_with(self.steps.len() + 1, || None);
             if let Some(target) = alternative {
-                join(&mut branch_inputs[target], Cow::Borrowed(known));
+                if branch_inputs.add(target, Cow::Borrowed(known)).is_none() {
+                    return Ok(Cow::Borrowed(self));
+                }
             }
             if next != pc + 1 {
                 let incoming = std::mem::take(known);
                 fallthrough = None;
-                join(&mut branch_inputs[next], Cow::Owned(incoming));
+                if branch_inputs.add(next, Cow::Owned(incoming)).is_none() {
+                    return Ok(Cow::Borrowed(self));
+                }
             }
         }
         if rewrites.is_empty() {
@@ -340,6 +417,43 @@ mod tests {
                 (expected, operation) => panic!("expected {expected:?}, got {operation:?}"),
             }
         }
+    }
+
+    #[test]
+    fn snapshot_budget_falls_back_without_rewriting_verified_branches() {
+        let ir = lower("(if x == 0 { 2 * 3 } else { 1 + 5 }) + 4");
+        assert!(matches!(ir.optimize_verified(None).unwrap(), Cow::Owned(_)));
+        let fallback = ir.optimize_with_snapshot_limit(None, 0).unwrap();
+        assert!(matches!(&fallback, Cow::Borrowed(value) if std::ptr::eq(*value, &ir)));
+        assert_eq!(work_spans(&fallback), work_spans(&ir));
+
+        let straight = lower("(2 * 3) + 4");
+        assert!(matches!(
+            straight.optimize_with_snapshot_limit(None, 0).unwrap(),
+            Cow::Owned(_)
+        ));
+    }
+
+    #[test]
+    fn pending_budget_counts_shared_targets_once_and_can_reuse_released_space() {
+        let mut pending = PendingConstants::new(1, usize::MAX).unwrap();
+        pending.limit = pending.entry_cost;
+        let left = [Some(Constant::Integer(4))];
+        let right = [Some(Constant::Integer(9))];
+
+        assert!(pending.add(40_000, Cow::Borrowed(&left)).is_some());
+        assert!(pending.add(40_000, Cow::Borrowed(&right)).is_some());
+        assert_eq!(pending.targets.len(), 1);
+        assert_eq!(pending.bytes, pending.limit);
+        assert!(pending.add(70_000, Cow::Borrowed(&left)).is_none());
+        assert!(pending.take(70_000).is_none());
+        assert!(matches!(pending.take(40_000).as_deref(), Some([None])));
+        assert_eq!(pending.bytes, 0);
+        assert!(pending.add(70_000, Cow::Owned(left.to_vec())).is_some());
+        assert!(matches!(
+            pending.take(70_000).as_deref(),
+            Some([Some(Constant::Integer(4))])
+        ));
     }
 
     #[test]

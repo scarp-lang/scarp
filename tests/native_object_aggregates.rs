@@ -225,3 +225,92 @@ int main(int argc, char **argv) {
     }
     fs::remove_dir_all(directory).unwrap();
 }
+
+/// Build the same expression with dense scalar lanes and with strided lanes
+/// of tuple elements; both are indexed by a parameter, not a foldable literal.
+fn dynamic_lane_source(index: i64, paired: bool) -> String {
+    let values = (0..16)
+        .map(|i| {
+            if paired {
+                format!("({}, {})", i * 3 + 7, i * 5 + 11)
+            } else {
+                (i * 3 + 7).to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let selection = if paired {
+        "lanes[index][1]"
+    } else {
+        "lanes[index]"
+    };
+    format!(
+        "pure funcra pick(index: integer) -> integer {{
+            bind lanes = [array: {values}];
+            return {selection};
+        }}
+        pure funcra main() -> integer {{ return pick({index}); }}"
+    )
+}
+
+#[test]
+fn dynamic_lane_artifacts_are_deterministic() {
+    use scarp::native_object::emit_elf64_linux_executable;
+    for paired in [false, true] {
+        let source = dynamic_lane_source(7, paired);
+        let first = emit_elf64_linux_executable(&source, 2000, 4096).unwrap();
+        assert_eq!(
+            first,
+            emit_elf64_linux_executable(&source, 2000, 4096).unwrap()
+        );
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn native_dynamic_lanes_match_the_interpreter_with_bounds_failures() {
+    use scarp::native_object::{emit_elf64_linux_executable, CHECKED_KERNEL_ARRAY_INDEX};
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+    let dir = std::env::temp_dir().join(format!("scarp-indexed-lanes-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let result = std::panic::catch_unwind(|| {
+        for paired in [false, true] {
+            for index in (0..16).chain([i64::MIN, i64::MAX, -1, 16]) {
+                let source = dynamic_lane_source(index, paired);
+                let mut stdout = Vec::new();
+                let interpreted = scarp::run(&format!("{source}\nprint(main());"), &mut stdout);
+                let image = emit_elf64_linux_executable(&source, 2000, 4096).unwrap();
+                let path = dir.join(format!("run-{paired}-{index}"));
+                fs::write(&path, &image.image).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+                let out = Command::new(path).output().unwrap();
+                if (0..16).contains(&index) {
+                    interpreted.unwrap();
+                    let expected = if paired {
+                        index * 5 + 11
+                    } else {
+                        index * 3 + 7
+                    };
+                    assert_eq!(stdout, format!("{expected}\n").as_bytes());
+                    assert_eq!(out.status.code(), Some(expected as i32), "{source}");
+                } else {
+                    assert!(matches!(
+                        interpreted,
+                        Err(scarp::RunError::Diagnostic(diag))
+                            if diag.kind == DiagnosticKind::ArrayIndex
+                    ));
+                    assert_eq!(
+                        out.status.code(),
+                        Some(128 + CHECKED_KERNEL_ARRAY_INDEX as i32),
+                        "{source}"
+                    );
+                }
+            }
+        }
+    });
+    fs::remove_dir_all(&dir).unwrap();
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
