@@ -629,6 +629,93 @@ int main(int argc, char **argv) {{
         assert_eq!((row.1, row.2), (0, 0));
     }
 
+    // Exercise register homes across both conditional successors, including
+    // a live left operand, a nested call and a skipped failing call.
+    let conditional = r#"
+        pure funcra leaf(n: integer) -> integer { return 120 / n; }
+        pure funcra entry(n: integer) -> integer {
+            return (n + 5) + (if n > 0 { leaf(n) } else { n - 3 });
+        }
+        pure funcra skipped(n: integer) -> integer {
+            return if n == 0 { 17 } else { leaf(n) + n };
+        }
+        pure funcra nested(n: integer) -> integer {
+            return (if n > 0 { leaf(n) } else { n }) + entry(n);
+        }
+    "#;
+    for entry in ["entry", "skipped", "nested"] {
+        let artifact = emit_elf64_bounded_integer_entry(conditional, entry, 1000).unwrap();
+        assert_eq!(
+            artifact,
+            emit_elf64_bounded_integer_entry(conditional, entry, 1000).unwrap()
+        );
+        let inputs = [-12, -3, 0, 1, 2, 3, 4, 5, 6, 10, 12, 24, 120];
+        for (input, row) in inputs.into_iter().zip(invoke(&artifact, 1, &inputs)) {
+            let mut expected = Vec::new();
+            scarp::run(
+                &format!("{conditional}\nprint({entry}({input}));"),
+                &mut expected,
+            )
+            .unwrap();
+            assert_eq!(
+                format!("{}\n", row.0).as_bytes(),
+                expected,
+                "{entry}({input})"
+            );
+            assert_eq!((row.1, row.2), (0, 0), "{entry}({input})");
+        }
+    }
+    let failure = r#"
+        pure funcra leaf(n: integer) -> integer { return 10 / n; }
+        pure funcra entry(n: integer) -> integer {
+            return (n + 3) + (if n >= 0 { leaf(n) } else { n });
+        }
+    "#;
+    let artifact = emit_elf64_bounded_integer_entry(failure, "entry", 100).unwrap();
+    let rows = invoke(&artifact, 1, &[-1, 0, 2]);
+    assert_eq!(rows[0], (1, 0, 0));
+    assert_eq!(rows[2], (10, 0, 0));
+    assert_eq!((rows[1].0, rows[1].1), (0, CHECKED_KERNEL_DIVISION_BY_ZERO));
+    let span = artifact.failure_spans[rows[1].2];
+    assert_eq!(&failure[span.start..span.end], "/");
+
+    let wide_arithmetic = "pure funcra f(n: integer) -> integer {
+        return (n + 2) * (n - 3);
+    }";
+    let artifact = emit_elf64_bounded_integer_entry(wide_arithmetic, "f", 100).unwrap();
+    // Confirm both physical homes actually reach the machine-code emitter.
+    let bytes = &artifact.object;
+    let read = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
+    let header = read(40) + 64;
+    let start = read(header + 24);
+    let code = &bytes[start..start + read(header + 32)];
+    assert!(code.windows(3).any(|bytes| bytes == [0x49, 0x89, 0xc3]));
+    assert!(code.windows(3).any(|bytes| bytes == [0x49, 0x89, 0xc1]));
+    let inputs = [-9, -3, 0, 2, 3, 7, 100];
+    for (input, row) in inputs.into_iter().zip(invoke(&artifact, 1, &inputs)) {
+        assert_eq!(row, ((input + 2) * (input - 3), 0, 0));
+    }
+
+    // A deeper expression simultaneously needs three register homes.
+    // Verify execution and the actual R8 physical-register encoding.
+    let deep = "pure funcra f(n: integer) -> integer {
+        return ((n + 2) * (n - 3)) + ((n + 4) * (n - 5));
+    }";
+    let artifact = emit_elf64_bounded_integer_entry(deep, "f", 100).unwrap();
+    let bytes = &artifact.object;
+    let read = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
+    let header = read(40) + 64;
+    let start = read(header + 24);
+    let code = &bytes[start..start + read(header + 32)];
+    assert!(
+        code.windows(3).any(|bytes| bytes == [0x49, 0x89, 0xc0]),
+        "expected an R8 temporary in the emitted native code",
+    );
+    for input in [-10, -3, -1, 0, 1, 3, 7, 25] {
+        let expected = ((input + 2) * (input - 3)) + ((input + 4) * (input - 5));
+        assert_eq!(invoke(&artifact, 1, &[input]), [(expected, 0, 0)]);
+    }
+
     check_integer_constraint_specializations(invoke);
     check_recursive_execution(invoke);
 }

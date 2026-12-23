@@ -80,6 +80,16 @@ fn main() {
         batch,
     );
     run(
+        "register_pressure",
+        "pure funcra entry(n: integer) -> integer {
+            return ((n + 2) * (n - 3)) + ((n + 4) * (n - 5));
+        }\nprint(entry(11));",
+        "entry",
+        b"194\n",
+        samples,
+        batch,
+    );
+    run(
         "mixed_calls",
         include_str!("../examples/native_wide_calls.srp"),
         "entry",
