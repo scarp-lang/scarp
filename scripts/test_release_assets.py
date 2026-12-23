@@ -221,13 +221,25 @@ class ReleaseAssets(unittest.TestCase):
 
     def core_release_files(self, version):
         root = Path(__file__).resolve().parents[1]
-        files = {str(path.relative_to(root)): path.read_bytes()
+        files = {path.relative_to(root).as_posix(): path.read_bytes()
                  for directory in (root / "docs", root / "examples")
                  for path in directory.rglob("*") if path.is_file()}
         metadata = json.loads((root / verifier.METADATA_SOURCE).read_bytes())
         metadata["version"] = version
         files[verifier.METADATA_MEMBER] = json.dumps(metadata).encode()
         return files
+
+    def test_current_alpha6_requires_exact_git_source(self):
+        version = "0.0.8-alpha.6"
+        self.assertEqual(verifier.package_coverage_version(version), "0.0.8-alpha.3")
+        with self.assertRaisesRegex(ValueError, "requires the exact Git source directory"):
+            verifier.verify(self.directory, version, COMMIT)
+
+    def test_core_release_fixture_uses_archive_member_paths(self):
+        files = self.core_release_files("0.0.8-alpha.6")
+        self.assertIn("examples/bindings.srp", files)
+        self.assertIn("docs/releases/v0.0.8-alpha.6-publication.md", files)
+        self.assertFalse(any(chr(92) in name for name in files))
 
     def test_alpha15_requires_current_notes_and_inherited_package_content(self):
         version = "0.0.6-alpha.15"

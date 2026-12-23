@@ -8,6 +8,7 @@ mod layout;
 mod temporaries;
 mod uefi;
 mod uefi_kernel;
+mod windows;
 
 use self::layout::{
     frame_bytes, slot_offset, stack_argument_offset, FileRegion, ObjectLayout, ELF_HEADER_BYTES,
@@ -29,7 +30,7 @@ use crate::{
         CHECKED_KERNEL_INTEGER_OVERFLOW, CHECKED_KERNEL_INVALID_SHIFT, CHECKED_KERNEL_REPEAT_COUNT,
         CHECKED_KERNEL_WORK_LIMIT,
     },
-    native_platform::{NativeIntrinsic, NativeProfile, NativeStatement},
+    native_platform::{NativeIntrinsic, NativeProfile, NativeStatement, NativeValueOp},
 };
 use std::borrow::Cow;
 
@@ -567,6 +568,12 @@ fn expression(
                 code.load_rax(slots.local(slot)?)?;
                 code.store_temporary(home(dst)?)?;
             }
+            Operation::AddressOf { dst, slot } if code.profile.native_addresses() => {
+                // LEA computes the original local's effective address without
+                // dereferencing it. Use the same stack mapping as local loads.
+                code.stack_operand(0x8d, 0, slot_offset(slots.local(slot)?)?)?;
+                code.store_temporary(home(dst)?)?;
+            }
             Operation::Move { dst, src } => {
                 code.load_temporary(home(src)?, 0)?;
                 code.store_temporary(home(dst)?)?;
@@ -669,6 +676,17 @@ fn expression(
             }
             Operation::Jump { target } if control_flow => {
                 branches.push((code.jump()?, target));
+            }
+            // The host timestamp has zero operands. Keep its lowering in
+            // an independent match arm so CPU-query and other host intrinsic
+            // features can be developed and merged separately.
+            Operation::Native {
+                dst,
+                op: NativeValueOp::Timestamp,
+                ..
+            } if matches!(code.profile, NativeProfile::Linux | NativeProfile::Windows) => {
+                code.kernel_value(NativeValueOp::Timestamp, step.span)?;
+                code.store_temporary(home(dst)?)?;
             }
             Operation::Call {
                 dst,
@@ -930,7 +948,7 @@ fn append_function(
                     NativeStatement::Breakpoint => code.push(&[0xcc])?,        // int3
                 }
             }
-            ProgramOp::Evaluate { .. } if code.profile == NativeProfile::Kernel => {}
+            ProgramOp::Evaluate { .. } if code.profile.native_addresses() => {}
             _ => return Err(invalid(step.span)),
         }
     }
@@ -1088,7 +1106,7 @@ pub(super) fn emit_linux_executable(
     max_work: u32,
     max_stack_bytes: u32,
 ) -> Result<LinuxExecutable, Diagnostic> {
-    let lowered = bounded_entry_text(graph, max_work, max_stack_bytes, NativeProfile::Scalar, 0)?;
+    let lowered = bounded_entry_text(graph, max_work, max_stack_bytes, NativeProfile::Linux, 0)?;
     if lowered.layout.integer_arguments != 0 {
         return Err(crate::diagnostics::Diagnostic::new(
             crate::diagnostics::DiagnosticKind::NativeUnsupported,
@@ -1098,6 +1116,25 @@ pub(super) fn emit_linux_executable(
     }
     Ok(LinuxExecutable {
         image: executable::image(&lowered.code.data)?,
+        max_active_frames: lowered.stack.frames,
+        peak_stack_bytes: lowered.stack.bytes,
+    })
+}
+
+pub(super) fn emit_windows_executable(
+    graph: &ScalarCallGraph,
+    max_work: u32,
+    max_stack_bytes: u32,
+) -> Result<crate::native_object::WindowsExecutable, Diagnostic> {
+    let lowered = bounded_entry_text(
+        graph,
+        max_work,
+        max_stack_bytes,
+        NativeProfile::Windows,
+        windows::ENTRY_FRAME_BYTES,
+    )?;
+    Ok(crate::native_object::WindowsExecutable {
+        image: windows::image(&lowered.code.data)?,
         max_active_frames: lowered.stack.frames,
         peak_stack_bytes: lowered.stack.bytes,
     })
@@ -1200,7 +1237,7 @@ fn bounded_entry_text(
                 body,
                 Some(&arities),
                 recursion_frames.is_some(),
-                profile != NativeProfile::Scalar,
+                matches!(profile, NativeProfile::Firmware | NativeProfile::Kernel),
             )
         })
         .collect::<Result<Vec<_>, _>>()?;

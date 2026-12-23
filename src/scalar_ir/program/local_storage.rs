@@ -22,7 +22,9 @@ impl Access {
         let mut retired = SlotSet::empty();
         if let Some(expression) = op.expression() {
             for instruction in &expression.steps {
-                if let Operation::Load { slot, .. } = instruction.kind {
+                if let Operation::Load { slot, .. } | Operation::AddressOf { slot, .. } =
+                    instruction.kind
+                {
                     reads.insert(group[slot]);
                 }
             }
@@ -72,6 +74,22 @@ impl LocalStorage {
     /// The caller has already verified local widths, initialization and
     /// branch targets. A composite remains one contiguous allocation.
     pub(in crate::scalar_ir) fn plan(program: &ScalarProgramIr) -> Self {
+        // A numeric address may outlive its last ordinary source read.
+        // Conservatively retain separate physical lanes for all logical
+        // bindings in a function with address-taking. Frame budgets still apply.
+        if program.steps.iter().any(|step| {
+            step.kind.expression().is_some_and(|expression| {
+                expression
+                    .steps
+                    .iter()
+                    .any(|instruction| matches!(instruction.kind, Operation::AddressOf { .. }))
+            })
+        }) {
+            return Self {
+                physical_lanes: (0..program.slots.len()).collect(),
+                lane_count: program.slots.len(),
+            };
+        }
         let mut groups = Vec::with_capacity(program.slots.len());
         let mut widths = Vec::new();
         for width in program

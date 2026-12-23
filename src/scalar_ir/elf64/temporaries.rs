@@ -284,6 +284,7 @@ impl TemporaryLayout {
                 | Operation::Integer { .. }
                 | Operation::Boolean { .. }
                 | Operation::Load { .. }
+                | Operation::AddressOf { .. }
                 | Operation::Move { .. }
                 | Operation::FixedCast { .. }
                 | Operation::FixedIntrinsic { .. }

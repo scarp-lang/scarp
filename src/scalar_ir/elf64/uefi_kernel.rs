@@ -41,6 +41,8 @@ impl Code {
 
     pub(super) fn kernel_value(&mut self, op: NativeValueOp, span: Span) -> Result<(), Diagnostic> {
         match op {
+            // AddressOf must be lowered to a verified local-slot operation.
+            NativeValueOp::AddressOf => Err(failure()),
             NativeValueOp::Load64
             | NativeValueOp::Exchange64
             | NativeValueOp::CompareExchange64 => {
@@ -51,6 +53,32 @@ impl Code {
                     // lock cmpxchg [r15 + rcx], r8, with expected and observed in RAX
                     _ => self.push(&[0xf0, 0x4d, 0x0f, 0xb1, 0x04, 0x0f]),
                 }
+            }
+            NativeValueOp::FetchAnd64 | NativeValueOp::FetchOr64 | NativeValueOp::FetchXor64 => {
+                // Input: RCX=validated scratch offset; RAX=bit mask.
+                // The hardware has no fetch-returning locked AND/OR/XOR.
+                // Preserve the mask in R8, then retry a genuine 64-bit
+                // locked compare/exchange until an update succeeds.
+                //
+                // Output RAX is the old value from the successful exchange.
+                // On collision CMPXCHG refreshes RAX with the observed
+                // memory value, making the next iteration retry correctly.
+                // This is lock-free but may retry under sustained contention.
+                self.guard_scratch_cell(RegionWidth::Qword, span)?;
+                // Preserve the bitwise operand while RAX holds the expected value.
+                self.move_register(8, 0)?;
+                // Load the initial observed value before the retry loop.
+                self.push(&[0x49, 0x8b, 0x04, 0x0f])?;
+                // Retry begins at mov rdx, rax; all branches are local.
+                self.push(&[0x48, 0x89, 0xc2])?; // mov rdx, rax
+                self.push(match op {
+                    NativeValueOp::FetchAnd64 => &[0x4c, 0x21, 0xc2],
+                    NativeValueOp::FetchOr64 => &[0x4c, 0x09, 0xc2],
+                    NativeValueOp::FetchXor64 => &[0x4c, 0x31, 0xc2],
+                    _ => return Err(failure()),
+                })?;
+                self.push(&[0xf0, 0x49, 0x0f, 0xb1, 0x14, 0x0f])?;
+                self.push(&[0x75, 0xf2]) // jne back 14 bytes
             }
             NativeValueOp::VolatileLoad(width) => {
                 self.guard_scratch_cell(width, span)?;

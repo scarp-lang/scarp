@@ -30,7 +30,7 @@ use crate::{
         FunctionDeclaration, OutputTarget, PatternKind, PrintArgument, Program, Statement,
     },
     diagnostics::{Diagnostic, DiagnosticKind, Span},
-    native_platform::{NativeIntrinsic, NativeProfile},
+    native_platform::{NativeIntrinsic, NativeProfile, NativeValueOp},
     numeric::Builtin,
     parser::MAX_BLOCK_DEPTH,
     value::{type_mismatch, ValueType},
@@ -406,6 +406,7 @@ impl BigIntTupleIntrinsic {
 pub(crate) fn is_builtin_name(name: &str) -> bool {
     use crate::numeric::source_autodiff;
     name == "type_of"
+        || name == "address_of"
         || BigIntTupleIntrinsic::named(name).is_some()
         || crate::value::fixed_integer::named_cast(name).is_some()
         || crate::value::fixed_integer::intrinsics::Intrinsic::named(name).is_some()
@@ -2076,7 +2077,7 @@ fn resolve_expression(
     } else {
         std::collections::BTreeMap::new()
     };
-    let mut slots = Vec::with_capacity(syntax.nodes().len());
+    let mut slots: Vec<Option<usize>> = Vec::with_capacity(syntax.nodes().len());
     let mut calls = Vec::with_capacity(syntax.nodes().len());
     let mut has_type_query = false;
     let mut types: Vec<SourceType> = Vec::with_capacity(syntax.nodes().len());
@@ -2447,6 +2448,20 @@ fn resolve_expression(
                         let result = match intrinsic {
                             NativeIntrinsic::Statement(_) => ValueType::Unit,
                             NativeIntrinsic::Value(op) => {
+                                if op == NativeValueOp::AddressOf {
+                                    let operand = arguments[0].expression;
+                                    if !matches!(
+                                        &syntax.nodes()[operand].kind,
+                                        ExpressionKind::Name(_)
+                                    ) || slots[operand].is_none()
+                                    {
+                                        return Err(Diagnostic::new(
+                                            DiagnosticKind::CallArguments,
+                                            syntax.nodes()[operand].span,
+                                            "address_of requires a named integer binding, not a temporary",
+                                        ));
+                                    }
+                                }
                                 for (index, argument) in arguments.iter().enumerate() {
                                     require_type(
                                         &types[argument.expression],
@@ -3078,7 +3093,13 @@ fn check_native_intrinsic(
             span,
             "this intrinsic is unavailable in the selected execution environment",
         )
-        .with_help("use a compatible x86-64 UEFI firmware or kernel target"));
+        .with_help(
+            if intrinsic == NativeIntrinsic::Value(NativeValueOp::AddressOf) {
+                "use explicit local address inspection or a compatible native Linux/Windows/kernel target"
+            } else {
+                "use a compatible x86-64 UEFI firmware or kernel target"
+            },
+        ));
     }
     if !has_no_type_arguments
         || arguments.len() != intrinsic.arity()

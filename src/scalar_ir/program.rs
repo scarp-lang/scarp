@@ -207,6 +207,9 @@ impl ScalarProgramIr {
             } else if profile == NativeProfile::Kernel {
                 invalid(span)
                     .with_help("use bounded integer functions and supported kernel intrinsics")
+            } else if profile.native_addresses() {
+                invalid(span)
+                    .with_help("use bounded integer functions and supported address observations")
             } else if call_targets.is_some() {
                 invalid(span).with_help("use pure integer functions with required integer parameters, bounded locals and integer returns")
             } else {
@@ -547,7 +550,11 @@ impl ScalarProgramIr {
     ) -> Result<(), Diagnostic> {
         expression.verify_with_calls(call_arities)?;
         for instruction in &expression.steps {
-            if instruction.span.start < span.start || instruction.span.end > span.end {
+            if instruction.span.start < span.start
+                || instruction.span.end > span.end
+                || (matches!(instruction.kind, super::Operation::AddressOf { .. })
+                    && !self.profile.native_addresses())
+            {
                 return Err(invalid(instruction.span));
             }
         }
@@ -630,7 +637,7 @@ impl ScalarProgramIr {
                     ProgramOp::PrintLiteral { .. } if self.profile == NativeProfile::Firmware => {}
                     ProgramOp::NativeStatement(op)
                         if NativeIntrinsic::Statement(*op).available(self.profile) => {}
-                    ProgramOp::Evaluate { .. } if self.profile == NativeProfile::Kernel => {}
+                    ProgramOp::Evaluate { .. } if self.profile.native_addresses() => {}
                     _ => return Err(invalid(span)),
                 }
             }
