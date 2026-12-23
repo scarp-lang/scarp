@@ -3,6 +3,11 @@
 
 use scarp::native_object::{emit_elf64_linux_executable, emit_pe32plus_windows_executable};
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+// A concurrent fork can temporarily inherit a sibling test's writable stage,
+// even when the descriptor closes on exec. Serialize the publish/spawn scopes.
+static ELF_SPAWN_LANE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn u32_at(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
@@ -61,6 +66,7 @@ fn native_linux_cpuid_returns_cpu_leaf_and_preserves_rbx() {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         use scarp::native_object::write_elf64_linux_executable_new;
+        let _lane = ELF_SPAWN_LANE.lock().unwrap();
         let directory = NativeProcessTest::new("native-cpuid");
         let executable = directory.path.join("cpuid");
         write_elf64_linux_executable_new(&executable, &compiled.image).unwrap();
@@ -169,6 +175,7 @@ fn desktop_cpuid_rejects_bad_arguments_with_a_checked_status() {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             use scarp::native_object::write_elf64_linux_executable_new;
+            let _lane = ELF_SPAWN_LANE.lock().unwrap();
             let dir = NativeProcessTest::new(&format!("cpuid-bad-{id}"));
             let path = dir.path.join("query");
             write_elf64_linux_executable_new(&path, &linux.image).unwrap();
