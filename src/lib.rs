@@ -25,12 +25,14 @@ pub mod interpreter;
 mod json;
 pub mod lexer;
 pub mod limits;
+pub mod managed_output;
 pub mod modules;
 /// Experimental Linux x86-64 ELF object generation for checked scalar computation.
 pub mod native_object;
 mod native_platform;
 mod native_preflight;
 pub mod numeric;
+mod output_space;
 mod output_stage;
 pub mod parser;
 pub mod resolver;

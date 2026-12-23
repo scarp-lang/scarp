@@ -2,6 +2,8 @@
 
 mod storage_pool;
 
+use std::io::Write;
+
 use super::{OutputEvent, PrintValue};
 use crate::{
     ast::{BinaryOperator, MatchLiteral, OutputTarget},
@@ -134,6 +136,7 @@ struct PendingOutput<'a> {
     span: Span,
     index: usize,
     values: Vec<PrintValue<'a>>,
+    capture_bytes: usize,
 }
 
 struct Frame<'a> {
@@ -443,9 +446,19 @@ fn run_plan<'a>(
     let mut calls = u64::from(is_host_call);
     let mut prints = 0;
     let mut captured = 0_usize;
+    let mut managed_text = StatementBuffer::new(options.max_capture_bytes);
     let mut final_result = Value::Unit;
+    let managed = input.has_sink();
+    let mut until_checkpoint = 0_u16;
     let outcome = (|| -> Result<(), Diagnostic> {
         while !frames.is_empty() {
+            if managed {
+                if until_checkpoint == 0 {
+                    input.managed_checkpoint()?;
+                    until_checkpoint = 1024;
+                }
+                until_checkpoint -= 1;
+            }
             // A host-initiated call logically has a file-frame parent for
             // the existing max_call_depth comparison, but allocates no file slots.
             let depth = frames.len() + usize::from(is_host_call);
@@ -463,6 +476,11 @@ fn run_plan<'a>(
                     } => {
                         if let Some(target) = builtin.output_target() {
                             prints = charge_print(prints, options, span)?;
+                            if input.has_sink() {
+                                input.emit_managed(target, None, span)?;
+                                frame.workspace.accept(Value::Unit);
+                                continue;
+                            }
                             charge_capture_bytes(0, &mut captured, options, span)?;
                             if let Some(writer) = input.output_writer(target) {
                                 // Publish only this stream. Earlier output on the
@@ -846,7 +864,13 @@ fn run_plan<'a>(
                                 }
                                 let output = frame.output.as_mut().unwrap();
                                 let value = PrintValue::Value(value);
-                                charge_capture(&value, &mut captured, options, output.span)?;
+                                charge_pending(
+                                    &value,
+                                    &mut captured,
+                                    &mut output.capture_bytes,
+                                    options,
+                                    output.span,
+                                )?;
                                 if capture {
                                     output.values.push(value);
                                 }
@@ -860,9 +884,10 @@ fn run_plan<'a>(
                 if let Some(argument) = output.arguments.get(output.index) {
                     if output.index > 0 {
                         budget.charge(1, output.span)?;
-                        charge_capture(
+                        charge_pending(
                             &PrintValue::String(" "),
                             &mut captured,
+                            &mut output.capture_bytes,
                             options,
                             output.span,
                         )?;
@@ -871,7 +896,13 @@ fn run_plan<'a>(
                     match argument {
                         ResolvedArgument::String(text) => {
                             let value = PrintValue::String(text);
-                            charge_capture(&value, &mut captured, options, output.span)?;
+                            charge_pending(
+                                &value,
+                                &mut captured,
+                                &mut output.capture_bytes,
+                                options,
+                                output.span,
+                            )?;
                             if capture {
                                 output.values.push(value);
                             }
@@ -882,6 +913,33 @@ fn run_plan<'a>(
                     }
                 } else {
                     let output = frame.output.take().unwrap();
+                    if input.has_sink() {
+                        managed_text.bytes.clear();
+                        for (index, value) in output.values.into_iter().enumerate() {
+                            OutputEvent {
+                                target: output.target,
+                                value,
+                                newline: false,
+                            }
+                            .write_to(&mut managed_text)
+                            .map_err(|_| managed_statement_limit(output.span))?;
+                            if index + 1 < output.arguments.len() {
+                                managed_text
+                                    .write_all(b" ")
+                                    .map_err(|_| managed_statement_limit(output.span))?;
+                            }
+                        }
+                        if output.newline {
+                            managed_text
+                                .write_all(b"\n")
+                                .map_err(|_| managed_statement_limit(output.span))?;
+                        }
+                        let text = std::str::from_utf8(&managed_text.bytes)
+                            .expect("managed statement formatter emits UTF-8");
+                        captured -= output.capture_bytes;
+                        input.emit_managed(output.target, Some(text), output.span)?;
+                        continue;
+                    }
                     if output.newline && output.arguments.is_empty() {
                         charge_capture(
                             &PrintValue::String(""),
@@ -1098,6 +1156,7 @@ fn run_plan<'a>(
                                 span: operation.span,
                                 index: 0,
                                 values: Vec::new(),
+                                capture_bytes: 0,
                             });
                         }
                     }
@@ -1168,6 +1227,64 @@ fn limit(
 
 fn bounded_name(name: &str) -> String {
     name.chars().take(80).collect()
+}
+
+struct StatementBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl StatementBuffer {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+        }
+    }
+}
+
+impl std::io::Write for StatementBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.limit.saturating_sub(self.bytes.len()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "statement limit",
+            ));
+        }
+        self.bytes.try_reserve(buf.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                "statement buffer allocation",
+            )
+        })?;
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn managed_statement_limit(span: Span) -> Diagnostic {
+    Diagnostic::new(
+        DiagnosticKind::CaptureLimit,
+        span,
+        "cannot format a complete managed output statement within its scratch budget",
+    )
+}
+
+fn charge_pending(
+    value: &PrintValue<'_>,
+    used: &mut usize,
+    pending: &mut usize,
+    options: ExecutionOptions,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    let prior = *used;
+    charge_capture(value, used, options, span)?;
+    *pending += *used - prior;
+    Ok(())
 }
 
 fn charge_capture(

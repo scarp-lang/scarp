@@ -329,6 +329,25 @@ impl ModuleProgram {
         })
     }
 
+    /// Explicit streaming with separate input and an observable output sink.
+    pub fn execute_managed<'a>(
+        &self,
+        input: Option<&'a mut dyn io::BufRead>,
+        sink: &'a mut dyn crate::managed_output::OutputSink,
+        options: ExecutionOptions,
+        input_limits: crate::InputLimits,
+    ) -> Result<(), ModuleRunError> {
+        interpreter::execute_managed(&self.program, input, sink, options, input_limits).map_err(
+            |error| match error {
+                RunError::Diagnostic(diagnostic) => ModuleRunError::Diagnostic(ModuleDiagnostic {
+                    diagnostic,
+                    sources: Arc::clone(&self.sources),
+                }),
+                RunError::Output(error) => ModuleRunError::Output(error),
+            },
+        )
+    }
+
     /// Explicit opt-in interactive prompts with source-mapped diagnostics.
     /// Visible prompts cannot be rolled back after subsequent runtime failures.
     pub fn execute_with_interactive_input(

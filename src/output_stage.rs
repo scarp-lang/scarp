@@ -78,6 +78,18 @@ impl OutputStage {
             .open(self.directory.join(name))
     }
 
+    pub(crate) fn require_available(&self, bytes: u64) -> io::Result<()> {
+        crate::output_space::require_available(&self.directory, bytes)
+    }
+
+    /// Fail before a long staged write if this volume cannot create links.
+    /// This does not reserve storage or predict destination changes during execution.
+    pub(crate) fn probe_publish_support(&self) -> io::Result<()> {
+        let probe = self.directory.join("publish-probe");
+        fs::hard_link(self.directory.join(OUTPUT), &probe)?;
+        fs::remove_file(probe)
+    }
+
     /// The caller flushes, syncs and closes the staged file before publishing.
     pub(crate) fn publish(&self) -> io::Result<()> {
         fs::hard_link(self.directory.join(OUTPUT), &self.destination)
@@ -87,8 +99,50 @@ impl OutputStage {
 impl Drop for OutputStage {
     fn drop(&mut self) {
         // Clean up only this call's staging paths. The destination is a distinct link.
+        let _ = fs::remove_file(self.directory.join("publish-probe"));
         let _ = fs::remove_file(self.directory.join(OUTPUT));
         let _ = fs::remove_file(self.directory.join(SCRATCH));
         let _ = fs::remove_dir(&self.directory);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::{io::Write, os::unix::fs::symlink};
+
+    #[test]
+    fn atomic_publish_refuses_late_file_and_dangling_symlink() {
+        let root = std::env::current_dir().unwrap();
+        let reserve = OutputStage::create(&root.join("test-output-space"), "test").unwrap();
+        let dest = reserve.directory.join("final.txt");
+        let stage = OutputStage::create(&dest, "output").unwrap();
+        let bytes = "one\n世界\nlast".as_bytes();
+        let mut file = stage.open_output().unwrap();
+        stage.probe_publish_support().unwrap();
+        file.write_all(bytes).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        fs::write(&dest, b"new owner").unwrap();
+        assert_eq!(
+            stage.publish().unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&dest).unwrap(), b"new owner");
+        fs::remove_file(&dest).unwrap();
+
+        symlink("missing", &dest).unwrap();
+        assert_eq!(
+            stage.publish().unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read_link(&dest).unwrap(), Path::new("missing"));
+        fs::remove_file(&dest).unwrap();
+
+        stage.publish().unwrap();
+        drop(stage);
+        assert_eq!(fs::read(&dest).unwrap(), bytes);
+        fs::remove_file(&dest).unwrap();
     }
 }
