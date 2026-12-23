@@ -56,6 +56,14 @@ funcra kernel() -> integer {
     if count == 0 or pages <= 0 { return 1; }
     if x86_cpuid(0, 0, 0) == 0 or (x86_read_cr3() & -4096) == 0 { return 4; }
     bind begin = x86_read_tsc();
+    // Check the old values and wrapping in both arithmetic directions.
+    if kernel_exchange64(8, -1) != 0 { return 42; }
+    if kernel_fetch_add64(8, 1) != -1 or kernel_load64(8) != 0 { return 43; }
+    if kernel_fetch_sub64(8, 1) != 0 or kernel_load64(8) != -1 { return 44; }
+    if kernel_exchange64(8, 0) != -1 { return 45; }
+    if kernel_fetch_sub64(8, -9223372036854775807 - 1) != 0 { return 46; }
+    if kernel_load64(8) != -9223372036854775807 - 1 { return 47; }
+    if kernel_exchange64(8, 0) != -9223372036854775807 - 1 { return 48; }
 
     bind original = kernel_exchange64(0, 41);
     bind wrong = kernel_compare_exchange64(0, 40, 0);

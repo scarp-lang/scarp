@@ -54,6 +54,14 @@ impl Code {
                     _ => self.push(&[0xf0, 0x4d, 0x0f, 0xb1, 0x04, 0x0f]),
                 }
             }
+            NativeValueOp::FetchAdd64 | NativeValueOp::FetchSub64 => {
+                self.guard_scratch_cell(RegionWidth::Qword, span)?;
+                if matches!(op, NativeValueOp::FetchSub64) {
+                    self.push(&[0x48, 0xf7, 0xd8])?; // neg rax, modulo 2^64
+                }
+                // lock xadd [r15 + rcx], rax; RAX receives the old value.
+                self.push(&[0xf0, 0x49, 0x0f, 0xc1, 0x04, 0x0f])
+            }
             NativeValueOp::FetchAnd64 | NativeValueOp::FetchOr64 | NativeValueOp::FetchXor64 => {
                 // Input: RCX=validated scratch offset; RAX=bit mask.
                 // The hardware has no fetch-returning locked AND/OR/XOR.
