@@ -731,6 +731,20 @@ fn expression(
                 code.kernel_value(NativeValueOp::Timestamp, step.span)?;
                 code.store_temporary(home(dst)?)?;
             }
+            Operation::Native {
+                dst,
+                op: NativeValueOp::CpuId,
+                ref arguments,
+            } if matches!(code.profile, NativeProfile::Linux | NativeProfile::Windows) => {
+                let [leaf, subleaf, selector] = arguments.as_slice() else {
+                    return Err(invalid(step.span));
+                };
+                code.load_temporary(home(*leaf)?, 1)?;
+                code.load_temporary(home(*subleaf)?, 0)?;
+                code.load_temporary(home(*selector)?, 8)?;
+                code.kernel_value(NativeValueOp::CpuId, step.span)?;
+                code.store_temporary(home(dst)?)?;
+            }
             Operation::Call {
                 dst,
                 callee,
