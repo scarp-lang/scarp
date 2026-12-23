@@ -349,12 +349,14 @@ fn kernel_layout_has_its_own_uninitialized_nonexecutable_storage() {
             .iter()
             .any(|span| { KERNEL.get(span.start..span.end) == Some(intrinsic) }));
     }
-    assert!(kernel.image.windows(6).any(|bytes| {
-        bytes == [0xf0, 0x49, 0x0f, 0xc1, 0x04, 0x0f]
-    }));
-    assert!(kernel.image.windows(9).any(|bytes| {
-        bytes == [0x48, 0xf7, 0xd8, 0xf0, 0x49, 0x0f, 0xc1, 0x04, 0x0f]
-    }));
+    assert!(kernel
+        .image
+        .windows(6)
+        .any(|bytes| { bytes == [0xf0, 0x49, 0x0f, 0xc1, 0x04, 0x0f] }));
+    assert!(kernel
+        .image
+        .windows(9)
+        .any(|bytes| { bytes == [0x48, 0xf7, 0xd8, 0xf0, 0x49, 0x0f, 0xc1, 0x04, 0x0f] }));
     for opcode in [
         [0x4c, 0x21, 0xc2], // and rdx, r8
         [0x4c, 0x09, 0xc2], // or rdx, r8
