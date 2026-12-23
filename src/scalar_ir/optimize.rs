@@ -8,6 +8,10 @@ use std::{borrow::Cow, collections::HashMap};
 // optional: when snapshots exceed this budget the verified original is
 // emitted instead, preserving its work charges and diagnostics exactly.
 const MAX_PENDING_CONSTANT_BYTES: usize = 2 * 1024 * 1024;
+// A small number of live snapshots does not bound repeated full-width
+// copies or joins across a long branch chain. Count cells visited separately
+// from retained bytes; this does not debit the program's runtime work meter.
+const MAX_BRANCH_FACT_VISITS: usize = 256 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Constant {
@@ -104,12 +108,23 @@ fn constant_branch_target(
     Some(if value == when_true { target } else { pc + 1 })
 }
 
-fn merge_constants(existing: &mut [Option<Constant>], incoming: &[Option<Constant>]) {
+fn charge_fact_visits(remaining: &mut usize, cells: usize) -> Option<()> {
+    *remaining = remaining.checked_sub(cells)?;
+    Some(())
+}
+
+fn merge_constants(
+    existing: &mut [Option<Constant>],
+    incoming: &[Option<Constant>],
+    remaining: &mut usize,
+) -> Option<()> {
+    charge_fact_visits(remaining, existing.len())?;
     for (value, other) in existing.iter_mut().zip(incoming) {
         if value != other {
             *value = None;
         }
     }
+    Some(())
 }
 
 struct PendingConstants {
@@ -119,10 +134,11 @@ struct PendingConstants {
     bytes: usize,
     entry_cost: usize,
     limit: usize,
+    remaining_visits: usize,
 }
 
 impl PendingConstants {
-    fn new(registers: usize, limit: usize) -> Option<Self> {
+    fn new(registers: usize, limit: usize, remaining_visits: usize) -> Option<Self> {
         let entry_cost = registers
             .checked_mul(std::mem::size_of::<Option<Constant>>())?
             .checked_add(std::mem::size_of::<(usize, Vec<Option<Constant>>)>())?;
@@ -131,6 +147,7 @@ impl PendingConstants {
             bytes: 0,
             entry_cost,
             limit,
+            remaining_visits,
         })
     }
 
@@ -142,8 +159,7 @@ impl PendingConstants {
 
     fn add(&mut self, target: usize, facts: Cow<'_, [Option<Constant>]>) -> Option<()> {
         if let Some(existing) = self.targets.get_mut(&target) {
-            merge_constants(existing, &facts);
-            return Some(());
+            return merge_constants(existing, &facts, &mut self.remaining_visits);
         }
         let total = self.bytes.checked_add(self.entry_cost)?;
         if total > self.limit {
@@ -153,6 +169,7 @@ impl PendingConstants {
         let facts = match facts {
             Cow::Owned(facts) => facts,
             Cow::Borrowed(facts) => {
+                charge_fact_visits(&mut self.remaining_visits, facts.len())?;
                 let mut snapshot = Vec::new();
                 snapshot.try_reserve_exact(facts.len()).ok()?;
                 snapshot.extend_from_slice(facts);
@@ -173,19 +190,25 @@ impl ScalarExpressionIr {
         &self,
         call_arities: Option<&[usize]>,
     ) -> Result<Cow<'_, Self>, Diagnostic> {
-        self.optimize_with_snapshot_limit(call_arities, MAX_PENDING_CONSTANT_BYTES)
+        self.optimize_with_branch_limits(
+            call_arities,
+            MAX_PENDING_CONSTANT_BYTES,
+            MAX_BRANCH_FACT_VISITS,
+        )
     }
 
-    fn optimize_with_snapshot_limit(
+    fn optimize_with_branch_limits(
         &self,
         call_arities: Option<&[usize]>,
         snapshot_limit: usize,
+        fact_visits: usize,
     ) -> Result<Cow<'_, Self>, Diagnostic> {
         if self.steps.len() <= 2 || !self.steps.iter().any(|step| literal(&step.kind)) {
             return Ok(Cow::Borrowed(self));
         }
 
-        let Some(mut branch_inputs) = PendingConstants::new(self.registers.len(), snapshot_limit)
+        let Some(mut branch_inputs) =
+            PendingConstants::new(self.registers.len(), snapshot_limit, fact_visits)
         else {
             return Ok(Cow::Borrowed(self));
         };
@@ -201,7 +224,11 @@ impl ScalarExpressionIr {
             // available here. Carry straight-line facts without snapshots.
             if let Some(incoming) = branch_inputs.take(pc) {
                 if let Some(known) = fallthrough.as_mut() {
-                    merge_constants(known, &incoming);
+                    if merge_constants(known, &incoming, &mut branch_inputs.remaining_visits)
+                        .is_none()
+                    {
+                        return Ok(Cow::Borrowed(self));
+                    }
                 } else {
                     fallthrough = Some(incoming);
                 }
@@ -423,20 +450,20 @@ mod tests {
     fn snapshot_budget_falls_back_without_rewriting_verified_branches() {
         let ir = lower("(if x == 0 { 2 * 3 } else { 1 + 5 }) + 4");
         assert!(matches!(ir.optimize_verified(None).unwrap(), Cow::Owned(_)));
-        let fallback = ir.optimize_with_snapshot_limit(None, 0).unwrap();
+        let fallback = ir.optimize_with_branch_limits(None, 0, usize::MAX).unwrap();
         assert!(matches!(&fallback, Cow::Borrowed(value) if std::ptr::eq(*value, &ir)));
         assert_eq!(work_spans(&fallback), work_spans(&ir));
 
         let straight = lower("(2 * 3) + 4");
         assert!(matches!(
-            straight.optimize_with_snapshot_limit(None, 0).unwrap(),
+            straight.optimize_with_branch_limits(None, 0, 0).unwrap(),
             Cow::Owned(_)
         ));
     }
 
     #[test]
     fn pending_budget_counts_shared_targets_once_and_can_reuse_released_space() {
-        let mut pending = PendingConstants::new(1, usize::MAX).unwrap();
+        let mut pending = PendingConstants::new(1, usize::MAX, usize::MAX).unwrap();
         pending.limit = pending.entry_cost;
         let left = [Some(Constant::Integer(4))];
         let right = [Some(Constant::Integer(9))];
@@ -454,6 +481,104 @@ mod tests {
             pending.take(70_000).as_deref(),
             Some([Some(Constant::Integer(4))])
         ));
+    }
+
+    #[test]
+    fn fact_visit_limit_charges_repeated_joins_without_charging_more_memory() {
+        let mut pending = PendingConstants::new(2, usize::MAX, 4).unwrap();
+        let original = [Some(Constant::Integer(4)), Some(Constant::Integer(9))];
+        let conflict = [None, None];
+
+        assert!(pending.add(10, Cow::Borrowed(&original)).is_some());
+        assert!(pending.add(10, Cow::Borrowed(&original)).is_some());
+        assert_eq!(pending.bytes, pending.entry_cost);
+        assert_eq!(pending.remaining_visits, 0);
+        assert!(pending.add(10, Cow::Borrowed(&conflict)).is_none());
+        assert!(matches!(
+            pending.take(10).as_deref(),
+            Some([Some(Constant::Integer(4)), Some(Constant::Integer(9))])
+        ));
+        assert_eq!(pending.bytes, 0);
+        assert!(pending.add(11, Cow::Borrowed(&original)).is_none());
+    }
+
+    #[test]
+    fn fact_visit_fallback_keeps_the_original_work_and_arithmetic_failure() {
+        let ir = lower("(if x == 0 { 2 * 3 } else { 1 + 5 }) + (1 / 0)");
+        // One borrowed branch copy and one merge with the fallthrough; the
+        // jump to the join transfers an owned snapshot without scanning it.
+        let exact = ir.registers.len() * 2;
+        let optimized = ir
+            .optimize_with_branch_limits(None, usize::MAX, exact)
+            .unwrap();
+        assert!(matches!(&optimized, Cow::Owned(_)));
+        let fallback = ir
+            .optimize_with_branch_limits(None, usize::MAX, exact - 1)
+            .unwrap();
+        assert!(matches!(&fallback, Cow::Borrowed(value) if std::ptr::eq(*value, &ir)));
+        assert_eq!(work_spans(&fallback), work_spans(&optimized));
+        let division = |ir: &ScalarExpressionIr| {
+            ir.steps.iter().find_map(|step| {
+                matches!(
+                    step.kind,
+                    Operation::Binary {
+                        op: BinaryOperator::Divide,
+                        ..
+                    }
+                )
+                .then_some(step.span)
+            })
+        };
+        assert!(division(&fallback).is_some());
+        assert_eq!(division(&fallback), division(&optimized));
+    }
+
+    #[test]
+    fn default_limit_skips_a_verified_multi_edge_join_below_the_memory_cap() {
+        use crate::{
+            scalar_ir::{Instruction, MAX_IR_REGISTERS},
+            value::ValueType,
+        };
+
+        let mut registers = vec![ValueType::Integer; MAX_IR_REGISTERS];
+        registers[1] = ValueType::Boolean;
+        let branch_count = MAX_BRANCH_FACT_VISITS / registers.len() + 1;
+        let target = 2 + branch_count * 2;
+        let mut ir = ScalarExpressionIr {
+            registers,
+            slots: Vec::new(),
+            root: 0,
+            result_width: 1,
+            steps: Vec::new(),
+        };
+        let step = |kind| Instruction {
+            kind,
+            span: Span::default(),
+        };
+        ir.steps.push(step(Operation::Integer { dst: 0, value: 7 }));
+        ir.steps.push(step(Operation::Boolean {
+            dst: 1,
+            value: false,
+        }));
+        for _ in 0..branch_count {
+            ir.steps.push(step(Operation::Branch {
+                condition: 1,
+                when_true: true,
+                target,
+            }));
+            ir.steps.push(step(Operation::Work));
+        }
+        ir.verify().unwrap();
+
+        // All branches target the same snapshot. Without a cumulative work
+        // limit, the known-false branches are rewritten into unconditional jumps.
+        let without_cap = ir
+            .optimize_with_branch_limits(None, MAX_PENDING_CONSTANT_BYTES, usize::MAX)
+            .unwrap();
+        assert!(matches!(&without_cap, Cow::Owned(_)));
+        let limited = ir.optimize_verified(None).unwrap();
+        assert!(matches!(&limited, Cow::Borrowed(original) if std::ptr::eq(*original, &ir)));
+        assert_eq!(work_spans(&limited), work_spans(&without_cap));
     }
 
     #[test]
