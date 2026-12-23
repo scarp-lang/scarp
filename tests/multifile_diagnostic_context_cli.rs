@@ -140,7 +140,7 @@ fn nested_semantic_error_keeps_first_discovery_import_ancestry() {
     let work = Fixture::new();
     let entry = work.file(
         "main.srp",
-        "import \"first.srp\" as first; import \"second.srp\" as second; print(1);",
+        "import \"first.srp\" as first; import \"second.srp\" as second; print(\"UNRELATED_IMPORTER_TEXT\");",
     );
     let shared_import = "import \"मूल्य.srp\" as shared; pub bind value = 1;";
     work.file("first.srp", shared_import);
@@ -157,6 +157,10 @@ fn nested_semantic_error_keeps_first_discovery_import_ancestry() {
         let main = diagnostic.find("main.srp:1:").expect(&diagnostic);
         assert!(primary < first && first < main, "{diagnostic}");
         assert!(!diagnostic.contains("second.srp:1:"), "{diagnostic}");
+        assert!(
+            !diagnostic.contains("UNRELATED_IMPORTER_TEXT"),
+            "{diagnostic}"
+        );
         assert_eq!(
             diagnostic.matches(" = note: imported from here").count(),
             2,
