@@ -287,9 +287,9 @@ try {
         $abi = [Text.Encoding]::UTF8.GetString($entry.Stdout) | ConvertFrom-Json -ErrorAction Stop
         $objectBytes = [IO.File]::ReadAllBytes($nativeObject)
         $boundedStackValid = $abi.peak_stack_bytes -eq 304
-        if ($version -ceq '0.0.8-alpha.7') {
-            # Register reuse can shrink this fixture. Preserve the original
-            # budget and check the exported ABI and live frame bound separately.
+        if ($version -cin @('0.0.8-alpha.6', '0.0.8-alpha.7')) {
+            # Allocator changes can shrink the fixture before a version bump.
+            # Keep the original budget and validate the ABI and frame together.
             $peak = $abi.peak_stack_bytes
             $frame = $abi.callee_frame_bytes
             $boundedStackValid = ($peak -is [long] -or $peak -is [int]) -and
@@ -305,7 +305,7 @@ try {
         if ($abi.schema_version -ne 1 -or $abi.symbol -cne 'scarp_bounded_integer_entry' -or
             -not $boundedStackValid -or $abi.max_active_frames -ne 3 -or
             $objectBytes.Length -lt 64 -or [BitConverter]::ToString($objectBytes, 0, 7) -cne '7F-45-4C-46-02-01-01' -or
-            ($version -ceq '0.0.8-alpha.7' -and [BitConverter]::ToString($objectBytes, 16, 4) -cne '01-00-3E-00')) {
+            ($version -cin @('0.0.8-alpha.6', '0.0.8-alpha.7') -and [BitConverter]::ToString($objectBytes, 16, 4) -cne '01-00-3E-00')) {
             throw 'Packaged native object ABI or ELF64 header differs'
         }
     }
