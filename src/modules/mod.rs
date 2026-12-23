@@ -141,6 +141,10 @@ impl SourceMap {
         Some((file, local, &self.text[file.range()]))
     }
     pub fn render(&self, error: &Diagnostic) -> String {
+        self.render_with_location_notes(error, error.related.len())
+    }
+
+    fn render_with_location_notes(&self, error: &Diagnostic, excerpt_count: usize) -> String {
         let mut text = error.to_string();
         if let Some((file, span, source)) = self.locate(error.span) {
             text.push('\n');
@@ -148,11 +152,19 @@ impl SourceMap {
         } else {
             text.push_str(&format!("\n --> {}", self.entry));
         }
-        for note in &error.related {
+        for (index, note) in error.related.iter().enumerate() {
             text.push_str(&format!("\n = note: {}", note.message));
-            if let Some((file, span, source)) = self.locate(note.span) {
-                text.push('\n');
-                text.push_str(&diagnostics::excerpt(span, &file.name, source));
+            if index < excerpt_count {
+                if let Some((file, span, source)) = self.locate(note.span) {
+                    text.push('\n');
+                    text.push_str(&diagnostics::excerpt(span, &file.name, source));
+                }
+            } else if let Some(location) = self.locate_span(note.span) {
+                // Inferred ancestry is navigation context, not failing code.
+                // Printing the entire line can echo unrelated statements.
+                let name = &self.files[location.source].name;
+                let start = location.start;
+                text.push_str(&format!("\n --> {name}:{}:{}", start.line, start.column));
             }
         }
         if let Some(help) = &error.help {
@@ -236,7 +248,8 @@ impl ModuleDiagnostic {
     }
 
     pub fn render(&self) -> String {
-        self.sources.render(&self.display_diagnostic())
+        self.sources
+            .render_with_location_notes(&self.display_diagnostic(), self.diagnostic.related.len())
     }
 }
 impl fmt::Display for ModuleDiagnostic {
