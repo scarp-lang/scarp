@@ -91,6 +91,71 @@ fn register_sets(len: usize) -> Result<Vec<RegisterSet>, Diagnostic> {
     Ok(sets)
 }
 
+/// Retain a register bitset only for a distinct non-fallthrough target.
+/// The immediately following instruction is handled by the reverse scan.
+struct LivenessTargets {
+    slot: Vec<Option<usize>>,
+    states: Vec<RegisterSet>,
+}
+
+impl LivenessTargets {
+    fn new(expression: &ScalarExpressionIr) -> Result<Self, Diagnostic> {
+        let mut slot = Vec::new();
+        let mut count = 0;
+        for (pc, step) in expression.steps.iter().enumerate() {
+            let (next, alternative) = step.kind.successors(pc);
+            if let Some(target) = alternative
+                .filter(|&target| target != pc + 1)
+                .or((next != pc + 1).then_some(next))
+            {
+                if slot.is_empty() {
+                    let boundaries = expression.steps.len() + 1;
+                    slot.try_reserve_exact(boundaries).map_err(|_| failure())?;
+                    slot.resize(boundaries, None);
+                }
+                slot[target].get_or_insert_with(|| {
+                    let state = count;
+                    count += 1;
+                    state
+                });
+            }
+        }
+        Ok(Self {
+            slot,
+            states: register_sets(count)?,
+        })
+    }
+
+    fn save(&mut self, pc: usize, live: RegisterSet) {
+        if let Some(state) = self.slot.get(pc).copied().flatten() {
+            self.states[state] = live;
+        }
+    }
+
+    fn outgoing(
+        &self,
+        pc: usize,
+        operation: &Operation,
+        fallthrough: RegisterSet,
+    ) -> Result<RegisterSet, Diagnostic> {
+        let live_at = |target: usize| {
+            self.slot[target]
+                .map(|state| self.states[state])
+                .ok_or_else(failure)
+        };
+        let (next, alternative) = operation.successors(pc);
+        let mut live = if next == pc + 1 {
+            fallthrough
+        } else {
+            live_at(next)?
+        };
+        if let Some(target) = alternative.filter(|&target| target != pc + 1) {
+            live.union(live_at(target)?);
+        }
+        Ok(live)
+    }
+}
+
 /// An Index lane can borrow a verified local instead of making a temporary
 /// copy. The frame's local region is unchanged until the expression completes.
 /// Only unique Load definitions with no uses outside lane selection qualify.
@@ -252,20 +317,7 @@ impl TemporaryLayout {
 
     fn plan_branches(expression: &ScalarExpressionIr) -> Result<Self, Diagnostic> {
         let registers = expression.registers.len();
-        let mut target_states = vec![None; expression.steps.len() + 1];
-        let mut targets = 0;
-        for (pc, step) in expression.steps.iter().enumerate() {
-            let (next, alternative) = step.kind.successors(pc);
-            let target = alternative.or((next != pc + 1).then_some(next));
-            if let Some(target) = target {
-                target_states[target].get_or_insert_with(|| {
-                    let state = targets;
-                    targets += 1;
-                    state
-                });
-            }
-        }
-        let mut live_targets = register_sets(targets)?;
+        let mut targets = LivenessTargets::new(expression)?;
         let mut conflicts = register_sets(registers)?;
         let mut written = RegisterSet::EMPTY;
         // Include the implicit read performed when the emitter loads the result.
@@ -273,24 +325,9 @@ impl TemporaryLayout {
         for register in expression.results() {
             fallthrough.insert(register);
         }
-        if let Some(state) = target_states[expression.steps.len()] {
-            live_targets[state] = fallthrough;
-        }
+        targets.save(expression.steps.len(), fallthrough);
         for (pc, step) in expression.steps.iter().enumerate().rev() {
-            let (next, alternative) = step.kind.successors(pc);
-            let live_at = |target: usize| {
-                target_states[target]
-                    .map(|state| live_targets[state])
-                    .ok_or_else(failure)
-            };
-            let mut outgoing = if next == pc + 1 {
-                fallthrough
-            } else {
-                live_at(next)?
-            };
-            if let Some(target) = alternative {
-                outgoing.union(live_at(target)?);
-            }
+            let mut outgoing = targets.outgoing(pc, &step.kind, fallthrough)?;
 
             let (writes, reads, arguments) = step.kind.register_accesses();
             let inputs = reads.into_iter().flatten().chain(arguments.iter().copied());
@@ -339,10 +376,7 @@ impl TemporaryLayout {
                 outgoing.insert(src);
             }
             fallthrough = outgoing;
-            // Only non-fallthrough targets need a saved liveness state.
-            if let Some(state) = target_states[pc] {
-                live_targets[state] = fallthrough;
-            }
+            targets.save(pc, fallthrough);
         }
 
         let mut slots = vec![usize::MAX; registers];
@@ -441,29 +475,11 @@ impl TemporaryLayout {
         for register in expression.results() {
             live.insert(register);
         }
-        // Forward-only verified IR permits a single reverse pass. Save the
-        // entry liveness of each instruction only for branching expressions.
         // Allocation failure retains the original stack-only layout.
-        let mut states = if expression
-            .steps
-            .iter()
-            .any(|step| matches!(step.kind, Operation::Branch { .. } | Operation::Jump { .. }))
-        {
-            let mut states = register_sets(expression.steps.len() + 1).ok()?;
-            states[expression.steps.len()] = live;
-            Some(states)
-        } else {
-            None
-        };
-
+        let mut targets = LivenessTargets::new(expression).ok()?;
+        targets.save(expression.steps.len(), live);
         for (pc, step) in expression.steps.iter().enumerate().rev() {
-            if let Some(states) = &states {
-                let (next, alternative) = step.kind.successors(pc);
-                live = states[next];
-                if let Some(target) = alternative {
-                    live.union(states[target]);
-                }
-            }
+            live = targets.outgoing(pc, &step.kind, live).ok()?;
             let (writes, reads, arguments) = step.kind.register_accesses();
             // Kill definitions before testing the call boundary: the newly
             // defined result is not a value surviving the call itself.
@@ -485,9 +501,7 @@ impl TemporaryLayout {
             for src in inputs {
                 live.insert(src);
             }
-            if let Some(states) = &mut states {
-                states[pc] = live;
-            }
+            targets.save(pc, live);
         }
         Some(blocked)
     }
@@ -855,6 +869,49 @@ mod tests {
         assert_eq!(layout.home(0).unwrap(), TemporaryHome::Stack(0));
         assert_eq!(layout.home(1).unwrap(), TemporaryHome::Stack(1));
         assert_eq!(layout.home(2).unwrap(), TemporaryHome::R11);
+    }
+
+    #[test]
+    fn liveness_stores_only_distinct_non_fallthrough_targets() {
+        let mut operations = vec![
+            Operation::Boolean {
+                dst: 0,
+                value: false,
+            },
+            Operation::Branch {
+                condition: 0,
+                when_true: true,
+                target: 2,
+            },
+            Operation::Branch {
+                condition: 0,
+                when_true: true,
+                target: 515,
+            },
+            Operation::Branch {
+                condition: 0,
+                when_true: false,
+                target: 515,
+            },
+        ];
+        operations.extend((0..511).map(|_| Operation::Work));
+        let ir = straight_line_calls(operations, 0);
+        let mut targets = LivenessTargets::new(&ir).unwrap();
+        assert_eq!(ir.steps.len(), 515);
+        assert_eq!(targets.states.len(), 1);
+        assert!(targets.slot[2].is_none());
+        let mut terminal = RegisterSet::EMPTY;
+        terminal.insert(0);
+        targets.save(ir.steps.len(), terminal);
+        assert!(targets
+            .outgoing(2, &ir.steps[2].kind, RegisterSet::EMPTY)
+            .unwrap()
+            .contains(0));
+        assert!(targets
+            .outgoing(1, &ir.steps[1].kind, RegisterSet::EMPTY)
+            .unwrap()
+            .first_free()
+            .is_some_and(|slot| slot == 0));
     }
 
     #[test]
