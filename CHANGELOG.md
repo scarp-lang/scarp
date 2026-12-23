@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.8-alpha.7 - candidate under validation
+
+- Fix forward and backward extrema and norm reductions on valid empty tensors ([#488](https://github.com/scarp-lang/scarp/pull/488)).
+
 ## 0.0.8-alpha.4 - candidate under validation
 
 - Add `type_of(expression)` for statically typed, unevaluated operands, including specialized generic contexts.

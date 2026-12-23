@@ -229,17 +229,20 @@ class ReleaseAssets(unittest.TestCase):
         files[verifier.METADATA_MEMBER] = json.dumps(metadata).encode()
         return files
 
-    def test_current_alpha6_requires_exact_git_source(self):
-        version = "0.0.8-alpha.6"
-        self.assertEqual(verifier.package_coverage_version(version), "0.0.8-alpha.3")
-        with self.assertRaisesRegex(ValueError, "requires the exact Git source directory"):
-            verifier.verify(self.directory, version, COMMIT)
+    def test_current_native_releases_require_exact_git_source(self):
+        for version in ("0.0.8-alpha.6", "0.0.8-alpha.7"):
+            with self.subTest(version=version):
+                self.assertEqual(verifier.package_coverage_version(version), "0.0.8-alpha.3")
+                with self.assertRaisesRegex(ValueError, "requires the exact Git source directory"):
+                    verifier.verify(self.directory, version, COMMIT)
 
     def test_core_release_fixture_uses_archive_member_paths(self):
-        files = self.core_release_files("0.0.8-alpha.6")
-        self.assertIn("examples/bindings.srp", files)
-        self.assertIn("docs/releases/v0.0.8-alpha.6-publication.md", files)
-        self.assertFalse(any(chr(92) in name for name in files))
+        for version in ("0.0.8-alpha.6", "0.0.8-alpha.7"):
+            with self.subTest(version=version):
+                files = self.core_release_files(version)
+                self.assertIn("examples/bindings.srp", files)
+                self.assertIn(f"docs/releases/v{version}-publication.md", files)
+                self.assertFalse(any(chr(92) in name for name in files))
 
     def test_alpha15_requires_current_notes_and_inherited_package_content(self):
         version = "0.0.6-alpha.15"
