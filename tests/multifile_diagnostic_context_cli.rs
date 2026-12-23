@@ -136,6 +136,95 @@ fn imported_type_error_reports_imported_location_without_running() {
 }
 
 #[test]
+fn nested_semantic_error_keeps_first_discovery_import_ancestry() {
+    let work = Fixture::new();
+    let entry = work.file(
+        "main.srp",
+        "import \"first.srp\" as first; import \"second.srp\" as second; print(\"UNRELATED_IMPORTER_TEXT\");",
+    );
+    let shared_import = "import \"मूल्य.srp\" as shared; pub bind value = 1;";
+    work.file("first.srp", shared_import);
+    work.file("second.srp", shared_import);
+    work.file("मूल्य.srp", "// café 🌍\r\npub bind answer: integer = true;");
+
+    for command in ["verify", "exec"] {
+        let output = work.invoke(command, &entry, false);
+        let diagnostic = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{command}: {diagnostic}");
+        assert!(output.stdout.is_empty());
+        let primary = diagnostic.find("मूल्य.srp:2:").expect(&diagnostic);
+        let first = diagnostic.find("first.srp:1:").expect(&diagnostic);
+        let main = diagnostic.find("main.srp:1:").expect(&diagnostic);
+        assert!(primary < first && first < main, "{diagnostic}");
+        assert!(!diagnostic.contains("second.srp:1:"), "{diagnostic}");
+        assert!(
+            !diagnostic.contains("UNRELATED_IMPORTER_TEXT"),
+            "{diagnostic}"
+        );
+        assert_eq!(
+            diagnostic.matches(" = note: imported from here").count(),
+            2,
+            "{diagnostic}"
+        );
+
+        let output = work.invoke(command, &entry, true);
+        let json = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{command}: {json}");
+        assert!(output.stdout.is_empty());
+        let (primary, related) = json.split_once("\"related\":").expect(&json);
+        assert!(primary.contains("मूल्य.srp"), "{json}");
+        assert!(primary.contains("\"line\":2"), "{json}");
+        let notes: Vec<_> = related
+            .split("\"message\":\"imported from here\"")
+            .skip(1)
+            .collect();
+        assert_eq!(notes.len(), 2, "{json}");
+        assert!(notes[0].contains("first.srp"), "{json}");
+        assert!(notes[1].contains("main.srp"), "{json}");
+        assert!(!related.contains("second.srp"), "{json}");
+    }
+}
+
+#[test]
+fn nested_runtime_error_keeps_its_primary_operator_and_import_ancestry() {
+    let work = Fixture::new();
+    let entry = work.file(
+        "main.srp",
+        "import \"middle.srp\" as middle; print(1); print(middle.value());",
+    );
+    work.file(
+        "middle.srp",
+        "import \"leaf.srp\" as leaf; pub pure funcra value()->integer {return leaf.value();}",
+    );
+    work.file(
+        "leaf.srp",
+        "// café\npub pure funcra value()->integer {return 1/0;}",
+    );
+
+    let verified = work.invoke("verify", &entry, false);
+    assert!(verified.status.success(), "{}", stderr(&verified));
+    assert!(verified.stdout.is_empty());
+
+    let output = work.invoke("exec", &entry, true);
+    let json = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{json}");
+    assert!(output.stdout.is_empty());
+    assert!(json.contains("\"code\":\"E0008\""), "{json}");
+    let (primary, related) = json.split_once("\"related\":").expect(&json);
+    assert!(
+        primary.contains("leaf.srp") && primary.contains("\"line\":2"),
+        "{json}"
+    );
+    let notes: Vec<_> = related
+        .split("\"message\":\"imported from here\"")
+        .skip(1)
+        .collect();
+    assert_eq!(notes.len(), 2, "{json}");
+    assert!(notes[0].contains("middle.srp"), "{json}");
+    assert!(notes[1].contains("main.srp"), "{json}");
+}
+
+#[test]
 fn valid_import_in_a_unicode_space_path_preserves_successful_cli_output() {
     let work = Fixture::new();
     let entry = work.file(
