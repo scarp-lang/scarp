@@ -64,6 +64,8 @@ preserves the order of its memory effects.
 | `kernel_load64(offset)` | Read one aligned 64-bit integer from coherent RAM with x86 acquire ordering. |
 | `kernel_exchange64(offset, value)` | Atomically replace the aligned cell and return its previous bits using a locked exchange. |
 | `kernel_compare_exchange64(offset, expected, replacement)` | Atomically replace the cell only when it matches. Return the previously observed bits on either outcome. The locked operation orders preceding and following accesses. |
+| `kernel_fetch_add64(offset, value)`, `kernel_fetch_sub64(offset, value)` | Atomically add or subtract modulo 2^64 and return the previous 64-bit pattern. |
+| `kernel_fetch_and64(offset, value)`, `kernel_fetch_or64(offset, value)`, `kernel_fetch_xor64(offset, value)` | Atomically apply the bitwise operation and return the previous 64-bit pattern. |
 | `kernel_volatile_load_u8/16/32/64(offset)` | Issue one little-endian load of the named unsigned type and return that type. |
 | `kernel_volatile_store_u8/16/32/64(offset, value)` | Issue one little-endian store of the named unsigned type. The value must have that exact type. Return the integer 1. |
 | `kernel_move_bytes(destination, source, length)` | Check both ranges and debit the entire `usize` length before touching memory. Overlap is permitted. A zero-length move permits offsets through 4096 and touches no bytes. Return the length as `usize`. |
@@ -81,7 +83,9 @@ The map and scratch page have separate capabilities. Source programs can
 inspect the snapshot and access the scratch page through these checks. The
 same program has no direct way to overwrite the page table, IDT, or firmware
 pointers, or access arbitrary ports or MMIO. The emulated kernel fixture is
-single-core and masks external interrupts.
+single-core and masks external interrupts; its checks do not establish multicore
+contention behavior. These operations are not general-purpose synchronization
+for interpreted or desktop Scarp programs.
 
 Typed loads and stores stay observable to the optimizer. They operate on
 coherent scratch RAM. The atomics and fence retain their separate ordering
