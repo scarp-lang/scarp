@@ -156,7 +156,7 @@ impl ModuleDiagnostic {
         path: impl Fn(&'a str) -> Option<&'a str>,
     ) -> io::Result<()> {
         diagnostic(
-            &self.diagnostic,
+            &self.display_diagnostic(),
             out,
             |span| {
                 let value = self.sources.locate_span(span)?;

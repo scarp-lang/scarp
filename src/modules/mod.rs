@@ -19,7 +19,7 @@ use crate::{
     resolver::ResolvedProgram,
     ExecutionOptions, RunError,
 };
-use std::{collections::HashMap, fmt, io, path::Path, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, fmt, io, path::Path, sync::Arc};
 
 pub mod cache;
 mod callable;
@@ -74,6 +74,7 @@ pub struct SourceFile {
     start: usize,
     length: usize,
     location_index: diagnostics::LocationIndex,
+    imported_from: Option<Span>,
 }
 impl SourceFile {
     pub fn range(&self) -> std::ops::Range<usize> {
@@ -159,7 +160,41 @@ impl SourceMap {
         }
         text
     }
-    fn add(&mut self, name: String, source: &str) -> Result<usize, Diagnostic> {
+    // Imports form a tree of first-discovery edges, even when later aliases
+    // reach the same module. Report that path, not a fabricated call stack.
+    fn trace_imports<'a>(&self, diagnostic: &'a Diagnostic) -> Cow<'a, Diagnostic> {
+        let mut location = self.locate_span(diagnostic.span);
+        let mut diagnostic = Cow::Borrowed(diagnostic);
+        while let Some(current) = location {
+            let Some(import) = self.files[current.source].imported_from else {
+                break;
+            };
+            let Some(parent) = self
+                .locate_span(import)
+                .filter(|parent| parent.source < current.source)
+            else {
+                break;
+            };
+            if !diagnostic.related.iter().any(|note| note.span == import) {
+                diagnostic
+                    .to_mut()
+                    .related
+                    .push(diagnostics::RelatedDiagnostic {
+                        span: import,
+                        message: "imported from here".into(),
+                    });
+            }
+            location = Some(parent);
+        }
+        diagnostic
+    }
+
+    fn add(
+        &mut self,
+        name: String,
+        source: &str,
+        imported_from: Option<Span>,
+    ) -> Result<usize, Diagnostic> {
         let additional = source
             .len()
             .checked_add(1)
@@ -175,6 +210,7 @@ impl SourceMap {
             start,
             length: source.len(),
             location_index,
+            imported_from,
         });
         self.text.push_str(source);
         self.text.push('\n');
@@ -188,8 +224,19 @@ pub struct ModuleDiagnostic {
     pub sources: Arc<SourceMap>,
 }
 impl ModuleDiagnostic {
+    // Import provenance supplements presentation; it is not part of the
+    // underlying diagnostic's type annotations or runtime call trace.
+    pub(crate) fn display_diagnostic(&self) -> Cow<'_, Diagnostic> {
+        if self.diagnostic.kind == Kind::ModuleCycle {
+            // Cycle notes intentionally identify only the actual cycle edges.
+            Cow::Borrowed(&self.diagnostic)
+        } else {
+            self.sources.trace_imports(&self.diagnostic)
+        }
+    }
+
     pub fn render(&self) -> String {
-        self.sources.render(&self.diagnostic)
+        self.sources.render(&self.display_diagnostic())
     }
 }
 impl fmt::Display for ModuleDiagnostic {
@@ -442,7 +489,8 @@ impl ModuleGraph {
             return Err(limit(span, "module source bytes"));
         }
         self.source_bytes += source.len();
-        let base = self.sources.add(label, &source)?;
+        let imported_from = (!self.modules.is_empty()).then_some(span);
+        let base = self.sources.add(label, &source, imported_from)?;
         let reused = match &mut syntax_cache {
             Some(cache) => cache.try_reuse(&identity, &source, base),
             None => None,
