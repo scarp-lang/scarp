@@ -4,6 +4,7 @@
 mod executable;
 mod fixed_intrinsics;
 mod fixed_width;
+mod indexed;
 mod layout;
 mod temporaries;
 mod uefi;
@@ -550,10 +551,29 @@ fn expression(
             TemporaryHome::R11 => Ok(TemporaryHome::R11),
         }
     };
+    let has_internal_edges = expr
+        .steps
+        .iter()
+        .any(|step| matches!(step.kind, Operation::Branch { .. } | Operation::Jump { .. }));
+    let mut previous_index = None;
     for step in &expr.steps {
         if control_flow {
             offsets.push(code.data.len());
         }
+        let can_reuse_index = if let Operation::Index {
+            dst,
+            index,
+            ref elements,
+        } = step.kind
+        {
+            let position = (index, elements.len());
+            let reuse = !has_internal_edges && previous_index == Some(position);
+            previous_index = (dst != index).then_some(position);
+            reuse
+        } else {
+            previous_index = None;
+            false
+        };
         match step.kind {
             Operation::Work => code.charge_work(step.span)?,
             Operation::Integer { dst, value } => {
@@ -565,6 +585,9 @@ fn expression(
                 code.store_temporary(home(dst)?)?;
             }
             Operation::Load { dst, slot } => {
+                if layout.and_then(|layout| layout.borrowed_local(dst)) == Some(slot) {
+                    continue;
+                }
                 code.load_rax(slots.local(slot)?)?;
                 code.store_temporary(home(dst)?)?;
             }
@@ -647,17 +670,29 @@ fn expression(
                 index,
                 ref elements,
             } if code.metered => {
-                code.load_temporary(home(index)?, 1)?;
-                // Unsigned comparison also rejects negative signed indices.
-                code.push(&[0x48, 0x83, 0xf9, elements.len() as u8])?; // cmp rcx, len
-                let span_id = code.record_failure_span(step.span)?;
-                code.branch_to_failure(Condition::AboveEqual, CHECKED_KERNEL_ARRAY_INDEX, span_id)?;
-                code.load_temporary(home(elements[0])?, 0)?;
-                for (position, &element) in elements.iter().enumerate().skip(1) {
-                    code.load_temporary(home(element)?, 2)?;
-                    code.push(&[0x48, 0x83, 0xf9, position as u8])?; // cmp rcx, position
-                    code.push(&[0x48, 0x0f, 0x44, 0xc2])?; // cmove rax, rdx
+                if !can_reuse_index {
+                    code.load_temporary(home(index)?, 1)?;
+                    // Unsigned comparison also rejects negative signed indices.
+                    code.push(&[0x48, 0x83, 0xf9, elements.len() as u8])?; // cmp rcx, len
+                    let span_id = code.record_failure_span(step.span)?;
+                    code.branch_to_failure(
+                        Condition::AboveEqual,
+                        CHECKED_KERNEL_ARRAY_INDEX,
+                        span_id,
+                    )?;
                 }
+                // Each selector preserves RCX. Reuse is limited to adjacent
+                // selections in a straight-line expression with identical
+                // index/length and no intervening write to the index.
+                let mut homes = [TemporaryHome::R11; super::aggregates::MAX_AGGREGATE_LANES];
+                let homes = homes.get_mut(..elements.len()).ok_or_else(failure)?;
+                for (physical, &element) in homes.iter_mut().zip(elements) {
+                    *physical = match layout.and_then(|layout| layout.borrowed_local(element)) {
+                        Some(local) => TemporaryHome::Stack(slots.local(local)?),
+                        None => home(element)?,
+                    };
+                }
+                code.load_indexed_lane(homes)?;
                 code.store_temporary(home(dst)?)?;
             }
             Operation::Branch {
