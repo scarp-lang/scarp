@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.8-alpha.7 - candidate under validation
+
+- Fix forward and backward extrema and norm reductions on valid empty tensors ([#488](https://github.com/scarp-lang/scarp/pull/488)).
+- Add checked UEFI kernel fetch-add/fetch-sub ([#493](https://github.com/scarp-lang/scarp/pull/493)) and Linux/Windows x86-64 desktop CPUID ([#494](https://github.com/scarp-lang/scarp/pull/494)).
+- Improve native temporary allocation and checked strided aggregate lane selection; bound optional branch fact storage and work.
+- Include import ancestry when rendering nested source diagnostics.
+
 ## 0.0.8-alpha.4 - candidate under validation
 
 - Add `type_of(expression)` for statically typed, unevaluated operands, including specialized generic contexts.
