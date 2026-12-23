@@ -68,6 +68,8 @@ pub(crate) enum NativeValueOp {
     Load64,
     Exchange64,
     CompareExchange64,
+    FetchAdd64,
+    FetchSub64,
     FetchAnd64,
     FetchOr64,
     FetchXor64,
@@ -91,6 +93,8 @@ impl NativeValueOp {
             | Self::Map(_)
             | Self::DebugByte => 1,
             Self::Exchange64
+            | Self::FetchAdd64
+            | Self::FetchSub64
             | Self::FetchAnd64
             | Self::FetchOr64
             | Self::FetchXor64
@@ -135,6 +139,8 @@ impl NativeIntrinsic {
             "address_of" => Value(NativeValueOp::AddressOf),
             "kernel_load64" => Value(NativeValueOp::Load64),
             "kernel_exchange64" => Value(NativeValueOp::Exchange64),
+            "kernel_fetch_add64" => Value(NativeValueOp::FetchAdd64),
+            "kernel_fetch_sub64" => Value(NativeValueOp::FetchSub64),
             "kernel_fetch_and64" => Value(NativeValueOp::FetchAnd64),
             "kernel_fetch_or64" => Value(NativeValueOp::FetchOr64),
             "kernel_fetch_xor64" => Value(NativeValueOp::FetchXor64),
