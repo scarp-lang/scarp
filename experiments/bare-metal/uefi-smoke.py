@@ -264,6 +264,10 @@ def main():
         for name, body, status in [
             ("unaligned", "return kernel_load64(1);", 9),
             ("atomic-and-unaligned", "return kernel_fetch_and64(1, 3);", 9),
+            ("atomic-add-unaligned", "return kernel_fetch_add64(1, 2);", 9),
+            ("atomic-sub-unaligned", "return kernel_fetch_sub64(1, 2);", 9),
+            ("atomic-add-outside", "return kernel_fetch_add64(4096, 2);", 9),
+            ("atomic-sub-outside", "return kernel_fetch_sub64(4096, 2);", 9),
             ("atomic-or-out-of-bounds", "return kernel_fetch_or64(4096, 1);", 9),
             ("atomic-xor-boundary", "return kernel_fetch_xor64(4089, 1);", 9),
             ("outside-region", "return kernel_exchange64(4096, 10);", 9),
