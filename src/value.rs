@@ -379,6 +379,37 @@ pub enum Value {
 }
 
 impl Value {
+    // Aggregate sizes are cached at construction, so both direct output
+    // and nested output can charge without walking the captured value.
+    pub(crate) fn output_capture_bytes(&self, nested: bool) -> usize {
+        match self {
+            Self::Tuple(value) => value.capture_bytes(),
+            Self::Array(value) => value.capture_bytes(),
+            Self::List(value) => value.capture_bytes(),
+            Self::Map(value) => value.capture_bytes(),
+            Self::Record(value) => value.capture_bytes(),
+            Self::Variant(value) => value.capture_bytes(),
+            Self::Tensor(value) => value.capture_bytes(),
+            Self::String(text) if nested => text.len().saturating_mul(6).saturating_add(2),
+            Self::String(text) => text.len(),
+            Self::Vector(value) => value.len().saturating_mul(8),
+            Self::Integers(value) => value.len().saturating_mul(8),
+            Self::Tile(value) => value.len().saturating_mul(8).saturating_add(16),
+            Self::BigInt(value) => value.payload_bytes().max(
+                value
+                    .decimal_digits()
+                    .saturating_add(usize::from(value.is_negative())),
+            ),
+            Self::Decimal(_) => 48,
+            Self::Unit
+            | Self::Integer(_)
+            | Self::FixedInteger(_)
+            | Self::WideFixedInteger(_)
+            | Self::Float(_)
+            | Self::Boolean(_) => 8,
+        }
+    }
+
     /// Logical string bytes count each contained occurrence, including shared
     /// values. Immutable aggregate storage caches the fold at construction so
     /// host admission does not traverse a potentially large shared value graph.

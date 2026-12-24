@@ -1180,20 +1180,7 @@ fn charge_capture(
     // Validation applies the same limit without formatting or retaining values.
     let payload = match value {
         PrintValue::String(text) => text.len(),
-        PrintValue::Value(Value::Tuple(tuple)) => tuple.capture_bytes(),
-        PrintValue::Value(Value::Array(array)) => array.capture_bytes(),
-        PrintValue::Value(Value::Record(record)) => record.capture_bytes(),
-        PrintValue::Value(Value::Variant(variant)) => variant.capture_bytes(),
-        PrintValue::Value(Value::BigInt(number)) => number
-            .payload_bytes()
-            .max(number.decimal_digits() + usize::from(number.is_negative())),
-        PrintValue::Value(Value::Decimal(_)) => 48,
-        PrintValue::Value(Value::String(text)) => text.len(),
-        PrintValue::Value(Value::Vector(vector)) => vector.len().saturating_mul(8),
-        PrintValue::Value(Value::Integers(vector)) => vector.len().saturating_mul(8),
-        PrintValue::Value(Value::Tensor(tensor)) => tensor.capture_bytes(),
-        PrintValue::Value(Value::Tile(tile)) => tile.len().saturating_mul(8).saturating_add(16),
-        _ => 8,
+        PrintValue::Value(value) => value.output_capture_bytes(false),
     };
     charge_capture_bytes(payload, used, options, span)
 }
