@@ -113,7 +113,7 @@ fn warm_diamond_retains_local_receipts_but_rebuilds_current_dependencies() {
 #[test]
 fn receipt_cannot_turn_an_entry_runtime_binding_into_an_imported_constant() {
     let files = loader(&[
-        ("lib.srp", "bind value = len(\"x\");"),
+        ("lib.srp", "bind value = len([1.0]);"),
         ("main.srp", "import \"lib.srp\" as lib;"),
     ]);
     let mut cache = cache(8, 2048);
