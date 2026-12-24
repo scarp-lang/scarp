@@ -8,6 +8,8 @@ use std::{
 
 use crate::output_stage::OutputStage;
 
+mod executable;
+
 /// Write an emitted Linux x86-64 ELF64 relocatable object at a new path.
 ///
 /// After the header check, the writer stages the complete object in the
@@ -47,10 +49,7 @@ pub fn write_elf64_linux_executable_new(
     destination: impl AsRef<Path>,
     image: &[u8],
 ) -> io::Result<()> {
-    if image.len() < 64
-        || !image.starts_with(b"\x7fELF\x02\x01\x01")
-        || image[16..20] != [2, 0, 62, 0]
-    {
+    if executable::linux_elf64(image).is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "expected a Linux x86-64 ELF64 executable",
@@ -72,17 +71,7 @@ pub fn write_pe32plus_windows_executable_new(
     destination: impl AsRef<Path>,
     image: &[u8],
 ) -> io::Result<()> {
-    let valid = image.starts_with(b"MZ")
-        && image
-            .get(0x3c..0x40)
-            .and_then(|field| u32::from_le_bytes(field.try_into().ok()?).try_into().ok())
-            .and_then(|offset: usize| image.get(offset..))
-            .is_some_and(|pe| {
-                pe.starts_with(b"PE\0\0\x64\x86")
-                    && pe.get(24..26) == Some(&[0x0b, 0x02])
-                    && pe.get(92..94) == Some(&[3, 0])
-            });
-    if !valid {
+    if executable::windows_pe32plus(image).is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "expected an x86-64 PE32+ Windows console executable",
