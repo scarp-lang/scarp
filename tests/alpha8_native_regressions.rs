@@ -103,7 +103,10 @@ fn a_reachable_cycle_is_still_rejected() {
 #[test]
 fn unrelated_invalid_source_still_fails_whole_source_typechecking() {
     let source = format!("{MAIN}\npure funcra wrong() -> integer {{ return true; }}");
-    let reference = scarp::compile(&source).err().expect("invalid return type");
+    let reference = match scarp::compile(&source) {
+        Ok(_) => panic!("invalid return type was accepted"),
+        Err(error) => error,
+    };
     assert_ne!(reference.kind, DiagnosticKind::NativeUnsupported);
     both_reject(&source, reference.kind, "");
 }
