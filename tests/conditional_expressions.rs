@@ -310,3 +310,78 @@ fn constant_and_native_subsets_reject_conditional_expressions() {
         assert_eq!(selected(&source, &error), expression);
     }
 }
+
+#[test]
+fn output_statements_as_conditional_results_point_at_the_keywords() {
+    for output in ["print", "println", "write", "eprint", "ewrite"] {
+        let source = format!(r#"bind answer = if false {{ 7 }} else {{ {output}("message"); }};"#);
+        let error = scarp::parse(&source).unwrap_err();
+        assert_eq!(error.kind, Kind::UnexpectedToken);
+        assert_eq!(selected(&source, &error), output);
+        assert!(error.message.contains("cannot be a conditional result"));
+        let help = error.help.as_deref().unwrap();
+        assert!(help.contains("if/else statement"));
+        assert!(help.contains("option<T>-returning helper"));
+    }
+}
+
+#[test]
+fn unselected_and_nested_output_results_are_statically_diagnosed() {
+    for (source, keyword) in [
+        (
+            r#"bind value = if true { 7 } else { write("unselected") };"#,
+            "write",
+        ),
+        (
+            r#"print(if true { if false { 1 } else { eprint("nested"); } } else { 2 });"#,
+            "eprint",
+        ),
+        (
+            r#"bind value = if true { 1 } elif false { println("skipped"); } else { 2 };"#,
+            "println",
+        ),
+    ] {
+        let error = scarp::parse(source).unwrap_err();
+        assert_eq!(error.kind, Kind::UnexpectedToken);
+        assert_eq!(selected(source, &error), keyword);
+        assert!(error.help.as_deref().unwrap().contains("option<T>"));
+    }
+}
+
+#[test]
+fn statement_if_can_choose_integer_output_or_message_without_a_result() {
+    let source = r#"
+        if 7 > 9 { print(7); } else { print("9 is greater than 7."); }
+        if 9 > 7 { print(9); } else { print("not selected"); }
+    "#;
+    assert_eq!(run(source), "9 is greater than 7.\n9\n");
+}
+
+#[test]
+fn typed_option_helper_can_output_and_return_no_value_only_when_selected() {
+    let source = r#"
+        funcra report_missing() -> option<integer> {
+            print("9 is greater than 7.");
+            return new option<integer>::None();
+        }
+        bind present = if 9 > 7 {
+            new option<integer>::Some(9)
+        } else {
+            report_missing()
+        };
+        match on present {
+            case Some(value) { print(value); }
+            case None { print("unexpected absence"); }
+        }
+        bind missing = if 7 > 9 {
+            new option<integer>::Some(7)
+        } else {
+            report_missing()
+        };
+        match on missing {
+            case Some(value) { print(value); }
+            case None {}
+        }
+    "#;
+    assert_eq!(run(source), "9\n9 is greater than 7.\n");
+}
