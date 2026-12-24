@@ -1181,6 +1181,7 @@ fn charge_capture(
     let payload = match value {
         PrintValue::String(text) => text.len(),
         PrintValue::Value(value) => value.output_capture_bytes(false),
+        PrintValue::Flush => 8, // Preserve the existing fixed accounting for a flush event.
     };
     charge_capture_bytes(payload, used, options, span)
 }
