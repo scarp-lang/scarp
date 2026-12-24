@@ -46,6 +46,8 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Diagnostic> {
     .map_err(|error| *error.0)
 }
 
+const GENERIC_SYNTAX_HELP: &str = r#"use print("text"); or print(1 + 2);"#;
+
 // Keep recursive success paths' Result values small. Public diagnostics retain
 // their original representation; only failures allocate this internal box.
 #[derive(Debug)]
@@ -55,8 +57,21 @@ impl ParseError {
     fn new(kind: DiagnosticKind, span: Span, message: impl Into<String>) -> Self {
         Self(Box::new(Diagnostic::new(kind, span, message)))
     }
-    fn with_help(self, help: impl Into<String>) -> Self {
-        Self(Box::new((*self.0).with_help(help)))
+    fn with_help(mut self, help: impl Into<String>) -> Self {
+        self.0.help = Some(help.into());
+        self
+    }
+
+    /// An enclosing statement can improve generic syntax guidance but must
+    /// not hide a more specific repair selected by the inner grammar.
+    fn with_syntax_context<H: Into<String>>(self, help: impl FnOnce() -> H) -> Self {
+        if self.0.kind == DiagnosticKind::UnexpectedToken
+            && matches!(self.0.help.as_deref(), None | Some(GENERIC_SYNTAX_HELP))
+        {
+            self.with_help(help())
+        } else {
+            self
+        }
     }
 }
 
@@ -121,7 +136,7 @@ impl Parser<'_> {
             span,
             format!("expected {expected}, found {found}"),
         )
-        .with_help("use print(\"text\"); or print(1 + 2);")
+        .with_help(GENERIC_SYNTAX_HELP)
     }
 
     fn punctuation(&mut self, kind: TokenKind, label: &str) -> Result<Span, ParseError> {
@@ -635,11 +650,7 @@ impl Parser<'_> {
         self.advance();
         let mut nodes = Vec::new();
         let root = self.logical_or(&mut nodes, 0).map_err(|error| {
-            if error.0.kind == DiagnosticKind::UnexpectedToken {
-                error.with_help("use while boolean_condition { statements }")
-            } else {
-                error
-            }
+            error.with_syntax_context(|| "use while boolean_condition { statements }")
         })?;
         if !matches!(self.current().map(|t| &t.kind), Some(TokenKind::LeftBrace)) {
             return Err(self
@@ -943,10 +954,7 @@ impl Parser<'_> {
                         "use a value type such as integer, decimal, tuple<integer, string>, or list<integer>",
                     );
                 }
-                if error.0.kind == DiagnosticKind::UnexpectedToken && error.0.help.is_none() {
-                    return error.with_help(format!("use {keyword} name: type = expression;"));
-                }
-                error
+                error.with_syntax_context(|| format!("use {keyword} name: type = expression;"))
             })?;
             Some(crate::ast::TypeAnnotation {
                 kind,
@@ -960,13 +968,9 @@ impl Parser<'_> {
         let mut nodes = Vec::new();
         let initializer = self.binding_initializer(&mut nodes, annotation.as_ref());
         let root = initializer.map_err(|error: ParseError| {
-            if error.0.kind == DiagnosticKind::UnexpectedToken {
-                error.with_help(format!(
-                    "provide an initializer after '=': {keyword} name = expression;"
-                ))
-            } else {
-                error
-            }
+            error.with_syntax_context(|| {
+                format!("provide an initializer after '=': {keyword} name = expression;")
+            })
         })?;
         let propagate = if self.at(&TokenKind::Question) {
             let span = self.current().expect("question mark is present").span;
@@ -1081,11 +1085,7 @@ impl Parser<'_> {
         self.advance();
         let mut nodes = Vec::new();
         let root = self.logical_or(&mut nodes, 0).map_err(|error| {
-            if error.0.kind == DiagnosticKind::UnexpectedToken {
-                error.with_help("provide a value expression after the assignment operator")
-            } else {
-                error
-            }
+            error.with_syntax_context(|| "provide a value expression after the assignment operator")
         })?;
         let end = self
             .punctuation(TokenKind::Semicolon, "';'")
