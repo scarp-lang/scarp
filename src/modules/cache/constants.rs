@@ -1,5 +1,6 @@
 //! Bounded reuse of scalar module-constant evaluation.
 
+use super::constant_validation::{ConstantValidationStats, ModuleValidationCache};
 use crate::{
     limits::{Budget, BudgetAmounts},
     value::Value,
@@ -82,6 +83,10 @@ impl Hash for Key<'_> {
                 Value::Float(value) => value.get().to_bits().hash(state),
                 Value::Boolean(value) => value.hash(state),
                 Value::String(value) => value.hash(state),
+                Value::Decimal(value) => {
+                    value.coefficient().hash(state);
+                    value.scale().hash(state);
+                }
                 _ => unreachable!("validated scalar constant"),
             }
         }
@@ -109,6 +114,7 @@ pub struct ConstantCache {
     entries: HashMap<Arc<Key<'static>>, Entry>,
     fifo: VecDeque<Arc<Key<'static>>>,
     stats: ConstantCacheStats,
+    module_validation: Option<ModuleValidationCache>,
 }
 
 impl ConstantCache {
@@ -118,6 +124,7 @@ impl ConstantCache {
             entries: HashMap::new(),
             fifo: VecDeque::new(),
             stats: ConstantCacheStats::default(),
+            module_validation: None,
         }
     }
 
@@ -143,7 +150,49 @@ impl ConstantCache {
         }
     }
 
-    /// Discard all retained entries. Counters are lifetime cumulative.
+    /// Opt in to caching source-local constant dependency validation, or
+    /// change the independent receipt limits. Zero disables receipt retention.
+    /// This does not change the folded-value cache limits.
+    pub fn set_module_validation_limits(&mut self, limits: ConstantCacheLimits) {
+        if let Some(cache) = &mut self.module_validation {
+            cache.set_limits(limits);
+        } else {
+            self.module_validation = Some(ModuleValidationCache::new(limits));
+        }
+    }
+
+    /// Inspect the independent validation tier, if it has been configured.
+    pub fn module_validation_stats(&self) -> Option<ConstantValidationStats> {
+        self.module_validation
+            .as_ref()
+            .map(ModuleValidationCache::stats)
+    }
+
+    pub(in crate::modules) fn reuse_module_validation(
+        &mut self,
+        identity: &str,
+        source: &str,
+        entry: bool,
+        available_nodes: usize,
+    ) -> Option<usize> {
+        self.module_validation
+            .as_mut()?
+            .lookup(identity, source, entry, available_nodes)
+    }
+
+    pub(in crate::modules) fn retain_module_validation(
+        &mut self,
+        identity: &str,
+        source: &str,
+        entry: bool,
+        nodes: usize,
+    ) {
+        if let Some(cache) = &mut self.module_validation {
+            cache.store(identity, source, entry, nodes);
+        }
+    }
+
+    /// Discard all retained entries in both tiers. Counters are lifetime cumulative.
     pub fn clear(&mut self) {
         self.stats.evictions = self
             .stats
@@ -152,13 +201,21 @@ impl ConstantCache {
         self.entries.clear();
         self.fifo.clear();
         self.stats.retained_bytes = 0;
+        if let Some(cache) = &mut self.module_validation {
+            cache.clear();
+        }
     }
 
     /// Discard entries owned by this exact resolved loader identity.
     ///
     /// Other declarations still resolve and check their current reference
     /// values before reuse, including references to constants in this module.
+    /// The return count is for folded values; receipt removals are reflected
+    /// separately in module_validation_stats.
     pub fn evict_identity(&mut self, identity: &str) -> usize {
+        if let Some(cache) = &mut self.module_validation {
+            cache.evict_identity(identity);
+        }
         let old_len = self.entries.len();
         self.fifo.retain(|key| {
             if key.identity == identity {
