@@ -119,24 +119,7 @@ pub(super) fn value_work(value: &Value) -> u64 {
     }
 }
 pub(super) fn value_capture(value: &Value) -> usize {
-    match value {
-        Value::Tuple(t) => t.capture_bytes(),
-        Value::Array(a) => a.capture_bytes(),
-        Value::List(l) => l.capture_bytes(),
-        Value::Map(m) => m.capture_bytes(),
-        Value::Record(r) => r.capture_bytes(),
-        Value::Variant(v) => v.capture_bytes(),
-        Value::String(s) => s.len().saturating_mul(6).saturating_add(2),
-        Value::Vector(v) => v.len().saturating_mul(8),
-        Value::Integers(v) => v.len().saturating_mul(8),
-        Value::Tile(t) => t.len().saturating_mul(8).saturating_add(16),
-        Value::Tensor(t) => t.capture_bytes(),
-        Value::BigInt(n) => n.payload_bytes().max(
-            n.decimal_digits()
-                .saturating_add(usize::from(n.is_negative())),
-        ),
-        _ => 8,
-    }
+    value.output_capture_bytes(true)
 }
 pub(super) fn display_nested(value: &Value, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     if let Value::String(text) = value {
