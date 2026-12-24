@@ -28,7 +28,7 @@ fn limits(depth: usize) -> ModuleLimits {
     }
 }
 
-fn diagnostic_site<'a>(error: &'a ModuleDiagnostic, span: Span) -> (&'a str, &'a str) {
+fn diagnostic_site(error: &ModuleDiagnostic, span: Span) -> (&str, &str) {
     let site = error.sources.locate_span(span).expect("valid source span");
     let file = &error.sources.files()[site.source].name;
     let source = error.sources.source(site.source).unwrap();
