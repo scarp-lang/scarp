@@ -139,16 +139,33 @@ class SymbolIndexJsonTests(unittest.TestCase):
 
     def test_project_directory_and_root_traversal_reuse_existing_trusted_loader(self):
         with tempfile.TemporaryDirectory(prefix='scarp-symbols-') as folder:
-            root=Path(folder)
-            (root/'src').mkdir()
-            (root/'Scarp.project').write_text('scarp-project: 1\nname: Navigation\nentry: src/main.srp\n',encoding='utf-8')
-            (root/'src/main.srp').write_text('bind x=1; print(x);',encoding='utf-8')
-            self.validate(self.parse('references','.',cwd=folder),folder)
-            (root/'escape.srp').write_text('pub bind secret=1;',encoding='utf-8')
-            (root/'src/main.srp').write_text('import "../escape.srp" as x;',encoding='utf-8')
-            r=invoke('inspect','references','--json','.',cwd=folder)
-            self.assertEqual(r.returncode,1)
-            self.assertEqual(r.stdout,b'')
+            base=Path(folder)
+            project=base/'project'
+            (project/'src').mkdir(parents=True)
+            (project/'Scarp.project').write_text('scarp-project: 1\nname: Navigation\nentry: src/main.srp\n',encoding='utf-8')
+            entry=project/'src/main.srp'
+            entry.write_text('bind x=1; print(x);',encoding='utf-8')
+            self.validate(self.parse('references','.',cwd=project),project)
+
+            (project/'inside.srp').write_text('pub bind answer=42;',encoding='utf-8')
+            entry.write_text('import "../inside.srp" as lib; print(lib.answer);',encoding='utf-8')
+            from_project=self.parse('references','.',cwd=project)
+            self.validate(from_project,project)
+            self.assertTrue(any(Path(f['path']).name=='inside.srp' for f in from_project['files']))
+
+            def assert_path_error(target):
+                r=invoke('inspect','references','--json','--diagnostic-format=json',target,cwd=project)
+                self.assertEqual(r.returncode,1,r.stderr.decode('utf-8'))
+                self.assertEqual(r.stdout,b'')
+                self.assertEqual(json.loads(r.stderr)['code'],'E0043')
+
+            # A standalone file still trusts only the entry's parent directory.
+            assert_path_error('src/main.srp')
+
+            # An existing sibling of the entire project is not part of its source root.
+            (base/'outside.srp').write_text('pub bind answer=42;',encoding='utf-8')
+            entry.write_text('import "../../outside.srp" as lib; print(lib.answer);',encoding='utf-8')
+            assert_path_error('.')
 
     def test_reference_query_snapshot_does_not_include_deleted_imports(self):
         with tempfile.TemporaryDirectory(prefix='scarp-symbols-') as folder:
