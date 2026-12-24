@@ -246,6 +246,7 @@ class ReleaseAssets(unittest.TestCase):
                     self.assertIn(f"docs/releases/v{version}.md", files)
                     self.assertIn("docs/native-linux-executable.md", files)
                     self.assertIn("examples/native_host_reachable.srp", files)
+                    self.assertEqual(files["examples/native_host_reachable.stdout"], b"")
                 self.assertFalse(any(chr(92) in name for name in files))
 
     def test_alpha8_requires_public_notes_and_native_smoke_from_exact_source(self):
@@ -272,6 +273,7 @@ class ReleaseAssets(unittest.TestCase):
         ).strip()
         public_notes = f"docs/releases/v{version}-publication.md"
         smoke = "examples/native_host_reachable.srp"
+        golden = "examples/native_host_reachable.stdout"
         self.build(version=version, commit=commit, extra_files=files)
         self.assertEqual(len(verifier.verify(self.directory, version, commit, source).splitlines()), 3)
         rendered = verifier.release_notes_at(source, commit, version)
@@ -279,8 +281,8 @@ class ReleaseAssets(unittest.TestCase):
         self.assertIn(f"Source commit: `{commit}`", rendered)
 
         # The archive builder recomputes valid checksums after each omission.
-        # Neither new member can be silently dropped from approved archives.
-        for member in (public_notes, smoke):
+        # Approved archives must include the notes and both smoke fixture members.
+        for member in (public_notes, smoke, golden):
             with self.subTest(member=member):
                 broken = {name: data for name, data in files.items() if name != member}
                 self.build(version=version, commit=commit, extra_files=broken)

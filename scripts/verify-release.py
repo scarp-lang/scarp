@@ -515,7 +515,7 @@ def verify(directory, version, commit, source_directory=None):
         if version == "0.0.8-alpha.8":
             release_files += (
                 f"docs/releases/v{version}.md", "docs/native-linux-executable.md",
-                "examples/native_host_reachable.srp",
+                "examples/native_host_reachable.srp", "examples/native_host_reachable.stdout",
             )
         for member in (
             executable, "LICENSE", "README.md", "CHANGELOG.md", "CONTRIBUTING.md",
