@@ -79,8 +79,11 @@ written; source, type, contract and resource failures emit no program output.
 
 ## Paths and trusted sources
 
-The CLI trusts the entry file's parent directory. Imports are relative to the
-**importing file**, using portable `/` separators and a `.srp` suffix. For example,
+For a standalone file, the CLI trusts the entry file's parent directory.
+When a command selects an entry through `scarp.project` or the legacy
+manifest, the validated project root is the trusted root instead. In either
+case, imports are relative to the **importing file**, using portable `/`
+separators and a `.srp` suffix. For example,
 `libraries/linear.srp` can import `"settings.srp"` from the same subdirectory.
 The working directory only determines how the CLI finds the entry file.
 
@@ -125,7 +128,15 @@ as `scarp::compile` and `scarp::run` never read files implicitly; use the explic
 Unreleased development validates a file's portable import spelling and alias
 namespace before resolving any dependency from that file. Duplicate/reserved
 aliases and declaration collisions therefore precede child-file read failures.
-Root containment remains a loader check. Cycles identify actual import edges;
+A file-level tuple, array, or record binding introduces names into that same
+namespace. A binding in an inner lexical block can still shadow a file alias.
+Root containment remains a loader check. Cycles identify actual import edges.
+If the traversal exceeds its depth limit, the diagnostic identifies the import
+edge that crosses the limit and shows the path taken to that edge. It does
+not reuse a different first-discovery path through a shared module. Text and
+JSON identify a source span only when it is a valid range in that file;
+otherwise they retain navigation context without inventing an underline.
+For ordinary lookup failures,
 unknown alias/member errors can suggest nearby valid names, using public members
 only. See [module inspection](module-inspection.md) for the new static command,
 metadata queries and precise compatibility/ordering rules. Published alpha.1
