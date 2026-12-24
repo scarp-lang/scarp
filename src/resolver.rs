@@ -1846,16 +1846,32 @@ fn resolve_collection_call(
                     "array_fill requires a nonnegative integer literal length",
                 ));
             };
-            let kind = usize::try_from(*length)
+            let length = usize::try_from(*length)
                 .ok()
-                .and_then(|length| SourceType::array(&types[first], length))
+                .filter(|&length| length <= crate::types::MAX_ARRAY_LENGTH)
                 .ok_or_else(|| {
                     Diagnostic::new(
                         DiagnosticKind::ArrayLimit,
                         count_node.span,
-                        "array_fill exceeds fixed array length or expanded shape limits",
+                        format!(
+                            "array_fill length must be between 0 and {}",
+                            crate::types::MAX_ARRAY_LENGTH
+                        ),
                     )
                 })?;
+            let seed_span = syntax.nodes()[first].span;
+            require_value(&types[first], seed_span)?;
+            let kind = SourceType::array(&types[first], length).ok_or_else(|| {
+                Diagnostic::new(
+                    DiagnosticKind::ArrayLimit,
+                    node.span,
+                    "array_fill result exceeds fixed array shape limits",
+                )
+                .with_related(
+                    seed_span,
+                    "this value's type is repeated in the resulting array",
+                )
+            })?;
             return Ok(Some((kind, ResolvedCall::Array(operation))));
         }
         let array = types[first].as_array().ok_or_else(|| {
