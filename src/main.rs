@@ -866,11 +866,18 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         None
     };
     if let Some(references) = navigation {
-        let indexed = match modules::compile_indexed_file(
-            path,
-            ModuleLimits::default(),
-            modules::symbols::IndexLimits::default(),
-        ) {
+        let limits = ModuleLimits::default();
+        let index = modules::symbols::IndexLimits::default();
+        let compiled = match &project {
+            Some(project) => modules::compile_indexed_file_in_root(
+                &project.entry_path,
+                &project.root,
+                limits,
+                index,
+            ),
+            None => modules::compile_indexed_file(path, limits, index),
+        };
+        let indexed = match compiled {
             Ok(p) => p,
             Err(error) => return report_module_diagnostic(&error, errors, json_diagnostics),
         };

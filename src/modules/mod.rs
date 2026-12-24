@@ -890,6 +890,20 @@ pub fn compile_indexed_file(
     resolve_indexed(load_file(path.as_ref(), modules)?, index)
 }
 
+/// Compile an indexed native entry with an explicit source root, matching
+/// the import resolution and native diagnostic paths of compile_file_in_root.
+pub fn compile_indexed_file_in_root(
+    path: impl AsRef<Path>,
+    root: impl AsRef<Path>,
+    modules: ModuleLimits,
+    index: symbols::IndexLimits,
+) -> Result<symbols::IndexedProgram, ModuleDiagnostic> {
+    resolve_indexed(
+        load_file_in_root(path.as_ref(), root.as_ref(), modules)?,
+        index,
+    )
+}
+
 pub fn compile_with_loader(
     entry: &str,
     loader: &dyn SourceLoader,

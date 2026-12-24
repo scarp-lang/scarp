@@ -141,6 +141,32 @@ fn explicit_project_directories_use_the_same_trusted_manifest_and_entry_rules() 
     assert!(r.stderr.starts_with(b"{\"schema_version\":1,"));
 }
 #[test]
+fn project_navigation_indexes_sibling_modules_without_running_the_entry() {
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("src")).unwrap();
+    fs::create_dir(f.0.join("shared")).unwrap();
+    f.file(
+        "Scarp.project",
+        "scarp-project: 1\nname: Navigation\nentry: src/main.srp\n",
+    );
+    f.file(
+        "src/main.srp",
+        "import \"../shared/library.srp\" as lib; print(lib.answer / 0);",
+    );
+    f.file("shared/library.srp", "pub bind answer = 42;");
+    for command in ["symbols", "references"] {
+        let output = f.run(&["inspect", command, "--json", "."]);
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let json = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            json.contains("library.srp") && json.contains("answer"),
+            "{json}"
+        );
+    }
+}
+
+#[test]
 fn unicode_spaced_and_dash_paths_preserve_filename_semantics() {
     let f = Fixture::new();
     f.file("-café file.srp", "// 🌍\r\nbind x=1; print(x);");
