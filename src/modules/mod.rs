@@ -67,6 +67,8 @@ impl Default for ModuleLimits {
     }
 }
 
+const IMPORT_ANCESTRY_NOTE: &str = "imported from here";
+
 pub type SourceId = usize;
 #[derive(Debug, Clone)]
 pub struct SourceFile {
@@ -98,6 +100,22 @@ impl SourceMap {
     /// Locate a valid span within one source, including zero-width EOF spans.
     /// Cross-source, reversed, out-of-range and non-UTF-8-boundary spans are None.
     pub fn locate_span(&self, span: Span) -> Option<SourceLocation> {
+        let (id, local, source) = self.locate(span)?;
+        let file = &self.files[id];
+        let start = file.location_index.at(source, local.start);
+        let end = if local.start == local.end {
+            start
+        } else {
+            file.location_index.at(source, local.end)
+        };
+        Some(SourceLocation {
+            source: id,
+            span: local,
+            start,
+            end,
+        })
+    }
+    fn locate(&self, span: Span) -> Option<(SourceId, Span, &str)> {
         if span.end < span.start {
             return None;
         }
@@ -114,31 +132,7 @@ impl SourceMap {
         if !source.is_char_boundary(local.start) || !source.is_char_boundary(local.end) {
             return None;
         }
-        let start = file.location_index.at(source, local.start);
-        let end = if local.start == local.end {
-            start
-        } else {
-            file.location_index.at(source, local.end)
-        };
-        Some(SourceLocation {
-            source: id,
-            span: local,
-            start,
-            end,
-        })
-    }
-    fn locate(&self, span: Span) -> Option<(&SourceFile, Span, &str)> {
-        let file = self
-            .files
-            .iter()
-            .rev()
-            .find(|file| file.start <= span.start)
-            .or(self.files.first())?;
-        let local = Span::new(
-            span.start.saturating_sub(file.start).min(file.length),
-            span.end.saturating_sub(file.start).min(file.length),
-        );
-        Some((file, local, &self.text[file.range()]))
+        Some((id, local, source))
     }
     pub fn render(&self, error: &Diagnostic) -> String {
         self.render_with_location_notes(error, error.related.len())
@@ -146,18 +140,18 @@ impl SourceMap {
 
     fn render_with_location_notes(&self, error: &Diagnostic, excerpt_count: usize) -> String {
         let mut text = error.to_string();
-        if let Some((file, span, source)) = self.locate(error.span) {
+        if let Some((id, span, source)) = self.locate(error.span) {
             text.push('\n');
-            text.push_str(&diagnostics::excerpt(span, &file.name, source));
+            text.push_str(&diagnostics::excerpt(span, &self.files[id].name, source));
         } else {
             text.push_str(&format!("\n --> {}", self.entry));
         }
         for (index, note) in error.related.iter().enumerate() {
             text.push_str(&format!("\n = note: {}", note.message));
-            if index < excerpt_count {
-                if let Some((file, span, source)) = self.locate(note.span) {
+            if index < excerpt_count && note.message != IMPORT_ANCESTRY_NOTE {
+                if let Some((id, span, source)) = self.locate(note.span) {
                     text.push('\n');
-                    text.push_str(&diagnostics::excerpt(span, &file.name, source));
+                    text.push_str(&diagnostics::excerpt(span, &self.files[id].name, source));
                 }
             } else if let Some(location) = self.locate_span(note.span) {
                 // Inferred ancestry is navigation context, not failing code.
@@ -193,7 +187,7 @@ impl SourceMap {
                     .related
                     .push(diagnostics::RelatedDiagnostic {
                         span: import,
-                        message: "imported from here".into(),
+                        message: IMPORT_ANCESTRY_NOTE.into(),
                     });
             }
             location = Some(parent);
@@ -239,7 +233,14 @@ impl ModuleDiagnostic {
     // Import provenance supplements presentation; it is not part of the
     // underlying diagnostic's type annotations or runtime call trace.
     pub(crate) fn display_diagnostic(&self) -> Cow<'_, Diagnostic> {
-        if self.diagnostic.kind == Kind::ModuleCycle {
+        if self.diagnostic.kind == Kind::ModuleCycle
+            || self
+                .diagnostic
+                .related
+                .iter()
+                .any(|note| note.message == IMPORT_ANCESTRY_NOTE)
+        {
+            // An explicit traversal path takes precedence over first-discovery provenance.
             // Cycle notes intentionally identify only the actual cycle edges.
             Cow::Borrowed(&self.diagnostic)
         } else {
@@ -459,7 +460,7 @@ impl ModuleGraph {
             }
             let span = self.modules[module].imports[next - 1].span;
             if span != error.span && !error.related.iter().any(|note| note.span == span) {
-                error = error.with_related(span, "imported from here");
+                error = error.with_related(span, IMPORT_ANCESTRY_NOTE);
             }
         }
         error
@@ -609,7 +610,10 @@ impl ModuleGraph {
                 child
             } else {
                 if stack.len() > self.limits.max_depth {
-                    return Err(limit(import.span, "import depth"));
+                    return Err(self.annotate_import_error(
+                        &stack,
+                        limit(import.span, "import depth"),
+                    ));
                 }
                 let child = self
                     .load_one(
@@ -630,17 +634,30 @@ impl ModuleGraph {
         }
         // Cached diamonds must obey the longest graph path, not only the path
         // on which each source happened to be discovered first.
-        let mut heights = vec![0usize; self.modules.len()];
+        let mut longest = vec![(0usize, None); self.modules.len()];
         for &id in &ordered {
             for (import, child) in &self.modules[id].dependencies {
-                let height = heights[*child]
-                    .checked_add(1)
-                    .ok_or_else(|| limit(import.span, "import depth"))?;
-                if height > self.limits.max_depth {
-                    return Err(limit(import.span, "import depth"));
+                // Every DAG path has fewer edges than the number of modules.
+                let height = longest[*child].0 + 1;
+                if height > longest[id].0 {
+                    longest[id] = (height, Some((import.span, *child)));
                 }
-                heights[id] = heights[id].max(height);
             }
+        }
+        if longest[0].0 > self.limits.max_depth {
+            let mut current = 0;
+            let mut ancestors = Vec::new();
+            for _ in 0..self.limits.max_depth {
+                let (edge, child) = longest[current].1.expect("validated longest path");
+                ancestors.push(edge);
+                current = child;
+            }
+            let (edge, _) = longest[current].1.expect("over-limit edge");
+            let mut error = limit(edge, "import depth");
+            for ancestor in ancestors.into_iter().rev() {
+                error = error.with_related(ancestor, IMPORT_ANCESTRY_NOTE);
+            }
+            return Err(error);
         }
         self.completion_order = ordered;
         Ok(())
