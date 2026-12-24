@@ -598,52 +598,70 @@ pub(super) fn call_expectations(
         pending.push((syntax.root(), kind.clone()));
     }
     while let Some((index, kind)) = pending.pop() {
-        match (&syntax.nodes()[index].kind, &kind) {
-            (ExpressionKind::UserCall { .. }, _) => {
-                calls.entry(index).or_insert_with(|| {
-                    pending.extend(parameter_expectations(syntax, index, Some(&kind), resolver));
-                    kind
-                });
-            }
-            (ExpressionKind::Group { expression }, _) => pending.push((*expression, kind)),
-            (
-                ExpressionKind::Conditional {
-                    branches,
-                    otherwise,
-                },
-                _,
-            ) => {
-                pending.extend(branches.iter().map(|b| (b.result, kind.clone())));
-                pending.push((*otherwise, kind));
-            }
-            (ExpressionKind::Tuple { elements }, SourceType::Tuple(tuple))
-                if elements.len() == tuple.elements().len() =>
-            {
-                pending.extend(
-                    elements
-                        .iter()
-                        .copied()
-                        .zip(tuple.elements().iter().cloned()),
-                );
-            }
-            (ExpressionKind::List { elements, .. }, SourceType::List(list)) => {
-                pending.extend(elements.iter().map(|&i| (i, list.element().clone())));
-            }
-            (ExpressionKind::Array { elements, .. }, SourceType::Array(array))
-                if elements.len() == array.len() =>
-            {
-                pending.extend(elements.iter().map(|&i| (i, array.element().clone())));
-            }
-            (ExpressionKind::Map { entries, .. }, SourceType::Map(map)) => {
-                for &(key, value) in entries {
-                    pending.push((key, map.key().clone()));
-                    pending.push((value, map.value().clone()));
-                }
-            }
-            _ => {}
+        let node = &syntax.nodes()[index].kind;
+        if matches!(node, ExpressionKind::UserCall { .. }) {
+            calls.entry(index).or_insert_with(|| {
+                pending.extend(parameter_expectations(syntax, index, Some(&kind), resolver));
+                kind
+            });
+        } else {
+            project_context(node, &kind, |index, kind| {
+                pending.push((index, kind.clone()))
+            });
         }
     }
     Ok(calls)
+}
+
+/// Structural projection never guesses the shape of a call or an unrelated
+/// expression. It is also used with unresolved templates: each projected
+/// child can receive its own context without needing its siblings to be known.
+fn project_context<'a>(
+    node: &ExpressionKind,
+    kind: &'a SourceType,
+    mut push: impl FnMut(usize, &'a SourceType),
+) {
+    match (node, kind) {
+        (ExpressionKind::Group { expression }, _) => push(*expression, kind),
+        (
+            ExpressionKind::Conditional {
+                branches,
+                otherwise,
+            },
+            _,
+        ) => {
+            for branch in branches {
+                push(branch.result, kind);
+            }
+            push(*otherwise, kind);
+        }
+        (ExpressionKind::Tuple { elements }, SourceType::Tuple(tuple))
+            if elements.len() == tuple.elements().len() =>
+        {
+            for (&index, kind) in elements.iter().zip(tuple.elements()) {
+                push(index, kind);
+            }
+        }
+        (ExpressionKind::List { elements, .. }, SourceType::List(list)) => {
+            for &index in elements {
+                push(index, list.element());
+            }
+        }
+        (ExpressionKind::Array { elements, .. }, SourceType::Array(array))
+            if elements.len() == array.len() =>
+        {
+            for &index in elements {
+                push(index, array.element());
+            }
+        }
+        (ExpressionKind::Map { entries, .. }, SourceType::Map(map)) => {
+            for &(key, value) in entries {
+                push(key, map.key());
+                push(value, map.value());
+            }
+        }
+        _ => {}
+    }
 }
 
 // Use explicit type arguments or contextual result bindings to guide
@@ -691,27 +709,43 @@ fn parameter_expectations(
     } else {
         None
     };
-    arguments
-        .iter()
-        .enumerate()
-        .filter_map(|(index, argument)| {
-            let parameter = match &argument.label {
-                Some((label, _)) => function.parameters.iter().find(|p| &p.name == label),
-                None => function.parameters.get(index),
-            }?;
-            let kind = if !parameter.kind.has_parameter() {
-                parameter.kind.clone()
-            } else {
-                let bindings = bindings.as_deref()?;
-                substitute_from(
-                    &parameter.kind,
-                    |index| bindings.get(index).cloned().flatten(),
-                    resolver.registry,
-                    parameter.span,
-                )
-                .ok()?
-            };
-            Some((argument.expression, kind))
-        })
-        .collect()
+    let mut pending = Vec::with_capacity(arguments.len());
+    for (index, argument) in arguments.iter().enumerate() {
+        let parameter = match &argument.label {
+            Some((label, _)) => function.parameters.iter().find(|p| &p.name == label),
+            None => function.parameters.get(index),
+        };
+        if let Some(parameter) = parameter {
+            pending.push((argument.expression, &parameter.kind, parameter.span));
+        }
+    }
+
+    let mut known = Vec::new();
+    // Retain the original left-to-right discovery order while walking the
+    // literal structure iteratively, just as the outer expression pass does.
+    let mut cursor = 0;
+    while let Some(&(index, kind, span)) = pending.get(cursor) {
+        cursor += 1;
+        if !kind.has_parameter() {
+            known.push((index, kind.clone()));
+            continue;
+        }
+        let concrete = bindings.as_deref().and_then(|bindings| {
+            substitute_from(
+                kind,
+                |index| bindings.get(index).cloned().flatten(),
+                resolver.registry,
+                span,
+            )
+            .ok()
+        });
+        if let Some(concrete) = concrete {
+            known.push((index, concrete));
+        } else {
+            project_context(&syntax.nodes()[index].kind, kind, |child, kind| {
+                pending.push((child, kind, span));
+            });
+        }
+    }
+    known
 }
