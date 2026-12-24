@@ -118,7 +118,7 @@ fn parenthesized_mixed_template_preserves_both_tuple_types() {
 fn conditional_branches_receive_component_context_before_type_join() {
     runs(
         KEEP_TUPLE,
-        r#"bind value: list<integer> = keep(if false { (blank(), true) } else if false { (blank(), true) } else { (singleton(7), false) }); print(value[0]);"#,
+        r#"bind value: list<integer> = keep(if false { (blank(), true) } elif false { (blank(), true) } else { (singleton(7), false) }); print(value[0]);"#,
         "7\n",
     );
 }
