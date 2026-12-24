@@ -681,6 +681,7 @@ impl Parser<'_> {
                     break;
                 }
                 TokenKind::RightBrace if in_block => break,
+                TokenKind::LeftParen => statements.push(self.grouped_call_statement()?),
                 TokenKind::Identifier(name) if name == "return" => {
                     let start = token.span.start;
                     self.advance();
@@ -842,6 +843,39 @@ impl Parser<'_> {
                 .with_help("close the statement block with '}'"));
         }
         Ok(())
+    }
+
+    /// Parentheses may group an entire call statement without making other
+    /// expression statements legal. Canonicalize only its outer Group nodes:
+    /// the resolver still receives the same direct-call root as for bare calls,
+    /// including the special handling of discarded unit results.
+    #[inline(never)]
+    fn grouped_call_statement(&mut self) -> Result<Statement, ParseError> {
+        let mut expression = self.expression()?;
+        let outer = expression.nodes[expression.root].span;
+        let mut root = expression.root;
+        while let ExpressionKind::Group { expression: inner } = expression.nodes[root].kind {
+            root = inner;
+        }
+        if !matches!(expression.nodes[root].kind, ExpressionKind::UserCall { .. }) {
+            return Err(ParseError::new(
+                DiagnosticKind::UnexpectedToken,
+                outer,
+                "only a function call may be a grouped statement",
+            )
+            .with_help("use the value in a binding, or remove the operation around the call"));
+        }
+        // The expression arena is in postorder, so the unwrapped groups are
+        // precisely the trailing nodes. Argument groups and spans are retained.
+        expression.nodes.truncate(root + 1);
+        expression.root = root;
+        let end = self
+            .punctuation(TokenKind::Semicolon, "';' after the call statement")?
+            .end;
+        Ok(Statement::Call {
+            expression,
+            span: Span::new(outer.start, end),
+        })
     }
 
     #[inline(never)]
