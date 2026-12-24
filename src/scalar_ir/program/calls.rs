@@ -37,6 +37,110 @@ fn unsupported(span: Span, message: &str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::NativeUnsupported, span, message)
 }
 
+fn too_many_arguments(span: Span) -> Diagnostic {
+    unsupported(
+        span,
+        "this native call convention supports at most sixteen integer arguments",
+    )
+}
+
+struct NativeBody {
+    body: ScalarProgramIr,
+    calls: Vec<(usize, Span)>,
+    span: Span,
+}
+
+impl NativeBody {
+    fn lower(
+        resolved: &ResolvedProgram,
+        id: usize,
+        span: Span,
+        max_parameters: usize,
+        targets: &CallTargets,
+        remaining: &mut usize,
+    ) -> Result<Self, Diagnostic> {
+        let body = ScalarProgramIr::lower_selected_function(
+            resolved,
+            id,
+            max_parameters,
+            true,
+            Some(targets),
+        )?;
+        let mut debit = |count| {
+            *remaining = remaining.checked_sub(count).ok_or_else(|| {
+                unsupported(
+                    span,
+                    "native call graph exceeds its total IR instruction limit",
+                )
+            })?;
+            Ok::<_, Diagnostic>(())
+        };
+        debit(body.operations().len())?;
+        let mut calls = Vec::new();
+        for expression in body
+            .operations()
+            .iter()
+            .filter_map(|step| step.kind.expression())
+        {
+            debit(expression.steps.len())?;
+            for instruction in &expression.steps {
+                if let Operation::Call { callee, .. } = instruction.kind {
+                    calls.push((callee, instruction.span));
+                }
+            }
+        }
+        Ok(Self { body, calls, span })
+    }
+
+    fn compact_reachable(
+        full_entry: usize,
+        lowered: Vec<Option<Self>>,
+        full_arities: &[usize],
+    ) -> Result<(usize, Vec<Self>), Diagnostic> {
+        // Walk source order, not discovery order, so existing image body
+        // ordering stays stable even when the graph contains diamonds.
+        let mut arities = Vec::new();
+        let mut remap = vec![None; lowered.len()];
+        for (old_id, body) in lowered.iter().enumerate() {
+            if body.is_some() {
+                remap[old_id] = Some(arities.len());
+                arities.push(full_arities[old_id]);
+            }
+        }
+        let compact_id = |old: usize, span: Span| {
+            remap
+                .get(old)
+                .copied()
+                .flatten()
+                .ok_or_else(|| super::invalid(span))
+        };
+        let entry = compact_id(full_entry, Span::default())?;
+        let mut compact = Vec::with_capacity(arities.len());
+        for mut lowered in lowered.into_iter().flatten() {
+            for (callee, span) in &mut lowered.calls {
+                *callee = compact_id(*callee, *span)?;
+            }
+            for expression in lowered
+                .body
+                .steps
+                .iter_mut()
+                .filter_map(|step| step.kind.expression_mut())
+            {
+                for instruction in &mut expression.steps {
+                    if let Operation::Call { callee, .. } = &mut instruction.kind {
+                        *callee = compact_id(*callee, instruction.span)?;
+                    }
+                }
+            }
+            // Recheck the native call signatures against the final table,
+            // not the provisional IDs assigned by the resolver mapping.
+            lowered.body.verify_with_calls(Some(&arities))?;
+            compact.push(lowered);
+        }
+        Ok((entry, compact))
+    }
+}
+
 impl ScalarCallGraph {
     pub(in crate::scalar_ir) fn lower(
         resolved: &ResolvedProgram,
@@ -111,6 +215,7 @@ impl ScalarCallGraph {
                 "this native platform entry must have zero parameters",
             ));
         }
+        let host_entry_only = matches!(profile, NativeProfile::Linux | NativeProfile::Windows);
         let mut targets = CallTargets {
             indices: vec![None; resolved.functions.len()],
             arities: Vec::new(),
@@ -129,11 +234,8 @@ impl ScalarCallGraph {
                     "a native entry object supports up to 32 concrete bodies including generic instances",
                 ));
             }
-            if signature.parameters.len() > max_parameters {
-                return Err(unsupported(
-                    signature.span,
-                    "this native call convention supports at most sixteen integer arguments",
-                ));
+            if !host_entry_only && signature.parameters.len() > max_parameters {
+                return Err(too_many_arguments(signature.span));
             }
             targets.indices[id] = Some(source_ids.len());
             targets.arities.push(signature.parameters.len());
@@ -142,48 +244,61 @@ impl ScalarCallGraph {
         }
 
         let entry = targets.indices[entry].expect("checked concrete entry");
-        let mut bodies = Vec::with_capacity(source_ids.len());
-        let mut edges = Vec::with_capacity(source_ids.len());
         let mut remaining = MAX_IR_STEPS;
-        for (id, &span) in source_ids.into_iter().zip(&spans) {
-            let body = ScalarProgramIr::lower_selected_function(
-                resolved,
-                id,
-                max_parameters,
-                true,
-                Some(&targets),
-            )?;
-            remaining = remaining
-                .checked_sub(body.operations().len())
-                .ok_or_else(|| {
-                    unsupported(
-                        span,
-                        "native call graph exceeds its total IR instruction limit",
-                    )
-                })?;
-            let mut calls = Vec::new();
-            for expression in body
-                .operations()
-                .iter()
-                .filter_map(|step| step.kind.expression())
-            {
-                remaining = remaining
-                    .checked_sub(expression.steps.len())
-                    .ok_or_else(|| {
-                        unsupported(
-                            span,
-                            "native call graph exceeds its total IR instruction limit",
-                        )
-                    })?;
-                for instruction in &expression.steps {
-                    if let Operation::Call { callee, .. } = instruction.kind {
-                        calls.push((callee, instruction.span));
+        let (entry, lowered) = if host_entry_only {
+            // The full source has already been resolved and typechecked.
+            // Backend capability and graph requirements describe only what a
+            // standalone host image may execute, not unrelated declarations.
+            let mut lowered: Vec<Option<NativeBody>> =
+                (0..source_ids.len()).map(|_| None).collect();
+            let mut scheduled = vec![false; source_ids.len()];
+            let mut pending = vec![entry];
+            scheduled[entry] = true;
+            while let Some(id) = pending.pop() {
+                if targets.arities[id] > max_parameters {
+                    return Err(too_many_arguments(spans[id]));
+                }
+                let body = NativeBody::lower(
+                    resolved,
+                    source_ids[id],
+                    spans[id],
+                    max_parameters,
+                    &targets,
+                    &mut remaining,
+                )?;
+                for &(callee, span) in &body.calls {
+                    let was_scheduled = scheduled
+                        .get_mut(callee)
+                        .ok_or_else(|| super::invalid(span))?;
+                    if !*was_scheduled {
+                        *was_scheduled = true;
+                        pending.push(callee);
                     }
                 }
+                lowered[id] = Some(body);
             }
+            NativeBody::compact_reachable(entry, lowered, &targets.arities)?
+        } else {
+            // Objects, flat entries and firmware keep their existing
+            // all-body validation policy, including disconnected cycles.
+            let lowered = source_ids
+                .into_iter()
+                .zip(spans)
+                .map(|(id, span)| {
+                    NativeBody::lower(resolved, id, span, max_parameters, &targets, &mut remaining)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            (entry, lowered)
+        };
+        let mut bodies = Vec::with_capacity(lowered.len());
+        let mut edges = Vec::with_capacity(lowered.len());
+        let mut spans = Vec::with_capacity(lowered.len());
+        for NativeBody { body, calls, span } in lowered {
             bodies.push(body);
             edges.push(calls);
+            spans.push(span);
         }
+
         let mode = match recursion_frames {
             Some(max_frames) => GraphMode::Recursive { max_frames },
             None => acyclic_order(entry, &edges, &spans)?,

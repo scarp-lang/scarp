@@ -140,6 +140,21 @@ impl ProgramOp {
             _ => None,
         }
     }
+
+    fn expression_mut(&mut self) -> Option<&mut ScalarExpressionIr> {
+        match self {
+            Self::Return { value }
+            | Self::Store { value, .. }
+            | Self::Update { value, .. }
+            | Self::RepeatInit { count: value, .. }
+            | Self::JumpIfFalse {
+                condition: value, ..
+            }
+            | Self::PrintValue { value }
+            | Self::Evaluate { value } => Some(value),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
