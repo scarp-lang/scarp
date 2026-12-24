@@ -24,7 +24,7 @@ use super::{
 };
 use crate::{
     ast::BinaryOperator,
-    diagnostics::{Diagnostic, Span},
+    diagnostics::{Diagnostic, DiagnosticKind, Span},
     native_object::{
         CheckedElf64Kernel, FlatEntry, FreestandingCallLayout, FreestandingEntry, LinuxExecutable,
         UefiApplication, UefiKernel, UefiKernelError, CHECKED_KERNEL_ARRAY_INDEX,
@@ -57,6 +57,8 @@ struct Code {
     metered: bool,
     console: Option<uefi::ConsoleLiterals>,
     profile: NativeProfile,
+    // The active source item owns any bytes emitted on its behalf.
+    emission_span: Span,
 }
 
 // Second opcode byte of a near conditional branch (0F 8x rel32).
@@ -92,21 +94,27 @@ impl Code {
             metered: false,
             console: None,
             profile: NativeProfile::Scalar,
+            emission_span: Span::default(),
         })
     }
 
     fn push(&mut self, bytes: &[u8]) -> Result<(), Diagnostic> {
-        if self
-            .data
-            .len()
-            .checked_add(bytes.len())
-            .filter(|n| *n <= MAX_TEXT_BYTES)
-            .is_none()
-        {
-            return Err(failure());
+        if bytes.len() > MAX_TEXT_BYTES - self.data.len() {
+            return Err(Diagnostic::new(
+                DiagnosticKind::NativeUnsupported,
+                self.emission_span,
+                format!("native machine code exceeds the {MAX_TEXT_BYTES}-byte text size limit"),
+            )
+            .with_help("compile a smaller native program or run the source with the interpreter"));
         }
         // Bounded growth is fallible: an estimated capacity need not be exact.
-        self.data.try_reserve(bytes.len()).map_err(|_| failure())?;
+        self.data.try_reserve(bytes.len()).map_err(|_| {
+            Diagnostic::new(
+                DiagnosticKind::NativeUnsupported,
+                self.emission_span,
+                "could not reserve memory for native machine code",
+            )
+        })?;
         self.data.extend_from_slice(bytes);
         Ok(())
     }
@@ -539,6 +547,7 @@ fn text(program: &ScalarProgramIr, checked_arithmetic: bool) -> Result<Code, Dia
         packed: None,
     };
     for (slot, expr) in program.integer_stores() {
+        code.emission_span = expr.steps.first().map_or(Span::default(), |step| step.span);
         expression(&mut code, expr, &slots, checked_arithmetic, None, None)?;
         code.store_rax(slot)?;
     }
@@ -577,8 +586,10 @@ fn expression(
         .steps
         .iter()
         .any(|step| matches!(step.kind, Operation::Branch { .. } | Operation::Jump { .. }));
+    let enclosing_span = code.emission_span;
     let mut previous_index = None;
     for step in &expr.steps {
+        code.emission_span = step.span;
         if control_flow {
             offsets.push(code.data.len());
         }
@@ -813,6 +824,7 @@ fn expression(
         offsets.push(code.data.len());
         resolve_branches(&mut code.data, &offsets, branches)?;
     }
+    code.emission_span = enclosing_span;
     if let Some(destination) = destination {
         for (offset, register) in expr.results().enumerate() {
             code.load_temporary(home(register)?, 0)?;
@@ -916,6 +928,10 @@ fn append_function(
     let registers = &INTEGER_ARGUMENT_REGISTERS[..register_count];
     let stack_size = layout.frame_bytes;
     let slots = &layout.slots;
+    code.emission_span = program
+        .operations()
+        .first()
+        .map_or(Span::default(), |step| step.span);
     code.allocate_stack(stack_size)?;
     if let Some(depth) = slots.call_depth {
         code.store_argument(depth, TEMPORARY_REGISTER)?;
@@ -937,6 +953,7 @@ fn append_function(
     let mut branches = Vec::new();
     let mut returns = Vec::new();
     for (step, planned) in program.operations().iter().zip(&layout.expressions) {
+        code.emission_span = step.span;
         offsets.push(code.data.len());
         if step.charge_work {
             code.charge_work(step.span)?;
