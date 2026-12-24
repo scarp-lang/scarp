@@ -171,3 +171,6 @@ pub(super) fn compact(
     *bytes = compact;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
