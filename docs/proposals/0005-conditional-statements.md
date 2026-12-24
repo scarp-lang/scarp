@@ -16,7 +16,8 @@ Conditions require booleans. There is no integer/string truthiness. Braces remai
 mandatory, including for a single statement or an empty body. Newlines are
 whitespace and there is no semicolon after a block. Use `elif`, rather than
 `else if`, for another condition. `if`, `elif`, and `else` are reserved names.
-Conditionals are statements, not expression values.
+This proposal covers statement form only. For later typed conditional
+expressions, see [the language guide](../language.md#choose-a-statement-or-a-value).
 
 Conditions are evaluated in source order until the first true result. Only that
 body executes. Later conditions are not evaluated. If every condition is false,
