@@ -83,7 +83,11 @@ fn collect(
             table.aliases.insert(import.alias.clone(), *target);
             table.alias_order.push(import.alias.clone());
         }
-        work.validate(module, id == 0)?;
+        let validation_cache = cache.as_deref_mut().map(|cache| {
+            let source = graph.sources.source(id).expect("loaded module has source");
+            (cache, source)
+        });
+        work.validate(module, id == 0, validation_cache)?;
         for wrapped in &module.program.statements {
             let (statement, public) = match wrapped {
                 Statement::Export { declaration, .. } => (declaration.as_ref(), true),

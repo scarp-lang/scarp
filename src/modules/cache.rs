@@ -19,10 +19,12 @@ use super::{
 use crate::types::TypeLimits;
 use std::{collections::VecDeque, error::Error, fmt, sync::Arc};
 
+mod constant_validation;
 mod constants;
 mod editor;
 mod syntax;
 mod tokens;
+pub use constant_validation::ConstantValidationStats;
 pub use constants::{ConstantCache, ConstantCacheLimits, ConstantCacheStats};
 pub use editor::{
     CachedEditorProgram, EditorAnalysis, EditorAnalysisError, EditorCacheLimits, EditorCacheStats,
