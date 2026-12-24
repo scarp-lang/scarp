@@ -128,3 +128,22 @@ declaration and reference order. Repeated uses are separate records. Records car
 owning/target source IDs, declaration spans and the use span. IDs belong to that
 compilation, not a persistent cache. No values are added to text inspection output.
 See [Proposal 0031](proposals/0031-constant-expressions.md).
+
+### Optional dependency validation reuse
+
+In an editor or other long-lived host, a caller-owned `ConstantCache` can
+reuse successful source-local dependency validation as well as folded
+values. Enable this tier explicitly with `set_module_validation_limits`;
+ordinary compilation and existing folded-cache limits are unchanged.
+
+A receipt matches the exact loader identity, source text, and whether
+the file was the entry or an imported module. It replays the exact
+initializer-node charge. If the remaining node allowance cannot cover it,
+Scarp walks the current source and reports the original offending node.
+Import resolution, public visibility, typechecking, and referenced values
+are still checked against the current graph.
+
+The validation tier has its own entry and UTF-8 payload quotas, with
+first-in, first-out retention. `module_validation_stats` reports its
+counters separately. Clearing the constant cache also clears receipts.
+This is not whole-graph reuse or a persistent cache.
