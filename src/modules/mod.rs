@@ -610,10 +610,9 @@ impl ModuleGraph {
                 child
             } else {
                 if stack.len() > self.limits.max_depth {
-                    return Err(self.annotate_import_error(
-                        &stack,
-                        limit(import.span, "import depth"),
-                    ));
+                    return Err(
+                        self.annotate_import_error(&stack, limit(import.span, "import depth"))
+                    );
                 }
                 let child = self
                     .load_one(
