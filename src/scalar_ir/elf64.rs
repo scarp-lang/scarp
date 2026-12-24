@@ -6,6 +6,7 @@ mod fixed_intrinsics;
 mod fixed_width;
 mod indexed;
 mod layout;
+mod relax;
 mod temporaries;
 mod uefi;
 mod uefi_kernel;
@@ -50,6 +51,7 @@ struct Code {
     branches_to_failure: Vec<usize>,
     failure_spans: Vec<Span>,
     call_fixups: Vec<(usize, usize)>,
+    host_relatives: Vec<relax::Site>,
     // Keep the two existing kernel encodings byte-for-byte compatible.
     compact_function: bool,
     metered: bool,
@@ -85,6 +87,7 @@ impl Code {
             branches_to_failure: Vec::new(),
             failure_spans: Vec::new(),
             call_fixups: Vec::new(),
+            host_relatives: Vec::new(),
             compact_function,
             metered: false,
             console: None,
@@ -215,7 +218,19 @@ impl Code {
         self.push(&[0xc3])
     }
 
+    fn record_host_relative(&mut self, kind: relax::Kind) -> Result<(), Diagnostic> {
+        if matches!(self.profile, NativeProfile::Linux | NativeProfile::Windows) {
+            self.host_relatives.try_reserve(1).map_err(|_| failure())?;
+            self.host_relatives.push(relax::Site {
+                start: self.data.len(),
+                kind,
+            });
+        }
+        Ok(())
+    }
+
     fn jump(&mut self) -> Result<usize, Diagnostic> {
+        self.record_host_relative(relax::Kind::Jump)?;
         self.push(&[0xe9])?; // jmp rel32
         let displacement = self.data.len();
         self.push(&[0; 4])?;
@@ -227,6 +242,7 @@ impl Code {
         self.branches_to_failure
             .try_reserve(1)
             .map_err(|_| failure())?;
+        self.record_host_relative(relax::Kind::Call)?;
         self.push(&[0xe8])?; // call rel32
         let displacement = self.data.len();
         self.push(&[0; 4])?;
@@ -333,7 +349,9 @@ impl Code {
     }
 
     fn near_branch(&mut self, condition: Condition) -> Result<usize, Diagnostic> {
-        self.push(&[0x0f, condition as u8])?;
+        let opcode = condition as u8;
+        self.record_host_relative(relax::Kind::Conditional(opcode))?;
+        self.push(&[0x0f, opcode])?;
         let displacement = self.data.len();
         self.push(&[0; 4])?;
         Ok(displacement)
@@ -1350,6 +1368,10 @@ fn bounded_entry_text(
         let target = targets.get(callee).copied().flatten().ok_or_else(failure)?;
         patch_relative_branch(&mut code.data, displacement, target)?;
     }
+    // Host body address expressions are frame-relative. Inline table and
+    // return-epilogue branches span only fixed, untracked byte sequences.
+    // Firmware and flat/object encodings retain their existing layouts.
+    relax::compact(&mut code.data, &code.host_relatives, &mut entry_bytes)?;
     Ok(BoundedEntryText {
         code,
         layout: entry_layout,
