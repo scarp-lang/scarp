@@ -697,6 +697,12 @@ fn validate_imports(program: &Program, allowance: usize) -> Result<Vec<Import>, 
             Statement::Declaration {
                 name, name_span, ..
             } => Some((name.as_str(), *name_span)),
+            Statement::Destructure { pattern, .. } => {
+                for (name, span) in pattern.bindings() {
+                    declarations.entry(name).or_insert(span);
+                }
+                None
+            }
             _ => None,
         };
         if let Some((name, span)) = declared {
