@@ -2613,6 +2613,29 @@ impl Parser<'_> {
         depth: usize,
     ) -> Result<(usize, usize), ParseError> {
         self.punctuation(TokenKind::LeftBrace, "'{' before conditional result")?;
+        // Output is a statement, not a value. Recognize its call-shaped
+        // spelling here so the diagnostic names the actual offending keyword.
+        if let Some(Token {
+            kind: TokenKind::Identifier(name),
+            span,
+        }) = self.current()
+        {
+            if matches!(
+                name.as_str(),
+                "print" | "println" | "write" | "eprint" | "ewrite"
+            ) && self
+                .tokens
+                .get(self.cursor + 1)
+                .is_some_and(|next| next.kind == TokenKind::LeftParen)
+            {
+                return Err(ParseError::new(
+                    DiagnosticKind::UnexpectedToken,
+                    *span,
+                    format!("{name} is an output statement and cannot be a conditional result"),
+                )
+                .with_help("use an if/else statement for output, or call an option<T>-returning helper from a branch when the result may be absent"));
+            }
+        }
         let result = self.logical_or(nodes, depth)?;
         let end = self
             .punctuation(
