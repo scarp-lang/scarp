@@ -230,19 +230,62 @@ class ReleaseAssets(unittest.TestCase):
         return files
 
     def test_current_native_releases_require_exact_git_source(self):
-        for version in ("0.0.8-alpha.6", "0.0.8-alpha.7"):
+        for version in ("0.0.8-alpha.6", "0.0.8-alpha.7", "0.0.8-alpha.8"):
             with self.subTest(version=version):
                 self.assertEqual(verifier.package_coverage_version(version), "0.0.8-alpha.3")
                 with self.assertRaisesRegex(ValueError, "requires the exact Git source directory"):
                     verifier.verify(self.directory, version, COMMIT)
 
     def test_core_release_fixture_uses_archive_member_paths(self):
-        for version in ("0.0.8-alpha.6", "0.0.8-alpha.7"):
+        for version in ("0.0.8-alpha.6", "0.0.8-alpha.7", "0.0.8-alpha.8"):
             with self.subTest(version=version):
                 files = self.core_release_files(version)
                 self.assertIn("examples/bindings.srp", files)
                 self.assertIn(f"docs/releases/v{version}-publication.md", files)
+                if version == "0.0.8-alpha.8":
+                    self.assertIn(f"docs/releases/v{version}.md", files)
+                    self.assertIn("docs/native-linux-executable.md", files)
+                    self.assertIn("examples/native_host_reachable.srp", files)
                 self.assertFalse(any(chr(92) in name for name in files))
+
+    def test_alpha8_requires_public_notes_and_native_smoke_from_exact_source(self):
+        version = "0.0.8-alpha.8"
+        files = self.core_release_files(version)
+        files.update({name: b"fixture" for name in (
+            "LICENSE", "README.md", "CHANGELOG.md", "CONTRIBUTING.md",
+        )})
+        source = self.directory / "alpha8-source"
+        source.mkdir()
+        for name, data in files.items():
+            path = source / (verifier.METADATA_SOURCE if name == verifier.METADATA_MEMBER else name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        subprocess.run(["git", "init", "--quiet", str(source)], check=True)
+        subprocess.run(["git", "-C", str(source), "-c", "core.autocrlf=false", "add", "."], check=True)
+        subprocess.run([
+            "git", "-C", str(source), "-c", "user.name=Release Fixture",
+            "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+            "commit", "--quiet", "-m", "alpha8 exact source fixture",
+        ], check=True)
+        commit = subprocess.check_output(
+            ["git", "-C", str(source), "rev-parse", "HEAD"], text=True
+        ).strip()
+        public_notes = f"docs/releases/v{version}-publication.md"
+        smoke = "examples/native_host_reachable.srp"
+        self.build(version=version, commit=commit, extra_files=files)
+        self.assertEqual(len(verifier.verify(self.directory, version, commit, source).splitlines()), 3)
+        rendered = verifier.release_notes_at(source, commit, version)
+        self.assertEqual(rendered.splitlines()[0], f"# Scarp v{version} — prerelease")
+        self.assertIn(f"Source commit: `{commit}`", rendered)
+
+        # The archive builder recomputes valid checksums after each omission.
+        # Neither new member can be silently dropped from approved archives.
+        for member in (public_notes, smoke):
+            with self.subTest(member=member):
+                broken = {name: data for name, data in files.items() if name != member}
+                self.build(version=version, commit=commit, extra_files=broken)
+                with self.assertRaisesRegex(ValueError, "inventory differs.*" + re.escape(member)):
+                    verifier.verify(self.directory, version, commit, source)
 
     def test_alpha15_requires_current_notes_and_inherited_package_content(self):
         version = "0.0.6-alpha.15"
