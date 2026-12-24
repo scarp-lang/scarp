@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.0.8-alpha.8 - candidate under validation
+
+- Fix parser diagnostic spans and cache accounting for nested syntax; accept grouped direct-call statements and explain why output statements cannot be conditional expression results.
+- Improve partial generic context, intrinsic match coverage diagnostics, and fixed-array fill type errors.
+- Resolve manifest-selected commands and navigation against the validated project root; report the exact import edge and ancestry across the module-depth limit.
+- Account for collection and decimal output capture across formatting and final flushes.
+- Relax nearby x86-64 host jumps, lower only the executable entry's reachable functions, verify ELF64/PE32+ output before publishing, and report native text limits at the responsible source.
+- Qualify both host executable formats from extracted packages; no new dependencies or implicit publication authorization.
+
 ## 0.0.8-alpha.7 - candidate under validation
 
 - Fix forward and backward extrema and norm reductions on valid empty tensors ([#488](https://github.com/scarp-lang/scarp/pull/488)).
