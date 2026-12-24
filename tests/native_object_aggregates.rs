@@ -9,6 +9,12 @@ use scarp::{
 const SOURCE: &str = include_str!("../examples/native_aggregate_locals.srp");
 const NESTED_EXAMPLE: &str = include_str!("../examples/native_nested_aggregate_locals.srp");
 
+// A concurrent fork can temporarily inherit the other test's writable
+// executable descriptor before exec, causing ETXTBSY even after the writer
+// closes it. Serialize the file writes and subprocesses in this test binary.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+static NATIVE_PROCESS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn nested_source() -> &'static str {
     NESTED_EXAMPLE.split_once("\nprint(").unwrap().0
 }
@@ -101,6 +107,10 @@ fn linked_aggregates_agree_with_interpreter_and_keep_failure_order() {
         RunError,
     };
     use std::{fs, process::Command};
+
+    let _guard = NATIVE_PROCESS_TEST
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let cc = std::env::var("SCARP_CC").unwrap_or_else(|_| "cc".into());
     if Command::new(&cc).arg("--version").output().is_err() {
@@ -271,6 +281,10 @@ fn dynamic_lane_artifacts_are_deterministic() {
 fn native_dynamic_lanes_match_the_interpreter_with_bounds_failures() {
     use scarp::native_object::{emit_elf64_linux_executable, CHECKED_KERNEL_ARRAY_INDEX};
     use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+    let _guard = NATIVE_PROCESS_TEST
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let dir = std::env::temp_dir().join(format!("scarp-indexed-lanes-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
