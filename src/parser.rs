@@ -789,7 +789,15 @@ impl Parser<'_> {
                             expression.nodes[expression.root].kind,
                             ExpressionKind::UserCall { .. }
                         ) {
-                            return Err(self.expected("a standalone function call"));
+                            let span = expression.nodes[expression.root].span;
+                            return Err(ParseError::new(
+                                DiagnosticKind::UnexpectedToken,
+                                span,
+                                "expected a standalone function call, found a value expression",
+                            )
+                            .with_help(
+                                "remove the surrounding operation or use the value in a binding",
+                            ));
                         }
                         let end = self.punctuation(TokenKind::Semicolon, "';'")?.end;
                         statements.push(Statement::Call {
@@ -2447,7 +2455,10 @@ impl Parser<'_> {
         self.expression_depth(depth, opening)?;
         let mut arguments = Vec::new();
         while !self.at(&TokenKind::RightParen) {
-            let label = if self
+            let label = if matches!(
+                self.current().map(|token| &token.kind),
+                Some(TokenKind::Identifier(_))
+            ) && self
                 .tokens
                 .get(self.cursor + 1)
                 .is_some_and(|t| t.kind == TokenKind::Colon)
@@ -2461,8 +2472,13 @@ impl Parser<'_> {
             };
             let expression = self.logical_or(nodes, depth + 1)?;
             arguments.push(CallArgument { label, expression });
-            if !self.at(&TokenKind::Comma) {
+            if self.at(&TokenKind::RightParen) {
                 break;
+            }
+            if !self.at(&TokenKind::Comma) {
+                return Err(self
+                    .expected("',' or ')' after a call argument")
+                    .with_help("separate call arguments with ',' and close the call with ')'"));
             }
             self.advance();
         }
