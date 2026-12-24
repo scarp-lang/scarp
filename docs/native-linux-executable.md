@@ -27,10 +27,19 @@ set its executable permissions. A Linux x86-64 environment runs the image.
 | 129–135 | Native runtime status 1–7, offset by 128 |
 | 141 | Invalid operand to a checked CPU query (native status 13) |
 
-The compiler accepts the established nonrecursive integer/boolean subset
-with checked operations, bounded loops and supported inline aggregate
-locals. Unsupported valid source gives E0049, including tensor execution,
-heap-backed values, standard I/O, and recursive calls. Impure functions can
+The compiler parses and typechecks the complete program, but standalone Linux
+and Windows executables lower only functions reachable from `main`. Reachable
+code must fit the established nonrecursive integer/boolean subset with checked
+operations, bounded loops and supported inline aggregate locals. Reachable
+tensor execution, heap-backed values, standard I/O, and recursive calls still
+give E0049. Unused well-typed functions do not make a standalone executable
+ineligible merely because they need the interpreter. Object, flat, and firmware
+outputs retain their existing compilation rules.
+
+Standalone host images use short jumps when the final displacement fits;
+calls keep their existing encoding. The output writer verifies that the entry
+point belongs to file-backed executable bytes before publishing. This check
+validates the emitted container layout; it does not run the program. Impure functions can
 query CPUID on Linux ELF64 and Windows PE32+ x86-64 executable targets with
 `x86_cpuid(leaf, subleaf, selector)`. The first two operands must be unsigned
 32-bit values; selectors 0 through 3 return zero-extended EAX, EBX, ECX or EDX.
