@@ -281,12 +281,6 @@ pub fn info(directory: &Path) -> Result<ProjectInfo, String> {
     })
 }
 
-/// Resolve a user-selected project root to one existing, contained .srp file.
-/// No ancestor search, symlink escape, source execution, or registry access.
-pub fn entry_file(directory: &Path) -> Result<PathBuf, String> {
-    info(directory).map(|project| project.entry_path)
-}
-
 #[cfg(test)]
 mod manifest_selection_tests {
     use super::*;

@@ -915,7 +915,30 @@ pub fn compile_file_with_constant_limits(
 ) -> Result<ModuleProgram, ModuleDiagnostic> {
     resolve_with_constant_limits(load_file(path.as_ref(), limits)?, constants)
 }
+/// Compile a native entry path using an explicitly trusted local source root.
+/// Relative imports may refer to siblings inside the root; standalone
+/// compilation instead uses the entry file's parent as its root.
+pub fn compile_file_in_root(
+    path: impl AsRef<Path>,
+    root: impl AsRef<Path>,
+    limits: ModuleLimits,
+) -> Result<ModuleProgram, ModuleDiagnostic> {
+    resolve(load_file_in_root(path.as_ref(), root.as_ref(), limits)?)
+}
+
 fn load_file(path: &Path, limits: ModuleLimits) -> Result<ModuleGraph, ModuleDiagnostic> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    load_file_in_root(path, parent, limits)
+}
+
+fn load_file_in_root(
+    path: &Path,
+    root: &Path,
+    limits: ModuleLimits,
+) -> Result<ModuleGraph, ModuleDiagnostic> {
     let label = path.to_string_lossy().into_owned();
     let make_error = |message: String| ModuleDiagnostic {
         diagnostic: Diagnostic::new(Kind::ModuleLoad, Span::default(), message),
@@ -925,11 +948,7 @@ fn load_file(path: &Path, limits: ModuleLimits) -> Result<ModuleGraph, ModuleDia
             entry: label.clone(),
         }),
     };
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let loader = FileSourceLoader::new(parent)
+    let loader = FileSourceLoader::new(root)
         .map_err(|e| make_error(format!("could not read '{}': {e}", path.display())))?;
     let identity = loader.identify(path).map_err(|error| ModuleDiagnostic {
         diagnostic: load_error(error, Span::default()),

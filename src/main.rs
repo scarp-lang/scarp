@@ -850,9 +850,9 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         Some("run") => path.is_dir() && project::has_manifest_candidate(path),
         _ => false,
     };
-    let project_entry = if use_manifest {
-        match project::entry_file(path) {
-            Ok(entry) => Some(entry),
+    let project = if use_manifest {
+        match project::info(path) {
+            Ok(project) => Some(project),
             Err(message) => {
                 if json_diagnostics {
                     let _ = scarp::diagnostics::write_json_message(&message, None, errors);
@@ -865,7 +865,6 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
     } else {
         None
     };
-    let path = project_entry.as_deref().unwrap_or(path);
     if let Some(references) = navigation {
         let indexed = match modules::compile_indexed_file(
             path,
@@ -887,7 +886,14 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         );
     }
     if command != "tokens" {
-        let program = match modules::compile_file(path, ModuleLimits::default()) {
+        let limits = ModuleLimits::default();
+        let compiled = match &project {
+            Some(project) => {
+                modules::compile_file_in_root(&project.entry_path, &project.root, limits)
+            }
+            None => modules::compile_file(path, limits),
+        };
+        let program = match compiled {
             Ok(program) => program,
             Err(error) => {
                 return report_module_diagnostic(&error, errors, json_diagnostics);
