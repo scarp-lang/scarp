@@ -1039,7 +1039,7 @@ impl Parser<'_> {
             .punctuation(TokenKind::Semicolon, "';'")
             .map_err(|error| {
                 error.with_terminator_context(|| {
-                    format!("insert ';' at the end of the {keyword} declaration")
+                    format!("end the {keyword} declaration: insert ';' after its initializer")
                 })
             })?
             .end;

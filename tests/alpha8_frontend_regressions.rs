@@ -148,7 +148,7 @@ fn grouped_call_without_semicolon_highlights_the_next_statement() {
         "((f())) print(1);",
         "print",
         "after the call statement",
-        "use print",
+        "insert ';'",
     );
 }
 
