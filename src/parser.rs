@@ -48,6 +48,8 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Diagnostic> {
 
 const GENERIC_SYNTAX_HELP: &str = r#"use print("text"); or print(1 + 2);"#;
 
+const CLOSE_STATEMENT_BLOCK_HELP: &str = "close the statement block with '}'";
+
 // Keep recursive success paths' Result values small. Public diagnostics retain
 // their original representation; only failures allocate this internal box.
 #[derive(Debug)]
@@ -239,9 +241,7 @@ impl Parser<'_> {
             match &token.kind {
                 TokenKind::Eof => {
                     if in_block {
-                        return Err(self
-                            .expected("'}'")
-                            .with_help("close the statement block with '}'"));
+                        return Err(self.expected("'}'").with_help(CLOSE_STATEMENT_BLOCK_HELP));
                     }
                     if self.cursor + 1 != self.tokens.len() {
                         return Err(self.expected("the end of the token stream"));
@@ -256,9 +256,7 @@ impl Parser<'_> {
             }
         }
         if in_block && self.current().is_none() {
-            return Err(self
-                .expected("'}'")
-                .with_help("close the statement block with '}'"));
+            return Err(self.expected("'}'").with_help(CLOSE_STATEMENT_BLOCK_HELP));
         }
         Ok(statements)
     }
@@ -727,9 +725,7 @@ impl Parser<'_> {
             match &token.kind {
                 TokenKind::Eof => {
                     if in_block {
-                        return Err(self
-                            .expected("'}'")
-                            .with_help("close the statement block with '}'"));
+                        return Err(self.expected("'}'").with_help(CLOSE_STATEMENT_BLOCK_HELP));
                     }
                     if self.cursor + 1 != self.tokens.len() {
                         return Err(self.expected("the end of the token stream"));
@@ -894,9 +890,7 @@ impl Parser<'_> {
             }
         }
         if in_block && self.current().is_none() {
-            return Err(self
-                .expected("'}'")
-                .with_help("close the statement block with '}'"));
+            return Err(self.expected("'}'").with_help(CLOSE_STATEMENT_BLOCK_HELP));
         }
         Ok(())
     }
@@ -1888,7 +1882,17 @@ impl Parser<'_> {
             )
             .with_help("reduce the number of nested statement blocks"));
         }
-        let inner = self.statement_list(depth + 1, true)?;
+        let inner = self.statement_list(depth + 1, true).map_err(|mut error| {
+            if error.0.help.as_deref() == Some(CLOSE_STATEMENT_BLOCK_HELP)
+                && error.0.related.is_empty()
+            {
+                error.0.related.push(crate::diagnostics::RelatedDiagnostic {
+                    span: opening,
+                    message: "the unclosed statement block starts here".into(),
+                });
+            }
+            error
+        })?;
         let end = self.punctuation(TokenKind::RightBrace, "'}'")?.end;
         Ok((inner, Span::new(opening.start, end)))
     }
@@ -3128,6 +3132,17 @@ mod punctuation_diagnostic_tests {
         let help = diag.help.unwrap();
         assert!(help.contains("extra delimiter"));
         assert!(!help.contains("insert ';'"));
+    }
+
+    #[test]
+    fn missing_nested_block_closer_points_back_to_the_innermost_opener() {
+        let source = "if true {\n    while false {\n        print(1);";
+        let diag = crate::parse(source).unwrap_err();
+        assert_eq!(diag.span.start, source.len());
+        assert_eq!(diag.span.end, source.len());
+        assert_eq!(diag.related.len(), 1);
+        assert_eq!(diag.related[0].span.start, source.rfind('{').unwrap());
+        assert_eq!(diag.related[0].span.end, diag.related[0].span.start + 1);
     }
 
     #[test]

@@ -172,3 +172,57 @@ fn intentional_type_error_example_has_a_verified_json_snapshot() {
         include_bytes!("../examples/diagnostics/type_error.diagnostic.json")
     );
 }
+
+#[test]
+fn half_open_multiline_primary_and_unicode_related_agree_across_formats() {
+    let main = "// é🌍\r\nimport \"lib.srp\" as lib;";
+    let lib = "// a\r\n// b\r\npub bind answer=42;";
+    let mut loader = MemorySourceLoader::new();
+    loader.insert("main.srp", main).unwrap();
+    loader.insert("lib.srp", lib).unwrap();
+    let program =
+        modules::compile_with_loader("main.srp", &loader, ModuleLimits::default()).unwrap();
+    let lib_start = program.sources().files()[1].range().start;
+    let primary_end = lib.find("pub").unwrap();
+    let globe = main.find('🌍').unwrap();
+    let error = ModuleDiagnostic {
+        diagnostic: Diagnostic::new(
+            K::TypeMismatch,
+            Span::new(lib_start + 3, lib_start + primary_end),
+            "primary",
+        )
+        .with_related(Span::new(globe, globe + '🌍'.len_utf8()), "parent marker"),
+        sources: program.sources().clone(),
+    };
+
+    let human = error.render();
+    assert!(
+        human.contains(" --> lib.srp:1:4\n  |\n1 | // a\n  |    ^\n2 | // b\n  | ^^^^"),
+        "{human}"
+    );
+    assert!(!human.contains("pub bind"), "{human}");
+    assert!(
+        human.contains(" = note: parent marker\n --> main.srp:1:5\n  |\n1 | // é🌍\n  |     ^^"),
+        "{human}"
+    );
+
+    let mut out = Vec::new();
+    error.write_json(&mut out).unwrap();
+    let json = String::from_utf8(out).unwrap();
+    assert!(json.starts_with("{\"schema_version\":1,\"severity\":\"error\",\"code\":\"E0015\","));
+    assert!(
+        json.contains(concat!(
+            "\"primary\":{\"path\":\"lib.srp\",\"span\":[3,12],",
+            "\"start\":{\"line\":1,\"column\":4},\"end\":{\"line\":3,\"column\":1}}"
+        )),
+        "{json}"
+    );
+    assert!(
+        json.contains(concat!(
+            "\"message\":\"parent marker\",\"location\":{\"path\":\"main.srp\",\"span\":[5,9],",
+            "\"start\":{\"line\":1,\"column\":5},\"end\":{\"line\":1,\"column\":6}}"
+        )),
+        "{json}"
+    );
+    assert!(!json.contains("// é🌍"), "{json}");
+}
