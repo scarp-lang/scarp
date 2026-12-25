@@ -1,4 +1,6 @@
 mod bigint_cli;
+mod cli_arguments;
+mod cli_diagnostic_style;
 mod object_cli;
 mod project;
 mod project_info;
@@ -18,8 +20,9 @@ use scarp::{
     diagnostics::{Diagnostic, LocationTracker},
     lexer,
     modules::{self, ModuleLimits, ModuleRunError},
-    ExecutionOptions, InputLimits,
 };
+
+use cli_arguments::{diagnostic_format_hint, file_command, invocation, Invocation};
 
 const HELP: &str = "Scarp — Build Beyond Boundaries.
 
@@ -44,13 +47,16 @@ Commands:
   inspect ast <file.srp>           Show the parsed syntax tree (development)
   inspect modules [--json] <file.srp|directory>  Inspect statically checked modules
   explain E####                   Explain a real diagnostic code
-  guide [command]                 Show contextual CLI guidance
+  help [command [subcommand]]     Show contextual CLI guidance (also guide)
+  guide [command [subcommand]]    Alias for help
   diagnose [--json]               Report actual compiler/host capabilities
   version                         Show the prototype version
 
 Options:
   -h, --help                      Show this help
   -V, --version                   Show the prototype version
+  --color auto|always|never       Style human source diagnostics
+  --no-color                      Disable diagnostic styling
 
 Examples:
   scarp exec                         # Run the current project or default main.srp
@@ -78,7 +84,7 @@ verification. Experimental native-exe targets Linux, Windows and UEFI x86-64. Pa
 ";
 
 const VERIFY_HELP: &str =
-    "Usage: scarp verify [--diagnostic-format=json|text] [--] [file.srp|project-directory]
+    "Usage: scarp verify [--diagnostic-format=json|human|text] [--color MODE|--no-color] [--] [file.srp|project-directory]
 
 Statically validate the selected source file or a Scarp project. With no
 arguments, validate the current directory if it contains a project manifest.
@@ -156,7 +162,8 @@ Explicit source paths and project directories remain supported. An explicit
 directory must contain a valid project manifest; it is not searched for main.srp.
 Terminal prompts and typed input work by default; no --interactive needed.
 A selected input call can wait for user input. Use Ctrl+C to cancel.
---diagnostic-format=json is available for real compiler errors.
+Use --diagnostic-format json for machine-readable errors, or human (legacy text)
+for terminal diagnostics. The existing --diagnostic-format=json form also works.
 Execution-limit options: --max-steps, --max-prints, --max-call-depth, --max-calls,
 --max-live-slots, --max-capture-bytes, --max-vector-bytes, --max-text-bytes,
 --max-tuple-bytes, --max-array-bytes, --max-bigint-digits, --max-bigint-bytes,
@@ -243,7 +250,8 @@ identical to scarp exec. Accepts --interactive and --input-file PATH.
 No implicit ancestor search or artifact generation.
 ";
 
-const GUIDE_HELP: &str = "Usage: scarp guide [command [subcommand]]
+const GUIDE_HELP: &str =
+    "Usage: scarp guide [command [subcommand]]\n       scarp help [command [subcommand]]
 
 Show help for a supported Scarp command. For example: scarp guide exec,
 scarp guide inspect tokens, scarp guide inspect modules.
@@ -403,9 +411,84 @@ fn default_exec_target() -> Option<&'static str> {
     }
 }
 
+// Every accepted top-level and inspection topic has one discoverable help page.
+const COMMAND_HELP: &[(&str, &str)] = &[
+    ("exec", EXEC_HELP),
+    ("bigint", bigint_cli::HELP),
+    ("native-exe", object_cli::EXECUTABLE_HELP),
+    ("native-object", object_cli::HELP),
+    ("inspect", INSPECT_HELP),
+    ("verify", VERIFY_HELP),
+    ("explain", EXPLAIN_HELP),
+    ("guide", GUIDE_HELP),
+    ("help", GUIDE_HELP),
+    ("version", VERSION_HELP),
+    ("diagnose", DIAGNOSE_HELP),
+    ("create", CREATE_HELP),
+    ("init", INIT_HELP),
+    ("test", TEST_HELP),
+    ("project", PROJECT_HELP),
+    ("launch", LAUNCH_HELP),
+    ("run", RUN_HELP),
+    ("check", CHECK_HELP),
+    ("tokens", TOKENS_HELP),
+    ("modules", MODULES_HELP),
+];
+
+const INSPECT_TOPICS: &[(&str, &str)] = &[
+    ("tokens", INSPECT_TOKENS_HELP),
+    ("ast", INSPECT_AST_HELP),
+    ("modules", INSPECT_MODULES_HELP),
+    ("symbols", SYMBOLS_HELP),
+    ("references", REFERENCES_HELP),
+];
+
+fn help_page(name: &OsStr, topics: &[(&'static str, &'static str)]) -> Option<&'static str> {
+    let spelling = name.to_str()?;
+    topics
+        .iter()
+        .find_map(|&(topic, page)| (topic == spelling).then_some(page))
+}
+
+fn unknown_topic(kind: &str, name: &OsStr, topics: &[(&'static str, &'static str)]) -> String {
+    let candidates: Vec<_> = topics.iter().map(|&(topic, _)| topic).collect();
+    cli_arguments::unknown_name(kind, name, &candidates)
+}
+
+fn show_inspect_help(topic: &OsStr, output: &mut impl Write, errors: &mut impl Write) -> u8 {
+    match help_page(topic, INSPECT_TOPICS) {
+        Some(page) => write_output(output.write_all(page.as_bytes()), errors),
+        None => {
+            let message = unknown_topic("inspect topic", topic, INSPECT_TOPICS);
+            file_usage_error(&message, INSPECT_HELP, errors, false)
+        }
+    }
+}
+
+fn show_help_topic(args: &[OsString], output: &mut impl Write, errors: &mut impl Write) -> u8 {
+    let page = match args {
+        [] => HELP,
+        [flag] if cli_arguments::is_help(flag) => GUIDE_HELP,
+        [target] => match help_page(target, COMMAND_HELP) {
+            Some(page) => page,
+            None => {
+                let message = unknown_topic("guide topic", target, COMMAND_HELP);
+                return file_usage_error(&message, GUIDE_HELP, errors, false);
+            }
+        },
+        [group, topic] if group == "inspect" => return show_inspect_help(topic, output, errors),
+        [group, topic] if group == "project" && topic == "info" => PROJECT_HELP,
+        _ => return file_usage_error("invalid guide arguments", GUIDE_HELP, errors, false),
+    };
+    write_output(output.write_all(page.as_bytes()), errors)
+}
+
 fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl Write) -> u8 {
     if args.is_empty() {
         return write_output(output.write_all(HELP.as_bytes()), errors);
+    }
+    if args[0] == "help" || args[0] == "guide" {
+        return show_help_topic(&args[1..], output, errors);
     }
     if args[0] == "exec" && args.get(1).is_some_and(|arg| arg == "--inspect-addresses") {
         return inspect_local_addresses(&args[2..], output, errors);
@@ -441,68 +524,6 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             if command == "project" && topic == "info" && (flag == "--help" || flag == "-h") =>
         {
             return write_output(output.write_all(PROJECT_HELP.as_bytes()), errors);
-        }
-        [command] if command == "guide" => {
-            return write_output(output.write_all(HELP.as_bytes()), errors);
-        }
-        [command, flag] if command == "guide" && (flag == "--help" || flag == "-h") => {
-            return write_output(output.write_all(GUIDE_HELP.as_bytes()), errors);
-        }
-        [command, target] if command == "guide" => {
-            let page = match target.to_str() {
-                Some("exec") => Some(EXEC_HELP),
-                Some("bigint") => Some(bigint_cli::HELP),
-                Some("native-exe") => Some(object_cli::EXECUTABLE_HELP),
-                Some("native-object") => Some(object_cli::HELP),
-                Some("inspect") => Some(INSPECT_HELP),
-                Some("verify") => Some(VERIFY_HELP),
-                Some("explain") => Some(EXPLAIN_HELP),
-                Some("guide") => Some(GUIDE_HELP),
-                Some("version") => Some(VERSION_HELP),
-                Some("diagnose") => Some(DIAGNOSE_HELP),
-                Some("create") => Some(CREATE_HELP),
-                Some("init") => Some(INIT_HELP),
-                Some("test") => Some(TEST_HELP),
-                Some("project") => Some(PROJECT_HELP),
-                Some("launch") => Some(LAUNCH_HELP),
-                _ => None,
-            };
-            return match page {
-                Some(page) => write_output(output.write_all(page.as_bytes()), errors),
-                None => {
-                    let _ = writeln!(
-                        errors,
-                        "error: unknown guide topic {:?}\n\n{GUIDE_HELP}",
-                        target.to_string_lossy()
-                    );
-                    2
-                }
-            };
-        }
-        [command, group, topic] if command == "guide" && group == "inspect" => {
-            let page = match topic.to_str() {
-                Some("tokens") => Some(INSPECT_TOKENS_HELP),
-                Some("ast") => Some(INSPECT_AST_HELP),
-                Some("modules") => Some(INSPECT_MODULES_HELP),
-                Some("symbols") => Some(SYMBOLS_HELP),
-                Some("references") => Some(REFERENCES_HELP),
-                _ => None,
-            };
-            return match page {
-                Some(page) => write_output(output.write_all(page.as_bytes()), errors),
-                None => {
-                    let _ = writeln!(
-                        errors,
-                        "error: unknown inspect topic {:?}\n\n{INSPECT_HELP}",
-                        topic.to_string_lossy()
-                    );
-                    2
-                }
-            };
-        }
-        [command, ..] if command == "guide" => {
-            let _ = writeln!(errors, "error: invalid guide arguments\n\n{GUIDE_HELP}");
-            return 2;
         }
         [command] if command == "diagnose" => {
             return diagnose(output, errors, false);
@@ -542,26 +563,8 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         [command, flag] if command == "inspect" && (flag == "--help" || flag == "-h") => {
             return write_output(output.write_all(INSPECT_HELP.as_bytes()), errors);
         }
-        [command, topic, flag] if command == "inspect" && (flag == "--help" || flag == "-h") => {
-            let page = match topic.to_str() {
-                Some("tokens") => Some(INSPECT_TOKENS_HELP),
-                Some("ast") => Some(INSPECT_AST_HELP),
-                Some("modules") => Some(INSPECT_MODULES_HELP),
-                Some("symbols") => Some(SYMBOLS_HELP),
-                Some("references") => Some(REFERENCES_HELP),
-                _ => None,
-            };
-            return match page {
-                Some(page) => write_output(output.write_all(page.as_bytes()), errors),
-                None => {
-                    let _ = writeln!(
-                        errors,
-                        "error: unknown inspect topic {:?}\n\n{INSPECT_HELP}",
-                        topic.to_string_lossy()
-                    );
-                    2
-                }
-            };
+        [command, topic, flag] if command == "inspect" && cli_arguments::is_help(flag) => {
+            return show_inspect_help(topic, output, errors);
         }
         [command, flag] if command == "verify" && (flag == "--help" || flag == "-h") => {
             return write_output(output.write_all(VERIFY_HELP.as_bytes()), errors);
@@ -573,8 +576,11 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
     }
     if args.first().is_some_and(|command| command == "project") {
         if args.get(1).map_or(true, |topic| topic != "info") {
-            let _ = writeln!(errors, "error: expected 'project info'\n\n{PROJECT_HELP}");
-            return 2;
+            let message = match args.get(1) {
+                Some(topic) => cli_arguments::unknown_name("project topic", topic, &["info"]),
+                None => "expected 'project info'".into(),
+            };
+            return file_usage_error(&message, PROJECT_HELP, errors, false);
         }
         let mut json = false;
         let mut directory = None;
@@ -735,11 +741,13 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                 }
             }
             _ => {
-                let _ = writeln!(
+                let message = unknown_topic("inspect topic", &args[1], INSPECT_TOPICS);
+                return file_usage_error(
+                    &message,
+                    INSPECT_HELP,
                     errors,
-                    "error: expected inspect tokens, inspect ast, inspect modules, inspect symbols or inspect references\n\n{INSPECT_HELP}"
+                    diagnostic_format_hint(&args),
                 );
-                return 2;
             }
         }
     }
@@ -780,14 +788,7 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             return write_output(output.write_all(HELP.as_bytes()), errors);
         }
         [command, flag] if file_command(command) && (flag == "--help" || flag == "-h") => {
-            let help = match command.to_str() {
-                Some("run") => RUN_HELP,
-                Some("verify") => VERIFY_HELP,
-                Some("check") => CHECK_HELP,
-                Some("modules") => MODULES_HELP,
-                _ => TOKENS_HELP,
-            };
-            return write_output(output.write_all(help.as_bytes()), errors);
+            return write_output(output.write_all(file_help(command).as_bytes()), errors);
         }
         [flag] if flag == "--version" || flag == "-V" => {
             return write_output(
@@ -796,6 +797,14 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             );
         }
         _ => {}
+    }
+    if help_page(&args[0], COMMAND_HELP).is_none() {
+        let message = if args[0].to_string_lossy().starts_with('-') {
+            cli_arguments::unknown_flag(&args[0], &["--help", "--version", "-h", "-V"])
+        } else {
+            unknown_topic("command", &args[0], COMMAND_HELP)
+        };
+        return file_usage_error(&message, HELP, errors, format_hint);
     }
     let Invocation {
         command,
@@ -806,10 +815,14 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         interactive,
         json,
         json_diagnostics,
+        color,
     } = match invocation(&args) {
         Ok(invocation) => invocation,
-        Err(message) => return file_usage_error(message, file_help(&args[0]), errors, format_hint),
+        Err(message) => {
+            return file_usage_error(&message, file_help(&args[0]), errors, format_hint)
+        }
     };
+    let color = !json_diagnostics && color.stderr_enabled();
     let filename = match filename {
         Some(filename) => filename,
         None if command == "exec" => match default_exec_target() {
@@ -831,14 +844,6 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             json_diagnostics,
         ),
     };
-    if !file_command(command) {
-        let _ = writeln!(
-            errors,
-            "error: unknown command {:?}\n\n{HELP}",
-            command.to_string_lossy()
-        );
-        return 2;
-    }
     let path = Path::new(filename);
     // Resolve the parsed target once. In particular, an option operand is
     // never mistaken for a project path, and launch never reparses a manifest
@@ -879,7 +884,7 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         };
         let indexed = match compiled {
             Ok(p) => p,
-            Err(error) => return report_module_diagnostic(&error, errors, json_diagnostics),
+            Err(error) => return report_module_diagnostic(&error, errors, json_diagnostics, color),
         };
         return write_formatted_output(
             match (references, json) {
@@ -903,7 +908,7 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         let program = match compiled {
             Ok(program) => program,
             Err(error) => {
-                return report_module_diagnostic(&error, errors, json_diagnostics);
+                return report_module_diagnostic(&error, errors, json_diagnostics, color);
             }
         };
         return if command == "modules" {
@@ -923,7 +928,7 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         } else if command == "check" {
             match program.check(options) {
                 Ok(()) => 0,
-                Err(error) => report_module_diagnostic(&error, errors, json_diagnostics),
+                Err(error) => report_module_diagnostic(&error, errors, json_diagnostics, color),
             }
         } else {
             let stdin = io::stdin();
@@ -974,7 +979,7 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             match result {
                 Ok(()) => 0,
                 Err(ModuleRunError::Diagnostic(error)) => {
-                    report_module_diagnostic(&error, errors, json_diagnostics)
+                    report_module_diagnostic(&error, errors, json_diagnostics, color)
                 }
                 Err(ModuleRunError::Output(error)) => {
                     write_formatted_output(Err(error), errors, json_diagnostics)
@@ -1001,7 +1006,9 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             Ok(program) => {
                 write_formatted_output(writeln!(output, "{program:#?}"), errors, json_diagnostics)
             }
-            Err(error) => report_diagnostic(&error, path, &source, errors, json_diagnostics),
+            Err(error) => {
+                report_source_diagnostic(&error, path, &source, errors, json_diagnostics, color)
+            }
         }
     } else if command == "tokens" {
         match lexer::lex(&source) {
@@ -1026,7 +1033,9 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                 }
                 0
             }
-            Err(error) => report_diagnostic(&error, path, &source, errors, json_diagnostics),
+            Err(error) => {
+                report_source_diagnostic(&error, path, &source, errors, json_diagnostics, color)
+            }
         }
     } else {
         unreachable!("run/check handled by the module compiler")
@@ -1109,23 +1118,8 @@ fn read_frontend_source_file(file: fs::File, limit: usize) -> io::Result<String>
     Ok(source)
 }
 
-fn file_command(command: &OsStr) -> bool {
-    matches!(
-        command.to_str(),
-        Some("run" | "exec" | "launch" | "verify" | "tokens" | "check" | "modules")
-    )
-}
-
-fn execution_command(command: &OsStr) -> bool {
-    matches!(command.to_str(), Some("run" | "exec" | "launch"))
-}
-
 fn file_help(command: &OsStr) -> &'static str {
-    match command.to_str() {
-        Some("exec") => EXEC_HELP,
-        Some("launch") => LAUNCH_HELP,
-        _ => HELP,
-    }
+    help_page(command, COMMAND_HELP).unwrap_or(HELP)
 }
 
 fn file_usage_error(message: &str, help: &str, errors: &mut impl Write, json: bool) -> u8 {
@@ -1137,205 +1131,6 @@ fn file_usage_error(message: &str, help: &str, errors: &mut impl Write, json: bo
     2
 }
 
-fn execution_limit_flag(flag: &str) -> bool {
-    matches!(
-        flag,
-        "--max-steps"
-            | "--max-prints"
-            | "--max-call-depth"
-            | "--max-calls"
-            | "--max-live-slots"
-            | "--max-capture-bytes"
-            | "--max-vector-bytes"
-            | "--max-text-bytes"
-            | "--max-tuple-bytes"
-            | "--max-bigint-digits"
-            | "--max-bigint-bytes"
-            | "--max-array-bytes"
-            | "--max-input-line-bytes"
-            | "--max-input-bytes"
-            | "--max-input-reads"
-    )
-}
-
-// Usage errors can occur before a complete invocation exists. Respect a JSON
-// request only in the option prefix; filenames and arguments after -- are opaque.
-fn diagnostic_format_hint(args: &[OsString]) -> bool {
-    let mut args = args.iter();
-    let first = args.next();
-    // Nested inspection routes use a second command word before option parsing.
-    if first.is_some_and(|command| command == "inspect") {
-        args.next();
-    }
-    let mut json = false;
-    while let Some(argument) = args.next() {
-        let Some(argument) = argument.to_str() else {
-            break;
-        };
-        if let Some(value) = argument.strip_prefix("--diagnostic-format=") {
-            json |= value == "json";
-        } else if argument == "--interactive" {
-            continue;
-        } else if argument == "--input-file" || execution_limit_flag(argument) {
-            args.next();
-        } else if argument != "--json" {
-            break;
-        }
-    }
-    json
-}
-
-struct Invocation<'a> {
-    command: &'a OsStr,
-    filename: Option<&'a OsStr>,
-    options: ExecutionOptions,
-    input_limits: InputLimits,
-    input_file: Option<&'a OsStr>,
-    interactive: bool,
-    json: bool,
-    json_diagnostics: bool,
-}
-
-fn invocation(args: &[OsString]) -> Result<Invocation<'_>, &'static str> {
-    let command = args.first().ok_or("expected a command and a file path")?;
-    let mut options = ExecutionOptions::default();
-    let mut input_limits = InputLimits::default();
-    let mut input_file = None;
-    let mut interactive = false;
-    let mut index = 1;
-    let mut seen = Vec::new();
-    let mut separator = false;
-    let mut json = false;
-    let mut json_diagnostics = false;
-    let mut seen_format = false;
-    while let Some(argument) = args.get(index) {
-        if argument == "--" {
-            separator = true;
-            index += 1;
-            break;
-        }
-        if let Some(value) = argument
-            .to_str()
-            .and_then(|arg| arg.strip_prefix("--diagnostic-format="))
-        {
-            if !file_command(command) {
-                return Err("diagnostic format is available only for source-file commands");
-            }
-            if seen_format {
-                return Err("diagnostic format cannot be repeated");
-            }
-            json_diagnostics = match value {
-                "json" => true,
-                "text" => false,
-                _ => return Err("diagnostic format must be json or text"),
-            };
-            seen_format = true;
-            index += 1;
-            continue;
-        }
-        if command == "modules" && argument == "--json" {
-            if json {
-                return Err("--json cannot be repeated");
-            }
-            json = true;
-            index += 1;
-            continue;
-        }
-        if argument == "--interactive" {
-            if !execution_command(command) {
-                return Err("--interactive is available only for executable programs");
-            }
-            if interactive {
-                return Err("--interactive cannot be repeated");
-            }
-            interactive = true;
-            index += 1;
-            continue;
-        }
-        if argument == "--input-file" {
-            if !execution_command(command) {
-                return Err("--input-file is available only for executable programs");
-            }
-            if input_file.is_some() {
-                return Err("--input-file cannot be repeated");
-            }
-            let path = args.get(index + 1).ok_or("--input-file requires a path")?;
-            if path.to_string_lossy().starts_with("--") {
-                return Err("--input-file requires a path");
-            }
-            input_file = Some(path.as_os_str());
-            index += 2;
-            continue;
-        }
-        let flag = match argument.to_str() {
-            Some(flag) if execution_limit_flag(flag) => flag,
-            _ => break,
-        };
-        if !execution_command(command) && command != "check" {
-            return Err("execution limits are available only for run and check");
-        }
-        if seen.contains(&flag) {
-            return Err("execution limit options cannot be repeated");
-        }
-        let digits = args
-            .get(index + 1)
-            .and_then(|value| value.to_str())
-            .ok_or("expected a decimal execution limit")?;
-        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err("execution limits must contain decimal digits only");
-        }
-        let value = digits
-            .parse::<u64>()
-            .map_err(|_| "execution limit is too large")?;
-        match flag {
-            "--max-steps" => options.limits.max_steps = value,
-            "--max-calls" => options.max_calls = value,
-            _ => {
-                let value = usize::try_from(value).map_err(|_| "resource limit is too large")?;
-                match flag {
-                    "--max-prints" => options.limits.max_prints = value,
-                    "--max-call-depth" => options.max_call_depth = value,
-                    "--max-live-slots" => options.max_live_slots = value,
-                    "--max-capture-bytes" => options.max_capture_bytes = value,
-                    "--max-vector-bytes" => options.max_vector_bytes = value,
-                    "--max-text-bytes" => options.max_text_bytes = value,
-                    "--max-tuple-bytes" => options.max_tuple_bytes = value,
-                    "--max-bigint-digits" => {
-                        if value > scarp::bigint::MAX_BIGINT_DIGITS {
-                            return Err("bigint digit limit exceeds platform ceiling (1000000000 on 64-bit, 10000000 otherwise)");
-                        }
-                        options.max_bigint_digits = value;
-                    }
-                    "--max-bigint-bytes" => options.max_bigint_bytes = value,
-                    "--max-array-bytes" => options.max_array_bytes = value,
-                    "--max-input-line-bytes" => input_limits.max_line_bytes = value,
-                    "--max-input-bytes" => input_limits.max_total_bytes = value,
-                    "--max-input-reads" => input_limits.max_reads = value,
-                    _ => unreachable!(),
-                }
-            }
-        }
-        seen.push(flag);
-        index += 2;
-    }
-    let filename = args.get(index).map(OsString::as_os_str);
-    if filename.is_some_and(|path| {
-        index + 1 != args.len() || (!separator && path.to_string_lossy().starts_with('-'))
-    }) {
-        return Err("expected a command and a file path");
-    }
-    Ok(Invocation {
-        command: command.as_os_str(),
-        filename,
-        options,
-        input_limits,
-        input_file,
-        interactive: interactive || command == "exec",
-        json,
-        json_diagnostics,
-    })
-}
-
 fn report_diagnostic(
     error: &Diagnostic,
     path: &Path,
@@ -1343,10 +1138,25 @@ fn report_diagnostic(
     errors: &mut impl Write,
     json: bool,
 ) -> u8 {
+    report_source_diagnostic(error, path, source, errors, json, false)
+}
+
+fn report_source_diagnostic(
+    error: &Diagnostic,
+    path: &Path,
+    source: &str,
+    errors: &mut impl Write,
+    json: bool,
+    color: bool,
+) -> u8 {
     if json {
         let _ = error.write_json(&path.to_string_lossy(), source, errors);
     } else {
-        let _ = writeln!(errors, "{}", error.render(&path.to_string_lossy(), source));
+        let _ = write_styled_diagnostic(
+            errors,
+            &error.render(&path.to_string_lossy(), source),
+            color,
+        );
     }
     1
 }
@@ -1355,13 +1165,19 @@ fn report_module_diagnostic(
     error: &modules::ModuleDiagnostic,
     errors: &mut impl Write,
     json: bool,
+    color: bool,
 ) -> u8 {
     if json {
         let _ = error.write_json(errors);
     } else {
-        let _ = writeln!(errors, "{}", error.render());
+        let _ = write_styled_diagnostic(errors, &error.render(), color);
     }
     1
+}
+
+fn write_styled_diagnostic(errors: &mut impl Write, rendered: &str, color: bool) -> io::Result<()> {
+    cli_diagnostic_style::write_human_diagnostic(errors, rendered, color)?;
+    errors.write_all(b"\n")
 }
 
 fn write_formatted_output(result: io::Result<()>, errors: &mut impl Write, json: bool) -> u8 {
