@@ -1215,7 +1215,8 @@ impl<'a> Resolver<'a> {
             }
         }
         check_name(&name, name_span)?;
-        let binding = lookup(&self.scopes, &name).ok_or_else(|| unknown_name(&name, name_span))?;
+        let binding = lookup(&self.scopes, &name)
+            .ok_or_else(|| unknown_scoped_name(&self.scopes, &name, name_span, true))?;
         if !binding.mutable {
             return Err(Diagnostic::new(
                     DiagnosticKind::ImmutableAssignment,
@@ -1287,9 +1288,12 @@ impl<'a> Resolver<'a> {
             expected_type.clone()
         };
         let value = self.expression_with_expected(value, Some(&rhs))?;
+        let value_span = value.syntax.nodes()[value.syntax.root()].span;
         match operator {
             AssignmentOperator::Compound(_) if integer_count => {
-                require_type(&value.kind, ValueType::Integer, operator_span)?;
+                require_type(&value.kind, ValueType::Integer, value_span).map_err(|error| {
+                    error.with_related(declaration, "the target binding is declared here")
+                })?;
             }
             AssignmentOperator::Compound(op) if expected_type.as_tensor().is_some() => {
                 use crate::numeric::source_tensor::{tensor_shape, TensorCall};
@@ -1315,31 +1319,30 @@ impl<'a> Resolver<'a> {
                 } else {
                     ValueType::Integer
                 };
-                require_type(&value.kind, right_type, operator_span).map_err(|error| {
+                require_type(&value.kind, right_type, value_span).map_err(|error| {
                     error.with_related(declaration, "the target binding is declared here")
                 })?;
             }
             AssignmentOperator::Compound(operator) if operator.is_integer_only() => {
                 require_integer_operation(&expected_type, operator, operator_span)
-                    .and_then(|_| require_type(&value.kind, &expected_type, operator_span))
+                    .and_then(|_| require_type(&value.kind, &expected_type, value_span))
                     .map_err(|error| {
                         error.with_related(declaration, "the target binding is declared here")
                     })?;
             }
             AssignmentOperator::Set if value.kind != expected_type => {
-                let span = value.syntax.nodes()[value.syntax.root()].span;
-                return Err(type_mismatch(span, expected_type, value.kind)
+                return Err(type_mismatch(value_span, expected_type, value.kind)
                     .with_related(declaration, "the binding's type is established here"));
             }
             AssignmentOperator::Compound(_)
                 if !expected_type.is_numeric() || value.kind != expected_type =>
             {
-                let (expected, found) = if expected_type.is_numeric() {
-                    (expected_type, value.kind)
+                let (span, expected, found) = if expected_type.is_numeric() {
+                    (value_span, expected_type, value.kind)
                 } else {
-                    (ValueType::Integer.into(), expected_type)
+                    (operator_span, ValueType::Integer.into(), expected_type)
                 };
-                return Err(type_mismatch(operator_span, expected, found)
+                return Err(type_mismatch(span, expected, found)
                     .with_related(declaration, "the target binding is declared here"));
             }
             _ => {}
@@ -2849,7 +2852,8 @@ fn resolve_expression(
                     ));
                 }
                 check_name(name, node.span)?;
-                let binding = lookup(scopes, name).ok_or_else(|| unknown_name(name, node.span))?;
+                let binding = lookup(scopes, name)
+                    .ok_or_else(|| unknown_scoped_name(scopes, name, node.span, false))?;
                 (binding.kind.clone(), Some(binding.slot))
             }
             ExpressionKind::Group { expression } => (types[*expression].clone(), None),
@@ -3261,6 +3265,61 @@ pub(crate) fn unknown_name(name: &str, span: Span) -> Diagnostic {
     .with_help("declare the variable with bind or var before using it in this scope")
 }
 
+fn unique_nearby_binding<'a>(
+    scopes: &'a [Scope],
+    name: &str,
+    mutable_only: bool,
+) -> Option<&'a str> {
+    if !(3..=64).contains(&name.len()) || !name.is_ascii() {
+        return None;
+    }
+    let mut suggestion = None;
+    for scope in scopes.iter().rev() {
+        for candidate in scope.keys() {
+            if !(3..=64).contains(&candidate.len())
+                || !candidate.is_ascii()
+                || suggestion == Some(candidate.as_str())
+                || !single_identifier_edit(name.as_bytes(), candidate.as_bytes())
+            {
+                continue;
+            }
+            // Resolve through the same lexical view as the failed lookup:
+            // a hidden mutable declaration cannot make its immutable shadow assignable.
+            if mutable_only && !lookup(scopes, candidate).is_some_and(|binding| binding.mutable) {
+                continue;
+            }
+            if suggestion.is_some() {
+                return None;
+            }
+            suggestion = Some(candidate.as_str());
+        }
+    }
+    suggestion
+}
+
+fn single_identifier_edit(left: &[u8], right: &[u8]) -> bool {
+    if left.len().abs_diff(right.len()) > 1 {
+        return false;
+    }
+    let prefix = left.iter().zip(right).take_while(|(a, b)| a == b).count();
+    let (a, b) = (&left[prefix..], &right[prefix..]);
+    if a.len() == b.len() {
+        return !a.is_empty()
+            && (a[1..] == b[1..]
+                || (a.len() >= 2 && a[0] == b[1] && a[1] == b[0] && a[2..] == b[2..]));
+    }
+    let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
+    short == &long[1..]
+}
+
+fn unknown_scoped_name(scopes: &[Scope], name: &str, span: Span, mutable_only: bool) -> Diagnostic {
+    let diagnostic = unknown_name(name, span);
+    match unique_nearby_binding(scopes, name, mutable_only) {
+        Some(candidate) => diagnostic.with_help(format!("did you mean {candidate:?}?")),
+        None => diagnostic,
+    }
+}
+
 fn loop_control(span: Span) -> Diagnostic {
     Diagnostic::new(
         DiagnosticKind::LoopControl,
@@ -3331,5 +3390,52 @@ mod retirement_plan_tests {
         assert!(transfers
             .iter()
             .all(|(_, slots)| !slots.contains(&0) && !slots.contains(&2)));
+    }
+}
+
+#[cfg(test)]
+mod name_diagnostic_tests {
+    fn help(source: &str) -> String {
+        crate::compile(source)
+            .err()
+            .expect("unknown name")
+            .help
+            .unwrap()
+    }
+
+    #[test]
+    fn suggests_only_a_unique_visible_neighbor() {
+        assert!(help("bind number = 1; print(numbr);").contains(r#"did you mean "number"?"#));
+        assert!(help("bind number = 1; print(nubmer);").contains(r#"did you mean "number"?"#));
+        assert!(
+            !help("bind counter = 1; bind coumter = 2; print(coulter);").contains("did you mean")
+        );
+        assert!(!help("if true { bind hidden = 1; } print(hiddden);").contains("did you mean"));
+    }
+
+    #[test]
+    fn assignment_suggestion_respects_mutability_and_shadowing() {
+        assert!(help("var number = 1; numbr = 2;").contains(r#"did you mean "number"?"#));
+        assert!(!help("bind number = 1; numbr = 2;").contains("did you mean"));
+        assert!(
+            !help("var number = 1; if true { bind number = 2; numbr = 3; }")
+                .contains("did you mean")
+        );
+    }
+}
+
+#[cfg(test)]
+mod assignment_diagnostic_tests {
+    #[test]
+    fn rejected_compound_operands_point_at_rhs_and_name_the_target() {
+        for (source, rhs) in [
+            (r#"var word = "scarp"; word += 5;"#, "5"),
+            (r#"var count = 8; count += "more";"#, r#""more""#),
+            (r#"var mask = 8; mask &= "more";"#, r#""more""#),
+        ] {
+            let diagnostic = crate::compile(source).err().expect("incompatible operand");
+            assert_eq!(&source[diagnostic.span.start..diagnostic.span.end], rhs);
+            assert_eq!(diagnostic.related.len(), 1);
+        }
     }
 }

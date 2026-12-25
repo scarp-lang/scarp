@@ -351,12 +351,27 @@ impl Lexer<'_> {
                     TokenKind::Identifier(self.source[start..self.cursor].to_string())
                 }
                 ch => {
-                    return Err(Diagnostic::new(
+                    let diagnostic = Diagnostic::new(
                         DiagnosticKind::InvalidCharacter,
                         Span::new(start, start + ch.len_utf8()),
                         format!("unexpected character {ch:?}"),
-                    )
-                    .with_help("use println with a string literal or integer expression"));
+                    );
+                    let help = match ch {
+                        '!' => Some(
+                            "use 'not' for logical negation, or '!=' to compare for inequality",
+                        ),
+                        '\u{201c}' | '\u{201d}' => {
+                            Some("use a straight double quote to delimit a string")
+                        }
+                        '\u{2212}' => {
+                            Some("use the ASCII '-' for subtraction or a negative number")
+                        }
+                        _ => None,
+                    };
+                    return Err(match help {
+                        Some(help) => diagnostic.with_help(help),
+                        None => diagnostic,
+                    });
                 }
             };
             tokens.push(Token {
@@ -688,5 +703,39 @@ impl Lexer<'_> {
                 "Unicode escape is outside the scalar value range",
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_operator_gets_contextual_help() {
+        let diag = lex("!true").unwrap_err();
+        assert_eq!(diag.kind, DiagnosticKind::InvalidCharacter);
+        assert_eq!(diag.span, Span::new(0, 1));
+        assert!(diag.help.unwrap().contains("'not'"));
+        assert!(lex("not true != false").is_ok());
+    }
+
+    #[test]
+    fn typographic_punctuation_highlights_the_entire_utf8_character() {
+        for (source, hint) in [
+            ("\u{201c}quote", "straight double quote"),
+            ("\u{2212}42", "ASCII '-'"),
+        ] {
+            let diag = lex(source).unwrap_err();
+            assert_eq!(diag.span, Span::new(0, 3));
+            assert!(diag.help.unwrap().contains(hint));
+        }
+    }
+
+    #[test]
+    fn unknown_character_does_not_suggest_unrelated_print_syntax() {
+        let diag = lex("@").unwrap_err();
+        assert_eq!(diag.kind, DiagnosticKind::InvalidCharacter);
+        assert_eq!(diag.span, Span::new(0, 1));
+        assert!(diag.help.is_none());
     }
 }
