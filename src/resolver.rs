@@ -3396,11 +3396,10 @@ mod retirement_plan_tests {
 #[cfg(test)]
 mod name_diagnostic_tests {
     fn help(source: &str) -> String {
-        crate::compile(source)
-            .err()
-            .expect("unknown name")
-            .help
-            .unwrap()
+        let Err(diagnostic) = crate::compile(source) else {
+            panic!("expected an unknown-name diagnostic");
+        };
+        diagnostic.help.unwrap()
     }
 
     #[test]
@@ -3433,7 +3432,9 @@ mod assignment_diagnostic_tests {
             (r#"var count = 8; count += "more";"#, r#""more""#),
             (r#"var mask = 8; mask &= "more";"#, r#""more""#),
         ] {
-            let diagnostic = crate::compile(source).err().expect("incompatible operand");
+            let Err(diagnostic) = crate::compile(source) else {
+                panic!("expected an incompatible-operand diagnostic");
+            };
             assert_eq!(&source[diagnostic.span.start..diagnostic.span.end], rhs);
             assert_eq!(diagnostic.related.len(), 1);
         }

@@ -84,9 +84,7 @@ fn severity_prefix(text: &str) -> Option<(usize, &'static [u8])> {
         }
         // Stable Scarp code spelling, e.g. E0004, without coloring user text
         // after the prefix. Warning/note/help can gain letter-coded IDs later.
-        let Some(code) = tail.as_bytes().get(..8) else {
-            return None;
-        };
+        let code = tail.as_bytes().get(..8)?;
         if code[0] == b'['
             && code[1].is_ascii_uppercase()
             && code[2..6].iter().all(u8::is_ascii_digit)
