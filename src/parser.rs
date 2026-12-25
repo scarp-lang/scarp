@@ -62,6 +62,14 @@ impl ParseError {
         self
     }
 
+    fn with_terminator_context(self, help: impl FnOnce() -> String) -> Self {
+        if self.0.help.as_deref() == Some("insert ';' at the end of the statement") {
+            self.with_help(help())
+        } else {
+            self
+        }
+    }
+
     /// An enclosing statement can improve generic syntax guidance but must
     /// not hide a more specific repair selected by the inner grammar.
     fn with_syntax_context<H: Into<String>>(self, help: impl FnOnce() -> H) -> Self {
@@ -147,7 +155,44 @@ impl Parser<'_> {
                 return Ok(span);
             }
         }
-        Err(self.expected(label))
+        let error = self.expected(label);
+        let misplaced_separator = kind == TokenKind::Semicolon
+            && self.current().is_some_and(|token| {
+                matches!(
+                    token.kind,
+                    TokenKind::RightParen | TokenKind::RightBracket | TokenKind::Comma
+                )
+            });
+        let mismatched_closer = matches!(
+            kind,
+            TokenKind::RightParen | TokenKind::RightBracket | TokenKind::RightBrace
+        ) && self.current().is_some_and(|token| {
+            matches!(
+                token.kind,
+                TokenKind::RightParen | TokenKind::RightBracket | TokenKind::RightBrace
+            )
+        });
+        if misplaced_separator {
+            return Err(error.with_help(
+                "check for an extra delimiter or separator before ending the statement",
+            ));
+        }
+        if mismatched_closer {
+            return Err(error.with_help(
+                "check that the closing delimiter matches the corresponding opening delimiter",
+            ));
+        }
+        let help = match kind {
+            TokenKind::Semicolon => Some("insert ';' at the end of the statement"),
+            TokenKind::RightParen => Some("close the argument list or grouped expression with ')'"),
+            TokenKind::RightBracket => Some("close the array or index expression with ']'"),
+            TokenKind::RightBrace => Some("close the block or declaration with '}'"),
+            _ => None,
+        };
+        Err(match help {
+            Some(help) => error.with_help(help),
+            None => error,
+        })
     }
 
     fn program(mut self) -> Result<Program, ParseError> {
@@ -896,7 +941,11 @@ impl Parser<'_> {
         let initializer = self.expression()?;
         let end = self
             .punctuation(TokenKind::Semicolon, "';' after destructuring")
-            .map_err(|error| error.with_help("finish the destructuring declaration with ';'"))?
+            .map_err(|error| {
+                error.with_terminator_context(|| {
+                    "finish the destructuring declaration with ';'".to_owned()
+                })
+            })?
             .end;
         Ok(Statement::Destructure {
             pattern,
@@ -988,7 +1037,11 @@ impl Parser<'_> {
         };
         let end = self
             .punctuation(TokenKind::Semicolon, "';'")
-            .map_err(|error| error.with_help(format!("end the {keyword} declaration with ';'")))?
+            .map_err(|error| {
+                error.with_terminator_context(|| {
+                    format!("insert ';' at the end of the {keyword} declaration")
+                })
+            })?
             .end;
         Ok(Statement::Declaration {
             name,
@@ -1089,7 +1142,9 @@ impl Parser<'_> {
         })?;
         let end = self
             .punctuation(TokenKind::Semicolon, "';'")
-            .map_err(|error| error.with_help("end the assignment with ';'"))?
+            .map_err(|error| {
+                error.with_terminator_context(|| "end the assignment with ';'".to_owned())
+            })?
             .end;
         Ok(Statement::Assign {
             name,
@@ -3053,4 +3108,33 @@ fn binary(
         },
         span,
     )
+}
+
+#[cfg(test)]
+mod punctuation_diagnostic_tests {
+    #[test]
+    fn missing_statement_terminator_points_at_next_token() {
+        let source = "bind count = 4\nprint(count);";
+        let diag = crate::parse(source).unwrap_err();
+        assert_eq!(&source[diag.span.start..diag.span.end], "print");
+        assert!(diag.help.unwrap().contains("insert ';'"));
+    }
+
+    #[test]
+    fn stray_closer_is_not_treated_as_a_missing_statement_terminator() {
+        let source = "bind count = 4];";
+        let diag = crate::parse(source).unwrap_err();
+        assert_eq!(&source[diag.span.start..diag.span.end], "]");
+        let help = diag.help.unwrap();
+        assert!(help.contains("extra delimiter"));
+        assert!(!help.contains("insert ';'"));
+    }
+
+    #[test]
+    fn missing_call_parenthesis_gives_a_closing_delimiter_hint() {
+        let source = "print(14;";
+        let diag = crate::parse(source).unwrap_err();
+        assert_eq!(&source[diag.span.start..diag.span.end], ";");
+        assert!(diag.help.unwrap().contains("with ')'"));
+    }
 }
