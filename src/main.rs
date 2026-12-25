@@ -80,14 +80,16 @@ Examples:
 
 The original run, check, tokens and modules commands remain available during
 migration. The old check command evaluates selected paths; it is not static-only
-verification. Experimental native-exe targets Linux, Windows and UEFI x86-64. Package management is unavailable.
+verification. Experimental native-exe supports bounded x86-64 Linux and Windows
+executables, UEFI applications and UEFI kernel images. Package management is unavailable.
 ";
 
 const VERIFY_HELP: &str =
     "Usage: scarp verify [--diagnostic-format=json|human|text] [--color MODE|--no-color] [--] [file.srp|project-directory]
 
-Statically validate the selected source file or a Scarp project. With no
-arguments, validate the current directory if it contains a project manifest.
+Statically validate a source file or project directory. Bare 'scarp verify'
+validates the current directory if it contains a project manifest. When passing
+options, also pass the target path (use '.' for the current project).
 Project mode validates scarp.project or legacy Scarp.project and resolves its
 contained entrypoint using the same safety checks as launch.
 The real compiler loads imports, resolves names/types and checks constants
@@ -107,7 +109,8 @@ const INSPECT_HELP: &str = "Usage:
 Read-only frontend or module inspection. Tokens only lexes the entry file; AST
 parses it without loading imports, resolving names or executing code. Modules
 performs static loading and linking, including scalar constants.
---json is available only for modules.
+Use --json for successful symbols, references or modules metadata, not for
+tokens or ast. Use --diagnostic-format json for errors on stderr.
 ";
 
 const INSPECT_TOKENS_HELP: &str = "Usage: scarp inspect tokens [--] <file.srp>
@@ -283,7 +286,7 @@ fn diagnose(output: &mut impl Write, errors: &mut impl Write, json: bool) -> u8 
         write_output(
             writeln!(
                 output,
-                "Scarp compiler: {version}\nHost: {os}/{arch}\nExecution: interpreter\nStatic verification: available\nModule inspection: available\nProject create/launch: available\nNative executable emission: experimental (Linux and Windows x86-64)\nPackage management: unavailable"
+                "Scarp compiler: {version}\nHost: {os}/{arch}\nExecution: interpreter\nStatic verification: available\nModule inspection: available\nProject create/launch: available\nNative executable emission: experimental (Linux and Windows x86-64)\nExperimental x86-64 UEFI emission: applications and kernel images\nPackage management: unavailable"
             ),
             errors,
         )
@@ -296,8 +299,12 @@ Print the actual compiler package version.
 ";
 
 const RUN_HELP: &str =
-    "Usage: scarp run [--diagnostic-format=json|text] [budget options] [--] <file.srp>
+    "Usage: scarp run [--diagnostic-format=json|human|text] [budget options] [--] [file.srp|project-directory]
 
+Execute a source file or a project's manifest entrypoint. Bare 'scarp run'
+uses the current project if it contains a manifest. When passing options, also
+pass the target path (use '.' for the current project). An explicit project
+directory needs a manifest; there is no implicit search for its sources.
 Execute checked source, preparing every selected output statement before writing either stream.
 while guards are boolean; repeat count as index saves one nonnegative integer count.
 break; exits the nearest loop; continue; rechecks while or advances repeat.
@@ -360,10 +367,11 @@ Import declarations are tokenized without loading their target files.
 ";
 
 const MODULES_HELP: &str =
-    "Usage: scarp modules [--json] [--diagnostic-format=json|text] [--] <file.srp>
+    "Usage: scarp modules [--json] [--diagnostic-format=json|human|text] [--] <file.srp|project-directory>
 
 Load and statically check the module graph, then list files, imports, dependencies
 and public/private declarations with typed function signatures and source locations.
+A project directory resolves its scarp.project or legacy Scarp.project entrypoint.
 No runtime statements, defaults or contracts execute. Scalar module constants are
 evaluated during compilation with separate work limits. No runtime-budget options.
 Uses the same trusted source root and default module-loading limits as run/check.

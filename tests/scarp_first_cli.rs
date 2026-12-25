@@ -273,3 +273,65 @@ fn diagnose_reports_real_compiler_host_and_capabilities_without_mutation() {
         assert!(!output.stderr.is_empty());
     }
 }
+
+#[test]
+fn inspect_help_distinguishes_metadata_from_diagnostics() {
+    let text = help_text(&["help", "inspect"]);
+    assert!(text.contains("successful symbols, references or modules metadata"));
+    assert!(text.contains("not for\ntokens or ast"));
+    assert!(text.contains("--diagnostic-format json for errors on stderr"));
+    assert_eq!(text, help_text(&["inspect", "--help"]));
+}
+
+#[test]
+fn run_help_distinguishes_bare_project_shortcut_from_targeted_options() {
+    let text = help_text(&["guide", "run"]);
+    assert!(text.contains("[file.srp|project-directory]"));
+    assert!(text.contains("Bare 'scarp run'"));
+    assert!(text.contains("pass the target path (use '.' for the current project)"));
+    assert_eq!(text, help_text(&["run", "--help"]));
+}
+
+#[test]
+fn verify_help_describes_static_project_resolution() {
+    let text = help_text(&["help", "verify"]);
+    assert!(text.contains("Statically validate"));
+    assert!(text.contains("Bare 'scarp verify'"));
+    assert!(text.contains("options, also pass the target path"));
+    assert_eq!(text, help_text(&["verify", "--help"]));
+}
+
+#[test]
+fn legacy_modules_help_describes_manifest_input() {
+    let text = help_text(&["help", "modules"]);
+    assert!(text.contains("<file.srp|project-directory>"));
+    assert!(text.contains("scarp.project or legacy Scarp.project entrypoint"));
+    assert_eq!(text, help_text(&["modules", "--help"]));
+}
+
+#[test]
+fn diagnose_reports_uefi_in_human_output_only() {
+    let text = help_text(&["diagnose"]);
+    assert!(text.lines().any(|line| {
+        line == "Native executable emission: experimental (Linux and Windows x86-64)"
+    }));
+    assert!(text.contains("Experimental x86-64 UEFI emission: applications and kernel images"));
+    let json = help_text(&["diagnose", "--json"]);
+    assert!(json.contains("\"native_executable\":true"));
+    assert!(!json.contains("Experimental x86-64 UEFI emission"));
+}
+
+#[test]
+fn native_executable_help_lists_the_two_distinct_uefi_targets() {
+    let text = help_text(&["help", "native-exe"]);
+    for target in ["uefi-x86_64", "uefi-kernel-x86_64"] {
+        assert!(text.contains(&format!("scarp native-exe {target} ")));
+    }
+}
+
+fn help_text(args: &[&str]) -> String {
+    let result = scarp(args);
+    assert_eq!(result.status.code(), Some(0), "{args:?}: {result:?}");
+    assert!(result.stderr.is_empty(), "{args:?}: {result:?}");
+    String::from_utf8(result.stdout).unwrap()
+}
