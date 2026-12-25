@@ -49,8 +49,8 @@ try {
         throw 'Expected a three-part package version'
     }
     # Current packages retain the extracted-package checks introduced in alpha.14.
-    # Alpha.4 through alpha.8 retain the full alpha.3 smoke scope without changing package identity.
-    $coverageVersion = if ($version -cin @('0.0.8-alpha.4', '0.0.8-alpha.5', '0.0.8-alpha.6', '0.0.8-alpha.7', '0.0.8-alpha.8')) { '0.0.8-alpha.3' } else { $version }
+    # Alpha.4 through alpha.9 retain the full alpha.3 smoke scope without changing package identity.
+    $coverageVersion = if ($version -cin @('0.0.8-alpha.4', '0.0.8-alpha.5', '0.0.8-alpha.6', '0.0.8-alpha.7', '0.0.8-alpha.8', '0.0.8-alpha.9')) { '0.0.8-alpha.3' } else { $version }
     $contractVersion = if ($coverageVersion -in @('0.0.6-alpha.15', '0.0.6-alpha.16', '0.0.6-alpha.17', '0.0.6-alpha.18', '0.0.6-alpha.19', '0.0.6-alpha.20', '0.0.7-alpha.1', '0.0.7-alpha.2', '0.0.7-alpha.3', '0.0.7-alpha.4', '0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1', '0.0.8-alpha.2', '0.0.8-alpha.3')) { '0.0.6-alpha.14' } else { $version }
     $compiler = & rustc --version
     if ($LASTEXITCODE -ne 0) { throw 'Could not read compiler version' }
@@ -277,7 +277,7 @@ try {
             throw 'Packaged standalone executable returned an unexpected result'
         }
     }
-    if ($version -ceq '0.0.8-alpha.8') {
+    if ($version -cin @('0.0.8-alpha.8', '0.0.8-alpha.9')) {
         # Exercise alpha.8 reachability, conditional/loop branches and calls
         # from the extracted package on every compiler host. Execute only on
         # the matching x86-64 OS; cross-target checks verify the image envelope.
@@ -320,6 +320,33 @@ try {
             }
         }
     }
+    if ($version -ceq '0.0.8-alpha.9') {
+        # Use the bundled fixture by relative path so archived local-file
+        # coordinates can be checked without assuming the extraction path.
+        $diagnosticDirectory = Join-Path $extractedPackage 'examples/diagnostics'
+        $result = Invoke-ScarpProcess -Executable $executable -WorkingDirectory $diagnosticDirectory -Arguments @(
+            'check', '--diagnostic-format=json', 'type_error.srp'
+        )
+        $jsonText = [Text.Encoding]::UTF8.GetString($result.Stderr)
+        if ($result.ExitCode -ne 1 -or $result.Stdout.Length -ne 0 -or $jsonText.Contains([string][char]27)) {
+            throw 'Packaged alpha.9 diagnostic stream is not clean JSON on stderr'
+        }
+        $actual = $jsonText | ConvertFrom-Json -ErrorAction Stop
+        $expected = Get-Content -LiteralPath (Join-Path $diagnosticDirectory 'type_error.diagnostic.json') -Raw | ConvertFrom-Json -ErrorAction Stop
+        if ($actual.schema_version -ne $expected.schema_version -or
+            $actual.severity -cne $expected.severity -or $actual.code -cne $expected.code -or
+            $actual.span_encoding -cne $expected.span_encoding -or
+            $actual.column_encoding -cne $expected.column_encoding -or
+            $actual.position_base -ne $expected.position_base -or
+            $actual.primary.path -cne $expected.primary.path -or
+            ($actual.primary.span -join ',') -cne ($expected.primary.span -join ',') -or
+            $actual.primary.start.line -ne $expected.primary.start.line -or
+            $actual.primary.start.column -ne $expected.primary.start.column -or
+            $actual.primary.end.line -ne $expected.primary.end.line -or
+            $actual.primary.end.column -ne $expected.primary.end.column) {
+            throw 'Packaged alpha.9 diagnostic schema or source range differs'
+        }
+    }
     if ($coverageVersion -in @('0.0.7-alpha.2', '0.0.7-alpha.3', '0.0.7-alpha.4', '0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1', '0.0.8-alpha.2', '0.0.8-alpha.3')) {
         $source = Join-Path $extractedPackage 'examples/native_bounded_entry.srp'
         $nativeObject = Join-Path $stagingRoot 'entry.o'
@@ -330,7 +357,7 @@ try {
         $abi = [Text.Encoding]::UTF8.GetString($entry.Stdout) | ConvertFrom-Json -ErrorAction Stop
         $objectBytes = [IO.File]::ReadAllBytes($nativeObject)
         $boundedStackValid = $abi.peak_stack_bytes -eq 304
-        if ($version -cin @('0.0.8-alpha.6', '0.0.8-alpha.7', '0.0.8-alpha.8')) {
+        if ($version -cin @('0.0.8-alpha.6', '0.0.8-alpha.7', '0.0.8-alpha.8', '0.0.8-alpha.9')) {
             # Allocator changes can shrink the fixture before a version bump.
             # Keep the original budget and validate the ABI and frame together.
             $peak = $abi.peak_stack_bytes
@@ -348,7 +375,7 @@ try {
         if ($abi.schema_version -ne 1 -or $abi.symbol -cne 'scarp_bounded_integer_entry' -or
             -not $boundedStackValid -or $abi.max_active_frames -ne 3 -or
             $objectBytes.Length -lt 64 -or [BitConverter]::ToString($objectBytes, 0, 7) -cne '7F-45-4C-46-02-01-01' -or
-            ($version -cin @('0.0.8-alpha.6', '0.0.8-alpha.7', '0.0.8-alpha.8') -and [BitConverter]::ToString($objectBytes, 16, 4) -cne '01-00-3E-00')) {
+            ($version -cin @('0.0.8-alpha.6', '0.0.8-alpha.7', '0.0.8-alpha.8', '0.0.8-alpha.9') -and [BitConverter]::ToString($objectBytes, 16, 4) -cne '01-00-3E-00')) {
             throw 'Packaged native object ABI or ELF64 header differs'
         }
     }
