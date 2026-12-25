@@ -135,19 +135,39 @@ impl SourceMap {
         Some((id, local, source))
     }
     pub fn render(&self, error: &Diagnostic) -> String {
-        self.render_with_location_notes(error, error.related.len())
+        self.render_with_location_notes(error, error.related.len(), true)
     }
 
-    fn render_with_location_notes(&self, error: &Diagnostic, excerpt_count: usize) -> String {
-        let mut text = error.to_string();
+    fn render_with_location_notes(
+        &self,
+        error: &Diagnostic,
+        excerpt_count: usize,
+        terminal_safe: bool,
+    ) -> String {
+        fn field(text: &str, terminal_safe: bool) -> Cow<'_, str> {
+            if terminal_safe {
+                diagnostics::terminal_field(text)
+            } else {
+                Cow::Borrowed(text)
+            }
+        }
+
+        let mut text = if terminal_safe {
+            error.terminal_header()
+        } else {
+            error.to_string()
+        };
         if let Some((id, span, source)) = self.locate(error.span) {
             text.push('\n');
             text.push_str(&diagnostics::excerpt(span, &self.files[id].name, source));
         } else {
-            text.push_str(&format!("\n --> {}", self.entry));
+            text.push_str(&format!("\n --> {}", field(&self.entry, terminal_safe)));
         }
         for (index, note) in error.related.iter().enumerate() {
-            text.push_str(&format!("\n = note: {}", note.message));
+            text.push_str(&format!(
+                "\n = note: {}",
+                field(&note.message, terminal_safe)
+            ));
             if index < excerpt_count && note.message != IMPORT_ANCESTRY_NOTE {
                 if let Some((id, span, source)) = self.locate(note.span) {
                     text.push('\n');
@@ -156,13 +176,13 @@ impl SourceMap {
             } else if let Some(location) = self.locate_span(note.span) {
                 // Inferred ancestry is navigation context, not failing code.
                 // Printing the entire line can echo unrelated statements.
-                let name = &self.files[location.source].name;
+                let name = field(&self.files[location.source].name, terminal_safe);
                 let start = location.start;
                 text.push_str(&format!("\n --> {name}:{}:{}", start.line, start.column));
             }
         }
         if let Some(help) = &error.help {
-            text.push_str(&format!("\n = help: {help}"));
+            text.push_str(&format!("\n = help: {}", field(help, terminal_safe)));
         }
         text
     }
@@ -249,13 +269,20 @@ impl ModuleDiagnostic {
     }
 
     pub fn render(&self) -> String {
-        self.sources
-            .render_with_location_notes(&self.display_diagnostic(), self.diagnostic.related.len())
+        self.render_with_terminal_policy(true)
+    }
+
+    fn render_with_terminal_policy(&self, terminal_safe: bool) -> String {
+        self.sources.render_with_location_notes(
+            &self.display_diagnostic(),
+            self.diagnostic.related.len(),
+            terminal_safe,
+        )
     }
 }
 impl fmt::Display for ModuleDiagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.render())
+        f.write_str(&self.render_with_terminal_policy(false))
     }
 }
 impl std::error::Error for ModuleDiagnostic {
@@ -1000,4 +1027,41 @@ fn load_error(error: SourceLoadError, span: Span) -> Diagnostic {
     Diagnostic::new(kind, span, error.message).with_help(
         "check the importing path, trusted source root, UTF-8 encoding and module limits",
     )
+}
+
+#[cfg(test)]
+mod terminal_render_tests {
+    use super::*;
+
+    #[test]
+    fn escapes_location_only_names_and_fallback_entry_in_human_render() {
+        let mut sources = SourceMap {
+            text: String::new(),
+            files: Vec::new(),
+            entry: "entry\nname.srp".into(),
+        };
+        let parent = sources
+            .add("parent\u{202e}.srp".into(), "import", None)
+            .unwrap();
+        let child = sources
+            .add("child.srp".into(), "x", Some(Span::new(parent, parent + 1)))
+            .unwrap();
+        let sources = Arc::new(sources);
+        let diagnostic = ModuleDiagnostic {
+            diagnostic: Diagnostic::new(Kind::ALL[0], Span::new(child, child + 1), "message"),
+            sources: Arc::clone(&sources),
+        };
+        assert!(diagnostic
+            .render()
+            .contains("\n --> parent\\u{202e}.srp:1:1"));
+        assert!(diagnostic
+            .to_string()
+            .contains("\n --> parent\u{202e}.srp:1:1"));
+        let fallback = ModuleDiagnostic {
+            diagnostic: Diagnostic::new(Kind::ALL[0], Span::new(usize::MAX, usize::MAX), "message"),
+            sources,
+        };
+        assert!(fallback.render().contains("\n --> entry\\nname.srp"));
+        assert!(fallback.to_string().contains("\n --> entry\nname.srp"));
+    }
 }
