@@ -1,5 +1,22 @@
 # Diagnostic reference
 
+## Source locations and formats (alpha.9 development)
+
+Human diagnostics can show the first two and last affected source lines of
+a multiline span, with omitted lines indicated between them. Tabs expand
+to four-cell tab stops in the excerpt. Terminal cell widths are an
+approximation; the reported line and column are still measured independently
+of the terminal font. Filenames and source excerpts escape terminal control
+characters.
+
+The existing JSON schema is unchanged: one object per diagnostic line
+on stderr, with `schema_version`, `severity`, `code`, `message`,
+`primary`, `related`, and `help`. Source positions are 1-based Unicode
+scalar columns and spans are half-open UTF-8 byte ranges. Missing or invalid
+locations are null, not fabricated; JSON omits highlighted source excerpts.
+The Rust diagnostic registry adds category and severity metadata without
+renumbering the existing codes or adding new warnings to compiler output.
+
 Use the error code to identify the class of failure, then use the source location
 and help to repair it. Codes `E0001` through `E0009` exist in v0.0.1; the remaining
 codes through `E0015` are available in v0.0.2. Beta.1 adds `E0016` through
