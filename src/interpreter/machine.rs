@@ -136,12 +136,20 @@ struct PendingOutput<'a> {
     values: Vec<PrintValue<'a>>,
 }
 
+#[derive(Clone, Copy)]
+enum InvocationSite {
+    /// The executed call expression in Scarp source.
+    SourceCall(Span),
+    /// A Rust-host entry has a source declaration, but no Scarp call expression.
+    HostDeclaration(Span),
+}
+
 struct Frame<'a> {
     function: Option<usize>,
-    call_span: Span,
-    /// Up to 15 earlier call sites from terminal self-transfers. The active
-    /// call site is stored separately to keep total diagnostics bounded.
-    tail_sites: Vec<Span>,
+    invocation_site: Option<InvocationSite>,
+    /// Up to 15 earlier invocation origins from terminal self-transfers.
+    /// The active origin is separate to keep total diagnostics bounded.
+    tail_sites: Vec<InvocationSite>,
     operations: &'a [ResolvedOperation],
     retirement: Option<&'a RetirementPlan>,
     previous_operation: Option<usize>,
@@ -394,7 +402,7 @@ fn run_plan<'a>(
         }
         Frame {
             function: Some(id),
-            call_span: span,
+            invocation_site: Some(InvocationSite::HostDeclaration(span)),
             tail_sites: Vec::new(),
             operations: &function.statements,
             retirement: function.retirement.as_deref(),
@@ -420,7 +428,7 @@ fn run_plan<'a>(
         }
         Frame {
             function: None,
-            call_span: Span::default(),
+            invocation_site: None,
             tail_sites: Vec::new(),
             operations: &program.statements,
             retirement: program.retirement.as_deref(),
@@ -604,14 +612,16 @@ fn run_plan<'a>(
                             // Keep a bounded source trace of the logical
                             // invocations, without retaining their storage.
                             tail_sites = std::mem::take(&mut frame.tail_sites);
-                            if tail_sites.len() == 15 {
-                                tail_sites.remove(0);
+                            if let Some(site) = frame.invocation_site {
+                                if tail_sites.len() == 15 {
+                                    tail_sites.remove(0);
+                                }
+                                tail_sites.push(site);
                             }
-                            tail_sites.push(frame.call_span);
                         }
                         let new_frame = Frame {
                             function: Some(*id),
-                            call_span: span,
+                            invocation_site: Some(InvocationSite::SourceCall(span)),
                             tail_sites,
                             operations: &function.statements,
                             retirement: function.retirement.as_deref(),
@@ -1129,15 +1139,25 @@ fn run_plan<'a>(
     outcome.map_err(|mut error| {
         let mut remaining = 16;
         for frame in frames.iter().rev().filter(|f| f.function.is_some()) {
-            let name = &program.function_metadata(frame.function.unwrap()).name;
-            for span in
-                std::iter::once(frame.call_span).chain(frame.tail_sites.iter().rev().copied())
+            let name = bounded_name(&program.function_metadata(frame.function.unwrap()).name);
+            for site in frame
+                .invocation_site
+                .into_iter()
+                .chain(frame.tail_sites.iter().rev().copied())
             {
                 if remaining == 0 {
                     break;
                 }
-                error =
-                    error.with_related(span, format!("called funcra {} here", bounded_name(name)));
+                let (span, message) = match site {
+                    InvocationSite::SourceCall(span) => {
+                        (span, format!("called funcra {name} here"))
+                    }
+                    InvocationSite::HostDeclaration(span) => (
+                        span,
+                        format!("funcra {name} entered from the host; declaration shown"),
+                    ),
+                };
+                error = error.with_related(span, message);
                 remaining -= 1;
             }
             if remaining == 0 {
@@ -1226,7 +1246,7 @@ fn charge_capture_bytes(
 #[cfg(test)]
 mod retirement_runtime_tests {
     use super::{Completion, Frame, Stage, Workspace};
-    use crate::{diagnostics::Span, value::Value};
+    use crate::value::Value;
     use std::sync::Arc;
 
     #[test]
@@ -1237,7 +1257,7 @@ mod retirement_runtime_tests {
         let tuple = TupleValue::new(vec![Value::String(owned)]).unwrap();
         let mut frame = Frame {
             function: Some(0),
-            call_span: Span::default(),
+            invocation_site: None,
             tail_sites: Vec::new(),
             operations: &[],
             retirement: None,
@@ -1278,7 +1298,7 @@ mod retirement_runtime_tests {
         environment[2] = Value::String(owned_local.clone());
         let mut frame = Frame {
             function: Some(0),
-            call_span: Span::default(),
+            invocation_site: None,
             tail_sites: Vec::new(),
             operations: &function.statements,
             retirement: function.retirement.as_deref(),
@@ -1324,7 +1344,7 @@ mod retirement_runtime_tests {
         let returned: Arc<str> = Arc::from("returned through an immutable alias");
         let mut frame = Frame {
             function: Some(0),
-            call_span: Span::default(),
+            invocation_site: None,
             tail_sites: Vec::new(),
             operations: &function.statements,
             retirement: function.retirement.as_deref(),
@@ -1370,7 +1390,7 @@ mod retirement_runtime_tests {
         let (c, c_owned) = make("c");
         let mut frame = Frame {
             function: Some(0),
-            call_span: Span::default(),
+            invocation_site: None,
             tail_sites: Vec::new(),
             operations: &function.statements,
             retirement: function.retirement.as_deref(),
