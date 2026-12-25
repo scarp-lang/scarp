@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.8-alpha.9 - candidate under validation
+
+- Focus on CLI, terminal rendering, and compiler/runtime diagnostics without changing language semantics or adding dependencies.
+- Preserve schema-1 JSON diagnostics, UTF-8 source spans, and stderr separation; improve bounded excerpts for multiline and wide sources.
+- Carry forward package checks for native x86-64 output and add an extracted-package diagnostic fixture check.
+- Prepare a manual-only release candidate. Native release archives and publication are separate acceptance gates.
+
 ## 0.0.8-alpha.8 - candidate under validation
 
 - Fix parser diagnostic spans and cache accounting for nested syntax; accept grouped direct-call statements and explain why output statements cannot be conditional expression results.

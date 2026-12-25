@@ -18,7 +18,7 @@ METADATA_MEMBER = "RELEASE-METADATA.json"
 
 def package_coverage_version(version):
     """Share alpha.3 coverage without changing archive identity or provenance."""
-    return "0.0.8-alpha.3" if version in {"0.0.8-alpha.4", "0.0.8-alpha.5", "0.0.8-alpha.6", "0.0.8-alpha.7", "0.0.8-alpha.8"} else version
+    return "0.0.8-alpha.3" if version in {"0.0.8-alpha.4", "0.0.8-alpha.5", "0.0.8-alpha.6", "0.0.8-alpha.7", "0.0.8-alpha.8", "0.0.8-alpha.9"} else version
 
 
 def validate_release_metadata(data, version):
@@ -508,11 +508,11 @@ def verify(directory, version, commit, source_directory=None):
         alpha8_4_files = (
             "docs/releases/v0.0.8-alpha.4-publication.md", "docs/type-introspection.md",
             "examples/type_introspection.srp", "examples/type_introspection.stdout",
-        ) if version in {"0.0.8-alpha.4", "0.0.8-alpha.5", "0.0.8-alpha.6", "0.0.8-alpha.7", "0.0.8-alpha.8"} else ()
+        ) if version in {"0.0.8-alpha.4", "0.0.8-alpha.5", "0.0.8-alpha.6", "0.0.8-alpha.7", "0.0.8-alpha.8", "0.0.8-alpha.9"} else ()
         release_files = (METADATA_MEMBER,) if coverage_version in EXTERNAL_DOCS_VERSIONS else (f"docs/releases/v{version}.md",)
-        if version in {"0.0.8-alpha.5", "0.0.8-alpha.6", "0.0.8-alpha.7", "0.0.8-alpha.8"}:
+        if version in {"0.0.8-alpha.5", "0.0.8-alpha.6", "0.0.8-alpha.7", "0.0.8-alpha.8", "0.0.8-alpha.9"}:
             release_files += (f"docs/releases/v{version}-publication.md",)
-        if version == "0.0.8-alpha.8":
+        if version in {"0.0.8-alpha.8", "0.0.8-alpha.9"}:
             release_files += (
                 f"docs/releases/v{version}.md", "docs/native-linux-executable.md",
                 "examples/native_host_reachable.srp", "examples/native_host_reachable.stdout",
