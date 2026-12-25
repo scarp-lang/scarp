@@ -106,9 +106,16 @@ fn compound_assignment_rejects_invalid_string_operands() {
         let source = format!("var value = \"text\"; value {operator} \"other\";");
         let diagnostic = error(&source);
         assert_eq!(diagnostic.kind, DiagnosticKind::TypeMismatch);
+        // Repetition is supported on strings, but its right-hand operand
+        // must be an integer. Unsupported operators still highlight themselves.
+        let expected_span = if operator == "*=" {
+            r#""other""#
+        } else {
+            operator
+        };
         assert_eq!(
             &source[diagnostic.span.start..diagnostic.span.end],
-            operator
+            expected_span
         );
         assert_eq!(diagnostic.related.len(), 1);
         assert_eq!(
