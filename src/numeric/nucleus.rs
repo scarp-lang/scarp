@@ -105,8 +105,13 @@ pub(super) fn evaluate(
         selected += 1;
         // An exactly full nucleus deliberately includes every visible
         // candidate, even entries assigned a probability of zero.
-        if mass < 1.0 && running + correction >= mass {
-            break;
+        if mass < 1.0 {
+            let rounded = running + correction;
+            // If the rounded prefix ties the cutoff, retain the sign of
+            // the compensation instead of rounding a short prefix up.
+            if rounded > mass || (rounded == mass && correction >= mass - running) {
+                break;
+            }
         }
     }
 
