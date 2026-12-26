@@ -779,6 +779,14 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
     };
     let inspect_ast = args.first().is_some_and(|command| command == "inspect")
         && args.get(1).is_some_and(|topic| topic == "ast");
+    // Keep user-facing help tied to the original inspect topic, not the
+    // legacy parser alias used for its shared source-file options.
+    let inspect_help = if args.first().is_some_and(|command| command == "inspect") {
+        args.get(1)
+            .and_then(|topic| help_page(topic, INSPECT_TOPICS))
+    } else {
+        None
+    };
     if args.first().is_some_and(|command| command == "inspect") {
         match args.get(1).and_then(|topic| topic.to_str()) {
             Some("tokens" | "ast" | "modules" | "symbols" | "references") => {
@@ -871,7 +879,12 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
     } = match invocation(&args) {
         Ok(invocation) => invocation,
         Err(message) => {
-            return file_usage_error(&message, file_help(&args[0]), errors, format_hint)
+            return file_usage_error(
+                &message,
+                inspect_help.unwrap_or_else(|| file_help(&args[0])),
+                errors,
+                format_hint,
+            );
         }
     };
     let color = !json_diagnostics && color.stderr_enabled();
@@ -891,7 +904,7 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             && project::has_manifest_candidate(Path::new(".")) => OsStr::new("."),
         None => return file_usage_error(
             "expected a command and a file path",
-            file_help(command),
+            inspect_help.unwrap_or_else(|| file_help(command)),
             errors,
             json_diagnostics,
         ),
