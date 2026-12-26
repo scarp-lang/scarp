@@ -241,3 +241,32 @@ fn valid_import_in_a_unicode_space_path_preserves_successful_cli_output() {
         assert_eq!(output.stdout, expected);
     }
 }
+
+#[test]
+fn terminal_excerpt_keeps_wide_unexpected_character_at_viewport_edge() {
+    let work = Fixture::new();
+    let entry = work.file("wide.srp", &format!("{}🪷", " ".repeat(87)));
+
+    let human = work.invoke("verify", &entry, false);
+    let rendered = stderr(&human);
+    assert_eq!(human.status.code(), Some(1), "{rendered}");
+    assert!(rendered.contains("wide.srp:1:88"), "{rendered}");
+    assert!(
+        rendered
+            .lines()
+            .any(|row| row.contains(" | ...") && row.ends_with('🪷')),
+        "highlighted glyph missing from the source excerpt: {rendered}"
+    );
+    assert!(
+        rendered.lines().any(|row| row.ends_with("^^")),
+        "{rendered}"
+    );
+
+    let machine = work.invoke("verify", &entry, true);
+    let record = stderr(&machine);
+    assert_eq!(machine.status.code(), Some(1), "{record}");
+    assert!(
+        record.contains("\"span\":[87,91],\"start\":{\"line\":1,\"column\":88},\"end\":{\"line\":1,\"column\":89}"),
+        "{record}"
+    );
+}
