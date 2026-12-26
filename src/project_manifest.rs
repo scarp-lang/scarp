@@ -314,11 +314,20 @@ pub fn parse(source: &str) -> Result<Manifest, String> {
         *field = Some((parser.quoted()?, value_offset));
     }
     let closing = parser.expect(Kind::Close, "expected '}' after the project fields")?;
-    parser.expect(Kind::End, "expected end of manifest after the project block")?;
-    let (version, version_offset) =
-        version.ok_or_else(|| parser.lexer.error(closing, "missing required 'version' field"))?;
-    let (entry, entry_offset) =
-        entry.ok_or_else(|| parser.lexer.error(closing, "missing required 'entry' field"))?;
+    parser.expect(
+        Kind::End,
+        "expected end of manifest after the project block",
+    )?;
+    let (version, version_offset) = version.ok_or_else(|| {
+        parser
+            .lexer
+            .error(closing, "missing required 'version' field")
+    })?;
+    let (entry, entry_offset) = entry.ok_or_else(|| {
+        parser
+            .lexer
+            .error(closing, "missing required 'entry' field")
+    })?;
     let (kind, kind_offset) =
         kind.ok_or_else(|| parser.lexer.error(closing, "missing required 'type' field"))?;
     if !valid_version(&version) {
