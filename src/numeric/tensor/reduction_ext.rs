@@ -122,19 +122,15 @@ pub(crate) fn reduce_axis_with_budget(
         for inner_index in 0..inner {
             let first = outer_index * extent * inner + inner_index;
             let value = match operation {
-                TensorReduction::Maximum => {
-                    let mut best = input.cells()[first].get();
-                    for offset in 1..extent {
-                        best = best.max(input.cells()[first + offset * inner].get());
-                    }
-                    best
-                }
-                TensorReduction::Minimum => {
-                    let mut best = input.cells()[first].get();
-                    for offset in 1..extent {
-                        best = best.min(input.cells()[first + offset * inner].get());
-                    }
-                    best
+                TensorReduction::Maximum | TensorReduction::Minimum => {
+                    let selected = extreme_index(
+                        input,
+                        first,
+                        inner,
+                        extent,
+                        operation == TensorReduction::Maximum,
+                    );
+                    input.cells()[selected].get()
                 }
                 TensorReduction::L1Norm => {
                     let terms = (0..extent)
@@ -150,6 +146,34 @@ pub(crate) fn reduce_axis_with_budget(
         }
     }
     finish(output, shape)
+}
+
+// Choose the same source cell in both passes. Strict comparison preserves
+// the first occurrence of every tie, including the sign bit of signed zero.
+fn extreme_index(
+    input: &NumericTensor,
+    first: usize,
+    inner: usize,
+    extent: usize,
+    maximum: bool,
+) -> usize {
+    let cells = input.cells();
+    let mut selected = first;
+    let mut best = cells[first].get();
+    for offset in 1..extent {
+        let index = first + offset * inner;
+        let candidate = cells[index].get();
+        let better = if maximum {
+            candidate > best
+        } else {
+            candidate < best
+        };
+        if better {
+            best = candidate;
+            selected = index;
+        }
+    }
+    selected
 }
 
 fn l2_components(
@@ -279,21 +303,14 @@ pub(crate) fn reduce_axis_backward_with_budget(
             let first = outer_index * extent * inner + inner_index;
             match operation {
                 TensorReduction::Maximum | TensorReduction::Minimum => {
-                    let mut selected = 0;
-                    let mut best = input.cells()[first].get();
-                    for offset in 1..extent {
-                        let candidate = input.cells()[first + offset * inner].get();
-                        let better = match operation {
-                            TensorReduction::Maximum => candidate > best,
-                            TensorReduction::Minimum => candidate < best,
-                            _ => unreachable!(),
-                        };
-                        if better {
-                            best = candidate;
-                            selected = offset;
-                        }
-                    }
-                    gradient[first + selected * inner] = finite_number(g, Span::default())?;
+                    let selected = extreme_index(
+                        input,
+                        first,
+                        inner,
+                        extent,
+                        operation == TensorReduction::Maximum,
+                    );
+                    gradient[selected] = finite_number(g, Span::default())?;
                 }
                 TensorReduction::L1Norm => {
                     for offset in 0..extent {
