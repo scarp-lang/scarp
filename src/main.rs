@@ -485,7 +485,13 @@ fn show_help_topic(args: &[OsString], output: &mut impl Write, errors: &mut impl
             }
         },
         [group, topic] if group == "inspect" => return show_inspect_help(topic, output, errors),
-        [group, topic] if group == "project" && topic == "info" => PROJECT_HELP,
+        [group, topic] if group == "project" => {
+            if topic != "info" {
+                let message = cli_arguments::unknown_name("project topic", topic, &["info"]);
+                return file_usage_error(&message, PROJECT_HELP, errors, false);
+            }
+            PROJECT_HELP
+        }
         _ => return file_usage_error("invalid guide arguments", GUIDE_HELP, errors, false),
     };
     write_output(output.write_all(page.as_bytes()), errors)
@@ -549,7 +555,7 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             );
             return 2;
         }
-        [command] if command == "version" => {
+        [command] if command == "version" || command == "--version" || command == "-V" => {
             return write_output(
                 writeln!(output, "scarp {}", env!("CARGO_PKG_VERSION")),
                 errors,
@@ -558,12 +564,8 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         [command, flag] if command == "version" && (flag == "--help" || flag == "-h") => {
             return write_output(output.write_all(VERSION_HELP.as_bytes()), errors);
         }
-        [command, ..] if command == "version" => {
-            let _ = writeln!(
-                errors,
-                "error: unexpected version arguments\n\n{VERSION_HELP}"
-            );
-            return 2;
+        [command, ..] if command == "version" || command == "--version" || command == "-V" => {
+            return file_usage_error("unexpected version arguments", VERSION_HELP, errors, false);
         }
         [command] if command == "inspect" => {
             return write_output(output.write_all(INSPECT_HELP.as_bytes()), errors);
@@ -850,12 +852,7 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         [command, flag] if file_command(command) && (flag == "--help" || flag == "-h") => {
             return write_output(output.write_all(file_help(command).as_bytes()), errors);
         }
-        [flag] if flag == "--version" || flag == "-V" => {
-            return write_output(
-                writeln!(output, "scarp {}", env!("CARGO_PKG_VERSION")),
-                errors,
-            );
-        }
+
         _ => {}
     }
     if help_page(&args[0], COMMAND_HELP).is_none() {
