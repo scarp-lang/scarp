@@ -385,3 +385,66 @@ fn typed_option_helper_can_output_and_return_no_value_only_when_selected() {
     "#;
     assert_eq!(run(source), "9\n9 is greater than 7.\n");
 }
+
+#[test]
+fn malformed_conditional_result_closers_point_to_the_exact_branch_opening() {
+    let cases = [
+        ("bind value = if true { 7 } else { 9", "", None),
+        ("bind value = if true { 7 } else { 9 ];", "]", None),
+        (
+            "bind value = if true { 7 } else { 9; };",
+            ";",
+            Some("remove ';' after the conditional result expression"),
+        ),
+        (
+            "bind value = if true { if false { 7 } else { \"क\" ]; } else { \"ख\" };",
+            "]",
+            None,
+        ),
+    ];
+    for (source, unexpected, wanted_help) in cases {
+        let diagnostic = scarp::parse(source).unwrap_err();
+        let (start, end) = (diagnostic.span.start, diagnostic.span.end);
+        assert_eq!(diagnostic.kind, Kind::UnexpectedToken, "{source}");
+        let primary = if unexpected.is_empty() {
+            source.len()
+        } else {
+            source.find(unexpected).unwrap()
+        };
+        assert_eq!(
+            (start, end),
+            (primary, primary + unexpected.len()),
+            "{source}"
+        );
+        let opening = source[..start].rfind('{').unwrap();
+        assert_eq!(diagnostic.related.len(), 1, "{source}");
+        assert_eq!(
+            diagnostic.related[0].span,
+            scarp::diagnostics::Span::new(opening, opening + 1)
+        );
+        if let Some(help) = wanted_help {
+            assert_eq!(diagnostic.help.as_deref(), Some(help), "{source}");
+        }
+    }
+}
+
+#[test]
+fn valid_conditional_result_and_non_closing_diagnostics_retain_their_behavior() {
+    let valid = "bind value = if true { 7 } elif false { 8 } else { (9) };";
+    assert!(scarp::parse(valid).is_ok());
+    let missing_call_closer = "bind value = if true { 7 } else { f(9 };";
+    let diagnostic = scarp::parse(missing_call_closer).unwrap_err();
+    assert!(diagnostic.message.contains("after a call argument"));
+    assert!(diagnostic
+        .help
+        .as_deref()
+        .unwrap()
+        .contains("close the call with ')'"));
+    assert!(diagnostic.related.is_empty());
+    let no_value = "bind value = if true { 7 } else { print(9); };";
+    let diagnostic = scarp::parse(no_value).unwrap_err();
+    assert!(diagnostic
+        .message
+        .contains("cannot be a conditional result"));
+    assert!(diagnostic.related.is_empty());
+}

@@ -226,3 +226,37 @@ fn half_open_multiline_primary_and_unicode_related_agree_across_formats() {
     );
     assert!(!json.contains("// é🌍"), "{json}");
 }
+
+#[test]
+fn imported_json_locations_preserve_crlf_and_utf8_at_a_position_checkpoint() {
+    let mut loader = MemorySourceLoader::new();
+    loader
+        .insert("main.srp", "import \"lib.srp\" as lib;")
+        .unwrap();
+    // The 4096-byte checkpoint lands inside the four-byte lotus and is
+    // advanced to byte 4098, immediately before the CRLF.
+    let child = format!("//{}🪷\r\n// é\r\npub bind answer=42;", "a".repeat(4092));
+    loader.insert("lib.srp", &child).unwrap();
+    let program =
+        modules::compile_with_loader("main.srp", &loader, ModuleLimits::default()).unwrap();
+    let base = program.sources().files()[1].range().start;
+    let local = |start, end| Span::new(base + start, base + end);
+    let diagnostic = ModuleDiagnostic {
+        diagnostic: Diagnostic::new(K::TypeMismatch, local(4094, 4105), "crosses checkpoint")
+            .with_related(local(4100, 4100), "after CRLF")
+            .with_related(local(4099, 4099), "inside CRLF")
+            .with_related(local(4096, 4098), "inside scalar"),
+        sources: program.sources().clone(),
+    };
+    let mut out = Vec::new();
+    diagnostic.write_json(&mut out).unwrap();
+    let record = String::from_utf8(out).unwrap();
+    for expected in [
+        "\"primary\":{\"path\":\"lib.srp\",\"span\":[4094,4105],\"start\":{\"line\":1,\"column\":4095},\"end\":{\"line\":2,\"column\":5}}",
+        "{\"message\":\"after CRLF\",\"location\":{\"path\":\"lib.srp\",\"span\":[4100,4100],\"start\":{\"line\":2,\"column\":1},\"end\":{\"line\":2,\"column\":1}}}",
+        "{\"message\":\"inside CRLF\",\"location\":{\"path\":\"lib.srp\",\"span\":[4099,4099],\"start\":{\"line\":1,\"column\":4097},\"end\":{\"line\":1,\"column\":4097}}}",
+        "{\"message\":\"inside scalar\",\"location\":null}",
+    ] {
+        assert!(record.contains(expected), "missing {expected}: {record}");
+    }
+}

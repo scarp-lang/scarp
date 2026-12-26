@@ -2671,7 +2671,7 @@ impl Parser<'_> {
         nodes: &mut Vec<ExpressionNode>,
         depth: usize,
     ) -> Result<(usize, usize), ParseError> {
-        self.punctuation(TokenKind::LeftBrace, "'{' before conditional result")?;
+        let opening = self.punctuation(TokenKind::LeftBrace, "'{' before conditional result")?;
         // Output is a statement, not a value. Recognize its call-shaped
         // spelling here so the diagnostic names the actual offending keyword.
         if let Some(Token {
@@ -2700,7 +2700,17 @@ impl Parser<'_> {
             .punctuation(
                 TokenKind::RightBrace,
                 "'}' after one conditional result expression",
-            )?
+            )
+            .map_err(|mut error| {
+                if self.at(&TokenKind::Semicolon) {
+                    error = error.with_help("remove ';' after the conditional result expression");
+                }
+                error.0.related.push(crate::diagnostics::RelatedDiagnostic {
+                    span: opening,
+                    message: "the conditional result branch starts here".into(),
+                });
+                error
+            })?
             .end;
         Ok((result, end))
     }
