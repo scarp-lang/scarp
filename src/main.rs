@@ -593,25 +593,32 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         let mut json = false;
         let mut directory = None;
         let mut separator = false;
-        let mut invalid = false;
         for arg in args.iter().skip(2) {
             if !separator && arg == "--" {
                 separator = true;
             } else if !separator && arg == "--json" {
                 if json {
-                    invalid = true;
+                    return file_usage_error(
+                        "--json cannot be repeated",
+                        PROJECT_HELP,
+                        errors,
+                        false,
+                    );
                 }
                 json = true;
-            } else if (!separator && arg.to_string_lossy().starts_with('-')) || directory.is_some()
-            {
-                invalid = true;
+            } else if !separator && arg.to_string_lossy().starts_with('-') {
+                let message = cli_arguments::unknown_flag(arg, &["--json"]);
+                return file_usage_error(&message, PROJECT_HELP, errors, false);
+            } else if directory.is_some() {
+                return file_usage_error(
+                    "only one project directory is accepted",
+                    PROJECT_HELP,
+                    errors,
+                    false,
+                );
             } else {
                 directory = Some(Path::new(arg));
             }
-        }
-        if invalid {
-            let _ = writeln!(errors, "error: expected at most one project directory and a single --json flag\n\n{PROJECT_HELP}");
-            return 2;
         }
         let directory = directory.unwrap_or(Path::new("."));
         return match project::info(directory) {
@@ -631,14 +638,18 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         let mut filter: Option<String> = None;
         let mut separator = false;
         let mut directory = None;
-        let mut invalid = false;
         let mut arguments = args.iter().skip(1);
         while let Some(arg) = arguments.next() {
             if !separator && arg == "--" {
                 separator = true;
             } else if !separator && (arg == "--json" || arg == "--json=v2") {
                 if json.is_some() {
-                    invalid = true;
+                    return file_usage_error(
+                        "--json and --json=v2 cannot be repeated or combined",
+                        TEST_HELP,
+                        errors,
+                        false,
+                    );
                 }
                 json = Some(if arg == "--json" {
                     JsonVersion::V1
@@ -647,37 +658,70 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                 });
             } else if !separator && arg == "--list" {
                 if list_only {
-                    invalid = true;
+                    return file_usage_error("--list cannot be repeated", TEST_HELP, errors, false);
                 }
                 list_only = true;
             } else if !separator && arg == "--require-tests" {
                 if require_tests {
-                    invalid = true;
+                    return file_usage_error(
+                        "--require-tests cannot be repeated",
+                        TEST_HELP,
+                        errors,
+                        false,
+                    );
                 }
                 require_tests = true;
             } else if !separator && arg == "--filter" {
                 if filter.is_some() {
-                    invalid = true;
+                    return file_usage_error(
+                        "--filter cannot be repeated",
+                        TEST_HELP,
+                        errors,
+                        false,
+                    );
                 }
-                match arguments.next().and_then(|value| value.to_str()) {
-                    Some(value) if project_tests::valid_filter(value) => {
-                        filter = Some(value.to_owned());
-                    }
-                    _ => invalid = true,
+                let Some(value) = arguments
+                    .next()
+                    .filter(|value| !value.to_string_lossy().starts_with('-'))
+                else {
+                    return file_usage_error(
+                        "--filter requires a filename substring",
+                        TEST_HELP,
+                        errors,
+                        false,
+                    );
+                };
+                let Some(value) = value
+                    .to_str()
+                    .filter(|value| project_tests::valid_filter(value))
+                else {
+                    return file_usage_error("--filter must be a valid UTF-8 filename substring (1–128 bytes, without separators or control characters)", TEST_HELP, errors, false);
+                };
+                filter = Some(value.to_owned());
+            } else if !separator && arg.to_string_lossy().starts_with('-') {
+                if arg.to_string_lossy().starts_with("--json=") {
+                    return file_usage_error(
+                        "expected --json or --json=v2",
+                        TEST_HELP,
+                        errors,
+                        false,
+                    );
                 }
-            } else if (!separator && arg.to_string_lossy().starts_with('-')) || directory.is_some()
-            {
-                invalid = true;
+                let message = cli_arguments::unknown_flag(
+                    arg,
+                    &["--json", "--list", "--require-tests", "--filter"],
+                );
+                return file_usage_error(&message, TEST_HELP, errors, false);
+            } else if directory.is_some() {
+                return file_usage_error(
+                    "only one project directory is accepted",
+                    TEST_HELP,
+                    errors,
+                    false,
+                );
             } else {
                 directory = Some(Path::new(arg));
             }
-        }
-        if invalid {
-            let _ = writeln!(
-                errors,
-                "error: expected at most one project directory and optional test flags\n\n{TEST_HELP}"
-            );
-            return 2;
         }
         return project_tests::run(
             directory.unwrap_or(Path::new(".")),
