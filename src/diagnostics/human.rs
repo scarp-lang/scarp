@@ -71,14 +71,17 @@ fn viewport(line: &str, mark0: usize, mark1: usize) -> (String, usize, usize) {
     let mut cells = 0;
     let mut from = 0;
     let mut to = 0;
+    let mut first_width = 0;
     for (byte, ch) in line.char_indices() {
+        let width = glyph_width(ch, cells);
         if byte == mark0 {
             from = cells;
+            first_width = width;
         }
         if byte == mark1 {
             to = cells;
         }
-        cells += glyph_width(ch, cells);
+        cells += width;
     }
     if mark0 == line.len() {
         from = cells;
@@ -87,8 +90,11 @@ fn viewport(line: &str, mark0: usize, mark1: usize) -> (String, usize, usize) {
         to = cells;
     }
 
-    let left = if from >= VIEW {
-        (from - 24).min(cells.saturating_sub(VIEW))
+    // Recenter when the first glyph would otherwise straddle the right edge.
+    // The drawing pass skips partial glyphs, so an in-bounds start alone
+    // does not ensure the highlighted character will be visible.
+    let left = if from >= VIEW || from + first_width > VIEW {
+        from.saturating_sub(24).min(cells.saturating_sub(VIEW))
     } else {
         0
     };
@@ -223,6 +229,18 @@ mod tests {
         assert!(output.contains("MARK"));
         assert!(output.contains("^^^^"));
         assert!(output.lines().all(|row| row.chars().count() < 110));
+    }
+
+    #[test]
+    fn viewport_keeps_entire_highlighted_wide_or_escaped_glyph() {
+        for (glyph, rendered, width) in [('界', "界", 2), ('\u{1b}', "\\u{1b}", 6)] {
+            let start = VIEW - 1;
+            let line = format!("{}{glyph}suffix", "a".repeat(start));
+            let (shown, indent, caret_width) = viewport(&line, start, start + glyph.len_utf8());
+            assert!(shown.starts_with("..."), "{shown}");
+            assert_eq!(&shown[indent..indent + rendered.len()], rendered);
+            assert_eq!(caret_width, width);
+        }
     }
 
     #[test]
