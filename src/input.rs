@@ -152,7 +152,7 @@ pub(crate) fn unavailable(span: Span) -> Diagnostic {
         span,
         "read_line requires an explicit input reader; this execution mode has none",
     )
-    .with_help("use run_with_input / execute_with_input, redirect stdin to scarp exec, or explicitly enable --interactive for terminal input; check never reads stdin")
+    .with_help("use scarp exec, supply redirected stdin or --input-file PATH, pass --interactive to scarp run or scarp launch for terminal input, or use run_with_input / execute_with_input; check never reads stdin")
 }
 
 pub(crate) fn prompt_unavailable(span: Span) -> Diagnostic {
@@ -162,7 +162,7 @@ pub(crate) fn prompt_unavailable(span: Span) -> Diagnostic {
         "interactive input prompts require an explicit reader and prompt writer",
     )
     .with_help(
-        "enable --interactive on scarp exec/run, or use an explicit interactive Rust host API",
+        "use scarp exec (interactive by default), pass --interactive to scarp run or scarp launch, or use an explicit interactive Rust host API",
     )
 }
 

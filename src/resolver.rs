@@ -964,10 +964,7 @@ impl<'a> Resolver<'a> {
                                 }
                             ),
                         )
-                        .with_related(
-                            declaration,
-                            format!("function declares result type {expected} here"),
-                        );
+                        .with_related(declaration, crate::diagnostics::RETURN_FUNCTION_NOTE);
                         if let Some(value) = &value {
                             error = error.with_related(
                                 value.syntax.nodes()[value.syntax.root()].span,
@@ -1100,7 +1097,7 @@ impl<'a> Resolver<'a> {
                             marker,
                             format!("enclosing funcra must return option or result, found {outer}"),
                         )
-                        .with_related(*declared, "the result type is declared here")
+                        .with_related(*declared, crate::diagnostics::RETURN_FUNCTION_NOTE)
                     })?;
                     let (success_tag, failure_tag) = if input.name().starts_with("option<")
                         && output.name().starts_with("option<")
@@ -1117,7 +1114,7 @@ impl<'a> Resolver<'a> {
                             marker,
                             format!("cannot propagate {} from a funcra returning {outer}", value.kind),
                         )
-                        .with_related(*declared, "the enclosing result type is declared here")
+                        .with_related(*declared, crate::diagnostics::RETURN_FUNCTION_NOTE)
                         .with_help("use option-to-option propagation or result-to-result with an identical error type"));
                     };
                     let success = input.cases()[success_tag].1.as_ref().expect("payload case");

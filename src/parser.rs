@@ -34,16 +34,22 @@ pub(crate) const MAX_TYPE_PARAMETERS: usize = 64;
 
 /// Parse a token stream. An omitted EOF token is treated as the end of input.
 pub fn parse(tokens: &[Token]) -> Result<Program, Diagnostic> {
-    Parser {
-        tokens,
-        cursor: 0,
-        pending: VecDeque::new(),
-        type_end: 0,
-        builtin_variants: BTreeMap::new(),
-        type_parameters: Vec::new(),
+    Parser::new(tokens).program().map_err(|error| *error.0)
+}
+
+/// Recover a result annotation on demand, without adding source bookkeeping
+/// to the public AST or to the syntax cache.
+pub(crate) fn result_annotation(source: &str, name: Span) -> Option<Span> {
+    let tokens = crate::lexer::lex(source).ok()?;
+    let name_index = tokens
+        .binary_search_by_key(&name.start, |token| token.span.start)
+        .ok()?;
+    if tokens[name_index].span != name {
+        return None;
     }
-    .program()
-    .map_err(|error| *error.0)
+    let start = name_index.checked_sub(1)?;
+    let signature = Parser::new(&tokens[start..]).function_signature().ok()?;
+    (signature.name_span == name).then_some(signature.result_span)
 }
 
 const GENERIC_SYNTAX_HELP: &str = r#"use print("text"); or print(1 + 2);"#;
@@ -94,7 +100,79 @@ struct Parser<'a> {
     type_parameters: Vec<(GenericParameter, SourceType)>,
 }
 
-impl Parser<'_> {
+/// The grammar is shared across all these sites. Reporting each site
+/// explicitly keeps the diagnostic accurate and avoids rewriting the
+/// misspelled type name as a side effect of rewording an error.
+#[derive(Clone, Copy)]
+enum TypeSite {
+    Binding,
+    Parameter,
+    Result,
+    RecordField,
+    VariantPayload,
+    VariantConstructor,
+    CompositeMember,
+    CallArgument,
+}
+
+impl TypeSite {
+    fn description(self) -> &'static str {
+        match self {
+            Self::Binding => "binding type",
+            Self::Parameter => "parameter type",
+            Self::Result => "result type",
+            Self::RecordField => "record field type",
+            Self::VariantPayload => "variant payload type",
+            Self::VariantConstructor => "variant constructor type",
+            Self::CompositeMember => "composite member type",
+            Self::CallArgument => "call type argument",
+        }
+    }
+
+    fn permits_unit(self) -> bool {
+        matches!(self, Self::Result)
+    }
+
+    fn diagnostic_kind(self) -> DiagnosticKind {
+        if matches!(self, Self::Binding) {
+            DiagnosticKind::UnexpectedToken
+        } else {
+            DiagnosticKind::FunctionDefinition
+        }
+    }
+
+    fn suggestion(self) -> &'static str {
+        match self {
+            Self::Result => "use a result type such as integer, string, list<integer>, or unit",
+            Self::Parameter => "use a non-unit parameter type such as integer, string, or list<integer>",
+            Self::CallArgument => "supply a concrete type such as integer, decimal, or tuple<integer, string>",
+            Self::VariantConstructor => "use option<type> or result<value_type, error_type> with non-unit payloads",
+            _ => "use a value type such as integer, decimal, tuple<integer, string>, or list<integer>",
+        }
+    }
+}
+
+struct FunctionSignature {
+    name: String,
+    name_span: Span,
+    parameters: Vec<Parameter>,
+    result: SourceType,
+    result_span: Span,
+    pure: bool,
+}
+
+impl<'a> Parser<'a> {
+    fn new(tokens: &'a [Token]) -> Self {
+        Self {
+            tokens,
+            cursor: 0,
+            pending: VecDeque::new(),
+            type_end: 0,
+            builtin_variants: BTreeMap::new(),
+            type_parameters: Vec::new(),
+        }
+    }
+
     fn current(&self) -> Option<&Token> {
         self.pending
             .front()
@@ -131,6 +209,22 @@ impl Parser<'_> {
         }
         self.type_end = token.span.start + 1;
         Ok(Span::new(token.span.start, self.type_end))
+    }
+
+    // Type-closing tokens can be split from >> or >=. Preserve that logic
+    // and attach the opening '<' only if the existing closer rejects input.
+    fn close_type_context(
+        &mut self,
+        opening: Span,
+        context: &'static str,
+    ) -> Result<Span, ParseError> {
+        self.type_close().map_err(|mut error| {
+            error.0.related.push(crate::diagnostics::RelatedDiagnostic {
+                span: opening,
+                message: format!("this opens {context}"),
+            });
+            error.with_syntax_context(|| format!("close {context} with '>'"))
+        })
     }
 
     fn expected(&self, expected: &str) -> ParseError {
@@ -406,7 +500,7 @@ impl Parser<'_> {
                 .ok_or_else(|| self.expected("a field type"))?
                 .span
                 .start;
-            let kind = self.value_type(false)?;
+            let kind = self.value_type(TypeSite::RecordField)?;
             fields.push((
                 field,
                 field_span,
@@ -989,13 +1083,11 @@ impl Parser<'_> {
             let span = self
                 .current()
                 .map_or_else(Span::default, |token| token.span);
-            let kind = self.value_type(false).map_err(|mut error| {
+            let kind = self.value_type(TypeSite::Binding).map_err(|mut error| {
+                // Keep the legacy binding diagnostic category for errors
+                // in a nested type as well as in the outer annotation.
                 if error.0.kind == DiagnosticKind::FunctionDefinition {
                     error.0.kind = DiagnosticKind::UnexpectedToken;
-                    error.0.message = error.0.message.replace("parameter", "binding");
-                    return error.with_help(
-                        "use a value type such as integer, decimal, tuple<integer, string>, or list<integer>",
-                    );
                 }
                 error.with_syntax_context(|| format!("use {keyword} name: type = expression;"))
             })?;
@@ -1091,7 +1183,7 @@ impl Parser<'_> {
         let name_span = token.span;
         self.advance();
         let index = if self.at(&TokenKind::LeftBracket) {
-            self.advance();
+            let opening = self.punctuation(TokenKind::LeftBracket, "'['")?;
             let expression = self.expression()?;
             // Preserve literal provenance even after module constant folding.
             let mut literal = expression.root();
@@ -1111,7 +1203,12 @@ impl Parser<'_> {
                 )
                 .with_help("use tuple[0] = value; computed indices are not supported"));
             }
-            self.punctuation(TokenKind::RightBracket, "']' after tuple index")?;
+            self.close_delimiter(
+                TokenKind::RightBracket,
+                "']' after tuple index",
+                opening,
+                "the tuple assignment index",
+            )?;
             Some(expression)
         } else {
             None
@@ -1159,6 +1256,32 @@ impl Parser<'_> {
         self.current().is_some_and(|token| &token.kind == kind)
     }
 
+    // Keep delimiter context private to the parser. Preserve the primary
+    // range and any specific mismatched-delimiter repair from punctuation.
+    fn close_delimiter(
+        &mut self,
+        kind: TokenKind,
+        label: &str,
+        opening: Span,
+        context: &'static str,
+    ) -> Result<Span, ParseError> {
+        self.punctuation(kind, label)
+            .map_err(|error| Self::with_delimiter_context(error, opening, context))
+    }
+
+    #[cold]
+    fn with_delimiter_context(
+        mut error: ParseError,
+        opening: Span,
+        context: &'static str,
+    ) -> ParseError {
+        error.0.related.push(crate::diagnostics::RelatedDiagnostic {
+            span: opening,
+            message: format!("this opens {context}"),
+        });
+        error.with_syntax_context(|| format!("close {context} with its matching delimiter"))
+    }
+
     fn expression(&mut self) -> Result<Expression, ParseError> {
         let mut nodes = Vec::new();
         let root = self.logical_or(&mut nodes, 0)?;
@@ -1179,14 +1302,14 @@ impl Parser<'_> {
         }
     }
 
-    fn value_type(&mut self, result: bool) -> Result<SourceType, ParseError> {
+    fn value_type(&mut self, site: TypeSite) -> Result<SourceType, ParseError> {
         let mut remaining = MAX_SOURCE_TYPE_NODES;
-        self.source_type(result, 0, &mut remaining, false)
+        self.source_type(site, 0, &mut remaining, false)
     }
 
     fn source_type(
         &mut self,
-        result: bool,
+        site: TypeSite,
         depth: usize,
         remaining: &mut usize,
         inside_array: bool,
@@ -1218,11 +1341,11 @@ impl Parser<'_> {
             return self.tensor_type(span, remaining);
         }
         if name == "map" {
-            self.punctuation(TokenKind::Less, "'<' after map")?;
-            let key = self.source_type(false, depth + 1, remaining, inside_array)?;
+            let type_opening = self.punctuation(TokenKind::Less, "'<' after map")?;
+            let key = self.source_type(TypeSite::CompositeMember, depth + 1, remaining, inside_array)?;
             self.punctuation(TokenKind::Comma, "',' separating map key and value types")?;
-            let value = self.source_type(false, depth + 1, remaining, inside_array)?;
-            let end = self.type_close()?.end;
+            let value = self.source_type(TypeSite::CompositeMember, depth + 1, remaining, inside_array)?;
+            let end = self.close_type_context(type_opening, "the map type")?.end;
             return SourceType::map(key, value).ok_or_else(|| {
                 ParseError::new(
                     DiagnosticKind::MapLimit,
@@ -1232,9 +1355,9 @@ impl Parser<'_> {
             });
         }
         if name == "list" {
-            self.punctuation(TokenKind::Less, "'<' after list")?;
-            let element = self.source_type(false, depth + 1, remaining, inside_array)?;
-            let end = self.type_close()?.end;
+            let type_opening = self.punctuation(TokenKind::Less, "'<' after list")?;
+            let element = self.source_type(TypeSite::CompositeMember, depth + 1, remaining, inside_array)?;
+            let end = self.close_type_context(type_opening, "the list type")?.end;
             return SourceType::list(element).ok_or_else(|| {
                 ParseError::new(
                     DiagnosticKind::ListLimit,
@@ -1244,11 +1367,11 @@ impl Parser<'_> {
             });
         }
         if name == "array" {
-            self.punctuation(TokenKind::Less, "'<' after array")?;
-            let element = self.source_type(false, depth + 1, remaining, true)?;
+            let type_opening = self.punctuation(TokenKind::Less, "'<' after array")?;
+            let element = self.source_type(TypeSite::CompositeMember, depth + 1, remaining, true)?;
             self.punctuation(TokenKind::Comma, "',' before the array length")?;
             let length = self.array_length()?;
-            let end = self.type_close()?.end;
+            let end = self.close_type_context(type_opening, "the array type")?.end;
             return SourceType::array(element, length).ok_or_else(|| {
                 ParseError::new(
                     DiagnosticKind::ArrayLimit,
@@ -1258,7 +1381,7 @@ impl Parser<'_> {
             });
         }
         if name == "tuple" {
-            self.punctuation(TokenKind::Less, "'<' after tuple")?;
+            let type_opening = self.punctuation(TokenKind::Less, "'<' after tuple")?;
             let mut elements = Vec::new();
             loop {
                 if elements.len() >= MAX_TUPLE_ARITY {
@@ -1268,7 +1391,7 @@ impl Parser<'_> {
                         "tuple type arity exceeds 32",
                     ));
                 }
-                elements.push(self.source_type(false, depth + 1, remaining, inside_array)?);
+                elements.push(self.source_type(TypeSite::CompositeMember, depth + 1, remaining, inside_array)?);
                 if !self.at(&TokenKind::Comma) {
                     break;
                 }
@@ -1277,7 +1400,7 @@ impl Parser<'_> {
                     break;
                 }
             }
-            let end = self.type_close()?.end;
+            let end = self.close_type_context(type_opening, "the tuple type")?.end;
             let limit = if elements.iter().any(SourceType::contains_array) {
                 DiagnosticKind::ArrayLimit
             } else {
@@ -1308,12 +1431,24 @@ impl Parser<'_> {
             return Ok(parameter.clone());
         }
         if let Some(kind) =
-            ValueType::from_name(&name).filter(|kind| result || *kind != ValueType::Unit)
+            ValueType::from_name(&name).filter(|kind| site.permits_unit() || *kind != ValueType::Unit)
         {
             return Ok(kind.into());
         }
-        if !self.type_parameters.is_empty() && name != "unit" && name != "funcra" && name != "pure"
-        {
+        if name == "unit" {
+            let guidance = if matches!(site, TypeSite::VariantPayload) {
+                "omit the payload parentheses for a variant case without a value"
+            } else {
+                "use unit only as a function result, or choose a value type here"
+            };
+            return Err(ParseError::new(
+                site.diagnostic_kind(),
+                span,
+                format!("unit is not valid as a {}", site.description()),
+            )
+            .with_help(guidance));
+        }
+        if !self.type_parameters.is_empty() && name != "funcra" && name != "pure" {
             return Err(ParseError::new(
                 DiagnosticKind::GenericDefinition,
                 span,
@@ -1328,16 +1463,11 @@ impl Parser<'_> {
                 "function types and first-class functions are not supported yet",
             )),
             _ => Err(ParseError::new(
-                DiagnosticKind::FunctionDefinition,
+                site.diagnostic_kind(),
                 span,
-                format!(
-                    "invalid {} type {name:?}",
-                    if result { "result" } else { "parameter" }
-                ),
+                format!("invalid {} {name:?}", site.description()),
             )
-            .with_help(
-                "use integer, float, bigint, decimal, vector, integers, tile, boolean, string, or unit for a result",
-            )),
+            .with_help(site.suggestion())),
         }
     }
 
@@ -1359,19 +1489,19 @@ impl Parser<'_> {
                 "parameterized type nesting exceeds 32 levels",
             ));
         }
-        self.punctuation(TokenKind::Less, "'<' after the type constructor")?;
+        let type_opening = self.punctuation(TokenKind::Less, "'<' after the type constructor")?;
         let first_span = self
             .current()
             .ok_or_else(|| self.expected("the first type argument"))?
             .span;
-        let first = self.source_type(false, depth + 1, remaining, inside_array)?;
+        let first = self.source_type(TypeSite::CompositeMember, depth + 1, remaining, inside_array)?;
         let second = if family == "result" {
             self.punctuation(TokenKind::Comma, "',' between result type arguments")?;
-            Some(self.source_type(false, depth + 1, remaining, inside_array)?)
+            Some(self.source_type(TypeSite::CompositeMember, depth + 1, remaining, inside_array)?)
         } else {
             None
         };
-        let end = self.type_close()?.end;
+        let end = self.close_type_context(type_opening, "the option or result type")?.end;
         if first == ValueType::Unit || second.as_ref().is_some_and(|ty| ty == &ValueType::Unit) {
             return Err(ParseError::new(
                 DiagnosticKind::VariantDefinition,
@@ -1474,10 +1604,11 @@ impl Parser<'_> {
                 self.advance();
             }
         }
-        if !self
-            .current()
-            .is_some_and(|token| is_type_close(&token.kind))
-        {
+        // A complete length followed by EOF belongs to the enclosing
+        // type's missing-'>' diagnostic, not to the length diagnostic.
+        if self.current().is_some_and(|token| {
+            token.kind != TokenKind::Eof && !is_type_close(&token.kind)
+        }) {
             return Err(self.array_length_error(Some(span)));
         }
         length
@@ -1490,7 +1621,7 @@ impl Parser<'_> {
         opening: Span,
         remaining: &mut usize,
     ) -> Result<SourceType, ParseError> {
-        self.punctuation(TokenKind::Less, "'<' before tensor type")?;
+        let type_opening = self.punctuation(TokenKind::Less, "'<' before tensor type")?;
         let (element, span) = self.identifier()?;
         if element != "float" {
             return Err(ParseError::new(
@@ -1536,7 +1667,7 @@ impl Parser<'_> {
             rank += 1;
             self.advance();
         }
-        let end = self.type_close()?.end;
+        let end = self.close_type_context(type_opening, "the tensor type")?.end;
         SourceType::tensor(&shape[..rank]).ok_or_else(|| {
             ParseError::new(
                 DiagnosticKind::TensorShape,
@@ -1578,7 +1709,7 @@ impl Parser<'_> {
     }
 
     fn generic_parameters(&mut self) -> Result<(), ParseError> {
-        self.advance(); // '<'
+        let opening = self.punctuation(TokenKind::Less, "'<' before type parameters")?;
         loop {
             let (name, span) = self.identifier()?;
             if self.type_parameters.len() == MAX_TYPE_PARAMETERS {
@@ -1660,12 +1791,11 @@ impl Parser<'_> {
                 break;
             }
         }
-        self.type_close()?;
+        self.close_type_context(opening, "the function type parameters")?;
         Ok(())
     }
 
-    fn function(&mut self) -> Result<FunctionDeclaration, ParseError> {
-        let start = self.current().unwrap().span.start;
+    fn function_signature(&mut self) -> Result<FunctionSignature, ParseError> {
         let pure = self.keyword("pure");
         if pure {
             self.advance();
@@ -1678,12 +1808,17 @@ impl Parser<'_> {
         if self.at(&TokenKind::Less) {
             self.generic_parameters()?;
         }
-        self.punctuation(TokenKind::LeftParen, "'('")?;
+        let opening = self.punctuation(TokenKind::LeftParen, "'('")?;
         let mut parameters = Vec::new();
         while !self.at(&TokenKind::RightParen) {
+            self.require_delimited_continuation(
+                opening,
+                "the function parameter list",
+                "')' to close the parameter list",
+            )?;
             let (name, span) = self.identifier()?;
             self.punctuation(TokenKind::Colon, "':' before the parameter type")?;
-            let kind = self.value_type(false)?;
+            let kind = self.value_type(TypeSite::Parameter)?;
             let default = if self.at(&TokenKind::Equal) {
                 self.advance();
                 Some(self.expression()?)
@@ -1701,9 +1836,35 @@ impl Parser<'_> {
             }
             self.advance();
         }
-        self.punctuation(TokenKind::RightParen, "')'")?;
-        self.punctuation(TokenKind::Arrow, "'->' before the result type")?;
-        let result = self.value_type(true)?;
+        self.close_delimiter(
+            TokenKind::RightParen,
+            "')'",
+            opening,
+            "the function parameter list",
+        )?;
+        let arrow = self.punctuation(TokenKind::Arrow, "'->' before the result type")?;
+        let result_start = self.current().map_or(arrow.end, |token| token.span.start);
+        let result = self.value_type(TypeSite::Result)?;
+        Ok(FunctionSignature {
+            name,
+            name_span,
+            parameters,
+            result,
+            result_span: Span::new(result_start, self.type_end),
+            pure,
+        })
+    }
+
+    fn function(&mut self) -> Result<FunctionDeclaration, ParseError> {
+        let start = self.current().unwrap().span.start;
+        let FunctionSignature {
+            name,
+            name_span,
+            parameters,
+            result,
+            pure,
+            ..
+        } = self.function_signature()?;
         let mut contracts = Vec::new();
         while self.keyword("needs") || self.keyword("ensures") {
             let start = self.current().unwrap().span.start;
@@ -1742,7 +1903,7 @@ impl Parser<'_> {
             .span
             .start;
         self.advance();
-        self.punctuation(TokenKind::LeftParen, "'(' after assert")?;
+        let opening = self.punctuation(TokenKind::LeftParen, "'(' after assert")?;
         let condition = self.expression()?;
         let message = if self.at(&TokenKind::Comma) {
             self.advance();
@@ -1765,7 +1926,12 @@ impl Parser<'_> {
         } else {
             None
         };
-        self.punctuation(TokenKind::RightParen, "')' after assert")?;
+        self.close_delimiter(
+            TokenKind::RightParen,
+            "')' after assert",
+            opening,
+            "the assertion arguments",
+        )?;
         let end = self
             .punctuation(TokenKind::Semicolon, "';' after assert")?
             .end;
@@ -1789,7 +1955,7 @@ impl Parser<'_> {
         };
         let newline = name != "write" && name != "ewrite";
         self.advance();
-        self.punctuation(TokenKind::LeftParen, "'('")?;
+        let opening = self.punctuation(TokenKind::LeftParen, "'('")?;
         let mut arguments = Vec::new();
         // Keep ordinary one-argument line output free of list allocations.
         let mut first_argument = None;
@@ -1798,6 +1964,11 @@ impl Parser<'_> {
             Some(TokenKind::RightParen)
         ) {
             loop {
+                self.require_delimited_continuation(
+                    opening,
+                    "the output arguments",
+                    "')' to close the output arguments",
+                )?;
                 let direct_string = self.tokens.get(self.cursor + 1).is_some_and(|next| {
                     matches!(next.kind, TokenKind::Comma | TokenKind::RightParen)
                 });
@@ -1853,7 +2024,12 @@ impl Parser<'_> {
                 }
             }
         }
-        self.punctuation(TokenKind::RightParen, "')'")?;
+        self.close_delimiter(
+            TokenKind::RightParen,
+            "')'",
+            opening,
+            "the output arguments",
+        )?;
         let end = self.punctuation(TokenKind::Semicolon, "';'")?.end;
         let span = Span::new(start, end);
         if target == OutputTarget::Stdout && newline && arguments.is_empty() {
@@ -1917,7 +2093,7 @@ impl Parser<'_> {
             }
         }
         let otherwise = if self.keyword("else") {
-            self.advance();
+            self.consume_conditional_else()?;
             let (statements, span) = self.block(depth)?;
             end = span.end;
             statements
@@ -2130,6 +2306,25 @@ impl Parser<'_> {
         Ok(())
     }
 
+    // Public parse accepts token streams with or without an explicit EOF.
+    // Recognize either representation before trying to parse another item
+    // in a delimited list. Non-EOF errors stay with the item parser.
+    fn require_delimited_continuation(
+        &self,
+        opening: Span,
+        context: &'static str,
+        expected: &'static str,
+    ) -> Result<(), ParseError> {
+        if self.current().map_or(true, |token| token.kind == TokenKind::Eof) {
+            return Err(Self::with_delimiter_context(
+                self.expected(expected),
+                opening,
+                context,
+            ));
+        }
+        Ok(())
+    }
+
     fn postfix(
         &mut self,
         nodes: &mut Vec<ExpressionNode>,
@@ -2145,7 +2340,9 @@ impl Parser<'_> {
             self.expression_depth(depth, opening)?;
             self.advance();
             let index = self.logical_or(nodes, depth + 1)?;
-            let end = self.punctuation(TokenKind::RightBracket, "']'")?.end;
+            let end = self
+                .close_delimiter(TokenKind::RightBracket, "']'", opening, "the index")?
+                .end;
             let span = Span::new(nodes[vector].span.start, end);
             let mut literal = index;
             while let ExpressionKind::Group { expression } = nodes[literal].kind {
@@ -2232,6 +2429,11 @@ impl Parser<'_> {
         }
         let mut elements = Vec::new();
         while !self.at(&TokenKind::RightBracket) {
+            self.require_delimited_continuation(
+                opening,
+                "the vector literal",
+                "']' to close the vector literal",
+            )?;
             let element = self.logical_or(nodes, depth + 1)?;
             if elements.len() == MAX_VECTOR_LENGTH {
                 return Err(ParseError::new(
@@ -2246,7 +2448,9 @@ impl Parser<'_> {
             }
             self.advance();
         }
-        let end = self.punctuation(TokenKind::RightBracket, "']'")?.end;
+        let end = self
+            .close_delimiter(TokenKind::RightBracket, "']'", opening, "the vector literal")?
+            .end;
         Ok(push(
             nodes,
             if integers {
@@ -2268,7 +2472,12 @@ impl Parser<'_> {
     ) -> Result<usize, ParseError> {
         let elements = self.tensor_payload(nodes, depth + 1, &kind)?;
         let end = self
-            .punctuation(TokenKind::RightBracket, "']' after tensor literal")?
+            .close_delimiter(
+                TokenKind::RightBracket,
+                "']' after tensor literal",
+                opening,
+                "the tensor literal",
+            )?
             .end;
         Ok(push(
             nodes,
@@ -2346,7 +2555,7 @@ impl Parser<'_> {
         let empty_element_type = if self.at(&TokenKind::Less) {
             self.advance();
             let mut remaining = MAX_SOURCE_TYPE_NODES - 1;
-            let element = self.source_type(false, 1, &mut remaining, true)?;
+            let element = self.source_type(TypeSite::CompositeMember, 1, &mut remaining, true)?;
             self.type_close()?;
             Some(element)
         } else {
@@ -2356,6 +2565,11 @@ impl Parser<'_> {
                     .with_help("write a typed empty array such as [array: <integer>]"));
             }
             loop {
+                self.require_delimited_continuation(
+                    opening,
+                    "the array literal",
+                    "an array element or '<type>', then ']'",
+                )?;
                 if elements.len() == MAX_ARRAY_LENGTH {
                     return Err(ParseError::new(
                         DiagnosticKind::ArrayLimit,
@@ -2375,7 +2589,12 @@ impl Parser<'_> {
             None
         };
         let end = self
-            .punctuation(TokenKind::RightBracket, "']' after array literal")?
+            .close_delimiter(
+                TokenKind::RightBracket,
+                "']' after array literal",
+                opening,
+                "the array literal",
+            )?
             .end;
         Ok(push(
             nodes,
@@ -2397,7 +2616,7 @@ impl Parser<'_> {
         let empty_element_type = if self.at(&TokenKind::Less) {
             self.advance();
             let mut remaining = MAX_SOURCE_TYPE_NODES - 1;
-            let element = self.source_type(false, 1, &mut remaining, false)?;
+            let element = self.source_type(TypeSite::CompositeMember, 1, &mut remaining, false)?;
             self.type_close()?;
             Some(element)
         } else {
@@ -2407,6 +2626,11 @@ impl Parser<'_> {
                 ));
             }
             loop {
+                self.require_delimited_continuation(
+                    opening,
+                    "the list literal",
+                    "a list element or '<type>', then ']'",
+                )?;
                 if elements.len() == MAX_LIST_LENGTH {
                     return Err(ParseError::new(
                         DiagnosticKind::ListLimit,
@@ -2426,7 +2650,12 @@ impl Parser<'_> {
             None
         };
         let end = self
-            .punctuation(TokenKind::RightBracket, "']' after list literal")?
+            .close_delimiter(
+                TokenKind::RightBracket,
+                "']' after list literal",
+                opening,
+                "the list literal",
+            )?
             .end;
         Ok(push(
             nodes,
@@ -2448,9 +2677,9 @@ impl Parser<'_> {
         let empty_types = if self.at(&TokenKind::Less) {
             self.advance();
             let mut remaining = MAX_SOURCE_TYPE_NODES - 1;
-            let key = self.source_type(false, 1, &mut remaining, false)?;
+            let key = self.source_type(TypeSite::CompositeMember, 1, &mut remaining, false)?;
             self.punctuation(TokenKind::Comma, "',' between map key and value types")?;
-            let value = self.source_type(false, 1, &mut remaining, false)?;
+            let value = self.source_type(TypeSite::CompositeMember, 1, &mut remaining, false)?;
             self.type_close()?;
             Some((key, value))
         } else {
@@ -2460,6 +2689,11 @@ impl Parser<'_> {
                     .with_help("write [map: <integer, string>] for an empty map"));
             }
             loop {
+                self.require_delimited_continuation(
+                    opening,
+                    "the map literal",
+                    "a map entry or '<key, value>', then ']'",
+                )?;
                 if entries.len() == MAX_MAP_ENTRIES {
                     return Err(ParseError::new(
                         DiagnosticKind::MapLimit,
@@ -2482,7 +2716,12 @@ impl Parser<'_> {
             None
         };
         let end = self
-            .punctuation(TokenKind::RightBracket, "']' after map literal")?
+            .close_delimiter(
+                TokenKind::RightBracket,
+                "']' after map literal",
+                opening,
+                "the map literal",
+            )?
             .end;
         Ok(push(
             nodes,
@@ -2499,7 +2738,9 @@ impl Parser<'_> {
     fn call_type_arguments(
         &mut self,
     ) -> Result<std::sync::Arc<Vec<crate::ast::TypeAnnotation>>, ParseError> {
-        self.cursor += 3;
+        self.punctuation(TokenKind::Colon, "':' before call type arguments")?;
+        self.punctuation(TokenKind::Colon, "the second ':' before call type arguments")?;
+        let opening = self.punctuation(TokenKind::Less, "'<' before call type arguments")?;
         let mut types = Vec::new();
         let mut remaining = MAX_SOURCE_TYPE_NODES;
         loop {
@@ -2515,7 +2756,7 @@ impl Parser<'_> {
                     "a call can supply at most 64 type arguments",
                 ));
             }
-            let kind = self.source_type(false, 0, &mut remaining, false)?;
+            let kind = self.source_type(TypeSite::CallArgument, 0, &mut remaining, false)?;
             types.push(crate::ast::TypeAnnotation {
                 kind,
                 span: Span::new(start, self.type_end),
@@ -2528,7 +2769,7 @@ impl Parser<'_> {
                 break;
             }
         }
-        self.type_close()?;
+        self.close_type_context(opening, "the call type arguments")?;
         Ok(std::sync::Arc::new(types))
     }
 
@@ -2548,6 +2789,11 @@ impl Parser<'_> {
         self.expression_depth(depth, opening)?;
         let mut arguments = Vec::new();
         while !self.at(&TokenKind::RightParen) {
+            self.require_delimited_continuation(
+                opening,
+                "the call arguments",
+                "')' to close the call",
+            )?;
             let label = if matches!(
                 self.current().map(|token| &token.kind),
                 Some(TokenKind::Identifier(_))
@@ -2569,13 +2815,20 @@ impl Parser<'_> {
                 break;
             }
             if !self.at(&TokenKind::Comma) {
+                self.require_delimited_continuation(
+                    opening,
+                    "the call arguments",
+                    "')' to close the call",
+                )?;
                 return Err(self
                     .expected("',' or ')' after a call argument")
                     .with_help("separate call arguments with ',' and close the call with ')'"));
             }
             self.advance();
         }
-        let end = self.punctuation(TokenKind::RightParen, "')'")?.end;
+        let end = self
+            .close_delimiter(TokenKind::RightParen, "')'", opening, "the call arguments")?
+            .end;
         Ok(push(
             nodes,
             ExpressionKind::UserCall {
@@ -2654,7 +2907,7 @@ impl Parser<'_> {
                 .expected("'else' in a conditional expression")
                 .with_help("finish the conditional expression with else { expression }"));
         }
-        self.advance();
+        self.consume_conditional_else()?;
         let (otherwise, end) = self.conditional_result(nodes, depth)?;
         Ok(push(
             nodes,
@@ -2664,6 +2917,27 @@ impl Parser<'_> {
             },
             Span::new(opening.start, end),
         ))
+    }
+
+    fn consume_conditional_else(&mut self) -> Result<(), ParseError> {
+        let else_span = self.current().expect("current token is else").span;
+        self.advance();
+        if let Some(Token { kind: TokenKind::Identifier(name), span }) = self.current() {
+            if name == "if" {
+                let mut error = ParseError::new(
+                    DiagnosticKind::UnexpectedToken,
+                    *span,
+                    "use elif to continue a conditional instead of else if",
+                )
+                .with_help("replace else if with elif, or put a nested if inside else { ... }");
+                error.0.related.push(crate::diagnostics::RelatedDiagnostic {
+                    span: else_span,
+                    message: "else starts here".into(),
+                });
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     fn conditional_result(
@@ -2852,7 +3126,9 @@ impl Parser<'_> {
         self.advance();
         let first = self.logical_or(nodes, depth + 1)?;
         if !self.at(&TokenKind::Comma) {
-            let end = self.punctuation(TokenKind::RightParen, "')'")?.end;
+            let end = self
+                .close_delimiter(TokenKind::RightParen, "')'", opening, "the expression group")?
+                .end;
             return Ok(push(
                 nodes,
                 ExpressionKind::Group { expression: first },
@@ -2876,6 +3152,11 @@ impl Parser<'_> {
             if self.at(&TokenKind::RightParen) {
                 break;
             }
+            self.require_delimited_continuation(
+                opening,
+                "the tuple literal",
+                "')' to close the tuple literal",
+            )?;
             if elements.len() >= MAX_TUPLE_ARITY {
                 return Err(ParseError::new(
                     DiagnosticKind::TupleLimit,
@@ -2886,7 +3167,12 @@ impl Parser<'_> {
             elements.push(self.logical_or(nodes, depth + 1)?);
         }
         let end = self
-            .punctuation(TokenKind::RightParen, "')' after tuple elements")?
+            .close_delimiter(
+                TokenKind::RightParen,
+                "')' after tuple elements",
+                opening,
+                "the tuple literal",
+            )?
             .end;
         Ok(push(
             nodes,

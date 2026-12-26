@@ -1169,9 +1169,17 @@ fn resolve_impl(
                 index,
             ))
         }
-        Err(diagnostic) => Err(ModuleDiagnostic {
-            diagnostic,
-            sources,
-        }),
+        Err(diagnostic) => {
+            let diagnostic = diagnostic.with_return_annotation(|name| {
+                let (id, local_name, original) = sources.locate(name)?;
+                let local = crate::parser::result_annotation(original, local_name)?;
+                let offset = sources.files().get(id)?.range().start;
+                Some(Span::new(offset + local.start, offset + local.end))
+            });
+            Err(ModuleDiagnostic {
+                diagnostic,
+                sources,
+            })
+        }
     }
 }
