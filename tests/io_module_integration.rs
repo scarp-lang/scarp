@@ -140,3 +140,68 @@ fn missing_reader_diagnostic_explains_explicit_interactive_opt_in() {
     assert!(help.contains("--interactive"), "{help}");
     assert!(help.contains("check never reads stdin"), "{help}");
 }
+
+#[test]
+fn long_unicode_module_path_does_not_hide_input_call_trace_name() {
+    let library = format!("{}/leaf.srp", "界".repeat(74));
+    let entry = format!("import \"{library}\" as lib;\nprint(lib.read_value());");
+    let source = "// 🌍\npub funcra read_value() -> string { return input(\"Value: \"); }";
+    let mut loader = MemorySourceLoader::new();
+    loader.insert("main.srp", &entry).unwrap();
+    loader.insert(&library, source).unwrap();
+    let program =
+        modules::compile_with_loader("main.srp", &loader, ModuleLimits::default()).unwrap();
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let ModuleRunError::Diagnostic(error) = program
+        .execute_with_interactive_input(
+            &mut Cursor::new(b""),
+            &mut stdout,
+            &mut stderr,
+            ExecutionOptions::default(),
+            InputLimits::default(),
+        )
+        .unwrap_err()
+    else {
+        panic!("expected a source-mapped input EOF");
+    };
+    assert_eq!(error.diagnostic.kind, Kind::InputEof);
+    assert_eq!(stdout, b"Value: ");
+    assert!(stderr.is_empty());
+
+    let location = error.sources.locate_span(error.diagnostic.span).unwrap();
+    assert_eq!(error.sources.files()[location.source].name, library);
+    assert_eq!(location.start.line, 2);
+    assert_eq!(
+        &source[location.span.start..location.span.end],
+        "input(\"Value: \")"
+    );
+    let note = &error.diagnostic.related[0];
+    let call_location = error.sources.locate_span(note.span).unwrap();
+    assert_eq!(error.sources.files()[call_location.source].name, "main.srp");
+    assert_eq!(
+        &entry[call_location.span.start..call_location.span.end],
+        "lib.read_value()"
+    );
+    let name = note
+        .message
+        .strip_prefix("called funcra ")
+        .and_then(|name| name.strip_suffix(" here"))
+        .expect("source-call diagnostic");
+    assert!(
+        name.starts_with('…') && name.ends_with("/leaf.srp::read_value"),
+        "{name}"
+    );
+    assert!(name.chars().count() <= 80);
+
+    let mut json = Vec::new();
+    error.write_json(&mut json).unwrap();
+    let json = String::from_utf8(json).unwrap();
+    assert!(
+        json.contains("\"schema_version\":1") && json.contains("\"code\":\"E0055\""),
+        "{json}"
+    );
+    assert!(
+        json.contains(&library) && json.contains("leaf.srp::read_value here"),
+        "{json}"
+    );
+}

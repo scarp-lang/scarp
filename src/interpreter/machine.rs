@@ -1139,7 +1139,7 @@ fn run_plan<'a>(
     outcome.map_err(|mut error| {
         let mut remaining = 16;
         for frame in frames.iter().rev().filter(|f| f.function.is_some()) {
-            let name = bounded_name(&program.function_metadata(frame.function.unwrap()).name);
+            let name = bounded_trace_name(&program.function_metadata(frame.function.unwrap()).name);
             for site in frame
                 .invocation_site
                 .into_iter()
@@ -1188,6 +1188,30 @@ fn limit(
 
 fn bounded_name(name: &str) -> String {
     name.chars().take(80).collect()
+}
+
+fn bounded_trace_name(name: &str) -> String {
+    const LIMIT: usize = 80;
+    let Some((end, _)) = name.char_indices().nth(LIMIT) else {
+        return name.to_owned();
+    };
+    let Some((qualifier, symbol)) = name.rsplit_once("::") else {
+        return name[..end].to_owned();
+    };
+
+    // Qualified runtime names end with the declaration. Keep its name ahead
+    // of the directory prefix; the related location still carries the full path.
+    let symbol_len = symbol.chars().take(LIMIT + 1).count();
+    let Some(prefix_budget) = LIMIT.checked_sub(symbol_len + 3).filter(|n| *n > 0) else {
+        return symbol.chars().take(LIMIT).collect();
+    };
+    // Three scalars are reserved for the ellipsis and the two colons.
+    let start = qualifier
+        .char_indices()
+        .rev()
+        .nth(prefix_budget - 1)
+        .map_or(0, |(offset, _)| offset);
+    format!("…{}::{symbol}", &qualifier[start..])
 }
 
 fn charge_capture(
