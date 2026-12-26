@@ -192,7 +192,7 @@ diagnostic_catalogue! {
     InvalidBigInt => ("E0051", Numeric, Error, "Invalid bigint decimal text. Use an optional ASCII + or - followed by at least one ASCII decimal digit. Whitespace, separators, radix prefixes, non-ASCII digits and fractional/exponent notation are rejected; leading zeros and negative zero normalize."),
     BigIntLimit => ("E0052", Resource, Error, "Bigint digit or cumulative limb-payload allowance exceeded. Reduce operands/results or explicitly raise --max-bigint-digits or --max-bigint-bytes. Leading input zeros and division scratch count; digit limits have a 1000000000 ceiling on 64-bit targets and 10000000 on other targets. This is not a process-memory cap; work remains bounded separately by --max-steps."),
     BigIntAllocation => ("E0053", Resource, Error, "A bigint limb buffer could not be reserved or its capacity calculation overflowed. Reduce operand sizes or host memory pressure; configured digit/payload quota exhaustion uses E0052 instead."),
-    InputUnavailable => ("E0054", InputOutput, Error, "Program input is unavailable in this execution mode. Supply an explicit buffered reader, redirect stdin, or use --input-file PATH. Terminal input and visible prompts require --interactive or an explicit interactive Rust API. Legacy check never reads input."),
+    InputUnavailable => ("E0054", InputOutput, Error, "Program input is unavailable in this execution mode. Supply an explicit buffered reader, redirect stdin, or use --input-file PATH. Scarp exec enables terminal input and prompts by default. For either in scarp run or scarp launch, pass --interactive. Rust hosts can use an explicit interactive API. Legacy check never reads input."),
     InputEof => ("E0055", InputOutput, Error, "End of program input before a new line. An empty LF/CRLF-terminated line is valid empty text and a final nonempty unterminated line is valid. Supply another line or use try_read_line, read_line_or or ask_or to handle EOF."),
     InputEncoding => ("E0056", InputOutput, Error, "Program input contains invalid UTF-8. Encode input as UTF-8; no replacement, normalization or implicit numeric conversion is performed."),
     InputIo => ("E0057", InputOutput, Error, "The explicit program input reader failed. Check the host reader or redirected input source. Consumed input cannot be rolled back; source and runtime failures still prevent program-output replay."),
@@ -250,7 +250,30 @@ pub struct RelatedDiagnostic {
     pub message: String,
 }
 
+pub(crate) const RETURN_FUNCTION_NOTE: &str = "the enclosing function is declared here";
+
 impl Diagnostic {
+    /// Refine just the enclosing-function note when trusted source is available.
+    /// Bare AST compilation retains the truthful function-name fallback.
+    pub(crate) fn with_return_annotation(
+        mut self,
+        annotation: impl FnOnce(Span) -> Option<Span>,
+    ) -> Self {
+        if self.kind == DiagnosticKind::InvalidReturn {
+            if let Some(note) = self
+                .related
+                .iter_mut()
+                .find(|note| note.message == RETURN_FUNCTION_NOTE)
+            {
+                if let Some(span) = annotation(note.span) {
+                    note.span = span;
+                    note.message = "the function's result type is declared here".into();
+                }
+            }
+        }
+        self
+    }
+
     pub fn new(kind: DiagnosticKind, span: Span, message: impl Into<String>) -> Self {
         Self {
             kind,

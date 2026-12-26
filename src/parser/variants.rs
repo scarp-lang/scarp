@@ -45,7 +45,7 @@ impl Parser<'_> {
                     .ok_or_else(|| self.expected("the variant payload type"))?
                     .span
                     .start;
-                let kind = self.value_type(false)?;
+                let kind = self.value_type(TypeSite::VariantPayload)?;
                 let span = Span::new(start, self.type_end);
                 self.punctuation(TokenKind::RightParen, "')' after the payload type")?;
                 Some(TypeAnnotation { kind, span })
@@ -148,7 +148,7 @@ impl Parser<'_> {
                 .expect("specialization starts with a type")
                 .span
                 .start;
-            let kind = self.value_type(false)?;
+            let kind = self.value_type(TypeSite::VariantConstructor)?;
             let span = Span::new(start, self.type_end);
             match kind {
                 SourceType::VariantRef(name) => (name.to_string(), span, None),

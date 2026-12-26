@@ -84,7 +84,7 @@ fn leading_point_help_preserves_the_requested_numeric_kind() {
             ".5e2",
             "0.5e2",
             Kind::InvalidFloat,
-            "write 0.5 instead of .5",
+            "write 0.5e2 instead of .5e2",
         ),
     ] {
         let source = format!("// café\r\nbind value = {invalid};\r\n");

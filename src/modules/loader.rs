@@ -265,10 +265,12 @@ impl FileSourceLoader {
         if !self.relative_diagnostics {
             return path.to_string_lossy();
         }
-        path.strip_prefix(&self.root)
-            .ok()
-            .and_then(portable_name)
-            .unwrap_or_default()
+        let Ok(relative) = path.strip_prefix(&self.root) else {
+            return Cow::Borrowed("");
+        };
+        // Escape the native name only after removing the root. This keeps a
+        // visible label for non-Unicode paths without exposing the root.
+        portable_name(relative).unwrap_or_else(|| Cow::Owned(format!("{relative:?}")))
     }
 
     fn read_error(

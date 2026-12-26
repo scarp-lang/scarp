@@ -53,7 +53,7 @@ pub fn parse(source: &str) -> Result<Program, Diagnostic> {
 
 /// Parse and resolve a complete source file without evaluating arithmetic.
 pub fn compile(source: &str) -> Result<ResolvedProgram, Diagnostic> {
-    resolver::resolve(parse(source)?)
+    compile_with_type_limits(source, types::TypeLimits::default())
 }
 
 /// Execute a trusted standalone source file with explicitly enabled local
@@ -84,7 +84,9 @@ pub fn compile_with_type_limits(
     source: &str,
     limits: types::TypeLimits,
 ) -> Result<ResolvedProgram, Diagnostic> {
-    resolver::resolve_with_type_limits(parse(source)?, limits)
+    resolver::resolve_with_type_limits(parse(source)?, limits).map_err(|diagnostic| {
+        diagnostic.with_return_annotation(|name| parser::result_annotation(source, name))
+    })
 }
 
 /// Validate syntax, names, and checked arithmetic without writing program output.
