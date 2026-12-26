@@ -139,6 +139,12 @@ fn color_policy(value: &str) -> Result<ColorPolicy, &'static str> {
     }
 }
 
+// An empty operand never names a file; do not let the input option consume
+// a following long flag or the literal-path separator.
+fn input_file_operand(path: &OsStr) -> bool {
+    !path.is_empty() && !path.to_string_lossy().starts_with("--")
+}
+
 // Do not treat the target filename or the literal arguments after -- as options.
 pub(crate) fn diagnostic_format_hint(args: &[OsString]) -> bool {
     let mut args = args.iter().peekable();
@@ -167,7 +173,11 @@ pub(crate) fn diagnostic_format_hint(args: &[OsString]) -> bool {
             || matches!(arg, "--no-color" | "--interactive" | "--json")
         {
             continue;
-        } else if arg == "--input-file" || EXECUTION_LIMITS.contains(&arg) {
+        } else if arg == "--input-file" {
+            if !args.next().is_some_and(|value| input_file_operand(value)) {
+                break;
+            }
+        } else if EXECUTION_LIMITS.contains(&arg) {
             if args
                 .next()
                 .map_or(true, |value| value.to_string_lossy().starts_with("--"))
@@ -295,7 +305,7 @@ pub(crate) fn invocation(args: &[OsString]) -> Result<Invocation<'_>, String> {
             }
             let path = args
                 .get(cursor + 1)
-                .filter(|path| !path.to_string_lossy().starts_with("--"))
+                .filter(|path| input_file_operand(path))
                 .ok_or("--input-file requires a path")?;
             input_file = Some(path.as_os_str());
             cursor += 2;

@@ -395,11 +395,18 @@ fn main() -> ExitCode {
     let mut output = BufWriter::new(stdout.lock());
     let mut errors = stderr.lock();
     let status = dispatch(args, &mut output, &mut errors);
+    // A downstream reader may close either pipe early. Do not let that
+    // turn an already failed command into a successful one; still flush
+    // the other stream and retain the dispatch status.
     if let Err(error) = output.flush() {
-        return output_error(error, &mut errors, json_diagnostics);
+        if error.kind() != io::ErrorKind::BrokenPipe {
+            return output_error(error, &mut errors, json_diagnostics);
+        }
     }
     if let Err(error) = errors.flush() {
-        return output_error(error, &mut errors, json_diagnostics);
+        if error.kind() != io::ErrorKind::BrokenPipe {
+            return output_error(error, &mut errors, json_diagnostics);
+        }
     }
     ExitCode::from(status)
 }
