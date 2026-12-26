@@ -682,6 +682,27 @@ fn parameter_expectations(
     else {
         return Vec::new();
     };
+    if !resolver.names.contains_key(name)
+        && ArrayIntrinsic::from_name(name) == Some(ArrayIntrinsic::Fill)
+    {
+        // Like a fixed array literal, fill can guide its value only when
+        // the result context and the syntactic length describe the same shape.
+        if let (Some(SourceType::Array(array)), [seed, count], None) =
+            (expected, arguments.as_slice(), type_arguments)
+        {
+            if seed.label.is_none()
+                && count.label.is_none()
+                && matches!(
+                    syntax.nodes()[count.expression].kind,
+                    ExpressionKind::Integer(length)
+                        if usize::try_from(length).ok() == Some(array.len())
+                )
+            {
+                return vec![(seed.expression, array.element().clone())];
+            }
+        }
+        return Vec::new();
+    }
     let Some(&id) = resolver.names.get(name) else {
         return Vec::new();
     };
