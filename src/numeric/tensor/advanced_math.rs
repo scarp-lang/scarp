@@ -296,7 +296,9 @@ fn derivative(
         }
         TensorMathUnary::Gelu => gelu_derivative(x),
     };
-    finite_number(value, span).map(FiniteFloat::get)
+    // The caller checks the weighted result. Some finite cotangents can
+    // recover a slope that would overflow or underflow on its own.
+    Ok(value)
 }
 
 /// Apply one additional shape-preserving mathematical operation.
@@ -363,7 +365,24 @@ pub(crate) fn math_unary_backward_with_budget(
             }
         }
         let local = derivative(operation, x, forward, span)?;
-        output.push(finite_number(g * local, span)?);
+        let weighted = if local.is_normal() {
+            g * local
+        } else {
+            match operation {
+                // Dividing twice in the same direction keeps the cotangent
+                // in the calculation instead of rounding the square first.
+                TensorMathUnary::Reciprocal => (-g / x) / x,
+                // At such large |x|, the normalized 1/x^2 correction
+                // to atan's denominator is below binary64 precision.
+                TensorMathUnary::Atan => (g / x) / x,
+                TensorMathUnary::Softsign => {
+                    let denominator = 1.0 + x.abs();
+                    (g / denominator) / denominator
+                }
+                _ => g * local,
+            }
+        };
+        output.push(finite_number(weighted, span)?);
     }
     finish(output, input.shape())
 }
