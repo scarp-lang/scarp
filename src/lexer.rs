@@ -334,7 +334,11 @@ impl Lexer<'_> {
                     // Preserve the entered digits, exponent and exact-decimal suffix.
                     // Use a short example instead of echoing a very long token.
                     let spelling = &self.source[start..self.cursor];
-                    let example = if spelling.len() <= 40 { spelling } else { example };
+                    let example = if spelling.len() <= 40 {
+                        spelling
+                    } else {
+                        example
+                    };
                     return Err(
                         Diagnostic::new(kind, Span::new(start, self.cursor), message)
                             .with_help(format!("write 0{example} instead of {example}")),
