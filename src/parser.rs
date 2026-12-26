@@ -1342,9 +1342,19 @@ impl<'a> Parser<'a> {
         }
         if name == "map" {
             let type_opening = self.punctuation(TokenKind::Less, "'<' after map")?;
-            let key = self.source_type(TypeSite::CompositeMember, depth + 1, remaining, inside_array)?;
+            let key = self.source_type(
+                TypeSite::CompositeMember,
+                depth + 1,
+                remaining,
+                inside_array,
+            )?;
             self.punctuation(TokenKind::Comma, "',' separating map key and value types")?;
-            let value = self.source_type(TypeSite::CompositeMember, depth + 1, remaining, inside_array)?;
+            let value = self.source_type(
+                TypeSite::CompositeMember,
+                depth + 1,
+                remaining,
+                inside_array,
+            )?;
             let end = self.close_type_context(type_opening, "the map type")?.end;
             return SourceType::map(key, value).ok_or_else(|| {
                 ParseError::new(
@@ -1356,7 +1366,12 @@ impl<'a> Parser<'a> {
         }
         if name == "list" {
             let type_opening = self.punctuation(TokenKind::Less, "'<' after list")?;
-            let element = self.source_type(TypeSite::CompositeMember, depth + 1, remaining, inside_array)?;
+            let element = self.source_type(
+                TypeSite::CompositeMember,
+                depth + 1,
+                remaining,
+                inside_array,
+            )?;
             let end = self.close_type_context(type_opening, "the list type")?.end;
             return SourceType::list(element).ok_or_else(|| {
                 ParseError::new(
@@ -1368,7 +1383,8 @@ impl<'a> Parser<'a> {
         }
         if name == "array" {
             let type_opening = self.punctuation(TokenKind::Less, "'<' after array")?;
-            let element = self.source_type(TypeSite::CompositeMember, depth + 1, remaining, true)?;
+            let element =
+                self.source_type(TypeSite::CompositeMember, depth + 1, remaining, true)?;
             self.punctuation(TokenKind::Comma, "',' before the array length")?;
             let length = self.array_length()?;
             let end = self.close_type_context(type_opening, "the array type")?.end;
@@ -1391,7 +1407,12 @@ impl<'a> Parser<'a> {
                         "tuple type arity exceeds 32",
                     ));
                 }
-                elements.push(self.source_type(TypeSite::CompositeMember, depth + 1, remaining, inside_array)?);
+                elements.push(self.source_type(
+                    TypeSite::CompositeMember,
+                    depth + 1,
+                    remaining,
+                    inside_array,
+                )?);
                 if !self.at(&TokenKind::Comma) {
                     break;
                 }
@@ -1430,8 +1451,8 @@ impl<'a> Parser<'a> {
         if let Some((_, parameter)) = self.type_parameters.iter().find(|(p, _)| p.name == name) {
             return Ok(parameter.clone());
         }
-        if let Some(kind) =
-            ValueType::from_name(&name).filter(|kind| site.permits_unit() || *kind != ValueType::Unit)
+        if let Some(kind) = ValueType::from_name(&name)
+            .filter(|kind| site.permits_unit() || *kind != ValueType::Unit)
         {
             return Ok(kind.into());
         }
@@ -1494,14 +1515,26 @@ impl<'a> Parser<'a> {
             .current()
             .ok_or_else(|| self.expected("the first type argument"))?
             .span;
-        let first = self.source_type(TypeSite::CompositeMember, depth + 1, remaining, inside_array)?;
+        let first = self.source_type(
+            TypeSite::CompositeMember,
+            depth + 1,
+            remaining,
+            inside_array,
+        )?;
         let second = if family == "result" {
             self.punctuation(TokenKind::Comma, "',' between result type arguments")?;
-            Some(self.source_type(TypeSite::CompositeMember, depth + 1, remaining, inside_array)?)
+            Some(self.source_type(
+                TypeSite::CompositeMember,
+                depth + 1,
+                remaining,
+                inside_array,
+            )?)
         } else {
             None
         };
-        let end = self.close_type_context(type_opening, "the option or result type")?.end;
+        let end = self
+            .close_type_context(type_opening, "the option or result type")?
+            .end;
         if first == ValueType::Unit || second.as_ref().is_some_and(|ty| ty == &ValueType::Unit) {
             return Err(ParseError::new(
                 DiagnosticKind::VariantDefinition,
@@ -1606,9 +1639,10 @@ impl<'a> Parser<'a> {
         }
         // A complete length followed by EOF belongs to the enclosing
         // type's missing-'>' diagnostic, not to the length diagnostic.
-        if self.current().is_some_and(|token| {
-            token.kind != TokenKind::Eof && !is_type_close(&token.kind)
-        }) {
+        if self
+            .current()
+            .is_some_and(|token| token.kind != TokenKind::Eof && !is_type_close(&token.kind))
+        {
             return Err(self.array_length_error(Some(span)));
         }
         length
@@ -1667,7 +1701,9 @@ impl<'a> Parser<'a> {
             rank += 1;
             self.advance();
         }
-        let end = self.close_type_context(type_opening, "the tensor type")?.end;
+        let end = self
+            .close_type_context(type_opening, "the tensor type")?
+            .end;
         SourceType::tensor(&shape[..rank]).ok_or_else(|| {
             ParseError::new(
                 DiagnosticKind::TensorShape,
@@ -2315,7 +2351,10 @@ impl<'a> Parser<'a> {
         context: &'static str,
         expected: &'static str,
     ) -> Result<(), ParseError> {
-        if self.current().map_or(true, |token| token.kind == TokenKind::Eof) {
+        if self
+            .current()
+            .map_or(true, |token| token.kind == TokenKind::Eof)
+        {
             return Err(Self::with_delimiter_context(
                 self.expected(expected),
                 opening,
@@ -2449,7 +2488,12 @@ impl<'a> Parser<'a> {
             self.advance();
         }
         let end = self
-            .close_delimiter(TokenKind::RightBracket, "']'", opening, "the vector literal")?
+            .close_delimiter(
+                TokenKind::RightBracket,
+                "']'",
+                opening,
+                "the vector literal",
+            )?
             .end;
         Ok(push(
             nodes,
@@ -2739,7 +2783,10 @@ impl<'a> Parser<'a> {
         &mut self,
     ) -> Result<std::sync::Arc<Vec<crate::ast::TypeAnnotation>>, ParseError> {
         self.punctuation(TokenKind::Colon, "':' before call type arguments")?;
-        self.punctuation(TokenKind::Colon, "the second ':' before call type arguments")?;
+        self.punctuation(
+            TokenKind::Colon,
+            "the second ':' before call type arguments",
+        )?;
         let opening = self.punctuation(TokenKind::Less, "'<' before call type arguments")?;
         let mut types = Vec::new();
         let mut remaining = MAX_SOURCE_TYPE_NODES;
@@ -2922,7 +2969,11 @@ impl<'a> Parser<'a> {
     fn consume_conditional_else(&mut self) -> Result<(), ParseError> {
         let else_span = self.current().expect("current token is else").span;
         self.advance();
-        if let Some(Token { kind: TokenKind::Identifier(name), span }) = self.current() {
+        if let Some(Token {
+            kind: TokenKind::Identifier(name),
+            span,
+        }) = self.current()
+        {
             if name == "if" {
                 let mut error = ParseError::new(
                     DiagnosticKind::UnexpectedToken,
@@ -3117,7 +3168,12 @@ impl<'a> Parser<'a> {
         let first = self.logical_or(nodes, depth + 1)?;
         if !self.at(&TokenKind::Comma) {
             let end = self
-                .close_delimiter(TokenKind::RightParen, "')'", opening, "the expression group")?
+                .close_delimiter(
+                    TokenKind::RightParen,
+                    "')'",
+                    opening,
+                    "the expression group",
+                )?
                 .end;
             return Ok(push(
                 nodes,
