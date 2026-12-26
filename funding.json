@@ -1,0 +1,93 @@
+{
+  "$schema": "https://fundingjson.org/schema/v1.1.1.json",
+  "version": "v1.0.0",
+  "entity": {
+    "type": "individual",
+    "role": "maintainer",
+    "name": "Sanskar Yadav",
+    "email": "sanskarprogrammer@gmail.com",
+    "description": "I am an independent software developer, open-source contributor, and the creator and maintainer of Scarp Programming Language. My work focuses on compiler engineering, programming languages, developer tools, artificial intelligence, and open-source software development.",
+    "webpageUrl": {
+      "url": "https://sanskarin.github.io/"
+    }
+  },
+  "projects": [
+    {
+      "guid": "scarp",
+      "name": "Scarp Programming Language",
+      "description": "Scarp is an open-source programming language designed to combine simplicity, performance, reliability, and developer productivity. It aims to make systems programming, general-purpose software development, and artificial intelligence development more accessible through an independent compiler, native code generation, and a comprehensive developer ecosystem.\n\nThe project focuses on cross-platform compatibility, memory safety, expressive language features, minimal external dependencies, self-hosting, and accessible documentation. Its long-term vision is to provide a sustainable, community-driven programming language ecosystem that supports developers, students, educators, and researchers worldwide.",
+      "webpageUrl": {
+        "url": "https://scarp-lang.github.io/"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/scarp-lang/scarp"
+      },
+      "licenses": [
+        "spdx:Apache-2.0"
+      ],
+      "tags": [
+        "programming-language",
+        "compiler",
+        "developer-tools",
+        "systems-programming",
+        "artificial-intelligence",
+        "native-code",
+        "cross-platform",
+        "open-source",
+        "self-hosting",
+        "programming"
+      ]
+    }
+  ],
+  "funding": {
+    "channels": [
+      {
+        "guid": "bank-transfer",
+        "type": "bank",
+        "description": "Direct bank transfer for institutional grants. Bank details will be provided privately upon approval."
+      },
+      {
+        "guid": "github-sponsors",
+        "type": "payment-provider",
+        "address": "https://github.com/sponsors/sanskarIN",
+        "description": "Supports ongoing development and maintenance of Scarp through GitHub Sponsors."
+      },
+      {
+        "guid": "razorpay",
+        "type": "payment-provider",
+        "address": "https://razorpay.me/@SanskarCodes",
+        "description": "Supports eligible payments through Razorpay."
+      },
+      {
+        "guid": "paypal",
+        "type": "payment-provider",
+        "address": "https://paypal.me/SanskarCodes",
+        "description": "Supports eligible international payments through PayPal."
+      },
+      {
+        "guid": "buy-me-a-coffee",
+        "type": "payment-provider",
+        "address": "https://buymeacoffee.com/sanskarIN",
+        "description": "Community contributions supporting the continued development, testing, documentation, and maintenance of Scarp."
+      }
+    ],
+    "plans": [
+      {
+        "guid": "scarp-development-grant",
+        "status": "active",
+        "name": "Scarp Language Development and Sustainability Grant",
+        "description": "INR 500,000 over 12 months for Scarp development. M1-3: compiler reliability, diagnostics, tests and specification. M4-6: native code generation, standard library and Windows/Linux support. M7-9: documentation, tooling, benchmarks and onboarding. M10-12: optimization, security, releases and self-hosting progress. Budget (INR): maintainer 360,000; testing/infra 70,000; docs/community 40,000; security/releases 30,000. Open-source deliverables and quarterly public updates.",
+        "amount": 500000,
+        "currency": "INR",
+        "frequency": "one-time",
+        "channels": [
+          "bank-transfer",
+          "github-sponsors",
+          "razorpay",
+          "paypal",
+          "buy-me-a-coffee"
+        ]
+      }
+    ]
+  }
+}
