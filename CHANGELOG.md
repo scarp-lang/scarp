@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.8-alpha.10 - candidate under validation
+
+- Keep the full native-package and schema-1 JSON diagnostic smoke checks
+  carried forward from alpha.9.
+- Retain manual-only publication. Final source and platform qualification
+  must be recorded for this candidate, not borrowed from a prior release.
+
 ## 0.0.8-alpha.9 - candidate under validation
 
 - Focus on CLI, terminal rendering, and compiler/runtime diagnostics without changing language semantics or adding dependencies.

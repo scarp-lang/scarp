@@ -231,19 +231,19 @@ class ReleaseAssets(unittest.TestCase):
         return files
 
     def test_current_native_releases_require_exact_git_source(self):
-        for version in ("0.0.8-alpha.6", "0.0.8-alpha.7", "0.0.8-alpha.8", "0.0.8-alpha.9"):
+        for version in ("0.0.8-alpha.6", "0.0.8-alpha.7", "0.0.8-alpha.8", "0.0.8-alpha.9", "0.0.8-alpha.10"):
             with self.subTest(version=version):
                 self.assertEqual(verifier.package_coverage_version(version), "0.0.8-alpha.3")
                 with self.assertRaisesRegex(ValueError, "requires the exact Git source directory"):
                     verifier.verify(self.directory, version, COMMIT)
 
     def test_core_release_fixture_uses_archive_member_paths(self):
-        for version in ("0.0.8-alpha.6", "0.0.8-alpha.7", "0.0.8-alpha.8", "0.0.8-alpha.9"):
+        for version in ("0.0.8-alpha.6", "0.0.8-alpha.7", "0.0.8-alpha.8", "0.0.8-alpha.9", "0.0.8-alpha.10"):
             with self.subTest(version=version):
                 files = self.core_release_files(version)
                 self.assertIn("examples/bindings.srp", files)
                 self.assertIn(f"docs/releases/v{version}-publication.md", files)
-                if version in {"0.0.8-alpha.8", "0.0.8-alpha.9"}:
+                if version in {"0.0.8-alpha.8", "0.0.8-alpha.9", "0.0.8-alpha.10"}:
                     self.assertIn(f"docs/releases/v{version}.md", files)
                     self.assertIn("docs/native-linux-executable.md", files)
                     self.assertIn("examples/native_host_reachable.srp", files)
@@ -290,33 +290,33 @@ class ReleaseAssets(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "inventory differs.*" + re.escape(member)):
                     verifier.verify(self.directory, version, commit, source)
 
-    def test_alpha9_requires_native_and_diagnostic_members_even_with_valid_checksums(self):
-        version = "0.0.8-alpha.9"
-        full = self.core_release_files(version)
-        full.update({name: b"fixture" for name in (
-            "LICENSE", "README.md", "CHANGELOG.md", "CONTRIBUTING.md",
-        )})
-        required = (
-            "docs/releases/v0.0.8-alpha.9-publication.md",
-            "examples/native_host_reachable.srp",
-            "examples/native_host_reachable.stdout",
-            "examples/diagnostics/type_error.srp",
-            "examples/diagnostics/type_error.diagnostic.json",
-        )
-        # Independent fixture manifest as Git blob IDs; no temporary commit.
-        manifest = {
-            name: hashlib.sha1(f"blob {len(data)}{chr(0)}".encode() + data).hexdigest()
-            for name, data in full.items()
-        }
-        with patch.object(verifier, "source_files_at", return_value=manifest):
-            self.build(version=version, extra_files=full)
-            self.assertEqual(len(verifier.verify(self.directory, version, COMMIT, self.directory).splitlines()), 3)
-            for member in required:
-                with self.subTest(member=member):
-                    self.build(version=version, omit=member,
-                               extra_files={name: data for name, data in full.items() if name != member})
-                    with self.assertRaisesRegex(ValueError, "inventory differs.*" + re.escape(member)):
-                        verifier.verify(self.directory, version, COMMIT, self.directory)
+    def test_alpha9_and_alpha10_require_native_and_diagnostic_members_even_with_valid_checksums(self):
+        for version in ("0.0.8-alpha.9", "0.0.8-alpha.10"):
+            full = self.core_release_files(version)
+            full.update({name: b"fixture" for name in (
+                "LICENSE", "README.md", "CHANGELOG.md", "CONTRIBUTING.md",
+            )})
+            required = (
+                f"docs/releases/v{version}-publication.md",
+                "examples/native_host_reachable.srp",
+                "examples/native_host_reachable.stdout",
+                "examples/diagnostics/type_error.srp",
+                "examples/diagnostics/type_error.diagnostic.json",
+            )
+            # Independent fixture manifest as Git blob IDs; no temporary commit.
+            manifest = {
+                name: hashlib.sha1(f"blob {len(data)}{chr(0)}".encode() + data).hexdigest()
+                for name, data in full.items()
+            }
+            with patch.object(verifier, "source_files_at", return_value=manifest):
+                self.build(version=version, extra_files=full)
+                self.assertEqual(len(verifier.verify(self.directory, version, COMMIT, self.directory).splitlines()), 3)
+                for member in required:
+                    with self.subTest(member=member):
+                        self.build(version=version, omit=member,
+                                   extra_files={name: data for name, data in full.items() if name != member})
+                        with self.assertRaisesRegex(ValueError, "inventory differs.*" + re.escape(member)):
+                            verifier.verify(self.directory, version, COMMIT, self.directory)
 
     def test_alpha15_requires_current_notes_and_inherited_package_content(self):
         version = "0.0.6-alpha.15"

@@ -19,25 +19,27 @@ COMMIT = "a" * 40
 
 
 class PublicationGates(unittest.TestCase):
-    def test_alpha9_automated_publisher_refuses_before_any_side_effect(self):
-        request = {
-            "version": "0.0.8-alpha.9",
-            "source_commit": COMMIT,
-            "tagger_name": "Release Maintainer",
-            "tagger_email": "maintainer@example.invalid",
-        }
-        with (
-            patch.object(publisher.Path, "exists", return_value=True),
-            patch.object(publisher.Path, "read_text", return_value=json.dumps(request)),
-            patch.object(publisher, "publication_window_open") as window,
-            patch.object(publisher, "api") as api,
-            patch.object(publisher, "gh") as gh,
-            patch.object(publisher.subprocess, "check_output") as git,
-            self.assertRaisesRegex(ValueError, "manual-only"),
-        ):
-            publisher.main()
-        for unused in (window, api, gh, git):
-            unused.assert_not_called()
+    def test_manual_only_versions_refuse_automated_publication_without_side_effects(self):
+        for version in ("0.0.8-alpha.9", "0.0.8-alpha.10"):
+            with self.subTest(version=version):
+                request = {
+                    "version": version,
+                    "source_commit": COMMIT,
+                    "tagger_name": "Release Maintainer",
+                    "tagger_email": "maintainer@example.invalid",
+                }
+                with (
+                    patch.object(publisher.Path, "exists", return_value=True),
+                    patch.object(publisher.Path, "read_text", return_value=json.dumps(request)),
+                    patch.object(publisher, "publication_window_open") as window,
+                    patch.object(publisher, "api") as api,
+                    patch.object(publisher, "gh") as gh,
+                    patch.object(publisher.subprocess, "check_output") as git,
+                    self.assertRaisesRegex(ValueError, "manual-only"),
+                ):
+                    publisher.main()
+                for unused in (window, api, gh, git):
+                    unused.assert_not_called()
 
     def test_old_request_cannot_publish_a_successor_source(self):
         current = "1" * 40
