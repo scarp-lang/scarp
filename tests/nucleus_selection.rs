@@ -40,6 +40,28 @@ fn fails_atomically(source: &str, kind: Kind) -> scarp::diagnostics::Diagnostic 
 }
 
 #[test]
+fn nucleus_does_not_round_a_below_threshold_prefix_up_to_the_cutoff() {
+    let quarter_below = f64::from_bits(0.25_f64.to_bits() - 1);
+    let eighth_above = f64::from_bits(0.125_f64.to_bits() + 1);
+    // Exact dyadic sum is one, but the first two sum to 3/4 - 2^-55.
+    let probabilities = [0.5, quarter_below, eighth_above, 0.125];
+    let cutoff = 0.75_f64;
+    assert_eq!(indices(&probabilities, cutoff), [0, 1, 2]);
+    assert_eq!(
+        indices(&probabilities, f64::from_bits(cutoff.to_bits() - 1)),
+        [0, 1]
+    );
+    assert_eq!(indices(&[0.5, 0.25, 0.125, 0.125], cutoff), [0, 1]);
+    assert_eq!(
+        output(concat!(
+            "bind p=[0.5,0.24999999999999997,0.12500000000000003,0.125];",
+            "print(top_p(p,0.75),top_p_values(p,0.75));"
+        )),
+        "[integer: 0, 1, 2] [0.5, 0.24999999999999997, 0.12500000000000003]\n"
+    );
+}
+
+#[test]
 fn nucleus_builtins_are_typed_and_composable_with_softmax() {
     assert_eq!(
         output(
