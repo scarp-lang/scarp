@@ -34,9 +34,21 @@ struct Lexer<'a> {
 
 impl Lexer<'_> {
     fn error(&self, offset: usize, message: &str) -> String {
-        let prefix = &self.src[..offset];
-        let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
-        let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+        let mut chars = self.src[..offset].chars().peekable();
+        let (mut line, mut column) = (1, 1);
+        while let Some(ch) = chars.next() {
+            if matches!(ch, '\r' | '\n') {
+                // Treat CRLF as one newline, and accept bare CR just as the
+                // manifest comment scanner does.
+                if ch == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                line += 1;
+                column = 1;
+            } else {
+                column += 1;
+            }
+        }
         format!("scarp.project:{line}:{column}: {message}")
     }
 
@@ -54,7 +66,7 @@ impl Lexer<'_> {
                 continue;
             }
             if bytes[self.pos] == b'/' && bytes.get(self.pos + 1) == Some(&b'/') {
-                while self.pos < bytes.len() && bytes[self.pos] != b'\n' {
+                while self.pos < bytes.len() && !matches!(bytes[self.pos], b'\r' | b'\n') {
                     self.pos += 1;
                 }
                 continue;
