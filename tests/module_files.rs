@@ -550,3 +550,28 @@ fn inspection_cli_handles_native_non_unicode_entry_paths_according_to_the_filesy
         Err(error) => panic!("could not create native-path fixture: {error}"),
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn explicit_source_root_resolves_imports_in_literal_backslash_directory() {
+    let fixture = Fixture::new();
+    let entry = fixture.file(
+        "section\\examples/main.srp",
+        "import \"helper.srp\" as helper; print(helper.value);",
+    );
+    fixture.file("section\\examples/helper.srp", "pub bind value = 42;");
+
+    // A literal backslash is a directory-name character on this filesystem,
+    // not a path separator. Relative import syntax still uses forward slashes.
+    let standalone = modules::compile_file(&entry, ModuleLimits::default()).unwrap();
+    let rooted =
+        modules::compile_file_in_root(&entry, &fixture.directory, ModuleLimits::default()).unwrap();
+    for program in [standalone, rooted] {
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        program
+            .execute(&mut output, &mut errors, ExecutionOptions::default())
+            .unwrap();
+        assert_eq!(output, b"42\n");
+        assert!(errors.is_empty());
+    }
+}

@@ -335,12 +335,13 @@ impl SourceLoader for FileSourceLoader {
             let parent = importing_path
                 .parent()
                 .ok_or_else(|| path_error("importing source has no parent"))?;
-            parent
+            let relative = parent
                 .strip_prefix(&self.root)
-                .map_err(|_| path_error("importer is outside the trusted source root"))?
-                .to_str()
+                .map_err(|_| path_error("importer is outside the trusted source root"))?;
+            // Only Windows uses backslash as a separator in native paths.
+            portable_name(relative)
                 .ok_or_else(|| path_error("source paths must be valid Unicode"))?
-                .replace('\\', "/")
+                .into_owned()
         } else {
             String::new()
         };
