@@ -199,20 +199,28 @@ impl Code {
         self.store_rax(index)
     }
 
-    /// MOV does not change arithmetic flags. Writing EAX zero-extends; C7
-    /// with REX.W sign-extends its immediate. All other values need imm64.
     fn integer_rax(&mut self, value: i64) -> Result<(), Diagnostic> {
+        self.compact_immediate(0, value as u64)
+    }
+
+    /// MOV does not change arithmetic flags. A 32-bit destination zero-extends;
+    /// C7 with REX.W sign-extends its immediate. Other values need imm64.
+    fn compact_immediate(&mut self, register: u8, value: u64) -> Result<(), Diagnostic> {
+        debug_assert!(register < 16);
         if self.compact_function {
             if let Ok(unsigned) = u32::try_from(value) {
-                self.push(&[0xb8])?; // mov eax, imm32
+                if register >= 8 {
+                    self.push(&[0x41])?; // REX.B
+                }
+                self.push(&[0xb8 + (register & 7)])?; // mov r32, imm32
                 return self.push(&unsigned.to_le_bytes());
             }
-            if let Ok(signed) = i32::try_from(value) {
-                self.push(&[0x48, 0xc7, 0xc0])?; // mov rax, sign-extended imm32
+            if let Ok(signed) = i32::try_from(value as i64) {
+                self.push(&[0x48 | (register >> 3), 0xc7, 0xc0 | (register & 7)])?;
                 return self.push(&signed.to_le_bytes());
             }
         }
-        self.immediate64(0, value as u64)
+        self.immediate64(register, value)
     }
 
     fn immediate64(&mut self, register: u8, value: u64) -> Result<(), Diagnostic> {
@@ -1515,6 +1523,73 @@ fn object_with_entry(
 #[cfg(test)]
 mod encoding_tests {
     use super::*;
+
+    #[test]
+    fn compact_immediates_round_trip_across_registers_and_encoding_boundaries() {
+        let mut compact = Code::new(1, true).unwrap();
+        let mut legacy = Code::new(1, false).unwrap();
+        let mut state = 0x7cd3_527f_5b80_21adu64;
+        for _ in 0..1024 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let offset = state & 0xffff;
+            for value in [
+                offset,
+                0x8000_0000 | offset,
+                0xffff_ffff - offset,
+                0x1_0000_0000 + offset,
+                0xffff_ffff_8000_0000 - 1 - offset,
+                0xffff_ffff_8000_0000 + offset,
+                u64::MAX - offset,
+                state,
+            ] {
+                for register in 0..16u8 {
+                    compact.data.clear();
+                    legacy.data.clear();
+                    compact.compact_immediate(register, value).unwrap();
+                    legacy.compact_immediate(register, value).unwrap();
+
+                    // Decode the actual emitted bytes with the architectural MOV
+                    // rules. No Rust copy of the emitter's signed-conversion test.
+                    for (bytes, enabled) in [(&compact.data, true), (&legacy.data, false)] {
+                        let (destination, loaded) = match bytes.as_slice() {
+                            [op, a, b, c, d] if (0xb8..=0xbf).contains(op) => {
+                                (op - 0xb8, u32::from_le_bytes([*a, *b, *c, *d]) as u64)
+                            }
+                            [0x41, op, a, b, c, d] if (0xb8..=0xbf).contains(op) => {
+                                (op - 0xb8 + 8, u32::from_le_bytes([*a, *b, *c, *d]) as u64)
+                            }
+                            [rex @ (0x48 | 0x49), 0xc7, modrm, a, b, c, d]
+                                if (0xc0..=0xc7).contains(modrm) =>
+                            {
+                                (
+                                    modrm - 0xc0 + (rex & 1) * 8,
+                                    i32::from_le_bytes([*a, *b, *c, *d]) as i64 as u64,
+                                )
+                            }
+                            [rex @ (0x48 | 0x49), op, rest @ ..]
+                                if (0xb8..=0xbf).contains(op) && rest.len() == 8 =>
+                            {
+                                (
+                                    op - 0xb8 + (rex & 1) * 8,
+                                    u64::from_le_bytes(rest.try_into().unwrap()),
+                                )
+                            }
+                            _ => panic!("not a single register MOV: {bytes:02x?}"),
+                        };
+                        assert_eq!((destination, loaded), (register, value));
+                        let shortest = match value {
+                            0..=0xffff_ffff => 5 + usize::from(register >= 8),
+                            0xffff_ffff_8000_0000..=u64::MAX => 7,
+                            _ => 10,
+                        };
+                        assert_eq!(bytes.len(), if enabled { shortest } else { 10 });
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn compact_prologue_probes_all_full_pages_and_restores_the_entire_frame() {
