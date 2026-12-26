@@ -27,6 +27,40 @@ fn interval_area(x: &[FiniteFloat], y: &[FiniteFloat], span: Span) -> Result<f64
     finite_number(area, span).map(FiniteFloat::get)
 }
 
+// Dividing the ordinates first can round a boundary result either to
+// infinity or down to MAX. Resolve this only for an overflowing difference,
+// a width strictly between 1 and 2, and a split result at one of those limits.
+fn round_boundary_slope(first: f64, second: f64, width: f64) -> Option<f64> {
+    const HIDDEN: u64 = 1 << 52;
+    const FRACTION: u64 = HIDDEN - 1;
+    let significand = |bits: u64| u128::from(HIDDEN | (bits & FRACTION));
+    let units = |value: f64| {
+        let bits = value.abs().to_bits();
+        let exponent = bits >> 52;
+        // Each magnitude is at least 2^970: a smaller addend cannot turn
+        // even MAX into an overflowing difference. Express both in 2^918
+        // units, with a shift of at most 53 and no rounding.
+        let shift = exponent.checked_sub(970 + 1023)?;
+        Some(significand(bits) << shift)
+    };
+    let numerator = units(first)? + units(second)?;
+    // The width has exponent zero, and the result is near the top finite
+    // binade. Dividing by twice its significand gives units of one top-binade
+    // ULP (2^971); round that exact quotient once, ties to even.
+    let denominator = 2 * significand(width.to_bits());
+    let whole = numerator / denominator;
+    let remainder = numerator % denominator;
+    let up = 2 * remainder > denominator || (2 * remainder == denominator && whole % 2 == 1);
+    let rounded = u64::try_from(whole + u128::from(up)).ok()?;
+    if !(HIDDEN..2 * HIDDEN).contains(&rounded) {
+        return None;
+    }
+    let sign = (second < first) as u64;
+    Some(f64::from_bits(
+        (sign << 63) | (2046 << 52) | (rounded - HIDDEN),
+    ))
+}
+
 /// A midpoint-free trapezoidal rule and interval (secant) derivatives.
 ///
 /// Strictly increasing sample coordinates are intentional: they reject
@@ -116,7 +150,15 @@ pub(super) fn evaluate(
                 let slope = if difference.is_finite() {
                     difference / width
                 } else {
-                    y[1].get() / width - y[0].get() / width
+                    let first = y[0].get();
+                    let second = y[1].get();
+                    let split = second / width - first / width;
+                    if width > 1.0 && width < 2.0 && split.abs() >= f64::MAX {
+                        round_boundary_slope(first, second, width)
+                            .unwrap_or_else(|| f64::INFINITY.copysign(split))
+                    } else {
+                        split
+                    }
                 };
                 slopes.push(finite_number(slope, span)?);
             }
