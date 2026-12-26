@@ -175,7 +175,7 @@ fn diagnoses_missing_punctuation_and_arguments() {
         ("println(\"x\";", "')'"),
         ("println(\"x\")", "';'"),
         ("println", "'('"),
-        ("println(", "a string literal"),
+        ("println(", "')' to close the output arguments"),
         ("println()", "';'"),
         ("println(\"x\"", "')'"),
         (";", "an output statement"),
@@ -185,6 +185,22 @@ fn diagnoses_missing_punctuation_and_arguments() {
         let error = compile(source).unwrap_err();
         assert_eq!(error.kind, DiagnosticKind::UnexpectedToken, "{source}");
         assert!(error.message.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn unfinished_output_arguments_point_back_to_the_opening_parenthesis() {
+    for source in ["println(", "println(\"x\","] {
+        let error = compile(source).unwrap_err();
+        assert_eq!(error.kind, DiagnosticKind::UnexpectedToken, "{source}");
+        assert_eq!(
+            error.span,
+            Span::new(source.len(), source.len()),
+            "{source}"
+        );
+        assert_eq!(error.related.len(), 1, "{source}");
+        assert_eq!(error.related[0].span, Span::new(7, 8), "{source}");
+        assert_eq!(error.related[0].message, "this opens the output arguments");
     }
 }
 
