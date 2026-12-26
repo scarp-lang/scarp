@@ -179,6 +179,46 @@ fn trapezoids_round_subnormal_areas_once() {
 }
 
 #[test]
+fn sample_slopes_distinguish_rounding_from_genuine_overflow() {
+    let almost_two = f64::from_bits(2.0_f64.to_bits() - 1);
+    let almost_max = f64::from_bits(f64::MAX.to_bits() - 1);
+    // Each divided ordinate rounds up enough for their sum to overflow,
+    // but dividing the exact difference rounds to MAX for either sign.
+    for (readings, expected) in [
+        ([-f64::MAX, almost_max], f64::MAX),
+        ([f64::MAX, -almost_max], -f64::MAX),
+    ] {
+        let slope = call(Builtin::SampleSlopes, &[0.0, almost_two], &readings).unwrap();
+        assert_eq!(
+            slope.as_vector().unwrap().as_slice()[0].get().to_bits(),
+            expected.to_bits()
+        );
+    }
+
+    // Raising the smaller magnitude by one float makes the quotient
+    // genuinely out of range, and a unit-width exact overflow tie also fails.
+    let half_top_ulp = f64::from_bits((970 + 1023) << 52);
+    // Exact rational evaluation rounds this slope to infinity. The split
+    // divisions otherwise round it down to a false finite MAX.
+    let rounded_down_width = f64::from_bits(0x3ff0_0000_00e3_07a8);
+    let rounded_down_term = f64::from_bits(0x7e2c_60f5_183b_fd60);
+    for (width, readings) in [
+        (almost_two, [-f64::MAX, f64::MAX]),
+        (almost_two, [f64::MAX, -f64::MAX]),
+        (1.0, [-f64::MAX, half_top_ulp]),
+        (rounded_down_width, [-rounded_down_term, almost_max]),
+        (rounded_down_width, [rounded_down_term, -almost_max]),
+    ] {
+        assert_eq!(
+            call(Builtin::SampleSlopes, &[0.0, width], &readings)
+                .unwrap_err()
+                .kind,
+            Kind::NonFiniteNumber
+        );
+    }
+}
+
+#[test]
 fn no_empty_singleton_mismatch_duplicate_or_reversed_grid() {
     for (x, y, kind) in [
         (vec![], vec![], Kind::NumericDomain),
