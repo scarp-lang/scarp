@@ -252,3 +252,38 @@ fn accepts_utf8_bom_in_modern_and_legacy_projects() {
     let duplicate = cli(&["project", "info", "--json"], &modern);
     assert!(!duplicate.status.success(), "{duplicate:?}");
 }
+
+#[test]
+fn manifest_comments_and_error_locations_accept_all_line_endings() {
+    let ws = Workspace::new();
+    let root = init(&ws, "manifest line endings");
+    for separator in ["\n", "\r\n", "\r"] {
+        let manifest = [
+            "// Generated manifest",
+            "project \"line styles\" { // project declaration",
+            "    version: \"1.0.0\" // release number",
+            "    entry: \"src/main.srp\"",
+            "    type: \"application\"",
+            "}",
+        ]
+        .join(separator);
+        let path = root.join("scarp.project");
+        fs::write(&path, &manifest).unwrap();
+        let output = cli(&["project", "info", "--json"], &root);
+        assert_eq!(output.status.code(), Some(0), "{separator:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{separator:?}: {output:?}");
+        let text = std::str::from_utf8(&output.stdout).unwrap();
+        assert!(text.contains("\"version\":\"1.0.0\""), "{text}");
+
+        fs::write(path, manifest.replace("1.0.0", "01.0.0")).unwrap();
+        let output = cli(&["project", "info"], &root);
+        assert_eq!(output.status.code(), Some(1), "{separator:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{separator:?}: {output:?}");
+        assert!(
+            std::str::from_utf8(&output.stderr)
+                .unwrap()
+                .contains("scarp.project:3:14: version must be a valid semantic version"),
+            "{separator:?}: {output:?}",
+        );
+    }
+}
