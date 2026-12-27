@@ -85,3 +85,14 @@ ABI, native executable, GPU backend, or C-to-Scarp calls are implied.
    cross-compilation and full option parity before advertising `scarp compile`.
 
 No published release, tag or package changes with this experiment.
+
+
+### Scalar conditional expressions
+
+The C11 emitter supports integer and Boolean `if`/`elif`/`else` values.
+All arms are checked before emission, but only reached guards and the selected
+result execute. An unselected division by zero therefore does not fail, while
+a diagnostic in the selected arm retains its original source span. The work
+meter charges guard decisions just as the interpreter does; generated labels
+and copies add no source steps. This does not extend the binding-only ELF64
+object subset.

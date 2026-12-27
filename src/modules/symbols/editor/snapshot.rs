@@ -83,7 +83,7 @@ impl fmt::Display for EditorQueryError {
             ),
             Self::UnknownSource => f.write_str("unknown source file"),
             Self::InvalidCoordinate => f.write_str("invalid UTF-16 or UTF-8 source coordinate"),
-            Self::UnknownSymbol => f.write_str("symbol belongs to a different index"),
+            Self::UnknownSymbol => f.write_str("unknown symbol ID for this editor snapshot"),
         }
     }
 }
@@ -346,8 +346,27 @@ impl EditorSnapshot {
         Ok(Utf16Range { start, end })
     }
 
+    /// Find references selected by an editor position in this exact snapshot.
+    ///
+    /// Resolve the coordinate and enumerate references together, without
+    /// requiring the host to carry a numeric SymbolId between requests.
+    /// Definition sites are excluded. Valid whitespace returns Ok(None);
+    /// a selected symbol with no references returns Ok(Some(empty)).
+    pub fn find_references_at<'a>(
+        &'a self,
+        versions: &[u64],
+        source: SourceId,
+        position: Utf16Position,
+    ) -> Result<Option<impl Iterator<Item = &'a SymbolReference> + 'a>, EditorQueryError> {
+        let definition = self.goto_definition(versions, source, position)?;
+        Ok(definition.map(|symbol| self.index.find_references(symbol.id)))
+    }
+
     /// Definition sites are excluded. All imported-file versions are checked
-    /// before exposing any reference. Symbol IDs are snapshot-local.
+    /// before exposing any reference. Symbol IDs are snapshot-local dense
+    /// offsets: this method rejects out-of-range IDs but cannot distinguish
+    /// an in-range ID copied from another index. Use find_references_at for
+    /// a fresh editor-position request.
     pub fn find_references<'a>(
         &'a self,
         versions: &[u64],

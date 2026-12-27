@@ -434,3 +434,51 @@ fn repeated_postfix_nodes_and_utf8_truncations_do_not_recurse_or_panic() {
         }
     }
 }
+
+#[test]
+fn vector_mean_keeps_subnormal_residuals_after_intermediate_overflow() {
+    let max = f64::MAX;
+    let tiny = f64::from_bits(1);
+    for count in 1..=24 {
+        for negative in [false, true] {
+            let sign = if negative { -1.0 } else { 1.0 };
+            let mut storage = vec![max, max, max, -max, -max];
+            storage.extend(std::iter::repeat(sign * tiny).take(count));
+            storage.push(-max);
+            let view = NumericVector::new(&storage)
+                .unwrap()
+                .window(1, count + 4)
+                .unwrap();
+            let args = [Value::Vector(view)];
+            let work = (4 * (count + 4)) as u64;
+            // Exact result is sign * count/(count+4) minimum-subnormal units;
+            // at count=4 the tie rounds to even zero.
+            let expected = if count > 4 { sign * tiny } else { 0.0 };
+            let actual = numeric::evaluate(Builtin::Mean, &args, work)
+                .unwrap()
+                .as_float()
+                .unwrap();
+            assert_eq!(actual, expected, "count={count}, sign={sign}");
+            assert_eq!(
+                numeric::evaluate(Builtin::Mean, &args, work - 1)
+                    .unwrap_err()
+                    .kind,
+                Kind::ExecutionLimit,
+            );
+        }
+    }
+}
+
+#[test]
+fn source_mean_preserves_a_representable_residual_on_a_visible_window() {
+    let source = r#"
+        bind huge = 1.7976931348623157e308;
+        bind tiny = 5e-324;
+        bind base = [huge, huge, huge, -huge, -huge,
+            tiny, tiny, tiny, tiny, tiny, -huge];
+        bind selected = window(base, 1, 9);
+        assert(mean(selected) == tiny);
+        print("subnormal");
+    "#;
+    assert_eq!(output(source).0, b"subnormal\n");
+}

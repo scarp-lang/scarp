@@ -550,3 +550,111 @@ fn generated_average_pool2d_matches_independent_reference_without_padding() {
         }
     }
 }
+
+#[test]
+fn average_pool_recovers_finite_means_after_undivided_overflow() {
+    let max = f64::MAX;
+    let tiny = f64::from_bits(1);
+    for (values, expected) in [
+        (&[max, max][..], max),
+        (&[-max, -max][..], -max),
+        (&[max, max, max][..], max),
+        (&[max, max, -max, -max, 5.0][..], 1.0),
+        (
+            &[max, max, -max, -max, tiny, tiny, tiny, tiny, tiny][..],
+            tiny,
+        ),
+        (&[tiny, tiny][..], tiny),
+    ] {
+        let input = t(values, &[values.len()]);
+        let actual = avg_pool1d(&input, values.len(), 1, 0, 0, LIMITS).unwrap();
+        assert_eq!(
+            cells(&actual)[0].to_bits(),
+            expected.to_bits(),
+            "{values:?}"
+        );
+    }
+
+    for (values, expected) in [
+        ([max, max, max, max, max, max], max),
+        ([max, max, -max, -max, 6.0, 0.0], 1.0),
+        ([tiny, tiny, tiny, tiny, tiny, tiny], tiny),
+    ] {
+        let input = t(&values, &[2, 3]);
+        let actual = avg_pool2d(&input, 2, 3, 1, 1, 0, 0, 0, 0, LIMITS).unwrap();
+        assert_eq!(
+            cells(&actual)[0].to_bits(),
+            expected.to_bits(),
+            "{values:?}"
+        );
+    }
+}
+
+#[test]
+fn average_pool_preserves_view_boundaries_and_full_padded_divisor() {
+    let max = f64::MAX;
+    let storage = NumericVector::new(&[-max, max, max, -max]).unwrap();
+    let view = NumericTensor::from_vector(storage.window(1, 2).unwrap(), &[2]).unwrap();
+    let actual = avg_pool1d(&view, 4, 1, 1, 1, LIMITS).unwrap();
+    assert_eq!(cells(&actual)[0].to_bits(), (max / 2.0).to_bits());
+
+    let view = NumericTensor::from_vector(storage.window(1, 2).unwrap(), &[1, 2]).unwrap();
+    let actual = avg_pool2d(&view, 2, 2, 1, 1, 1, 0, 0, 0, LIMITS).unwrap();
+    assert_eq!(cells(&actual)[0].to_bits(), (max / 2.0).to_bits());
+
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(NumericTensor::new(&[bad], &[1]).is_none());
+    }
+}
+
+#[test]
+fn average_pool_retries_pay_for_additional_window_scans() {
+    let max = f64::MAX;
+    let stable = t(&[1.0, 1.0], &[2]);
+    let extreme = t(&[max, max], &[2]);
+    let limit = |steps| TensorLimits {
+        max_steps: steps,
+        ..LIMITS
+    };
+
+    // A rank-one window of two has base work 2 * (4 + 1) and
+    // the denominator-scaled retry costs 2 * 2 extra steps.
+    assert_eq!(
+        cells(&avg_pool1d(&stable, 2, 1, 0, 0, limit(10)).unwrap()),
+        [1.0]
+    );
+    assert_eq!(
+        avg_pool1d(&extreme, 2, 1, 0, 0, limit(13))
+            .unwrap_err()
+            .kind,
+        Kind::ExecutionLimit,
+    );
+    assert_eq!(
+        cells(&avg_pool1d(&extreme, 2, 1, 0, 0, limit(14)).unwrap()),
+        [max]
+    );
+
+    // Three copies of MAX/3 sum just above the finite range after rounding.
+    // Reaching the magnitude-normalized fallback costs another 3 * 3.
+    let triple = t(&[max; 3], &[3]);
+    assert_eq!(
+        avg_pool1d(&triple, 3, 1, 0, 0, limit(29)).unwrap_err().kind,
+        Kind::ExecutionLimit,
+    );
+    assert_eq!(
+        cells(&avg_pool1d(&triple, 3, 1, 0, 0, limit(30)).unwrap()),
+        [max]
+    );
+
+    let square = t(&[max; 4], &[2, 2]);
+    assert_eq!(
+        avg_pool2d(&square, 2, 2, 1, 1, 0, 0, 0, 0, limit(35))
+            .unwrap_err()
+            .kind,
+        Kind::ExecutionLimit,
+    );
+    assert_eq!(
+        cells(&avg_pool2d(&square, 2, 2, 1, 1, 0, 0, 0, 0, limit(36)).unwrap()),
+        [max]
+    );
+}

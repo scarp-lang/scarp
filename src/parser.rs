@@ -489,9 +489,9 @@ impl<'a> Parser<'a> {
         let start = self.current().unwrap().span.start;
         self.advance();
         let (name, name_span) = self.identifier()?;
-        self.punctuation(TokenKind::LeftBrace, "'{' after the record name")?;
+        let fields_open = self.punctuation(TokenKind::LeftBrace, "'{' after the record name")?;
         let mut fields = Vec::new();
-        while !self.at(&TokenKind::RightBrace) {
+        while !self.record_fields_end() {
             let (field, field_span) = self.identifier()?;
             self.record_width(fields.len(), field_span)?;
             self.punctuation(TokenKind::Colon, "':' after the field name")?;
@@ -514,13 +514,34 @@ impl<'a> Parser<'a> {
             }
             self.advance();
         }
-        let end = self.punctuation(TokenKind::RightBrace, "'}'")?.end;
+        let end = self
+            .close_delimiter(
+                TokenKind::RightBrace,
+                "'}'",
+                fields_open,
+                "the record declaration",
+            )?
+            .end;
         Ok(crate::ast::RecordDeclaration {
             name,
             name_span,
             fields,
             span: Span::new(start, end),
         })
+    }
+
+    // At a field boundary, EOF or a different closing delimiter refers
+    // to the record braces, not to a missing identifier after a comma.
+    fn record_fields_end(&self) -> bool {
+        matches!(
+            self.current().map(|token| &token.kind),
+            None | Some(
+                TokenKind::Eof
+                    | TokenKind::RightBrace
+                    | TokenKind::RightParen
+                    | TokenKind::RightBracket
+            )
+        )
     }
 
     fn record_width(&self, count: usize, span: Span) -> Result<(), ParseError> {
@@ -563,9 +584,9 @@ impl<'a> Parser<'a> {
         self.expression_depth(depth, opening)?;
         self.advance();
         let (name, name_span) = self.qualified_identifier()?;
-        self.punctuation(TokenKind::LeftBrace, "'{' after the record name")?;
+        let fields_open = self.punctuation(TokenKind::LeftBrace, "'{' after the record name")?;
         let mut fields = Vec::new();
-        while !self.at(&TokenKind::RightBrace) {
+        while !self.record_fields_end() {
             let label = self.identifier()?;
             self.record_width(fields.len(), label.1)?;
             self.punctuation(TokenKind::Colon, "':' after the field name")?;
@@ -579,7 +600,14 @@ impl<'a> Parser<'a> {
             }
             self.advance();
         }
-        let end = self.punctuation(TokenKind::RightBrace, "'}'")?.end;
+        let end = self
+            .close_delimiter(
+                TokenKind::RightBrace,
+                "'}'",
+                fields_open,
+                "the record literal",
+            )?
+            .end;
         Ok(push(
             nodes,
             ExpressionKind::Record {
@@ -1314,6 +1342,13 @@ impl<'a> Parser<'a> {
         remaining: &mut usize,
         inside_array: bool,
     ) -> Result<SourceType, ParseError> {
+        // Parentheses construct tuple values, not type annotations. Diagnose
+        // this directly in every type context, including nested payloads.
+        if self.at(&TokenKind::LeftParen) {
+            return Err(self.expected("a type name").with_help(
+                "write tuple<T, U> for a tuple type; parentheses are for tuple values",
+            ));
+        }
         let (name, span) = self.identifier()?;
         self.type_end = span.end;
         let inside_array = inside_array || name == "array";

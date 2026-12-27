@@ -435,3 +435,20 @@ fn two_dimensional_pooling_can_preserve_empty_spatial_axes() {
     "#;
     assert_eq!(output(source), "tensor<float, 0, 2> []\n");
 }
+
+#[test]
+fn source_tensor_average_pooling_keeps_finite_extremes_and_small_residuals() {
+    let source = r#"
+        bind x: tensor<float, 5> = [1.7976931348623157e308, 1.7976931348623157e308,
+            -1.7976931348623157e308, -1.7976931348623157e308, 5.0];
+        bind average = tensor_avg_pool1d(x, 5, 1, 0, 0);
+        assert(average[0] == 1.0);
+
+        bind row: tensor<float, 1, 3> =
+            [[1.7976931348623157e308, 1.7976931348623157e308, 1.7976931348623157e308]];
+        bind pooled = tensor_avg_pool2d(row, 1, 3, 1, 1, 0, 0, 0, 0);
+        assert(pooled[0][0] == 1.7976931348623157e308);
+        print("finite");
+    "#;
+    assert_eq!(output(source), "finite\n");
+}

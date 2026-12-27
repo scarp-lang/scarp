@@ -1,6 +1,7 @@
 mod bigint_cli;
 mod cli_arguments;
 mod cli_diagnostic_style;
+mod cli_project_diagnostics;
 mod object_cli;
 mod project;
 mod project_info;
@@ -152,7 +153,7 @@ const INSPECT_MODULES_HELP: &str =
 Statically check the source module graph and list real imports, dependencies,
 declarations and typed signatures without executing runtime statements.
 An explicit project directory resolves scarp.project or legacy Scarp.project.
---why=ID explains a shortest import route from entry to the inventory source ID.
+--why=ID (or --why ID) explains a shortest import route to the inventory source ID.
 Ties use declaration order. With --why, --json emits scarp.import-route v1.
 Without --why, --json emits existing module metadata; --diagnostic-format=json
 selects JSON stderr only for actual errors.
@@ -207,7 +208,7 @@ Use scarp verify DIRECTORY and scarp run DIRECTORY afterwards.
 ";
 
 const TEST_HELP: &str =
-    "Usage: scarp test [--json|--json=v2] [--list] [--require-tests] [--filter SUBSTRING] [--] [project-directory]
+    "Usage: scarp test [--json|--json=v2] [--diagnostic-format=json|text] [--list] [--require-tests] [--filter SUBSTRING] [--] [project-directory]
 
 Run the immediate tests/*.srp files, or list them without source execution.
 Without a directory argument, use the current project directory.
@@ -228,13 +229,15 @@ Optional sibling NAME.stdin, NAME.stdout and NAME.stderr fixtures supply
 bounded per-test input and compare expected output using exact UTF-8 bytes.
 Tests run only trusted Scarp code with existing deterministic default budgets.
 Interactive stdin and ordinary program stdout are not forwarded.
+--diagnostic-format=json controls setup/usage errors on stderr; test reports
+and per-test failure diagnostics on stdout retain their selected schema.
 A suite with no tests succeeds by default and reports an explicit zero-test result.
 Project/CLI errors go to stderr and do not output successful-report JSON.
 No dependency installation, per-test timeout, or custom budgets are supported.
 ";
 
 const PROJECT_HELP: &str = "Usage:
-  scarp project info [--json] [--] [project-directory]
+  scarp project info [--json] [--diagnostic-format=json|text] [--] [project-directory]
 
 Display validated local project metadata without executing Scarp source.
 The default directory is the current working directory. The parser checks
@@ -391,7 +394,13 @@ Example: scarp explain E0044
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let json_diagnostics = diagnostic_format_hint(&args);
+    let json_diagnostics = match args.as_slice() {
+        [command, tail @ ..] if command == "test" => cli_project_diagnostics::requested_json(tail),
+        [command, topic, tail @ ..] if command == "project" && topic == "info" => {
+            cli_project_diagnostics::requested_json(tail)
+        }
+        _ => diagnostic_format_hint(&args),
+    };
     let stdout = io::stdout();
     let stderr = io::stderr();
     let mut output = BufWriter::new(stdout.lock());
@@ -601,10 +610,21 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             };
             return file_usage_error(&message, PROJECT_HELP, errors, false);
         }
+        let json_diagnostics = cli_project_diagnostics::requested_json(&args[2..]);
+        let mut format = cli_project_diagnostics::Format::default();
         let mut json = false;
         let mut directory = None;
         let mut separator = false;
-        for arg in args.iter().skip(2) {
+        let mut arguments = args.iter().skip(2).peekable();
+        while let Some(arg) = arguments.next() {
+            if !separator {
+                if let Some(result) = format.consume(arg, &mut arguments) {
+                    if let Err(message) = result {
+                        return file_usage_error(message, PROJECT_HELP, errors, json_diagnostics);
+                    }
+                    continue;
+                }
+            }
             if !separator && arg == "--" {
                 separator = true;
             } else if !separator && arg == "--json" {
@@ -613,19 +633,19 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                         "--json cannot be repeated",
                         PROJECT_HELP,
                         errors,
-                        false,
+                        json_diagnostics,
                     );
                 }
                 json = true;
             } else if !separator && arg.to_string_lossy().starts_with('-') {
-                let message = cli_arguments::unknown_flag(arg, &["--json"]);
-                return file_usage_error(&message, PROJECT_HELP, errors, false);
+                let message = cli_arguments::unknown_flag(arg, &["--json", "--diagnostic-format"]);
+                return file_usage_error(&message, PROJECT_HELP, errors, json_diagnostics);
             } else if directory.is_some() {
                 return file_usage_error(
                     "only one project directory is accepted",
                     PROJECT_HELP,
                     errors,
-                    false,
+                    json_diagnostics,
                 );
             } else {
                 directory = Some(Path::new(arg));
@@ -633,24 +653,35 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         }
         let directory = directory.unwrap_or(Path::new("."));
         return match project::info(directory) {
-            Ok(info) => write_output(project_info::write(&info, output, json), errors),
-            Err(message) => {
-                let _ = writeln!(errors, "error: {message}");
-                1
-            }
+            Ok(info) => write_formatted_output(
+                project_info::write(&info, output, json),
+                errors,
+                json_diagnostics,
+            ),
+            Err(message) => cli_project_diagnostics::report(&message, errors, json_diagnostics),
         };
     }
     if args.first().is_some_and(|command| command == "test") {
         use project_tests::JsonVersion;
 
+        let json_diagnostics = cli_project_diagnostics::requested_json(&args[1..]);
+        let mut format = cli_project_diagnostics::Format::default();
         let mut json = None;
         let mut list_only = false;
         let mut require_tests = false;
         let mut filter: Option<String> = None;
         let mut separator = false;
         let mut directory = None;
-        let mut arguments = args.iter().skip(1);
+        let mut arguments = args.iter().skip(1).peekable();
         while let Some(arg) = arguments.next() {
+            if !separator {
+                if let Some(result) = format.consume(arg, &mut arguments) {
+                    if let Err(message) = result {
+                        return file_usage_error(message, TEST_HELP, errors, json_diagnostics);
+                    }
+                    continue;
+                }
+            }
             if !separator && arg == "--" {
                 separator = true;
             } else if !separator && (arg == "--json" || arg == "--json=v2") {
@@ -659,7 +690,7 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                         "--json and --json=v2 cannot be repeated or combined",
                         TEST_HELP,
                         errors,
-                        false,
+                        json_diagnostics,
                     );
                 }
                 json = Some(if arg == "--json" {
@@ -669,7 +700,12 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                 });
             } else if !separator && arg == "--list" {
                 if list_only {
-                    return file_usage_error("--list cannot be repeated", TEST_HELP, errors, false);
+                    return file_usage_error(
+                        "--list cannot be repeated",
+                        TEST_HELP,
+                        errors,
+                        json_diagnostics,
+                    );
                 }
                 list_only = true;
             } else if !separator && arg == "--require-tests" {
@@ -678,7 +714,7 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                         "--require-tests cannot be repeated",
                         TEST_HELP,
                         errors,
-                        false,
+                        json_diagnostics,
                     );
                 }
                 require_tests = true;
@@ -688,7 +724,7 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                         "--filter cannot be repeated",
                         TEST_HELP,
                         errors,
-                        false,
+                        json_diagnostics,
                     );
                 }
                 let Some(value) = arguments
@@ -699,14 +735,14 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                         "--filter requires a filename substring",
                         TEST_HELP,
                         errors,
-                        false,
+                        json_diagnostics,
                     );
                 };
                 let Some(value) = value
                     .to_str()
                     .filter(|value| project_tests::valid_filter(value))
                 else {
-                    return file_usage_error("--filter must be a valid UTF-8 filename substring (1–128 bytes, without separators or control characters)", TEST_HELP, errors, false);
+                    return file_usage_error("--filter must be a valid UTF-8 filename substring (1–128 bytes, without separators or control characters)", TEST_HELP, errors, json_diagnostics);
                 };
                 filter = Some(value.to_owned());
             } else if !separator && arg.to_string_lossy().starts_with('-') {
@@ -715,20 +751,26 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                         "expected --json or --json=v2",
                         TEST_HELP,
                         errors,
-                        false,
+                        json_diagnostics,
                     );
                 }
                 let message = cli_arguments::unknown_flag(
                     arg,
-                    &["--json", "--list", "--require-tests", "--filter"],
+                    &[
+                        "--json",
+                        "--list",
+                        "--require-tests",
+                        "--filter",
+                        "--diagnostic-format",
+                    ],
                 );
-                return file_usage_error(&message, TEST_HELP, errors, false);
+                return file_usage_error(&message, TEST_HELP, errors, json_diagnostics);
             } else if directory.is_some() {
                 return file_usage_error(
                     "only one project directory is accepted",
                     TEST_HELP,
                     errors,
-                    false,
+                    json_diagnostics,
                 );
             } else {
                 directory = Some(Path::new(arg));
@@ -738,7 +780,10 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             directory.unwrap_or(Path::new(".")),
             output,
             errors,
-            json,
+            project_tests::ReportFormat {
+                version: json,
+                diagnostic_json: json_diagnostics,
+            },
             list_only,
             require_tests,
             filter.as_deref(),
@@ -792,6 +837,8 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         && args.get(1).is_some_and(|topic| topic == "modules");
     let inspect_ast = args.first().is_some_and(|command| command == "inspect")
         && args.get(1).is_some_and(|topic| topic == "ast");
+    // Read formatting intent before inspect topics are rewritten as aliases.
+    let format_hint = diagnostic_format_hint(&args);
     // Keep user-facing help tied to the original inspect topic, not the
     // legacy parser alias used for its shared source-file options.
     let inspect_help = if args.first().is_some_and(|command| command == "inspect") {
@@ -824,7 +871,6 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             }
         }
     }
-    let format_hint = diagnostic_format_hint(&args);
     if args.first().is_some_and(|command| command == "explain") {
         return match args.as_slice() {
             [_, flag] if flag == "--help" || flag == "-h" => {

@@ -295,6 +295,10 @@ impl CompilationCache {
     /// This is neither a filesystem operation nor secure memory erasure.
     /// A miss has no effect on FIFO order or lifetime hit/miss counters.
     pub fn evict_identity(&mut self, identity: &str) -> usize {
+        self.evict_matching_identity(|candidate| candidate == identity)
+    }
+
+    fn evict_matching_identity(&mut self, mut matches: impl FnMut(&str) -> bool) -> usize {
         let mut removed = 0usize;
         let mut freed_bytes = 0usize;
         self.entries.retain(|entry| {
@@ -302,7 +306,7 @@ impl CompilationCache {
                 .program
                 .modules()
                 .iter()
-                .any(|module| module.identity == identity);
+                .any(|module| matches(&module.identity));
             if affected {
                 removed += 1;
                 freed_bytes += entry.source_bytes;
@@ -722,7 +726,7 @@ pub fn purge_reported_edits(
 ) -> Result<PlannedCachePurge, InvalidationError> {
     // This call enforces the COMPLETE edit-count and aggregate identity-byte
     // quotas before the first mutation, even when the first name is unknown.
-    let impact = snapshot.plan_edits(changed)?;
+    let (impact, roots) = snapshot.plan_edit_roots(changed)?;
     let mut removed = SourceCacheEvictions::default();
 
     if impact.unknown_identity {
@@ -735,22 +739,20 @@ pub fn purge_reported_edits(
         tokens.clear();
         syntax.clear();
     } else if !changed.is_empty() {
-        // Old SourceIds are scoped to this exact snapshot; do not compare
-        // them to IDs in cache entries created for other discovery orders.
-        // Instead, use the loader identities owned by the old snapshot.
-        for &id in &impact.affected {
-            if let Some(identity) = snapshot.identity(id) {
-                removed.semantic_entries += semantic.evict_identity(identity);
-            }
-        }
-        // A changed source does not make its unchanged importers' original
-        // token/AST bytes invalid. Preserve those independently keyed caches.
-        for (index, identity) in changed.iter().enumerate() {
-            if !changed[..index].contains(identity) {
-                removed.token_entries += tokens.evict_identity(identity);
-                removed.syntax_entries += syntax.evict_identity(identity);
-            }
-        }
+        // Translate each retained identity into the old graph, never into
+        // its own discovery order. Each tier scans its FIFO once per batch.
+        let contains = |ids: &[SourceId], identity: &str| {
+            snapshot
+                .id_for(identity)
+                .is_some_and(|id| ids.binary_search(&id).is_ok())
+        };
+        removed.semantic_entries =
+            semantic.evict_matching_identity(|identity| contains(&impact.affected, identity));
+        // Unedited importers' tokens and ASTs are still valid.
+        removed.token_entries =
+            tokens.evict_matching_identity(|identity| contains(&roots, identity));
+        removed.syntax_entries =
+            syntax.evict_matching_identity(|identity| contains(&roots, identity));
     }
 
     Ok(PlannedCachePurge { impact, removed })

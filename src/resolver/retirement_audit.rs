@@ -8,8 +8,9 @@
 //! never influences the program's memory semantics or execution budget.
 
 use super::{
-    retirement::RetirementPlan, DestructureStep, ResolvedArgument, ResolvedExpression,
-    ResolvedOperation, ResolvedProgram, ResolvedStatement,
+    retirement::{literal_condition, RetirementPlan},
+    DestructureStep, ResolvedArgument, ResolvedExpression, ResolvedOperation, ResolvedProgram,
+    ResolvedStatement,
 };
 use std::collections::VecDeque;
 
@@ -134,7 +135,18 @@ pub(super) fn audit_edges(
             ResolvedStatement::Jump { target } => successors.push(*target),
             ResolvedStatement::JumpIfFalse { condition, target } => {
                 read_slots(condition, &state)?;
-                successors.extend([*target, pc + 1]);
+                if *target > operations.len() {
+                    return Err(format!(
+                        "control flow jumps outside operation stream to {target}"
+                    ));
+                }
+                // The lexical audit still validates both paths; only the
+                // optional schedule may rely on a bounded literal probe.
+                match schedule.and_then(|_| literal_condition(condition).0) {
+                    Some(true) => successors.push(pc + 1),
+                    Some(false) => successors.push(*target),
+                    None => successors.extend([*target, pc + 1]),
+                }
             }
             ResolvedStatement::Store { slot, value } => {
                 read_slots(value, &state)?;

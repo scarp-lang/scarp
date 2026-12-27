@@ -38,11 +38,6 @@ pub fn valid_filter(value: &str) -> bool {
             .any(|ch| ch.is_control() || matches!(ch, '/' | '\\' | ':'))
 }
 
-fn report(error: impl std::fmt::Display, stderr: &mut impl Write) -> u8 {
-    let _ = writeln!(stderr, "error: {error}");
-    1
-}
-
 fn discover(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let test_dir = root.join("tests");
     let metadata = match fs::symlink_metadata(&test_dir) {
@@ -369,22 +364,34 @@ fn write_report(
 /// Discover direct project tests without compiling or executing anything,
 /// or execute them through the real compiler with the original default
 /// budgets. JSON reports emit one object in the selected schema.
+pub struct ReportFormat {
+    pub version: Option<JsonVersion>,
+    pub diagnostic_json: bool,
+}
+
 pub fn run(
     directory: &Path,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
-    json: Option<JsonVersion>,
+    format: ReportFormat,
     list_only: bool,
     require_tests: bool,
     filter: Option<&str>,
 ) -> u8 {
+    let ReportFormat {
+        version: json,
+        diagnostic_json: json_diagnostics,
+    } = format;
+    fn report(error: impl fmt::Display, stderr: &mut impl Write, json: bool) -> u8 {
+        super::cli_project_diagnostics::report(&error.to_string(), stderr, json)
+    }
     let project = match super::project::info(directory) {
         Ok(project) => project,
-        Err(error) => return report(error, stderr),
+        Err(error) => return report(error, stderr, json_diagnostics),
     };
     let files = match discover(&project.root) {
         Ok(files) => files,
-        Err(error) => return report(error, stderr),
+        Err(error) => return report(error, stderr, json_diagnostics),
     };
     // Inspect and validate *every* .srp entry before selecting by filename.
     // Filtering cannot bypass the 64-file limit or symlink safety checks.
@@ -412,23 +419,23 @@ pub fn run(
                 .collect();
             return match write_report(stdout, discovered, 0, 0, true, version, &cases) {
                 Ok(()) => empty_status,
-                Err(error) => report(error, stderr),
+                Err(error) => report(error, stderr, json_diagnostics),
             };
         }
         if discovered == 0 {
             return match writeln!(stdout, "No .srp test files found in tests/ (0 discovered)") {
                 Ok(()) => empty_status,
-                Err(error) => report(error, stderr),
+                Err(error) => report(error, stderr, json_diagnostics),
             };
         }
         for (path, _) in files {
             if let Err(error) = writeln!(stdout, "{path}") {
-                return report(error, stderr);
+                return report(error, stderr, json_diagnostics);
             }
         }
         return match writeln!(stdout, "{discovered} tests discovered") {
             Ok(()) => 0,
-            Err(error) => report(error, stderr),
+            Err(error) => report(error, stderr, json_diagnostics),
         };
     }
 
@@ -438,7 +445,7 @@ pub fn run(
             "No .srp test files found in tests/ (0 passed, 0 failed)"
         ) {
             Ok(()) => empty_status,
-            Err(error) => report(error, stderr),
+            Err(error) => report(error, stderr, json_diagnostics),
         };
     }
 
@@ -452,6 +459,7 @@ pub fn run(
             return report(
                 format_args!("could not open trusted project loader: {error}"),
                 stderr,
+                json_diagnostics,
             )
         }
     };
@@ -489,7 +497,7 @@ pub fn run(
                         error: None,
                     });
                 } else if let Err(error) = writeln!(stdout, "PASS {label}") {
-                    return report(error, stderr);
+                    return report(error, stderr, json_diagnostics);
                 }
             }
             Err(error) => {
@@ -499,7 +507,7 @@ pub fn run(
                         JsonVersion::V1 => ReportFailure::Text(error.text()),
                         JsonVersion::V2 => match error.structured() {
                             Ok(failure) => failure,
-                            Err(error) => return report(error, stderr),
+                            Err(error) => return report(error, stderr, json_diagnostics),
                         },
                     };
                     cases.push(Case {
@@ -508,12 +516,12 @@ pub fn run(
                     });
                 } else {
                     if let Err(write_error) = writeln!(stdout, "FAIL {label}") {
-                        return report(write_error, stderr);
+                        return report(write_error, stderr, json_diagnostics);
                     }
                     // Ordinary program output is not an authenticated status
                     // line; include bounded compiler/runtime diagnostics only.
                     if let Err(write_error) = writeln!(stderr, "{label}: {}", error.text()) {
-                        return report(write_error, stderr);
+                        return report(write_error, stderr, json_diagnostics);
                     }
                 }
             }
@@ -522,10 +530,10 @@ pub fn run(
     if let Some(version) = json {
         if let Err(error) = write_report(stdout, discovered, passed, failed, false, version, &cases)
         {
-            return report(error, stderr);
+            return report(error, stderr, json_diagnostics);
         }
     } else if let Err(error) = writeln!(stdout, "{passed} passed, {failed} failed") {
-        return report(error, stderr);
+        return report(error, stderr, json_diagnostics);
     }
 
     if failed == 0 {

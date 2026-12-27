@@ -177,3 +177,118 @@ fn source_colors_never_modify_json_or_program_streams() {
     assert_eq!(stderr(&conflict).lines().count(), 1);
     assert!(stderr(&conflict).starts_with("{\"schema_version\":1,"));
 }
+
+#[test]
+fn attached_limits_and_literal_input_match_split_options() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "scarp-option-values-{}-{unique}",
+        std::process::id()
+    ));
+    fs::create_dir(&dir).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+    fs::write(dir.join("--entrée.txt"), "नमस्ते\r\n").unwrap();
+    fs::write(dir.join("--entry.srp"), "print(read_line());").unwrap();
+    let run = |options: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_scarp"))
+            .current_dir(&dir)
+            .arg("exec")
+            .args(options)
+            .args(["--", "--entry.srp"])
+            .output()
+            .unwrap()
+    };
+    let attached = run(&[
+        "--input-file=--entrée.txt",
+        "--max-input-reads=1",
+        "--max-prints=1",
+    ]);
+    let split = run(&[
+        "--input-file",
+        "./--entrée.txt",
+        "--max-input-reads",
+        "1",
+        "--max-prints",
+        "1",
+    ]);
+    assert!(
+        split.status.success() && split.stderr.is_empty(),
+        "{split:?}"
+    );
+    assert!(
+        attached.status.success() && attached.stderr.is_empty(),
+        "{attached:?}"
+    );
+    assert_eq!(attached.stdout, "नमस्ते\n".as_bytes());
+    assert_eq!(attached.stdout, split.stdout);
+
+    for options in [
+        [
+            "--input-file=--entrée.txt",
+            "--max-input-reads=0",
+            "--diagnostic-format=json",
+        ],
+        [
+            "--input-file=--entrée.txt",
+            "--max-prints=0",
+            "--diagnostic-format=json",
+        ],
+    ] {
+        let failure = run(&options);
+        assert_eq!(failure.status.code(), Some(1), "{failure:?}");
+        assert!(failure.stdout.is_empty(), "{failure:?}");
+        assert!(
+            stderr(&failure).starts_with("{\"schema_version\":1,"),
+            "{failure:?}"
+        );
+    }
+}
+
+#[test]
+fn attached_values_preserve_machine_errors_and_reject_duplicates() {
+    let broken: &[(&[&str], &str)] = &[
+        (
+            &["--max-steps=11", "--max-steps", "12"],
+            "cannot be repeated: --max-steps",
+        ),
+        (
+            &["--max-steps="],
+            "execution limits must contain decimal digits only",
+        ),
+        (
+            &["--max-steps=PRIVATE_VALUE"],
+            "execution limits must contain decimal digits only",
+        ),
+        (
+            &["--max-steps=18446744073709551616"],
+            "execution limit is too large",
+        ),
+        (&["--input-file="], "--input-file requires a path"),
+        (
+            &["--input-file=ok", "--input-file", "duplicate"],
+            "--input-file cannot be repeated",
+        ),
+    ];
+    for &(options, expected) in broken {
+        let mut args = vec!["exec"];
+        args.extend_from_slice(options);
+        args.push("--diagnostic-format=json");
+        let failure = scarp(&args);
+        assert_eq!(failure.status.code(), Some(2), "{args:?}: {failure:?}");
+        assert!(failure.stdout.is_empty(), "{failure:?}");
+        let report = stderr(&failure);
+        assert_eq!(report.lines().count(), 1, "{report:?}");
+        assert!(report.starts_with("{\"schema_version\":1,"), "{report:?}");
+        assert!(report.contains(expected), "{report:?}");
+        assert!(!report.contains("PRIVATE_VALUE"), "{report:?}");
+    }
+}
