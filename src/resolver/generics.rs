@@ -704,7 +704,16 @@ fn parameter_expectations(
         return Vec::new();
     }
     let Some(&id) = resolver.names.get(name) else {
-        return Vec::new();
+        return lookup_fallback_expectation(
+            syntax,
+            name,
+            arguments,
+            type_arguments.is_some(),
+            expected,
+            resolver,
+        )
+        .into_iter()
+        .collect();
     };
     let function = &resolver.functions[id];
     let mut pending = Vec::with_capacity(arguments.len());
@@ -778,6 +787,71 @@ fn parameter_expectations(
     known
 }
 
+/// The fallback of a checked lookup has exactly the selected value's type.
+/// Prefer the receiver's declared layout over a surrounding result hint.
+/// Neither hint can bypass the ordinary index, key, or fallback checks.
+fn lookup_fallback_expectation(
+    syntax: &Expression,
+    name: &str,
+    args: &[crate::ast::CallArgument],
+    explicit: bool,
+    expected: Option<&SourceType>,
+    resolver: &Resolver<'_>,
+) -> Option<(usize, SourceType)> {
+    let [receiver, key, fallback] = args else {
+        return None;
+    };
+    if explicit
+        || [receiver, key, fallback]
+            .iter()
+            .any(|arg| arg.label.is_some())
+    {
+        return None;
+    }
+    let is_array = ArrayIntrinsic::from_name(name) == Some(ArrayIntrinsic::GetOr);
+    let is_map = MapIntrinsic::from_name(name) == Some(MapIntrinsic::GetOr);
+    if !is_array && !is_map {
+        return None;
+    }
+
+    let value_kind = match declared_receiver_type(syntax, receiver.expression, resolver) {
+        Some(receiver) if is_array => receiver.as_array()?.element(),
+        Some(receiver) => receiver.as_map()?.value(),
+        None => expected?,
+    };
+    Some((fallback.expression, value_kind.clone()))
+}
+
+/// Read the type of a binding or a statically declared field chain without
+/// evaluating any expression or resolving a speculative generic call.
+fn declared_receiver_type<'a>(
+    syntax: &Expression,
+    mut index: usize,
+    resolver: &'a Resolver<'_>,
+) -> Option<&'a SourceType> {
+    let mut fields = Vec::new();
+    let mut kind = loop {
+        match &syntax.nodes()[index].kind {
+            ExpressionKind::Group { expression } => index = *expression,
+            ExpressionKind::Field { receiver, name, .. } => {
+                fields.push(name);
+                index = *receiver;
+            }
+            ExpressionKind::Name(name) => break &lookup(&resolver.scopes, name)?.kind,
+            _ => return None,
+        }
+    };
+    for name in fields.into_iter().rev() {
+        kind = &kind
+            .as_record()?
+            .fields()
+            .iter()
+            .find(|(field, _)| field == name)?
+            .1;
+    }
+    Some(kind)
+}
+
 /// A literal, resolved binding, or fully declared nominal/call result is a
 /// type witness without first specializing another unknown generic call. This
 /// pass supplies context, not validation: the ordinary pass still checks
@@ -803,6 +877,30 @@ fn infer_syntax_witnesses(
             ExpressionKind::Boolean(_) => Some(ValueType::Boolean.into()),
             ExpressionKind::String(_) => Some(ValueType::String.into()),
             ExpressionKind::Name(name) => lookup(&resolver.scopes, name).map(|b| b.kind.clone()),
+            // The explicit annotations on empty literals are independent
+            // witnesses even though there is no element node to inspect.
+            ExpressionKind::Array {
+                empty_element_type: Some(element),
+                ..
+            } => resolver
+                .annotation(element, node.span)
+                .ok()
+                .and_then(|element| SourceType::array(element, 0)),
+            ExpressionKind::List {
+                empty_element_type: Some(element),
+                ..
+            } => resolver
+                .annotation(element, node.span)
+                .ok()
+                .and_then(SourceType::list),
+            ExpressionKind::Map {
+                empty_types: Some((key, value)),
+                ..
+            } => resolver
+                .annotation(key, node.span)
+                .ok()
+                .zip(resolver.annotation(value, node.span).ok())
+                .and_then(|(key, value)| SourceType::map(key, value)),
             ExpressionKind::Record { name, .. } => resolver
                 .layouts
                 .get(name)
