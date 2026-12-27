@@ -861,6 +861,36 @@ impl<'a> Resolver<'a> {
         resolve_expression(syntax, self, expected)
     }
 
+    /// A propagation binding annotates the successful value, not the entire
+    /// initializer. Reconstruct only the operand shape justified by both that
+    /// annotation and the enclosing function's declared failure channel.
+    fn propagation_operand_context(
+        &mut self,
+        success: &SourceType,
+        span: Span,
+    ) -> Result<Option<SourceType>, Diagnostic> {
+        let Some((family, _, failure)) = self
+            .result
+            .as_ref()
+            .and_then(|(outer, _)| outer.as_variant())
+            .and_then(|variant| variant.builtin_arguments())
+        else {
+            return Ok(None);
+        };
+        if *success == ValueType::Unit {
+            // Leave an invalid annotation to the ordinary binding checks.
+            return Ok(None);
+        }
+        generics::resolve_builtin_variant(
+            family,
+            success.clone(),
+            failure.cloned(),
+            self.registry,
+            span,
+        )
+        .map(Some)
+    }
+
     fn binding_name(&self, name: &str, span: Span) -> Result<(), Diagnostic> {
         check_name(name, span)?;
         if let Some(&function) = self.names.get(name) {
@@ -1061,10 +1091,18 @@ impl<'a> Resolver<'a> {
                     })
                     .transpose()?;
                 // Resolve before insertion: a shadowing initializer sees the outer name.
-                let expected = annotation
-                    .as_ref()
-                    .filter(|_| propagate.is_none())
-                    .map(|a| &a.kind);
+                let expected = annotation.as_ref().map(|a| &a.kind);
+                let operand_context = match (expected, propagate) {
+                    (Some(success), Some(marker)) if !mutable && self.has_generics => {
+                        self.propagation_operand_context(success, marker)?
+                    }
+                    _ => None,
+                };
+                let expected = if propagate.is_none() {
+                    expected
+                } else {
+                    operand_context.as_ref()
+                };
                 let value = self.expression_with_expected(initializer, expected)?;
                 let (kind, propagation) = if let Some(marker) = propagate {
                     if mutable {
