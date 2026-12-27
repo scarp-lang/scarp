@@ -163,6 +163,34 @@ impl Code {
         self.push(&[rex, 0x89, operand])
     }
 
+    /// Let the existing stack encoder handle all displacement widths. RAX is
+    /// only needed for a genuine memory-to-memory transfer.
+    fn copy_temporary(
+        &mut self,
+        destination: TemporaryHome,
+        source: TemporaryHome,
+    ) -> Result<(), Diagnostic> {
+        if destination == source {
+            return Ok(());
+        }
+        if self.compact_function {
+            let register = |home| match home {
+                TemporaryHome::Stack(_) => None,
+                TemporaryHome::R11 => Some(TEMPORARY_REGISTER),
+                TemporaryHome::R9 => Some(9),
+                TemporaryHome::R8 => Some(8),
+            };
+            if let Some(reg) = register(destination) {
+                return self.load_temporary(source, reg);
+            }
+            if let (TemporaryHome::Stack(slot), Some(reg)) = (destination, register(source)) {
+                return self.stack_operand(0x89, reg, slot_offset(slot)?);
+            }
+        }
+        self.load_temporary(source, 0)?;
+        self.store_temporary(destination)
+    }
+
     fn load_temporary(&mut self, home: TemporaryHome, register: u8) -> Result<(), Diagnostic> {
         match home {
             TemporaryHome::Stack(slot) => self.stack_operand(0x8b, register, slot_offset(slot)?),
@@ -621,8 +649,7 @@ fn expression(
                 if layout.and_then(|layout| layout.borrowed_local(dst)) == Some(slot) {
                     continue;
                 }
-                code.load_rax(slots.local(slot)?)?;
-                code.store_temporary(home(dst)?)?;
+                code.copy_temporary(home(dst)?, TemporaryHome::Stack(slots.local(slot)?))?;
             }
             Operation::AddressOf { dst, slot } if code.profile.native_addresses() => {
                 // LEA computes the original local's effective address without
@@ -631,12 +658,7 @@ fn expression(
                 code.store_temporary(home(dst)?)?;
             }
             Operation::Move { dst, src } => {
-                let source = home(src)?;
-                let target = home(dst)?;
-                if source != target {
-                    code.load_temporary(source, 0)?;
-                    code.store_temporary(target)?;
-                }
+                code.copy_temporary(home(dst)?, home(src)?)?;
             }
             Operation::FixedCast { dst, src } if code.metered => {
                 let from =
@@ -1515,6 +1537,37 @@ fn object_with_entry(
 #[cfg(test)]
 mod encoding_tests {
     use super::*;
+
+    #[test]
+    fn compact_copies_use_the_actual_homes_and_keep_full_displacements() {
+        use TemporaryHome::{Stack, R11, R8, R9};
+        let cases: &[(TemporaryHome, TemporaryHome, &[u8])] = &[
+            (R11, Stack(0), &[0x4c, 0x8b, 0x1c, 0x24]),
+            (R9, Stack(15), &[0x4c, 0x8b, 0x4c, 0x24, 120]),
+            (R8, Stack(16), &[0x4c, 0x8b, 0x84, 0x24, 128, 0, 0, 0]),
+            (Stack(16), R11, &[0x4c, 0x89, 0x9c, 0x24, 128, 0, 0, 0]),
+            (R9, R8, &[0x4d, 0x89, 0xc1]),
+            (R8, R11, &[0x4d, 0x89, 0xd8]),
+            (
+                Stack(1),
+                Stack(0),
+                &[0x48, 0x8b, 0x04, 0x24, 0x48, 0x89, 0x44, 0x24, 8],
+            ),
+            (R8, R8, &[]),
+            (Stack(16), Stack(16), &[]),
+        ];
+        for &(destination, source, expected) in cases {
+            let mut code = Code::new(1, true).unwrap();
+            code.copy_temporary(destination, source).unwrap();
+            assert_eq!(code.data, expected, "{source:?} -> {destination:?}");
+        }
+        let mut legacy = Code::new(1, false).unwrap();
+        legacy.copy_temporary(R11, Stack(0)).unwrap();
+        assert_eq!(
+            legacy.data,
+            [0x48, 0x8b, 0x84, 0x24, 0, 0, 0, 0, 0x49, 0x89, 0xc3]
+        );
+    }
 
     #[test]
     fn compact_prologue_probes_all_full_pages_and_restores_the_entire_frame() {
