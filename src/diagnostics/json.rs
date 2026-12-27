@@ -1,5 +1,8 @@
 use super::{location, Diagnostic, Location, Span};
-use crate::{json::string, modules::ModuleDiagnostic};
+use crate::{
+    json::string,
+    modules::{ModuleDiagnostic, IMPORT_ANCESTRY_NOTE},
+};
 use std::io::{self, Write};
 
 struct SourceLocation<'a> {
@@ -64,7 +67,25 @@ fn diagnostic<'a>(
     )?;
     source_location(out, locate(value.span))?;
     out.write_all(b",\"related\":[")?;
-    for (index, note) in value.related.iter().take(limits.related).enumerate() {
+    let entry_import = if value.related.len() > limits.related && limits.related != 0 {
+        // Keep a route back to the entry even when a long call/import chain
+        // exceeds the project report's bounded detail. Prefer a usable
+        // location, and never replace a note if the ancestor already fits.
+        value
+            .related
+            .iter()
+            .rposition(|note| note.message == IMPORT_ANCESTRY_NOTE && locate(note.span).is_some())
+            .filter(|&index| index >= limits.related)
+    } else {
+        None
+    };
+    let prefix_count = limits.related - usize::from(entry_import.is_some());
+    let notes = value
+        .related
+        .iter()
+        .take(prefix_count)
+        .chain(entry_import.map(|index| &value.related[index]));
+    for (index, note) in notes.enumerate() {
         if index != 0 {
             out.write_all(b",")?;
         }

@@ -67,7 +67,7 @@ impl Default for ModuleLimits {
     }
 }
 
-const IMPORT_ANCESTRY_NOTE: &str = "imported from here";
+pub(crate) const IMPORT_ANCESTRY_NOTE: &str = "imported from here";
 
 pub type SourceId = usize;
 #[derive(Debug, Clone)]

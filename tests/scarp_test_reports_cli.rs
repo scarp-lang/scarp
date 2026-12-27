@@ -398,3 +398,50 @@ fn listing_observes_the_same_symlink_safety_rules_as_execution() {
     assert_eq!(listed.status.code(), Some(1), "{listed:?}");
     assert!(listed.stdout.is_empty());
 }
+
+#[test]
+fn v2_bounded_related_notes_keep_the_entry_import_for_deep_failures() {
+    let ws = Workspace::new();
+    let root = project(&ws, "deep import chain");
+    let entry = "tests/entry.srp";
+    fs::write(
+        root.join(entry),
+        "// caf\u{e9}\r\nimport \"../src/hop0.srp\" as child;\r\n",
+    )
+    .unwrap();
+    for i in 0..10 {
+        fs::write(
+            root.join(format!("src/hop{i}.srp")),
+            format!("import \"hop{}.srp\" as child;\r\n", i + 1),
+        )
+        .unwrap();
+    }
+    fs::write(root.join("src/hop10.srp"), "print(missing_name);\r\n").unwrap();
+
+    let bounded = cli(&["test", "--json=v2"], &root);
+    assert_eq!(bounded.status.code(), Some(1), "{bounded:?}");
+    assert!(bounded.stderr.is_empty());
+    let report = String::from_utf8(bounded.stdout).unwrap();
+    assert!(report.contains("\"phase\":\"compile\""), "{report}");
+    assert!(
+        report.contains("\"primary\":{\"path\":\"src/hop10.srp\""),
+        "{report}"
+    );
+    let anchor = "\"message\":\"imported from here\",\"location\":{\"path\":";
+    assert_eq!(report.matches(anchor).count(), 8, "{report}");
+    let nearest = report.find(&format!("{anchor}\"src/hop9.srp\"")).unwrap();
+    let outermost = report
+        .find(&format!(
+            "{anchor}\"{entry}\",\"span\":[17,34],\"start\":{{\"line\":2,\"column\":8}}"
+        ))
+        .unwrap_or_else(|| panic!("missing original entry import coordinates: {report}"));
+    assert!(nearest < outermost, "{report}");
+
+    let unrestricted = cli(
+        &["verify", "--diagnostic-format=json", "src/hop0.srp"],
+        &root,
+    );
+    assert_eq!(unrestricted.status.code(), Some(1), "{unrestricted:?}");
+    let stderr = String::from_utf8(unrestricted.stderr).unwrap();
+    assert_eq!(stderr.matches(anchor).count(), 10, "{stderr}");
+}
