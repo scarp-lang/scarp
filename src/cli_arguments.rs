@@ -183,17 +183,15 @@ pub(crate) fn diagnostic_format_hint(args: &[OsString]) -> bool {
                 args.next();
             }
         } else if arg.starts_with("--color=")
+            || arg.starts_with("--input-file=")
+            || (inspect_modules && arg.starts_with("--why="))
             || matches!(arg, "--no-color" | "--interactive" | "--json")
         {
-            continue;
-        } else if inspect_modules && arg.starts_with("--why=") {
             continue;
         } else if inspect_modules && arg == "--why" {
             if !args.next().is_some_and(|value| input_file_operand(value)) {
                 break;
             }
-        } else if arg.starts_with("--input-file=") {
-            continue;
         } else if arg == "--input-file" {
             if !args.next().is_some_and(|value| input_file_operand(value)) {
                 break;
