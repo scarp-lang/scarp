@@ -93,13 +93,22 @@ fn verify_expression_shape(
     binding_types: &[crate::types::SourceType],
 ) -> Result<(), Diagnostic> {
     let nodes = expression.syntax.nodes();
-    if nodes.len() > MAX_EXPRESSION_NODES
-        || expression.syntax.root() >= nodes.len()
-        || expression.slots.len() != nodes.len()
+    let root = nodes
+        .get(expression.syntax.root())
+        .ok_or_else(|| unsupported(Span::default()))?;
+    if expression.slots.len() != nodes.len()
         || expression.types.len() != nodes.len()
         || expression.calls.len() != nodes.len()
     {
         return Err(unsupported(Span::default()));
+    }
+    if nodes.len() > MAX_EXPRESSION_NODES {
+        return Err(Diagnostic::new(
+            DiagnosticKind::NativeUnsupported,
+            root.span,
+            format!("scalar native expression exceeds the limit of {MAX_EXPRESSION_NODES} nodes"),
+        )
+        .with_help("split the expression into smaller scalar bindings"));
     }
 
     let mut inferred = Vec::with_capacity(nodes.len());
