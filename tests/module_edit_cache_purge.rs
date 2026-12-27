@@ -347,3 +347,138 @@ fn planned_purge_does_not_rescue_semantically_invalid_edits() {
     assert_eq!(semantic.stats().entries, 0);
     assert_eq!(output(&saved), b"7\n");
 }
+
+#[test]
+fn a_batch_evicts_each_cached_version_once_across_different_discovery_orders() {
+    let original = loader(&[
+        (
+            "main.srp",
+            r#"import "a.srp" as a; import "b.srp" as b; print(a.value,b.value);"#,
+        ),
+        (
+            "alternate.srp",
+            r#"import "b.srp" as b; import "a.srp" as a; print(b.value,a.value);"#,
+        ),
+        ("a.srp", "pub bind value=1;"),
+        ("b.srp", "pub bind value=2;"),
+        ("tool.srp", "print(100);"),
+    ]);
+    let edited = loader(&[
+        (
+            "main.srp",
+            r#"import "a.srp" as a; import "b.srp" as b; print(a.value,b.value);"#,
+        ),
+        ("a.srp", "pub bind value=10;"),
+        ("b.srp", "pub bind value=20;"),
+    ]);
+    let (mut semantic, mut tokens, mut syntax) = caches();
+    let old_main = semantic
+        .compile_with_frontend_caches(
+            "main.srp",
+            &original,
+            CachedCompileOptions::new(&[1, 1, 1]),
+            &mut tokens,
+            &mut syntax,
+        )
+        .unwrap();
+    let old_alternate = semantic
+        .compile_with_frontend_caches(
+            "alternate.srp",
+            &original,
+            CachedCompileOptions::new(&[1, 1, 1]),
+            &mut tokens,
+            &mut syntax,
+        )
+        .unwrap();
+    let newer_main = semantic
+        .compile_with_frontend_caches(
+            "main.srp",
+            &edited,
+            CachedCompileOptions::new(&[1, 2, 2]),
+            &mut tokens,
+            &mut syntax,
+        )
+        .unwrap();
+    let tool = semantic
+        .compile_with_frontend_caches(
+            "tool.srp",
+            &original,
+            CachedCompileOptions::new(&[1]),
+            &mut tokens,
+            &mut syntax,
+        )
+        .unwrap();
+    assert_eq!(old_main.program.modules()[1].identity, "a.srp");
+    assert_eq!(old_alternate.program.modules()[1].identity, "b.srp");
+    assert_eq!(semantic.stats().entries, 4);
+    assert_eq!(tokens.stats().entries, 7);
+    assert_eq!(syntax.stats().entries, 7);
+
+    let snapshot =
+        InvalidationSnapshot::new(&old_main.program, InvalidationLimits::default()).unwrap();
+    let duplicates = ["b.srp", "a.srp", "b.srp", "a.srp"];
+    let purged = purge_reported_edits(
+        &snapshot,
+        &duplicates,
+        &mut semantic,
+        &mut tokens,
+        &mut syntax,
+    )
+    .unwrap();
+    assert_eq!(purged.impact.affected, vec![0, 1, 2]);
+    assert_eq!(
+        purged.removed,
+        SourceCacheEvictions {
+            semantic_entries: 3,
+            token_entries: 4,
+            syntax_entries: 4,
+        },
+    );
+    assert_eq!(
+        (semantic.stats().entries, semantic.stats().evictions),
+        (1, 3)
+    );
+    assert_eq!((tokens.stats().entries, tokens.stats().evictions), (3, 4));
+    assert_eq!((syntax.stats().entries, syntax.stats().evictions), (3, 4));
+    assert_eq!(
+        purge_reported_edits(
+            &snapshot,
+            &duplicates,
+            &mut semantic,
+            &mut tokens,
+            &mut syntax
+        )
+        .unwrap()
+        .removed,
+        SourceCacheEvictions::default(),
+    );
+
+    let tool_reused = semantic
+        .compile_with_frontend_caches(
+            "tool.srp",
+            &original,
+            CachedCompileOptions::new(&[1]),
+            &mut tokens,
+            &mut syntax,
+        )
+        .unwrap();
+    assert_eq!(tool_reused.status, CacheStatus::Hit);
+    assert!(Arc::ptr_eq(&tool_reused.program, &tool.program));
+    let before = syntax.stats();
+    let rebuilt = semantic
+        .compile_with_frontend_caches(
+            "main.srp",
+            &edited,
+            CachedCompileOptions::new(&[1, 2, 2]),
+            &mut tokens,
+            &mut syntax,
+        )
+        .unwrap();
+    assert_eq!(rebuilt.status, CacheStatus::Stored);
+    assert!(!Arc::ptr_eq(&newer_main.program, &rebuilt.program));
+    assert_eq!(syntax.stats().hits, before.hits + 1); // unchanged importer only
+    assert_eq!(syntax.stats().misses, before.misses + 2);
+    assert_eq!(output(&rebuilt), b"10 20\n");
+    assert_eq!(output(&old_main), b"1 2\n");
+    assert_eq!(output(&old_alternate), b"2 1\n");
+}
