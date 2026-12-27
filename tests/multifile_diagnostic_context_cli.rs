@@ -270,3 +270,78 @@ fn terminal_excerpt_keeps_wide_unexpected_character_at_viewport_edge() {
         "{record}"
     );
 }
+
+#[test]
+fn unicode_frontend_encoding_errors_report_exact_bad_byte_in_human_and_json() {
+    let work = Fixture::new();
+    let mut prefix = "// \u{0915}\u{093f} \u{1f680}\r\n".as_bytes().to_vec();
+    let offset = prefix.len();
+    let entry = work.0.join("bad-encoding.srp");
+
+    for (suffix, detail) in [
+        (
+            &[0xff][..],
+            format!("invalid sequence at byte offset {offset} (length 1)"),
+        ),
+        (
+            &[0xf0, 0x9f][..],
+            format!("incomplete sequence at byte offset {offset}"),
+        ),
+    ] {
+        prefix.truncate(offset);
+        prefix.extend_from_slice(suffix);
+        fs::write(&entry, &prefix).unwrap();
+        for command in ["tokens", "check", "exec"] {
+            for json in [false, true] {
+                let output = work.invoke(command, &entry, json);
+                let report = stderr(&output);
+                assert_eq!(output.status.code(), Some(1), "{command}: {report}");
+                assert!(output.stdout.is_empty(), "{command}: {report}");
+                assert!(report.contains("bad-encoding.srp"), "{report}");
+                assert!(report.contains(&detail), "{command}: {report}");
+                if json {
+                    assert!(report.contains("\"schema_version\":1"), "{report}");
+                    assert!(
+                        report.contains("\"span_encoding\":\"utf-8-bytes\""),
+                        "{report}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_unicode_lex_error_preserves_local_byte_span_and_scalar_column() {
+    let work = Fixture::new();
+    let entry = work.file(
+        "main.srp",
+        "import \"middle.srp\" as middle; print(\"UNREACHABLE\");",
+    );
+    let leaf = "\u{0915}\u{093f}\u{0930}\u{0923}.srp";
+    work.file(
+        "middle.srp",
+        &format!("// UTF-8\r\nimport \"{leaf}\" as leaf; pub bind result = 1;"),
+    );
+    let preceding = "// first\r\npub bind label = \"\u{0915}\u{093f}\u{1f680}\"; ";
+    let invalid = '\u{a7}';
+    let source = format!("{preceding}{invalid}\r\n");
+    work.file(leaf, &source);
+    let start = preceding.len();
+    let end = start + invalid.len_utf8();
+    let column = preceding.rsplit_once('\n').unwrap().1.chars().count() + 1;
+    for command in ["check", "exec"] {
+        let output = work.invoke(command, &entry, true);
+        let json = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{command}: {json}");
+        assert!(output.stdout.is_empty());
+        assert!(json.contains(&format!(
+            "\"span\":[{start},{end}],\"start\":{{\"line\":2,\"column\":{column}}},\"end\":{{\"line\":2,\"column\":{}}}",
+            column + 1
+        )), "{json}");
+        let primary = json.find(leaf).expect(&json);
+        let middle = json[primary..].find("middle.srp").expect(&json);
+        let root = json[primary..].find("main.srp").expect(&json);
+        assert!(middle < root, "{json}");
+    }
+}
