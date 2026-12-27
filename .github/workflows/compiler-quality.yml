@@ -1,0 +1,205 @@
+name: Compiler quality
+
+on:
+  push:
+    branches: [main, ci/expanded-compiler-checks]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_OFFLINE: true
+
+jobs:
+  quality:
+    name: Code Quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: rustfmt --edition 2021 --check scripts/benchmarks/compare.rs
+      - run: cargo clippy --keep-going --locked --offline --all-targets --all-features -- -D warnings
+  dependencies:
+    name: Zero Dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+      - run: python3 -m unittest discover -s scripts -p test_ci_dependencies.py
+      - run: python3 scripts/ci_dependencies.py
+  conformance:
+    name: Language Conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+      - run: cargo test --locked --offline --test ci_conformance
+  frontend_fuzz:
+    name: Compiler Fuzzing / deterministic frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+      - run: cargo test --locked --offline --test ci_frontend_fuzz
+
+  memory_safety:
+    name: Memory Safety / Miri
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: nightly
+          components: miri
+      - name: Prepare Miri sysroot
+        env:
+          CARGO_NET_OFFLINE: false
+        run: cargo miri setup
+      - name: Interpret language and lifetime tests under Miri
+        run: cargo miri test --locked --offline --test ci_conformance --test lifetime_windows
+
+  native_correctness:
+    name: Code Generation Correctness
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+      - name: Execute generated ELF code and validate native objects
+        env:
+          SCARP_REQUIRE_C: "1"
+          SCARP_CC: clang
+          SCARP_C_SANITIZE: "1"
+        run: |
+          command -v cc
+          command -v clang
+          cargo test --locked --offline --test ci_native_correctness --test native_object --test c_backend
+
+  coverage:
+    name: Code Coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+      - run: python3 scripts/ci_coverage.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: compiler-source-coverage
+          path: target/ci-coverage/summary.json
+          if-no-files-found: error
+          retention-days: 14
+
+  performance:
+    name: Performance Regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+      - name: Build exact base and candidate and compare paired workloads
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          base="$BASE_SHA"
+          if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
+            base="$(git rev-parse HEAD^)"
+          fi
+          git cat-file -e "$base^{commit}"
+          temp="$(mktemp -d)"
+          trap 'git worktree remove --force "$temp/base" || true; rm -rf "$temp"' EXIT
+          git worktree add --detach "$temp/base" "$base"
+          printf 'Baseline: %s\nCandidate: %s\n' "$base" "$(git rev-parse HEAD)"
+          rustc -Vv
+          (cd "$temp/base" && CARGO_TARGET_DIR="$temp/base-target" cargo build --locked --offline --release --bin scarp)
+          CARGO_TARGET_DIR="$temp/head-target" cargo build --locked --offline --release --bin scarp
+          python3 scripts/ci_performance.py "$temp/base-target/release/scarp" "$temp/head-target/release/scarp"
+
+  reproducibility:
+    name: Reproducible Builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+      - name: Independently rebuild release binary from exact source
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$(pwd -P)"
+          temp="$(mktemp -d)"
+          trap 'git worktree remove --force "$temp/source" || true; rm -rf "$temp"' EXIT
+          git worktree add --detach "$temp/source" HEAD
+          rustc -Vv
+          CARGO_TARGET_DIR="$temp/first" RUSTFLAGS="--remap-path-prefix=$root=/scarp --remap-path-prefix=$temp=/build" cargo build --locked --offline --release --bin scarp
+          (cd "$temp/source" && CARGO_TARGET_DIR="$temp/second" RUSTFLAGS="--remap-path-prefix=$temp/source=/scarp --remap-path-prefix=$temp=/build" cargo build --locked --offline --release --bin scarp)
+          first="$temp/first/release/scarp"
+          second="$temp/second/release/scarp"
+          sha256sum "$first" "$second"
+          cmp "$first" "$second"
+          "$first" exec examples/hello.srp > "$temp/first.txt"
+          "$second" exec examples/hello.srp > "$temp/second.txt"
+          cmp "$temp/first.txt" "$temp/second.txt"
+          test -s "$temp/first.txt"

@@ -47,6 +47,25 @@ fn interpolation(input: usize, output: usize, index: usize, align_corners: bool)
     }
 }
 
+// A convex combination of two finite samples is finite. Endpoints copy
+// the selected sample without evaluating an unused extreme difference.
+fn interpolate_value(low: f64, high: f64, weight: f64) -> f64 {
+    if weight == 0.0 {
+        return low;
+    }
+    if weight == 1.0 {
+        return high;
+    }
+    let difference = high - low;
+    if difference.is_finite() {
+        low + difference * weight
+    } else {
+        // Only opposite signs can overflow their difference; weighting
+        // them separately cannot overflow either product or their sum.
+        low * (1.0 - weight) + high * weight
+    }
+}
+
 fn replaced_last(shape: &[usize], extent: usize) -> Result<Vec<usize>, Diagnostic> {
     if shape.is_empty() || extent > MAX_VECTOR_LENGTH {
         return Err(shape_error(
@@ -112,7 +131,7 @@ pub(crate) fn resize_linear_with_budget(
             let p = interpolation(input_length, output_length, index, align_corners);
             let low = input.cells()[base + p.low].get();
             let high = input.cells()[base + p.high].get();
-            let value = low + (high - low) * p.high_weight;
+            let value = interpolate_value(low, high, p.high_weight);
             output.push(finite_number(value, Span::default())?);
         }
     }
@@ -238,10 +257,10 @@ pub(crate) fn resize_bilinear_with_budget(
                 let top_right = input.cells()[base + py.low * input_width + px.high].get();
                 let bottom_left = input.cells()[base + py.high * input_width + px.low].get();
                 let bottom_right = input.cells()[base + py.high * input_width + px.high].get();
-                let top = top_left + (top_right - top_left) * px.high_weight;
-                let bottom = bottom_left + (bottom_right - bottom_left) * px.high_weight;
+                let top = interpolate_value(top_left, top_right, px.high_weight);
+                let bottom = interpolate_value(bottom_left, bottom_right, px.high_weight);
                 output.push(finite_number(
-                    top + (bottom - top) * py.high_weight,
+                    interpolate_value(top, bottom, py.high_weight),
                     Span::default(),
                 )?);
             }

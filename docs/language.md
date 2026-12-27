@@ -218,6 +218,66 @@ Braces are mandatory and use the existing block-depth limit. See the
 [conditional design](proposals/0005-conditional-statements.md) and
 [decisions tutorial](tutorials/decisions.md).
 
+### Choose a statement or a value
+
+Use an `if` statement when the branches only need to do something.
+The branches can print different types, because no value is returned:
+
+```scarp
+if 7 > 9 {
+    print(7);
+} else {
+    print("9 is greater than 7.");
+}
+```
+
+An `if` expression, such as `bind verdict = if passed { "Pass" } else { "Retry" };`,
+requires a final `else` and one value of the same type in every branch.
+The branches are checked even when not selected, but only the selected
+branch's result is evaluated. Output statements such as `print(...);` do not
+return a value. Scarp does not infer a type that is either an integer or a
+string when the arms return different types.
+
+To keep either a number or a message as a value, wrap both outcomes in the
+same explicit [result type](option-result.md) and handle its cases:
+
+```scarp
+bind result = if 7 > 9 {
+    new result<integer, string>::Ok(7)
+} else {
+    new result<integer, string>::Err("9 is greater than 7.")
+};
+match on result {
+    case Ok(value) { print(value); }
+    case Err(message) { print(message); }
+}
+```
+
+When the other outcome means “no number,” use `option<integer>`. A helper can
+perform output and return `None`; the branch uses the helper's return value,
+not the output statement. Call the helper from a context that allows effects:
+
+```scarp
+funcra missing() -> option<integer> {
+    print("9 is greater than 7.");
+    return new option<integer>::None();
+}
+bind choice = if 7 > 9 {
+    new option<integer>::Some(7)
+} else {
+    missing()
+};
+match on choice {
+    case Some(value) { print(value); }
+    case None {}
+}
+```
+
+Each complete example above prints `9 is greater than 7.` once. In the
+optional form, a successful comparison skips `missing()` entirely.
+
+### Output
+
 Line output appends one LF; raw output appends none. Strings, signed decimal
 integers, finite floats, and lowercase booleans use their documented display form. One ASCII space
 separates arguments. `eprint` and `ewrite` target the explicit stderr writer.

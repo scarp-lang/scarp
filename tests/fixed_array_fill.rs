@@ -105,3 +105,79 @@ fn generic_fill_specializes_the_exact_element_type() {
     "#;
     assert_eq!(run(source), "3 x\n");
 }
+
+#[test]
+fn typed_fill_guides_a_generic_seed_in_bindings_calls_and_nested_arrays() {
+    let source = r#"
+        pure funcra blank<T>() -> list<T> { return [list: <T>]; }
+        pure funcra mirror<T>() -> array<list<T>, 2> {
+            return array_fill(blank(), 2);
+        }
+        pure funcra take(items: array<list<boolean>, 2>) -> integer {
+            return array_len(items) + list_len(items[0]);
+        }
+        bind first: array<list<integer>, 2> = array_fill(blank(), 2);
+        bind literal: array<list<integer>, 2> = [array: blank(), blank()];
+        bind empty: array<list<string>, 0> = array_fill(blank(), 0);
+        bind nested: array<array<list<string>, 1>, 2> = array_fill(array_fill((blank()), 1), 2);
+        bind mirrored: array<list<integer>, 2> = mirror();
+        print(first == literal, first == mirrored, take(items: array_fill(blank(), 2)));
+        print(array_len(empty), array_len(nested[0]), list_len(nested[1][0]));
+    "#;
+    assert_eq!(run(source), "true true 2\n0 1 0\n");
+}
+
+#[test]
+fn fill_seed_context_never_guesses_or_overrides_a_type() {
+    let prelude = "pure funcra blank<T>() -> list<T> { return [list: <T>]; }";
+    for (expression, kind, fragment) in [
+        (
+            "bind a = array_fill(blank(), 2);",
+            Kind::GenericArguments,
+            "blank",
+        ),
+        (
+            "bind a: array<list<integer>, 2> = array_fill(blank(), 1);",
+            Kind::GenericArguments,
+            "blank",
+        ),
+        (
+            "bind a: array<list<integer>, 2> = array_fill(blank::<boolean>(), 2);",
+            Kind::TypeMismatch,
+            "array_fill",
+        ),
+        (
+            "bind a: array<list<integer>, 2> = array_fill(blank::<integer>(), true);",
+            Kind::TypeMismatch,
+            "true",
+        ),
+        (
+            "bind a: array<list<integer>, 2> = array_fill(blank::<integer>(), (2));",
+            Kind::ArrayLimit,
+            "(2)",
+        ),
+    ] {
+        let source = format!("{prelude}\n{expression}");
+        let error = scarp::compile(&source).unwrap_err();
+        assert_eq!(error.kind, kind, "{expression}");
+        assert!(
+            source[error.span.start..error.span.end].contains(fragment),
+            "{expression}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn user_function_shadowing_fill_keeps_its_own_parameter_context() {
+    let source = r#"
+        pure funcra blank<T>() -> list<T> { return [list: <T>]; }
+        pure funcra array_fill(items: list<integer>, marker: integer) -> array<string, 2> {
+            assert(list_len(items) == 0);
+            assert(marker == 2);
+            return [array: "shadowed", "function"];
+        }
+        bind result: array<string, 2> = array_fill(blank(), 2);
+        print(result[0], result[1]);
+    "#;
+    assert_eq!(run(source), "shadowed function\n");
+}

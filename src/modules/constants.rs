@@ -80,7 +80,30 @@ impl Work {
 
     /// Bound/check every syntax node before cloning, typing or selected evaluation.
     /// Local dependency traversal is iterative and cannot consume the Rust stack.
-    pub(super) fn validate(&mut self, module: &ParsedModule, root: bool) -> Result<(), Diagnostic> {
+    pub(super) fn validate(
+        &mut self,
+        module: &ParsedModule,
+        root: bool,
+        cached: Option<(&mut cache::ConstantCache, &str)>,
+    ) -> Result<(), Diagnostic> {
+        let Some((cache, source)) = cached else {
+            return self.validate_uncached(module, root);
+        };
+        if let Some(nodes) =
+            cache.reuse_module_validation(&module.identity, source, root, self.nodes)
+        {
+            self.nodes -= nodes;
+            return Ok(());
+        }
+        // In particular, replay an insufficient budget through the normal
+        // walker so it uses the first offending node in the new source map.
+        let available = self.nodes;
+        self.validate_uncached(module, root)?;
+        cache.retain_module_validation(&module.identity, source, root, available - self.nodes);
+        Ok(())
+    }
+
+    fn validate_uncached(&mut self, module: &ParsedModule, root: bool) -> Result<(), Diagnostic> {
         let declarations: Vec<_> = module
             .program
             .statements

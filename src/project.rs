@@ -213,6 +213,9 @@ pub fn info(directory: &Path) -> Result<ProjectInfo, String> {
         return Err("project manifest exceeds 4096 bytes".into());
     }
     let content = std::str::from_utf8(&bytes).map_err(|_| "project manifest must be UTF-8")?;
+    // Editors such as Windows PowerShell can add a UTF-8 encoding marker.
+    // Remove only the leading marker, after enforcing the on-disk byte limit.
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let (name, version, entry, kind, format, manifest_filename) = if content
         .starts_with("scarp-project:")
     {
@@ -276,12 +279,6 @@ pub fn info(directory: &Path) -> Result<ProjectInfo, String> {
         manifest_filename,
         entry_path: target,
     })
-}
-
-/// Resolve a user-selected project root to one existing, contained .srp file.
-/// No ancestor search, symlink escape, source execution, or registry access.
-pub fn entry_file(directory: &Path) -> Result<PathBuf, String> {
-    info(directory).map(|project| project.entry_path)
 }
 
 #[cfg(test)]

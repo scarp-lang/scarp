@@ -19,7 +19,7 @@ use crate::{
     resolver::ResolvedProgram,
     ExecutionOptions, RunError,
 };
-use std::{collections::HashMap, fmt, io, path::Path, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, fmt, io, path::Path, sync::Arc};
 
 pub mod cache;
 mod callable;
@@ -67,6 +67,8 @@ impl Default for ModuleLimits {
     }
 }
 
+const IMPORT_ANCESTRY_NOTE: &str = "imported from here";
+
 pub type SourceId = usize;
 #[derive(Debug, Clone)]
 pub struct SourceFile {
@@ -74,6 +76,7 @@ pub struct SourceFile {
     start: usize,
     length: usize,
     location_index: diagnostics::LocationIndex,
+    imported_from: Option<Span>,
 }
 impl SourceFile {
     pub fn range(&self) -> std::ops::Range<usize> {
@@ -97,6 +100,22 @@ impl SourceMap {
     /// Locate a valid span within one source, including zero-width EOF spans.
     /// Cross-source, reversed, out-of-range and non-UTF-8-boundary spans are None.
     pub fn locate_span(&self, span: Span) -> Option<SourceLocation> {
+        let (id, local, source) = self.locate(span)?;
+        let file = &self.files[id];
+        let start = file.location_index.at(source, local.start);
+        let end = if local.start == local.end {
+            start
+        } else {
+            file.location_index.at(source, local.end)
+        };
+        Some(SourceLocation {
+            source: id,
+            span: local,
+            start,
+            end,
+        })
+    }
+    fn locate(&self, span: Span) -> Option<(SourceId, Span, &str)> {
         if span.end < span.start {
             return None;
         }
@@ -113,53 +132,95 @@ impl SourceMap {
         if !source.is_char_boundary(local.start) || !source.is_char_boundary(local.end) {
             return None;
         }
-        let start = file.location_index.at(source, local.start);
-        let end = if local.start == local.end {
-            start
-        } else {
-            file.location_index.at(source, local.end)
-        };
-        Some(SourceLocation {
-            source: id,
-            span: local,
-            start,
-            end,
-        })
-    }
-    fn locate(&self, span: Span) -> Option<(&SourceFile, Span, &str)> {
-        let file = self
-            .files
-            .iter()
-            .rev()
-            .find(|file| file.start <= span.start)
-            .or(self.files.first())?;
-        let local = Span::new(
-            span.start.saturating_sub(file.start).min(file.length),
-            span.end.saturating_sub(file.start).min(file.length),
-        );
-        Some((file, local, &self.text[file.range()]))
+        Some((id, local, source))
     }
     pub fn render(&self, error: &Diagnostic) -> String {
-        let mut text = error.to_string();
-        if let Some((file, span, source)) = self.locate(error.span) {
-            text.push('\n');
-            text.push_str(&diagnostics::excerpt(span, &file.name, source));
-        } else {
-            text.push_str(&format!("\n --> {}", self.entry));
+        self.render_with_location_notes(error, error.related.len(), true)
+    }
+
+    fn render_with_location_notes(
+        &self,
+        error: &Diagnostic,
+        excerpt_count: usize,
+        terminal_safe: bool,
+    ) -> String {
+        fn field(text: &str, terminal_safe: bool) -> Cow<'_, str> {
+            if terminal_safe {
+                diagnostics::terminal_field(text)
+            } else {
+                Cow::Borrowed(text)
+            }
         }
-        for note in &error.related {
-            text.push_str(&format!("\n = note: {}", note.message));
-            if let Some((file, span, source)) = self.locate(note.span) {
-                text.push('\n');
-                text.push_str(&diagnostics::excerpt(span, &file.name, source));
+
+        let mut text = if terminal_safe {
+            error.terminal_header()
+        } else {
+            error.to_string()
+        };
+        if let Some((id, span, source)) = self.locate(error.span) {
+            text.push('\n');
+            text.push_str(&diagnostics::excerpt(span, &self.files[id].name, source));
+        } else {
+            text.push_str(&format!("\n --> {}", field(&self.entry, terminal_safe)));
+        }
+        for (index, note) in error.related.iter().enumerate() {
+            text.push_str(&format!(
+                "\n = note: {}",
+                field(&note.message, terminal_safe)
+            ));
+            if index < excerpt_count && note.message != IMPORT_ANCESTRY_NOTE {
+                if let Some((id, span, source)) = self.locate(note.span) {
+                    text.push('\n');
+                    text.push_str(&diagnostics::excerpt(span, &self.files[id].name, source));
+                }
+            } else if let Some(location) = self.locate_span(note.span) {
+                // Inferred ancestry is navigation context, not failing code.
+                // Printing the entire line can echo unrelated statements.
+                let name = field(&self.files[location.source].name, terminal_safe);
+                let start = location.start;
+                text.push_str(&format!("\n --> {name}:{}:{}", start.line, start.column));
             }
         }
         if let Some(help) = &error.help {
-            text.push_str(&format!("\n = help: {help}"));
+            text.push_str(&format!("\n = help: {}", field(help, terminal_safe)));
         }
         text
     }
-    fn add(&mut self, name: String, source: &str) -> Result<usize, Diagnostic> {
+    // Imports form a tree of first-discovery edges, even when later aliases
+    // reach the same module. Report that path, not a fabricated call stack.
+    fn trace_imports<'a>(&self, diagnostic: &'a Diagnostic) -> Cow<'a, Diagnostic> {
+        let mut location = self.locate_span(diagnostic.span);
+        let mut diagnostic = Cow::Borrowed(diagnostic);
+        while let Some(current) = location {
+            let Some(import) = self.files[current.source].imported_from else {
+                break;
+            };
+            let Some(parent) = self
+                .locate_span(import)
+                .filter(|parent| parent.source < current.source)
+            else {
+                break;
+            };
+            if !diagnostic.related.iter().any(|note| note.span == import) {
+                diagnostic
+                    .to_mut()
+                    .related
+                    .push(diagnostics::RelatedDiagnostic {
+                        span: import,
+                        message: IMPORT_ANCESTRY_NOTE.into(),
+                    });
+            }
+            location = Some(parent);
+        }
+        diagnostic
+    }
+
+    fn add(
+        &mut self,
+        name: String,
+        source: &str,
+        imported_from: Option<Span>,
+    ) -> Result<usize, Diagnostic> {
         let additional = source
             .len()
             .checked_add(1)
@@ -175,6 +236,7 @@ impl SourceMap {
             start,
             length: source.len(),
             location_index,
+            imported_from,
         });
         self.text.push_str(source);
         self.text.push('\n');
@@ -188,13 +250,39 @@ pub struct ModuleDiagnostic {
     pub sources: Arc<SourceMap>,
 }
 impl ModuleDiagnostic {
+    // Import provenance supplements presentation; it is not part of the
+    // underlying diagnostic's type annotations or runtime call trace.
+    pub(crate) fn display_diagnostic(&self) -> Cow<'_, Diagnostic> {
+        if self.diagnostic.kind == Kind::ModuleCycle
+            || self
+                .diagnostic
+                .related
+                .iter()
+                .any(|note| note.message == IMPORT_ANCESTRY_NOTE)
+        {
+            // An explicit traversal path takes precedence over first-discovery provenance.
+            // Cycle notes intentionally identify only the actual cycle edges.
+            Cow::Borrowed(&self.diagnostic)
+        } else {
+            self.sources.trace_imports(&self.diagnostic)
+        }
+    }
+
     pub fn render(&self) -> String {
-        self.sources.render(&self.diagnostic)
+        self.render_with_terminal_policy(true)
+    }
+
+    fn render_with_terminal_policy(&self, terminal_safe: bool) -> String {
+        self.sources.render_with_location_notes(
+            &self.display_diagnostic(),
+            self.diagnostic.related.len(),
+            terminal_safe,
+        )
     }
 }
 impl fmt::Display for ModuleDiagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.render())
+        f.write_str(&self.render_with_terminal_policy(false))
     }
 }
 impl std::error::Error for ModuleDiagnostic {
@@ -386,6 +474,25 @@ pub struct ModuleGraph {
     completion_order: Vec<SourceId>,
 }
 impl ModuleGraph {
+    // Keep the primary span on the failing source/import. Add only distinct
+    // ancestor import sites so nested loads can be followed back to the entry.
+    fn annotate_import_error(
+        &self,
+        stack: &[(SourceId, usize)],
+        mut error: Diagnostic,
+    ) -> Diagnostic {
+        for &(module, next) in stack.iter().rev() {
+            if next == 0 {
+                continue;
+            }
+            let span = self.modules[module].imports[next - 1].span;
+            if span != error.span && !error.related.iter().any(|note| note.span == span) {
+                error = error.with_related(span, IMPORT_ANCESTRY_NOTE);
+            }
+        }
+        error
+    }
+
     pub fn sources(&self) -> &SourceMap {
         &self.sources
     }
@@ -423,7 +530,8 @@ impl ModuleGraph {
             return Err(limit(span, "module source bytes"));
         }
         self.source_bytes += source.len();
-        let base = self.sources.add(label, &source)?;
+        let imported_from = (!self.modules.is_empty()).then_some(span);
+        let base = self.sources.add(label, &source, imported_from)?;
         let reused = match &mut syntax_cache {
             Some(cache) => cache.try_reuse(&identity, &source, base),
             None => None,
@@ -501,7 +609,7 @@ impl ModuleGraph {
             let import = self.modules[id].imports[index].clone();
             let identity = loader
                 .resolve(Some(&self.modules[id].identity), &import.path)
-                .map_err(|e| load_error(e, import.span))?;
+                .map_err(|e| self.annotate_import_error(&stack, load_error(e, import.span)))?;
             let child = if let Some(&child) = known.get(&identity) {
                 if active[child] {
                     let mut error = Diagnostic::new(
@@ -529,16 +637,20 @@ impl ModuleGraph {
                 child
             } else {
                 if stack.len() > self.limits.max_depth {
-                    return Err(limit(import.span, "import depth"));
+                    return Err(
+                        self.annotate_import_error(&stack, limit(import.span, "import depth"))
+                    );
                 }
-                let child = self.load_one(
-                    loader,
-                    identity.clone(),
-                    loader.display_name(&identity),
-                    import.span,
-                    token_cache.as_deref_mut(),
-                    syntax_cache.as_deref_mut(),
-                )?;
+                let child = self
+                    .load_one(
+                        loader,
+                        identity.clone(),
+                        loader.display_name(&identity),
+                        import.span,
+                        token_cache.as_deref_mut(),
+                        syntax_cache.as_deref_mut(),
+                    )
+                    .map_err(|error| self.annotate_import_error(&stack, error))?;
                 known.insert(identity, child);
                 active.push(true);
                 stack.push((child, 0));
@@ -548,17 +660,30 @@ impl ModuleGraph {
         }
         // Cached diamonds must obey the longest graph path, not only the path
         // on which each source happened to be discovered first.
-        let mut heights = vec![0usize; self.modules.len()];
+        let mut longest = vec![(0usize, None); self.modules.len()];
         for &id in &ordered {
             for (import, child) in &self.modules[id].dependencies {
-                let height = heights[*child]
-                    .checked_add(1)
-                    .ok_or_else(|| limit(import.span, "import depth"))?;
-                if height > self.limits.max_depth {
-                    return Err(limit(import.span, "import depth"));
+                // Every DAG path has fewer edges than the number of modules.
+                let height = longest[*child].0 + 1;
+                if height > longest[id].0 {
+                    longest[id] = (height, Some((import.span, *child)));
                 }
-                heights[id] = heights[id].max(height);
             }
+        }
+        if longest[0].0 > self.limits.max_depth {
+            let mut current = 0;
+            let mut ancestors = Vec::new();
+            for _ in 0..self.limits.max_depth {
+                let (edge, child) = longest[current].1.expect("validated longest path");
+                ancestors.push(edge);
+                current = child;
+            }
+            let (edge, _) = longest[current].1.expect("over-limit edge");
+            let mut error = limit(edge, "import depth");
+            for ancestor in ancestors.into_iter().rev() {
+                error = error.with_related(ancestor, IMPORT_ANCESTRY_NOTE);
+            }
+            return Err(error);
         }
         self.completion_order = ordered;
         Ok(())
@@ -598,6 +723,12 @@ fn validate_imports(program: &Program, allowance: usize) -> Result<Vec<Import>, 
             Statement::Declaration {
                 name, name_span, ..
             } => Some((name.as_str(), *name_span)),
+            Statement::Destructure { pattern, .. } => {
+                for (name, span) in pattern.bindings() {
+                    declarations.entry(name).or_insert(span);
+                }
+                None
+            }
             _ => None,
         };
         if let Some((name, span)) = declared {
@@ -786,6 +917,20 @@ pub fn compile_indexed_file(
     resolve_indexed(load_file(path.as_ref(), modules)?, index)
 }
 
+/// Compile an indexed native entry with an explicit source root, matching
+/// the import resolution and native diagnostic paths of compile_file_in_root.
+pub fn compile_indexed_file_in_root(
+    path: impl AsRef<Path>,
+    root: impl AsRef<Path>,
+    modules: ModuleLimits,
+    index: symbols::IndexLimits,
+) -> Result<symbols::IndexedProgram, ModuleDiagnostic> {
+    resolve_indexed(
+        load_file_in_root(path.as_ref(), root.as_ref(), modules)?,
+        index,
+    )
+}
+
 pub fn compile_with_loader(
     entry: &str,
     loader: &dyn SourceLoader,
@@ -816,7 +961,30 @@ pub fn compile_file_with_constant_limits(
 ) -> Result<ModuleProgram, ModuleDiagnostic> {
     resolve_with_constant_limits(load_file(path.as_ref(), limits)?, constants)
 }
+/// Compile a native entry path using an explicitly trusted local source root.
+/// Relative imports may refer to siblings inside the root; standalone
+/// compilation instead uses the entry file's parent as its root.
+pub fn compile_file_in_root(
+    path: impl AsRef<Path>,
+    root: impl AsRef<Path>,
+    limits: ModuleLimits,
+) -> Result<ModuleProgram, ModuleDiagnostic> {
+    resolve(load_file_in_root(path.as_ref(), root.as_ref(), limits)?)
+}
+
 fn load_file(path: &Path, limits: ModuleLimits) -> Result<ModuleGraph, ModuleDiagnostic> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    load_file_in_root(path, parent, limits)
+}
+
+fn load_file_in_root(
+    path: &Path,
+    root: &Path,
+    limits: ModuleLimits,
+) -> Result<ModuleGraph, ModuleDiagnostic> {
     let label = path.to_string_lossy().into_owned();
     let make_error = |message: String| ModuleDiagnostic {
         diagnostic: Diagnostic::new(Kind::ModuleLoad, Span::default(), message),
@@ -826,11 +994,7 @@ fn load_file(path: &Path, limits: ModuleLimits) -> Result<ModuleGraph, ModuleDia
             entry: label.clone(),
         }),
     };
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let loader = FileSourceLoader::new(parent)
+    let loader = FileSourceLoader::new(root)
         .map_err(|e| make_error(format!("could not read '{}': {e}", path.display())))?;
     let identity = loader.identify(path).map_err(|error| ModuleDiagnostic {
         diagnostic: load_error(error, Span::default()),
@@ -863,4 +1027,41 @@ fn load_error(error: SourceLoadError, span: Span) -> Diagnostic {
     Diagnostic::new(kind, span, error.message).with_help(
         "check the importing path, trusted source root, UTF-8 encoding and module limits",
     )
+}
+
+#[cfg(test)]
+mod terminal_render_tests {
+    use super::*;
+
+    #[test]
+    fn escapes_location_only_names_and_fallback_entry_in_human_render() {
+        let mut sources = SourceMap {
+            text: String::new(),
+            files: Vec::new(),
+            entry: "entry\nname.srp".into(),
+        };
+        let parent = sources
+            .add("parent\u{202e}.srp".into(), "import", None)
+            .unwrap();
+        let child = sources
+            .add("child.srp".into(), "x", Some(Span::new(parent, parent + 1)))
+            .unwrap();
+        let sources = Arc::new(sources);
+        let diagnostic = ModuleDiagnostic {
+            diagnostic: Diagnostic::new(Kind::ALL[0], Span::new(child, child + 1), "message"),
+            sources: Arc::clone(&sources),
+        };
+        assert!(diagnostic
+            .render()
+            .contains("\n --> parent\\u{202e}.srp:1:1"));
+        assert!(diagnostic
+            .to_string()
+            .contains("\n --> parent\u{202e}.srp:1:1"));
+        let fallback = ModuleDiagnostic {
+            diagnostic: Diagnostic::new(Kind::ALL[0], Span::new(usize::MAX, usize::MAX), "message"),
+            sources,
+        };
+        assert!(fallback.render().contains("\n --> entry\\nname.srp"));
+        assert!(fallback.to_string().contains("\n --> entry\nname.srp"));
+    }
 }

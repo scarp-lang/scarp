@@ -21,6 +21,14 @@ impl GroupKind {
         }
     }
 
+    fn name(self) -> &'static str {
+        match self {
+            Self::Tuple => "tuple",
+            Self::Array => "array",
+            Self::Record => "record",
+        }
+    }
+
     fn limit(self) -> (usize, DiagnosticKind) {
         match self {
             Self::Tuple => (MAX_TUPLE_ARITY, DiagnosticKind::TupleLimit),
@@ -91,18 +99,19 @@ impl Parser<'_> {
         while let Some(group) = groups.last_mut() {
             let (close, close_label) = group.kind.closing();
             if self.at(&close) {
+                let close_span = self.current().expect("pattern closer").span;
                 let node = &mut nodes[group.node];
                 if group.arity == 0 {
                     return Err(ParseError::new(
                         DiagnosticKind::UnexpectedToken,
-                        node.span,
+                        Span::new(node.span.start, close_span.end),
                         "a destructuring pattern requires at least one member",
                     ));
                 }
                 if group.kind == GroupKind::Tuple && group.arity == 1 && !group.expect_member {
                     return Err(ParseError::new(
                         DiagnosticKind::UnexpectedToken,
-                        node.span,
+                        Span::new(close_span.start, close_span.start),
                         "a one-element tuple pattern requires a trailing comma",
                     )
                     .with_help("write the pattern as (value,)"));
@@ -176,10 +185,16 @@ impl Parser<'_> {
             }
             if let Some(kind) = self.pattern_group_kind() {
                 if groups.len() == MAX_COMPOSITE_DEPTH {
+                    // The incoming group exceeds the depth limit, not its
+                    // parent. Mixed nesting must diagnose the opener shown.
+                    let (_, nested_limit) = kind.limit();
                     return Err(ParseError::new(
-                        limit,
-                        self.current().unwrap().span,
-                        format!("destructuring pattern exceeds {MAX_COMPOSITE_DEPTH} levels"),
+                        nested_limit,
+                        self.current().expect("pattern opener").span,
+                        format!(
+                            "{} destructuring pattern exceeds {MAX_COMPOSITE_DEPTH} levels",
+                            kind.name()
+                        ),
                     ));
                 }
                 groups.push(self.open_pattern_group(kind, &mut nodes));

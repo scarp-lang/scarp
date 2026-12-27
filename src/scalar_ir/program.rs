@@ -20,6 +20,7 @@ use crate::{
 use std::ops::Range;
 
 pub(super) use self::calls::{ScalarCallGraph, StackBound};
+use self::definite_slots::SlotSet;
 pub(super) use self::local_storage::LocalStorage;
 
 const MAX_PROGRAM_SLOTS: usize = 256;
@@ -139,6 +140,21 @@ impl ProgramOp {
             _ => None,
         }
     }
+
+    fn expression_mut(&mut self) -> Option<&mut ScalarExpressionIr> {
+        match self {
+            Self::Return { value }
+            | Self::Store { value, .. }
+            | Self::Update { value, .. }
+            | Self::RepeatInit { count: value, .. }
+            | Self::JumpIfFalse {
+                condition: value, ..
+            }
+            | Self::PrintValue { value }
+            | Self::Evaluate { value } => Some(value),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,6 +222,9 @@ impl ScalarProgramIr {
             } else if profile == NativeProfile::Kernel {
                 invalid(span)
                     .with_help("use bounded integer functions and supported kernel intrinsics")
+            } else if profile.native_addresses() {
+                invalid(span)
+                    .with_help("use bounded integer functions and supported address observations")
             } else if call_targets.is_some() {
                 invalid(span).with_help("use pure integer functions with required integer parameters, bounded locals and integer returns")
             } else {
@@ -506,6 +525,33 @@ impl ScalarProgramIr {
         }
     }
 
+    fn check_retirement(&self, lanes: &[usize], span: Span) -> Result<(), Diagnostic> {
+        if lanes.is_empty() {
+            return Ok(());
+        }
+
+        let mut retired = SlotSet::empty();
+        for &lane in lanes {
+            if lane >= self.slots.len() {
+                return Err(invalid(span));
+            }
+            retired.insert(lane);
+        }
+
+        // Definite initialization tracks individual lanes, while physical
+        // stack allocation retires each aggregate as one contiguous group.
+        // Both analyses must see the same lifetime at every exit.
+        for (head, &width) in self.slot_widths.iter().enumerate() {
+            if width > 1 {
+                let retire_group = retired.contains(head);
+                if (head + 1..head + width).any(|lane| retired.contains(lane) != retire_group) {
+                    return Err(invalid(span));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn slot_kind(&self, slot: usize) -> Option<ValueType> {
         self.slots.get(slot).copied()
     }
@@ -519,7 +565,11 @@ impl ScalarProgramIr {
     ) -> Result<(), Diagnostic> {
         expression.verify_with_calls(call_arities)?;
         for instruction in &expression.steps {
-            if instruction.span.start < span.start || instruction.span.end > span.end {
+            if instruction.span.start < span.start
+                || instruction.span.end > span.end
+                || (matches!(instruction.kind, super::Operation::AddressOf { .. })
+                    && !self.profile.native_addresses())
+            {
                 return Err(invalid(instruction.span));
             }
         }
@@ -602,7 +652,7 @@ impl ScalarProgramIr {
                     ProgramOp::PrintLiteral { .. } if self.profile == NativeProfile::Firmware => {}
                     ProgramOp::NativeStatement(op)
                         if NativeIntrinsic::Statement(*op).available(self.profile) => {}
-                    ProgramOp::Evaluate { .. } if self.profile == NativeProfile::Kernel => {}
+                    ProgramOp::Evaluate { .. } if self.profile.native_addresses() => {}
                     _ => return Err(invalid(span)),
                 }
             }
@@ -691,15 +741,14 @@ impl ScalarProgramIr {
                     None
                 }
                 ProgramOp::LoopControl { target, retire } => {
-                    if *target > len || retire.iter().any(|slot| *slot >= self.slots.len()) {
+                    if *target > len {
                         return Err(invalid(span));
                     }
+                    self.check_retirement(retire, span)?;
                     None
                 }
                 ProgramOp::Retire { slots } => {
-                    if slots.iter().any(|slot| *slot >= self.slots.len()) {
-                        return Err(invalid(span));
-                    }
+                    self.check_retirement(slots, span)?;
                     None
                 }
                 ProgramOp::PrintValue { value } => {
@@ -949,6 +998,50 @@ mod tests {
             ir.verify().unwrap_err().kind,
             DiagnosticKind::NativeUnsupported
         );
+    }
+
+    #[test]
+    fn aggregate_retirement_requires_every_lane_on_each_control_flow_edge() {
+        let source = "
+            pure funcra entry(n: integer) -> integer {
+                { bind table = [array: 11, 22]; bind unused = table[0]; }
+                repeat n as i {
+                    bind table = [array: 33, 44];
+                    if n > 0 { break; }
+                }
+                return 0;
+            }";
+        let resolved = crate::compile(source).unwrap();
+        let intact = ScalarProgramIr::lower_bounded_integer_function(&resolved, 16).unwrap();
+        intact.verify().unwrap();
+
+        for loop_edge in [false, true] {
+            for omit_first in [false, true] {
+                let mut ir = intact.clone();
+                let span = ir
+                    .steps
+                    .iter_mut()
+                    .find_map(|step| {
+                        let slots = match &mut step.kind {
+                            ProgramOp::Retire { slots } if !loop_edge => slots,
+                            ProgramOp::LoopControl { retire, .. } if loop_edge => retire,
+                            _ => return None,
+                        };
+                        let head = slots
+                            .iter()
+                            .copied()
+                            .find(|&lane| ir.slot_widths[lane] > 1)?;
+                        let omitted = head + usize::from(!omit_first);
+                        assert!(slots.contains(&omitted));
+                        slots.retain(|&lane| lane != omitted);
+                        Some(step.span)
+                    })
+                    .expect("aggregate retirement in the selected lowering path");
+                let error = ir.verify().unwrap_err();
+                assert_eq!(error.kind, DiagnosticKind::NativeUnsupported);
+                assert_eq!(error.span, span);
+            }
+        }
     }
 
     #[test]

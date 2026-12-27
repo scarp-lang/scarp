@@ -51,7 +51,7 @@ assert_eq!(syntax.stats().hits, 2);
 | Entries | 128 |
 | Original UTF-8 source bytes | 8 MiB |
 | Loader identity bytes | 1 MiB |
-| Retained AST nodes (statements + expression nodes) | 1,000,000 |
+| Retained syntax nodes (statements, expressions, types, and auxiliary slots) | 1,000,000 |
 
 An oversized entry, zero-capacity cache, or failed cache reservation still allows ordinary compilation; it is simply not retained. Only successful **parses** are stored: lexer or parser failures never produce cache entries. A successfully parsed module that later fails import validation or semantic checking may have its AST retained, but every subsequent request reruns those checks and must still fail when appropriate.
 

@@ -6,6 +6,7 @@ immutable historical prerelease records.
 """
 
 from pathlib import Path
+from hashlib import sha256
 import re
 import json
 import unittest
@@ -18,7 +19,35 @@ HISTORICAL_ALPHA2 = "0.0.6-alpha.2"
 HISTORICAL_ALPHA1 = "0.0.6-alpha.1"
 HISTORICAL_ALPHA4 = "0.0.5-alpha.4"
 HISTORICAL_ALPHA5 = "0.0.5-alpha.5"
-PACKAGE_VERSION = "0.0.8-alpha.1"
+PACKAGE_VERSION = "0.0.8-alpha.10"
+PREVIOUS_PACKAGE_VERSION = "0.0.8-alpha.9"
+RETIRED_REQUEST_VERSION = "0.0.8-alpha.6"
+# Known exact retired control request; an arbitrary wrong-version request is
+# still rejected. Normalize only platform line endings on the local checkout.
+PREVIOUS_REQUEST_SHA256 = "7195ea9b20029fc3b53ae3f9a2c11efe53bcf3e8b64d743ac6c4fb2c288aba3d"
+IMMUTABLE_PUBLICATION_NOTES = {
+    "0.0.8-alpha.9": "e1a10718f19d29d2f1c73fec2229fc2a811f27800f84a1e5b471b998fb645a74",
+    "0.0.8-alpha.6": "30fdb928ee3d5cfa80984ac7510f1765e7fb994407d4ccb579e65b18c3797aa0",
+    "0.0.8-alpha.7": "d0e354cae1ccdb42db00705ff155d6060ec4592329612f4cfbcc9b958047abcd",
+    "0.0.8-alpha.8": "7abcd0ca73fb38b12444a72aef83f01b80f3b7f05d53f84f7dc46a7c55c69bd3",
+}
+
+
+def validate_staged_release_request(text, version):
+    """Validate either a request for this version or the known retired file."""
+    request = json.loads(text)
+    if version == "0.0.8-alpha.8" and sha256(text.encode("utf-8")).hexdigest() == PREVIOUS_REQUEST_SHA256:
+        validate_release_request_document(request, RETIRED_REQUEST_VERSION)
+        # This stale file is allowed in a non-publishing candidate checkout,
+        # but its contents must never validate as a request for the candidate.
+        try:
+            validate_release_request_document(request, version)
+        except ValueError as err:
+            if str(err) == "release request version must match Cargo":
+                return
+            raise
+        raise AssertionError("Retired release request accepted for the candidate")
+    validate_release_request_document(request, version)
 
 
 def package_version():
@@ -71,12 +100,13 @@ class ReleaseDocConsistencyTests(unittest.TestCase):
         request_path = ROOT / ".github/release-request.json"
         if not request_path.exists():
             return
-        request = json.loads(request_path.read_text(encoding="utf-8"))
-        validate_release_request_document(request, PACKAGE_VERSION)
+        text = request_path.read_text(encoding="utf-8")
+        request = json.loads(text)
+        validate_staged_release_request(text, PACKAGE_VERSION)
         self.assertNotEqual(
             request.get("source_commit"),
-            "f04be0758cbce405ddcdb229699b0ff83c09d207",
-            "alpha.4 source approval cannot authorize alpha.5",
+            "d92650a5590825f3b377d5687227623f30e159d3",
+            "alpha.5 source approval cannot authorize alpha.6",
         )
 
     def test_current_release_anchors(self):
@@ -398,12 +428,43 @@ class ReleaseDocConsistencyTests(unittest.TestCase):
             (ROOT / "Cargo.lock").read_text(encoding="utf-8"),
         )
         request_path = ROOT / ".github/release-request.json"
-        if request_path.exists():
-            # A separately reviewed release-control PR is allowed to pass CI.
-            # This is structural validation only, not release authorization.
-            validate_release_request_document(
-                json.loads(request_path.read_text(encoding="utf-8")), version
-            )
+        self.assertFalse(request_path.exists(), f"alpha.{version.rsplit(chr(46), 1)[1]} uses only manual authorization")
+
+    def test_candidate_preserves_immutable_previous_publication_notes(self):
+        for version, digest in IMMUTABLE_PUBLICATION_NOTES.items():
+            with self.subTest(version=version):
+                historical = (ROOT / f"docs/releases/v{version}-publication.md").read_text(encoding="utf-8")
+                self.assertEqual(sha256(historical.encode("utf-8")).hexdigest(), digest)
+        candidate = (ROOT / f"docs/releases/v{PACKAGE_VERSION}.md").read_text(encoding="utf-8")
+        self.assertTrue(candidate.startswith(f"# Scarp v{PACKAGE_VERSION}\n"))
+        self.assertNotIn("published GitHub release", candidate)
+        self.assertIn(f"/releases/tag/v{PREVIOUS_PACKAGE_VERSION}", candidate)
+
+    def test_dormant_alpha6_request_is_not_an_alpha8_authorization(self):
+        path = ROOT / ".github/release-request.json"
+        if not path.exists():
+            return  # A project may deliberately remove the retired request.
+        text = path.read_text(encoding="utf-8")
+        request = json.loads(text)
+        if request.get("version") != RETIRED_REQUEST_VERSION:
+            return  # A separate authorized control revision has its own gates.
+        self.assertEqual(sha256(text.encode("utf-8")).hexdigest(), PREVIOUS_REQUEST_SHA256)
+        self.assertEqual(request["source_commit"], "fd377b70390565feff3b605206c393f59767fd1c")
+        self.assertEqual(request["not_after"], "2026-12-22T18:30:00Z")
+        validate_staged_release_request(text, "0.0.8-alpha.8")
+        with self.assertRaisesRegex(ValueError, "version must match Cargo"):
+            validate_release_request_document(request, PACKAGE_VERSION)
+
+    def test_unknown_old_request_cannot_stage_for_candidate(self):
+        request = {
+            "version": PREVIOUS_PACKAGE_VERSION,
+            "source_commit": "a" * 40,
+            "tagger_name": "Release Maintainer",
+            "tagger_email": "maintainer@example.invalid",
+        }
+        validate_release_request_document(request, PREVIOUS_PACKAGE_VERSION)
+        with self.assertRaisesRegex(ValueError, "version must match Cargo"):
+            validate_staged_release_request(json.dumps(request), PACKAGE_VERSION)
 
     def test_release_request_schema_requires_exact_version_and_source(self):
         request = {

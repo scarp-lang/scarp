@@ -130,8 +130,11 @@ point to the first exceeding path.
 Cycle notes point to actual import edges in the cycle and omit acyclic prefixes.
 Unknown alias/member diagnostics offer best-effort spelling repairs using public
 members only. Matching examines at most 256 eligible source-ordered names of at
-most 64 bytes and distance two, with lexical tie-breaking. Long names and larger
-candidate sets retain ordinary guidance; no hint grants access to a private name.
+most 64 bytes and distance two, with lexical tie-breaking. Insertion, deletion,
+substitution and a swap of two adjacent ASCII identifier characters each cost
+one edit; once a swap consumes both characters, it cannot overlap another edit.
+Long names and larger candidate sets retain ordinary guidance; no hint grants
+access to a private name.
 
 Existing public ModuleInfo/SymbolInfo/SymbolKind fields remain unchanged. JSON
 output, watch mode, incremental recompilation, LSP, package resolution, re-exports

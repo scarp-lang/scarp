@@ -34,6 +34,8 @@ try {
     Invoke-Cargo -CargoArguments @('run', '--locked', '--', 'check', 'examples/tuples.srp')
     Invoke-Cargo -CargoArguments @('run', '--locked', '--', 'run', 'examples/fixed_arrays.srp')
     Invoke-Cargo -CargoArguments @('run', '--locked', '--', 'check', 'examples/fixed_arrays.srp')
+    Invoke-Cargo -CargoArguments @('run', '--locked', '--', 'run', 'examples/type_introspection.srp')
+    Invoke-Cargo -CargoArguments @('run', '--locked', '--', 'check', 'examples/type_introspection.srp')
     Invoke-Cargo -CargoArguments @('run', '--locked', '--', 'verify', 'examples/variant_validation.srp')
     Invoke-Cargo -CargoArguments @('run', '--locked', '--', 'exec', 'examples/variant_validation.srp')
     Invoke-Cargo -CargoArguments @('run', '--locked', '--', 'verify', 'examples/ui_event_patterns.srp')

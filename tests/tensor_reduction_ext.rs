@@ -467,3 +467,79 @@ fn l2_backward_preserves_binary_exponents_across_the_direction_boundary() {
     }
     assert_eq!(checked, 910);
 }
+
+#[test]
+fn empty_outputs_skip_unused_oversized_axis_geometry() {
+    use scarp::value::MAX_VECTOR_LENGTH as MAX;
+
+    let zero = TensorLimits {
+        max_steps: 0,
+        max_vector_bytes: 0,
+    };
+    // Either an unused outer or inner product would exceed the nonempty
+    // tensor cell limit. Shapes still have a zero axis after reduction.
+    for (input_shape, axis, without, with) in [
+        ([MAX, MAX, 2, 0], 2, [MAX, MAX, 0], [MAX, MAX, 1, 0]),
+        ([0, 2, MAX, MAX], 1, [0, MAX, MAX], [0, 1, MAX, MAX]),
+        ([MAX, MAX, 0, 0], 2, [MAX, MAX, 0], [MAX, MAX, 1, 0]),
+        ([0, 0, MAX, MAX], 1, [0, MAX, MAX], [0, 1, MAX, MAX]),
+    ] {
+        let input = t(&[], &input_shape);
+        for (keep, shape) in [(false, &without[..]), (true, &with[..])] {
+            let expected = t(&[], shape);
+            for op in [
+                TensorReduction::Maximum,
+                TensorReduction::Minimum,
+                TensorReduction::L1Norm,
+                TensorReduction::L2Norm,
+            ] {
+                assert_eq!(
+                    reduce_axis(op, &input, axis, keep, zero).unwrap(),
+                    expected,
+                    "forward {input_shape:?}, {axis}, {keep}, {op:?}",
+                );
+                assert_eq!(
+                    reduce_axis_backward(op, &input, axis, keep, &expected, zero).unwrap(),
+                    input,
+                    "backward {input_shape:?}, {axis}, {keep}, {op:?}",
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn empty_geometry_shortcut_does_not_waive_domain_or_shape_validation() {
+    use scarp::value::MAX_VECTOR_LENGTH as MAX;
+    let zero = TensorLimits {
+        max_steps: 0,
+        max_vector_bytes: 0,
+    };
+    let input = t(&[], &[2, 0, 3]);
+    let op = TensorReduction::L2Norm;
+    assert_eq!(
+        reduce_axis(op, &input, 1, false, zero).unwrap_err().kind,
+        Kind::NumericDomain
+    );
+    assert_eq!(
+        reduce_axis_backward(op, &input, 1, false, &t(&[0.0; 6], &[2, 3]), zero)
+            .unwrap_err()
+            .kind,
+        Kind::NumericDomain
+    );
+    let input = t(&[], &[MAX, MAX, 1, 0]);
+    assert_eq!(
+        reduce_axis(op, &input, 3, false, zero).unwrap_err().kind,
+        Kind::VectorLength
+    );
+    assert_eq!(
+        reduce_axis_backward(op, &input, 2, false, &t(&[], &[0, MAX, MAX]), zero)
+            .unwrap_err()
+            .kind,
+        Kind::VectorLength
+    );
+    assert_eq!(
+        reduce_axis(op, &input, 4, false, zero).unwrap_err().kind,
+        Kind::VectorLength
+    );
+}

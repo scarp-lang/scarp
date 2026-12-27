@@ -35,6 +35,23 @@ fn population_spread(values: &NumericVector, span: Span) -> Result<(f64, f64), D
     Ok((scale, (compensated(squares, span)? / count).clamp(0.0, 1.0)))
 }
 
+fn positive_sigmoid(value: f64) -> f64 {
+    // Between the two upper rounding midpoints the correctly rounded
+    // sigmoid is the binary64 predecessor of 1. The two cutoffs below
+    // are the first representable inputs above ln((2^54 - 3)/3) and
+    // ln(2^54 - 1), respectively. No binary64 input equals either.
+    // Rounding 1 + exp(-value) first loses this plateau prematurely.
+    const PREDECESSOR_START: f64 = 36.331_335_461_568_94;
+    const ONE_START: f64 = 37.429_947_750_237_05;
+    if value >= ONE_START {
+        1.0
+    } else if value >= PREDECESSOR_START {
+        f64::from_bits(1.0_f64.to_bits() - 1)
+    } else {
+        1.0 / (1.0 + (-value).exp())
+    }
+}
+
 pub(super) fn evaluate(
     function: Builtin,
     args: &[Value],
@@ -67,7 +84,7 @@ pub(super) fn evaluate(
         let mapped = match function {
             // Choose an exponent with a nonpositive argument, so even the
             // largest finite logits cannot overflow exp into infinity.
-            Builtin::Sigmoid if value >= 0.0 => 1.0 / (1.0 + (-value).exp()),
+            Builtin::Sigmoid if value >= 0.0 => positive_sigmoid(value),
             Builtin::Sigmoid => {
                 let exp = value.exp();
                 exp / (1.0 + exp)

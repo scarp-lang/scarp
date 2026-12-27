@@ -835,6 +835,23 @@ pub(crate) fn slice_axis_with_budget(
     let output_count = checked_shape(target)?;
     let span = Span::default();
     charge_work(budget, output_count, (3 + plan.rank) as u64)?;
+    if width == plan.extent {
+        return Ok(input.clone());
+    }
+    if output_count == 0 {
+        return finish(Vec::new(), target);
+    }
+    if plan.outer == 1 {
+        // A single row-major outer group needs only a contiguous window.
+        // The checked shape and bounds above cap the offset and length,
+        // and window composes with any existing input storage offset.
+        let cells = input
+            .as_vector()
+            .window(start * plan.inner, output_count)
+            .ok_or_else(|| shape_error("tensor slice window exceeds the input cells"))?;
+        return NumericTensor::from_vector(cells, target)
+            .ok_or_else(|| shape_error("tensor slice window does not match the result shape"));
+    }
     let mut output = buffer(output_count, budget, span)?;
     for outer in 0..plan.outer {
         for selected in start..end {

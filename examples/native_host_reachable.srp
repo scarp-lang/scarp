@@ -1,0 +1,30 @@
+// All declarations are typechecked. Only main's supported call graph is emitted.
+pure funcra interpreter_only() -> string {
+    return "valid, but outside the native scalar subset";
+}
+
+pure funcra unused_recursive() -> integer {
+    return unused_recursive();
+}
+
+pure funcra adjust(value: integer) -> integer {
+    if value == 0 {
+        return 8;
+    }
+    return value + 2;
+}
+
+pure funcra sum(count: integer) -> integer {
+    var total = 0;
+    repeat count as index {
+        if index == 2 {
+            continue;
+        }
+        total += adjust(index);
+    }
+    return total;
+}
+
+pure funcra main() -> integer {
+    return sum(5);
+}

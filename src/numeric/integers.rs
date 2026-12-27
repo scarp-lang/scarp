@@ -70,13 +70,16 @@ pub(super) fn evaluate(
         }
         Builtin::IntsSum => {
             budget.charge((source.len() as u64).max(1), span)?;
-            source
+            // Even the longest vector of i64 elements needs fewer than 128 bits.
+            // Narrow only the exact total: a prefix can overflow and later cancel.
+            let total: i128 = source
                 .as_slice()
                 .iter()
-                .try_fold(0i64, |sum, value| {
-                    sum.checked_add(*value).ok_or_else(|| overflow(at(0)))
-                })
+                .map(|&value| i128::from(value))
+                .sum();
+            i64::try_from(total)
                 .map(Value::Integer)
+                .map_err(|_| overflow(at(0)))
         }
         Builtin::IntsWindow => {
             let start =

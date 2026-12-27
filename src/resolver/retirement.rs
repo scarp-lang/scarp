@@ -199,7 +199,7 @@ fn plan_frame(
         // The result is published into its own slot on completion. Only
         // parameters are read from the pre-return environment by ensures.
         budget.consume(contract.expression.slots.len())?;
-        for &slot in contract.expression.slots.iter().flatten() {
+        for slot in contract.expression.runtime_read_slots() {
             if slot < parameters && tracked.by_slot[slot] != UNTRACKED {
                 tracked.insert(&mut pinned, slot);
                 last_ensure[slot] = Some(index);

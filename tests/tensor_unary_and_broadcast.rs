@@ -351,3 +351,53 @@ fn windows_and_maximum_size_preserve_bounds() {
         maximum
     );
 }
+
+#[test]
+fn broadcast_without_replication_reuses_the_visible_window() {
+    use scarp::value::NumericVector;
+    let backing = NumericVector::new(&[111.0, -0.0, f64::from_bits(1), 2.0, 222.0]).unwrap();
+    let input = NumericTensor::from_vector(backing.window(1, 3).unwrap(), &[3]).unwrap();
+    let limits = TensorLimits {
+        max_steps: 18,
+        max_vector_bytes: 0,
+    };
+    for target in [&[3][..], &[1, 3], &[1, 1, 1, 3]] {
+        let view = broadcast_to(&input, target, limits).unwrap();
+        assert_eq!(view.shape(), target);
+        assert_eq!(view.cells().as_ptr(), input.cells().as_ptr());
+        assert_eq!(view.cells()[0].get().to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(view.cells()[1].get().to_bits(), 1);
+    }
+    let low_work = TensorLimits {
+        max_steps: 17,
+        ..limits
+    };
+    assert_eq!(
+        broadcast_to(&input, &[1, 1, 1, 3], low_work)
+            .unwrap_err()
+            .kind,
+        Kind::ExecutionLimit
+    );
+}
+
+#[test]
+fn broadcast_still_charges_for_real_repetition_and_checks_equal_count_shapes() {
+    let input = t(&[1.0, 2.0, 3.0], &[3]);
+    let limits = TensorLimits {
+        max_steps: 100,
+        max_vector_bytes: 48,
+    };
+    assert_eq!(
+        broadcast_to(&input, &[2, 3], limits).unwrap(),
+        t(&[1.0, 2.0, 3.0, 1.0, 2.0, 3.0], &[2, 3])
+    );
+    let low_payload = TensorLimits {
+        max_vector_bytes: 47,
+        ..limits
+    };
+    assert!(broadcast_to(&input, &[2, 3], low_payload).is_err());
+    assert_eq!(
+        broadcast_to(&input, &[3, 1], limits).unwrap_err().kind,
+        Kind::VectorLength
+    );
+}

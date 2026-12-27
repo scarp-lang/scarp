@@ -265,10 +265,12 @@ impl FileSourceLoader {
         if !self.relative_diagnostics {
             return path.to_string_lossy();
         }
-        path.strip_prefix(&self.root)
-            .ok()
-            .and_then(portable_name)
-            .unwrap_or_default()
+        let Ok(relative) = path.strip_prefix(&self.root) else {
+            return Cow::Borrowed("");
+        };
+        // Escape the native name only after removing the root. This keeps a
+        // visible label for non-Unicode paths without exposing the root.
+        portable_name(relative).unwrap_or_else(|| Cow::Owned(format!("{relative:?}")))
     }
 
     fn read_error(
@@ -335,12 +337,13 @@ impl SourceLoader for FileSourceLoader {
             let parent = importing_path
                 .parent()
                 .ok_or_else(|| path_error("importing source has no parent"))?;
-            parent
+            let relative = parent
                 .strip_prefix(&self.root)
-                .map_err(|_| path_error("importer is outside the trusted source root"))?
-                .to_str()
+                .map_err(|_| path_error("importer is outside the trusted source root"))?;
+            // Only Windows uses backslash as a separator in native paths.
+            portable_name(relative)
                 .ok_or_else(|| path_error("source paths must be valid Unicode"))?
-                .replace('\\', "/")
+                .into_owned()
         } else {
             String::new()
         };
@@ -373,12 +376,18 @@ impl SourceLoader for FileSourceLoader {
                 "module source grew beyond its byte limit",
             ));
         }
-        String::from_utf8(bytes).map_err(|_| {
-            self.read_error(
-                &path,
-                SourceLoadKind::InvalidUtf8,
-                "source is not valid UTF-8",
-            )
+        String::from_utf8(bytes).map_err(|error| {
+            let encoding = error.utf8_error();
+            let offset = encoding.valid_up_to();
+            let detail = match encoding.error_len() {
+                Some(length) => {
+                    format!("source is not valid UTF-8: invalid sequence at byte offset {offset} (length {length})")
+                }
+                None => {
+                    format!("source is not valid UTF-8: incomplete sequence at byte offset {offset}")
+                }
+            };
+            self.read_error(&path, SourceLoadKind::InvalidUtf8, detail)
         })
     }
     fn display_name(&self, identity: &str) -> String {

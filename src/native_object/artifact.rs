@@ -8,6 +8,8 @@ use std::{
 
 use crate::output_stage::OutputStage;
 
+mod executable;
+
 /// Write an emitted Linux x86-64 ELF64 relocatable object at a new path.
 ///
 /// After the header check, the writer stages the complete object in the
@@ -47,10 +49,7 @@ pub fn write_elf64_linux_executable_new(
     destination: impl AsRef<Path>,
     image: &[u8],
 ) -> io::Result<()> {
-    if image.len() < 64
-        || !image.starts_with(b"\x7fELF\x02\x01\x01")
-        || image[16..20] != [2, 0, 62, 0]
-    {
+    if executable::linux_elf64(image).is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "expected a Linux x86-64 ELF64 executable",
@@ -65,6 +64,20 @@ pub fn write_elf64_linux_executable_new(
         }
         Ok(())
     })
+}
+
+/// Atomically publish a Windows x86-64 PE32+ console executable.
+pub fn write_pe32plus_windows_executable_new(
+    destination: impl AsRef<Path>,
+    image: &[u8],
+) -> io::Result<()> {
+    if executable::windows_pe32plus(image).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected an x86-64 PE32+ Windows console executable",
+        ));
+    }
+    publish_object(destination.as_ref(), |file| file.write_all(image))
 }
 
 /// Publish an emitted x86-64 PE32+ UEFI application at a new path.

@@ -1,0 +1,67 @@
+name: Windows native branch qualification
+
+# Run the experimental branch before opening a pull request. The regular
+# Rust checks workflow remains unchanged and still qualifies PRs and main.
+on:
+  push:
+    branches: [feature/native-windows-x86-64]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-native-qualification-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  stable:
+    name: Native target / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Targeted native tests
+        run: cargo test --locked --offline --test windows_executable --test linux_executable --test local_address_inspection --test scarp_first_cli
+      - name: Targeted native tests in release mode
+        run: cargo test --locked --offline --release --test windows_executable --test linux_executable --test local_address_inspection --test scarp_first_cli
+      - name: Compiler lints
+        run: cargo clippy --locked --offline --all-targets --all-features -- -D warnings
+      - name: Full compiler regression suite
+        run: cargo test --locked --offline --no-fail-fast
+
+  minimum:
+    name: Minimum Rust 1.74.0 / Windows and Linux
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.74.0
+      - name: Build and test
+        run: cargo test --locked --offline --test windows_executable --test linux_executable --test local_address_inspection --test scarp_first_cli
+      - name: Release mode
+        run: cargo test --locked --offline --release --test windows_executable --test linux_executable --test local_address_inspection --test scarp_first_cli

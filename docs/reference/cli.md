@@ -1,5 +1,28 @@
 # Command-line reference
 
+## Command help and diagnostic format (alpha.9 development)
+
+Use `scarp help check` or `scarp guide check` to read the same command help.
+Nested pages work too, for example `scarp help inspect tokens`. When a
+command or an option has one clear spelling match, Scarp suggests it without
+running anything. Help goes to stdout; usage errors go to stderr and exit
+with status 2.
+
+For source commands, place options before the file path. Choose
+`--diagnostic-format json` (also accepted as `--diagnostic-format=json`)
+for schema-1 diagnostics on stderr. Choose `human` for terminal text;
+the older spelling `text` remains supported. Specify the diagnostic format
+only once; checkers and editors should parse diagnostic lines as individual
+JSON objects and read standard output separately. See the
+[diagnostic reference](diagnostics.md).
+
+Source commands accept `--color auto|always|never` and `--no-color` (an
+alias for `never`). Set only one color option. Auto checks stderr and
+respects a nonempty `NO_COLOR` and `TERM=dumb`; explicit modes override
+auto selection. Color applies only to human source diagnostic headers,
+not to usage errors, JSON, or the program's output streams, even if a
+program emits its own terminal escape sequences.
+
 ## Unified execution (published in v0.0.6-alpha.18)
 
 Use `scarp exec` as the standard one-command entry point for applications.

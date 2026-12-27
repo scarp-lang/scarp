@@ -53,14 +53,40 @@ pub fn parse(source: &str) -> Result<Program, Diagnostic> {
 
 /// Parse and resolve a complete source file without evaluating arithmetic.
 pub fn compile(source: &str) -> Result<ResolvedProgram, Diagnostic> {
-    resolver::resolve(parse(source)?)
+    compile_with_type_limits(source, types::TypeLimits::default())
+}
+
+/// Execute a trusted standalone source file with explicitly enabled local
+/// integer address observations. Never enable this for untrusted programs,
+/// a shared service, or a sandbox. Normal compile/run APIs remain unchanged.
+/// No imports, input reader, dereferencing, or arbitrary memory access.
+pub fn run_local_address_inspection(
+    source: &str,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> Result<(), RunError> {
+    if cfg!(target_family = "wasm") {
+        return Err(RunError::Diagnostic(Diagnostic::new(
+            diagnostics::DiagnosticKind::NativeUnsupported,
+            diagnostics::Span::default(),
+            "local address inspection is unavailable in WebAssembly",
+        )));
+    }
+    let syntax = parse(source).map_err(RunError::Diagnostic)?;
+    // Explicitly selected profile; do not enable this in module compilation
+    // or the normal embedding API. Full logical slots are retained.
+    let program = resolver::resolve_native(syntax, native_platform::NativeProfile::LocalInspection)
+        .map_err(RunError::Diagnostic)?;
+    interpreter::execute_with_io_and_options(&program, stdout, stderr, ExecutionOptions::default())
 }
 
 pub fn compile_with_type_limits(
     source: &str,
     limits: types::TypeLimits,
 ) -> Result<ResolvedProgram, Diagnostic> {
-    resolver::resolve_with_type_limits(parse(source)?, limits)
+    resolver::resolve_with_type_limits(parse(source)?, limits).map_err(|diagnostic| {
+        diagnostic.with_return_annotation(|name| parser::result_annotation(source, name))
+    })
 }
 
 /// Validate syntax, names, and checked arithmetic without writing program output.

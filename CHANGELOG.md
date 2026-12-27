@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.0.8-alpha.10 - candidate under validation
+
+- Keep the full native-package and schema-1 JSON diagnostic smoke checks
+  carried forward from alpha.9.
+- Retain manual-only publication. Final source and platform qualification
+  must be recorded for this candidate, not borrowed from a prior release.
+
+## 0.0.8-alpha.9 - candidate under validation
+
+- Focus on CLI, terminal rendering, and compiler/runtime diagnostics without changing language semantics or adding dependencies.
+- Preserve schema-1 JSON diagnostics, UTF-8 source spans, and stderr separation; improve bounded excerpts for multiline and wide sources.
+- Carry forward package checks for native x86-64 output and add an extracted-package diagnostic fixture check.
+- Prepare a manual-only release candidate. Native release archives and publication are separate acceptance gates.
+
+## 0.0.8-alpha.8 - candidate under validation
+
+- Fix parser diagnostic spans and cache accounting for nested syntax; accept grouped direct-call statements and explain why output statements cannot be conditional expression results.
+- Improve partial generic context, intrinsic match coverage diagnostics, and fixed-array fill type errors.
+- Resolve manifest-selected commands and navigation against the validated project root; report the exact import edge and ancestry across the module-depth limit.
+- Account for collection and decimal output capture across formatting and final flushes.
+- Relax nearby x86-64 host jumps, lower only the executable entry's reachable functions, verify ELF64/PE32+ output before publishing, and report native text limits at the responsible source.
+- Qualify both host executable formats from extracted packages; no new dependencies or implicit publication authorization.
+
+## 0.0.8-alpha.7 - candidate under validation
+
+- Fix forward and backward extrema and norm reductions on valid empty tensors ([#488](https://github.com/scarp-lang/scarp/pull/488)).
+- Add checked UEFI kernel fetch-add/fetch-sub ([#493](https://github.com/scarp-lang/scarp/pull/493)) and Linux/Windows x86-64 desktop CPUID ([#494](https://github.com/scarp-lang/scarp/pull/494)).
+- Improve native temporary allocation and checked strided aggregate lane selection; bound optional branch fact storage and work.
+- Include import ancestry when rendering nested source diagnostics.
+
+## 0.0.8-alpha.4 - candidate under validation
+
+- Add `type_of(expression)` for statically typed, unevaluated operands, including specialized generic contexts.
+- Accept a leading UTF-8 BOM in Scarp project manifests.
+- Update checkout in the BigInt capacity workflow; this does not change compiler behavior.
+
+## 0.0.8-alpha.3 - candidate under validation
+
+- Correct near-one sigmoid values and positive-shoulder GELU derivatives within tested ranges.
+- Improve parser grouping diagnostics and adjacent-swap import spelling hints.
+- Short-circuit provably oversized BigInt right shifts.
+- Avoid needless new allocations for eligible contiguous pad adjoints and equal-count tensor broadcasts.
+- Speed up long ASCII text reversal without changing its Unicode, byte quota, or work contract.
+- Reuse the absolute operand for unit and shared-magnitude BigInt LCM identities.
+- Reuse immutable storage for eligible forward contiguous tensor axis slices.
+- Reject partial aggregate retirement before native stack-slot reuse.
+
+## 0.0.8-alpha.2 - candidate under validation
+
+- Preserve actionable project-manifest lookup errors instead of silently falling back.
+- Improve exact integer and tensor operations, syntax, and text matching.
+- Preserve tiny nonzero areas when integrating sampled data, including cumulative integration ([#456](https://github.com/scarp-lang/scarp/pull/456)).
+- Round median and quantile midpoints correctly for very small floating-point values ([#457](https://github.com/scarp-lang/scarp/pull/457)).
+- Report the complexity limit when a nominal type annotation expands beyond the compiler's supported budget ([#458](https://github.com/scarp-lang/scarp/pull/458)).
+
 ## 0.0.8-alpha.1 — candidate under validation
 
 - Add constrained generic map keys and contextual key/value inference.
