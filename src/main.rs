@@ -1177,14 +1177,36 @@ fn read_frontend_source_file(file: fs::File, limit: usize) -> io::Result<String>
     if metadata.len() > limit as u64 {
         return Err(too_large());
     }
-    let mut source = String::new();
-    // Enforce the cap during the read as well, in case the file grows.
-    file.take((limit as u64).saturating_add(1))
-        .read_to_string(&mut source)?;
-    if source.len() > limit {
+    read_frontend_bytes(file, limit, too_large)
+}
+
+fn read_frontend_bytes(
+    reader: impl Read,
+    limit: usize,
+    too_large: impl FnOnce() -> io::Error,
+) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    // Check the byte budget before decoding. The bounded read can end
+    // inside a UTF-8 sequence when an opened file grows past the cap.
+    reader
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
         return Err(too_large());
     }
-    Ok(source)
+    String::from_utf8(bytes).map_err(|error| {
+        let encoding = error.utf8_error();
+        let offset = encoding.valid_up_to();
+        let detail = match encoding.error_len() {
+            Some(length) => format!(
+                "source is not valid UTF-8: invalid sequence at byte offset {offset} (length {length})"
+            ),
+            None => format!(
+                "source is not valid UTF-8: incomplete sequence at byte offset {offset}"
+            ),
+        };
+        io::Error::new(io::ErrorKind::InvalidData, detail)
+    })
 }
 
 fn file_help(command: &OsStr) -> &'static str {
@@ -1279,6 +1301,16 @@ fn output_error(error: io::Error, errors: &mut impl Write, json: bool) -> ExitCo
 #[cfg(test)]
 mod frontend_handle_tests {
     use super::*;
+
+    #[test]
+    fn byte_budget_wins_over_a_utf8_sequence_truncated_by_the_read_cap() {
+        let bytes = "a\u{1f680}".as_bytes();
+        let error = read_frontend_bytes(bytes, 2, || {
+            io::Error::new(io::ErrorKind::InvalidData, "configured byte cap")
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "configured byte cap");
+    }
 
     #[test]
     fn opened_source_enforces_byte_limit_and_strict_utf8() {
