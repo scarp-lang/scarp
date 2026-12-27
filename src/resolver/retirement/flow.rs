@@ -181,11 +181,9 @@ impl<'a> Flow<'a> {
         expression: &ResolvedExpression,
         budget: &mut AnalysisBudget,
     ) -> Option<()> {
-        // The evaluator's ordinary reads and all captured autodiff inputs
-        // come from names annotated in the original expression slot table.
+        // Compile-time-only operands do not read runtime storage.
         budget.consume(expression.slots.len())?;
-        self.reads
-            .extend(expression.slots.iter().flatten().copied());
+        self.reads.extend(expression.runtime_read_slots());
         Some(())
     }
 

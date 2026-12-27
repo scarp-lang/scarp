@@ -109,11 +109,12 @@ pub(super) fn resolve_type(
     kind.map_nominal_refs(
         &mut |kind, name, _| lookup(layouts, kind, name, span),
         &|| {
-            definition_error(
-                NominalKind::Record,
+            Diagnostic::new(
+                DiagnosticKind::TypeComplexity,
                 span,
-                "nominal type exceeds composite type limits",
+                "composite type exceeds its limits after expanding nominal layouts",
             )
+            .with_help("shorten nested types or reduce fixed-array lengths; expanded record and variant layouts count toward the limit")
         },
     )
 }

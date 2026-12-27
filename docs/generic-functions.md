@@ -44,8 +44,12 @@ parameter whose type is independent of the callee's type parameters can guide
 an argument call. Record fields and variant case payloads also supply their
 declared types, including the payloads of Option and Result. The expected type
 passes through grouping, conditional result branches, and corresponding
-collection elements when the surrounding type is known. Omitted value
-arguments are evaluated as usual after the concrete type is selected.
+collection elements when the surrounding type is known. In a tuple, array,
+list, or map argument, a known component can guide a nested call even if a
+sibling component still needs to infer a type. Unknown components are not
+guessed: the complete argument shape and every inferred constraint must still
+match. Omitted value arguments are evaluated as usual after the concrete type
+is selected.
 
 ```scarp
 pure funcra empty<T>() -> list<T> {

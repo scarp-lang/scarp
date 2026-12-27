@@ -26,8 +26,8 @@ class DeterministicArchiveTests(unittest.TestCase):
         self.package = self.directory / "scarp-0.0.6-alpha.18-x86_64-unknown-linux-gnu"
         (self.package / "docs").mkdir(parents=True)
         (self.package / "scarp").write_bytes(b"native-binary\0\x01")
-        (self.package / "docs" / "overview.md").write_text("Scarp \u00e9\n", encoding="utf-8")
-        (self.package / "BUILD-INFO.txt").write_text("commit=abc\n", encoding="utf-8")
+        (self.package / "docs" / "overview.md").write_bytes("Scarp \u00e9\n".encode("utf-8"))
+        (self.package / "BUILD-INFO.txt").write_bytes(b"commit=abc\n")
 
     def test_tar_rebuild_is_byte_identical_and_executable(self):
         first, second = (self.directory / "first.tar.gz", self.directory / "second.tar.gz")

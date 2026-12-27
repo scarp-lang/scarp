@@ -925,6 +925,12 @@ pub(crate) fn broadcast_to_with_budget(
     }
     let span = Span::default();
     charge(budget, output_count, (1 + rank + input.rank()) as u64)?;
+    // A compatible nonempty broadcast with the same number of cells only
+    // prepends singleton axes (or keeps the shape). Equal empty counts
+    // also have no elements to repeat. Keep the existing visible window.
+    if output_count == input.len() {
+        return Ok(input.reshape(target).expect("validated broadcast shape"));
+    }
     let mut output = buffer(output_count, budget, span)?;
     let mut coordinates = [0; MAX_TENSOR_RANK];
     let coordinates = &mut coordinates[..rank];

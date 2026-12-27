@@ -218,3 +218,72 @@ fn rejects_symlinked_manifests_and_outside_entrypoints() {
     assert_eq!(linked.status.code(), Some(1), "{linked:?}");
     assert!(linked.stdout.is_empty());
 }
+
+#[test]
+fn accepts_utf8_bom_in_modern_and_legacy_projects() {
+    let ws = Workspace::new();
+    let modern = init(&ws, "utf8-bom");
+    let modern_manifest = modern.join("scarp.project");
+    let plain = cli(&["project", "info", "--json"], &modern);
+    assert!(plain.status.success(), "{plain:?}");
+    let content = fs::read_to_string(&modern_manifest).unwrap();
+    fs::write(&modern_manifest, format!("\u{feff}{content}")).unwrap();
+    let bom = cli(&["project", "info", "--json"], &modern);
+    assert!(bom.status.success(), "{bom:?}");
+    assert_eq!(bom.stdout, plain.stdout);
+
+    let legacy = ws.child("legacy-utf8-bom");
+    fs::create_dir(&legacy).unwrap();
+    fs::write(
+        legacy.join("Scarp.project"),
+        "\u{feff}scarp-project: 1\r\nname: legacy\r\nentry: main.srp\r\n",
+    )
+    .unwrap();
+    fs::write(legacy.join("main.srp"), "print(42);\n").unwrap();
+    let info = cli(&["project", "info", "--json"], &legacy);
+    assert!(info.status.success(), "{info:?}");
+    assert!(String::from_utf8_lossy(&info.stdout).contains("\"format\":\"legacy-v1\""));
+    let run = cli(&["run"], &legacy);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(run.stdout, b"42\n");
+
+    // Only one leading UTF-8 marker is special; an interior marker is invalid.
+    fs::write(&modern_manifest, format!("\u{feff}\u{feff}{content}")).unwrap();
+    let duplicate = cli(&["project", "info", "--json"], &modern);
+    assert!(!duplicate.status.success(), "{duplicate:?}");
+}
+
+#[test]
+fn manifest_comments_and_error_locations_accept_all_line_endings() {
+    let ws = Workspace::new();
+    let root = init(&ws, "manifest line endings");
+    for separator in ["\n", "\r\n", "\r"] {
+        let manifest = [
+            "// Generated manifest",
+            "project \"line styles\" { // project declaration",
+            "    version: \"1.0.0\" // release number",
+            "    entry: \"src/main.srp\"",
+            "    type: \"application\"",
+            "}",
+        ]
+        .join(separator);
+        let path = root.join("scarp.project");
+        fs::write(&path, &manifest).unwrap();
+        let output = cli(&["project", "info", "--json"], &root);
+        assert_eq!(output.status.code(), Some(0), "{separator:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{separator:?}: {output:?}");
+        let text = std::str::from_utf8(&output.stdout).unwrap();
+        assert!(text.contains("\"version\":\"1.0.0\""), "{text}");
+
+        fs::write(path, manifest.replace("1.0.0", "01.0.0")).unwrap();
+        let output = cli(&["project", "info"], &root);
+        assert_eq!(output.status.code(), Some(1), "{separator:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{separator:?}: {output:?}");
+        assert!(
+            std::str::from_utf8(&output.stderr)
+                .unwrap()
+                .contains("scarp.project:3:14: version must be a valid semantic version"),
+            "{separator:?}: {output:?}",
+        );
+    }
+}

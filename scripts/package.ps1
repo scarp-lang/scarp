@@ -49,7 +49,9 @@ try {
         throw 'Expected a three-part package version'
     }
     # Current packages retain the extracted-package checks introduced in alpha.14.
-    $contractVersion = if ($version -in @('0.0.6-alpha.15', '0.0.6-alpha.16', '0.0.6-alpha.17', '0.0.6-alpha.18', '0.0.6-alpha.19', '0.0.6-alpha.20', '0.0.7-alpha.1', '0.0.7-alpha.2', '0.0.7-alpha.3', '0.0.7-alpha.4', '0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1')) { '0.0.6-alpha.14' } else { $version }
+    # Alpha.4 through alpha.10 retain the full alpha.3 smoke scope without changing package identity.
+    $coverageVersion = if ($version -cin @('0.0.8-alpha.4', '0.0.8-alpha.5', '0.0.8-alpha.6', '0.0.8-alpha.7', '0.0.8-alpha.8', '0.0.8-alpha.9', '0.0.8-alpha.10')) { '0.0.8-alpha.3' } else { $version }
+    $contractVersion = if ($coverageVersion -in @('0.0.6-alpha.15', '0.0.6-alpha.16', '0.0.6-alpha.17', '0.0.6-alpha.18', '0.0.6-alpha.19', '0.0.6-alpha.20', '0.0.7-alpha.1', '0.0.7-alpha.2', '0.0.7-alpha.3', '0.0.7-alpha.4', '0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1', '0.0.8-alpha.2', '0.0.8-alpha.3')) { '0.0.6-alpha.14' } else { $version }
     $compiler = & rustc --version
     if ($LASTEXITCODE -ne 0) { throw 'Could not read compiler version' }
     $compilerDetails = & rustc --version --verbose
@@ -147,7 +149,7 @@ try {
     # Alpha.18 and later: test the actual extracted compiler, not only the development
     # binary. Manifest precedence, conventional entrypoints, and typed prompts
     # must work with zero-argument exec on every supported package target.
-    if ($version -in @('0.0.6-alpha.18', '0.0.6-alpha.19', '0.0.6-alpha.20', '0.0.7-alpha.1', '0.0.7-alpha.2', '0.0.7-alpha.3', '0.0.7-alpha.4', '0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1')) {
+    if ($coverageVersion -in @('0.0.6-alpha.18', '0.0.6-alpha.19', '0.0.6-alpha.20', '0.0.7-alpha.1', '0.0.7-alpha.2', '0.0.7-alpha.3', '0.0.7-alpha.4', '0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1', '0.0.8-alpha.2', '0.0.8-alpha.3')) {
         $workspace = Join-Path $stagingRoot 'unified-exec-smoke'
         $srcDir = Join-Path $workspace 'src'
         New-Item -ItemType Directory -Path $srcDir -Force | Out-Null
@@ -204,7 +206,7 @@ try {
     [System.IO.File]::WriteAllText($staticSource, 'print(1/0);')
     $staticCheck = Invoke-ScarpProcess -Executable $executable -Arguments @('verify', '--diagnostic-format=json', $staticSource)
     if ($staticCheck.ExitCode -ne 0 -or $staticCheck.Stdout.Length -ne 0 -or $staticCheck.Stderr.Length -ne 0) { throw 'Packaged verify must remain static and silent' }
-    if ($version -in @('0.0.6-alpha.15', '0.0.6-alpha.16', '0.0.6-alpha.17', '0.0.6-alpha.18', '0.0.6-alpha.19', '0.0.6-alpha.20', '0.0.7-alpha.1', '0.0.7-alpha.2', '0.0.7-alpha.3', '0.0.7-alpha.4', '0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1')) {
+    if ($coverageVersion -in @('0.0.6-alpha.15', '0.0.6-alpha.16', '0.0.6-alpha.17', '0.0.6-alpha.18', '0.0.6-alpha.19', '0.0.6-alpha.20', '0.0.7-alpha.1', '0.0.7-alpha.2', '0.0.7-alpha.3', '0.0.7-alpha.4', '0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1', '0.0.8-alpha.2', '0.0.8-alpha.3')) {
         $oversized = Join-Path $stagingRoot 'oversized-frontend.srp'
         [IO.File]::WriteAllText($oversized, (' ' * (1MB + 1)))
         foreach ($mode in @('tokens', 'ast')) {
@@ -235,7 +237,7 @@ try {
             throw 'Packaged text comparison output differs at the exact budget'
         }
     }
-    if ($version -in @('0.0.6-alpha.16', '0.0.6-alpha.17', '0.0.6-alpha.18', '0.0.6-alpha.19', '0.0.6-alpha.20', '0.0.7-alpha.1', '0.0.7-alpha.2', '0.0.7-alpha.3', '0.0.7-alpha.4', '0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1')) {
+    if ($coverageVersion -in @('0.0.6-alpha.16', '0.0.6-alpha.17', '0.0.6-alpha.18', '0.0.6-alpha.19', '0.0.6-alpha.20', '0.0.7-alpha.1', '0.0.7-alpha.2', '0.0.7-alpha.3', '0.0.7-alpha.4', '0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1', '0.0.8-alpha.2', '0.0.8-alpha.3')) {
         foreach ($example in @('order_statistics', 'core_collections')) {
             $source = Join-Path $extractedPackage "examples/$example.srp"
             $expectedOutput = [IO.File]::ReadAllBytes((Join-Path $extractedPackage "examples/$example.stdout"))
@@ -247,7 +249,7 @@ try {
         }
     }
     $trainingExamples = @('tensor_learning')
-    if ($version -in @('0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1')) { $trainingExamples += 'tensor_or_network' }
+    if ($coverageVersion -in @('0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1', '0.0.8-alpha.2', '0.0.8-alpha.3')) { $trainingExamples += 'tensor_or_network' }
     foreach ($example in $trainingExamples) {
         $source = Join-Path $extractedPackage "examples/$example.srp"
         $expectedOutput = [IO.File]::ReadAllBytes((Join-Path $extractedPackage "examples/$example.stdout"))
@@ -275,7 +277,77 @@ try {
             throw 'Packaged standalone executable returned an unexpected result'
         }
     }
-    if ($version -in @('0.0.7-alpha.2', '0.0.7-alpha.3', '0.0.7-alpha.4', '0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1')) {
+    if ($version -cin @('0.0.8-alpha.8', '0.0.8-alpha.9', '0.0.8-alpha.10')) {
+        # Exercise alpha.8 reachability, conditional/loop branches and calls
+        # from the extracted package on every compiler host. Execute only on
+        # the matching x86-64 OS; cross-target checks verify the image envelope.
+        $nativeHostSource = Join-Path $extractedPackage 'examples/native_host_reachable.srp'
+        $nativeHostCases = @(
+            @{ Target = 'linux-x86_64'; File = 'reachability-elf'; Run = ($IsLinux -and $Target -eq 'x86_64-unknown-linux-gnu') },
+            @{ Target = 'windows-x86_64'; File = 'reachability-pe.exe'; Run = ($IsWindows -and $Target -eq 'x86_64-pc-windows-msvc') }
+        )
+        foreach ($nativeCase in $nativeHostCases) {
+            $nativePath = Join-Path $stagingRoot $nativeCase.File
+            $nativeBuild = Invoke-ScarpProcess -Executable $executable -Arguments @(
+                'native-exe', $nativeCase.Target, '1000', '4096', $nativeHostSource, '-o', $nativePath
+            )
+            if ($nativeBuild.ExitCode -ne 0 -or $nativeBuild.Stdout.Length -ne 0 -or $nativeBuild.Stderr.Length -ne 0) {
+                throw "Packaged alpha.8 host reachability emission failed ($($nativeCase.Target))"
+            }
+            $nativeImage = [IO.File]::ReadAllBytes($nativePath)
+            if ($nativeCase.Target -ceq 'linux-x86_64') {
+                if ($nativeImage.Length -lt 176 -or
+                    [BitConverter]::ToString($nativeImage, 0, 7) -cne '7F-45-4C-46-02-01-01' -or
+                    [BitConverter]::ToString($nativeImage, 16, 4) -cne '02-00-3E-00') {
+                    throw 'Packaged alpha.8 host reachability output is not x86-64 ELF64'
+                }
+            } else {
+                if ($nativeImage.Length -lt 64 -or [BitConverter]::ToString($nativeImage, 0, 2) -cne '4D-5A') {
+                    throw 'Packaged alpha.8 host reachability output is not a PE image'
+                }
+                $peHeader = [BitConverter]::ToInt32($nativeImage, 0x3c)
+                if ($peHeader -lt 64 -or $peHeader -gt $nativeImage.Length - 26 -or
+                    [BitConverter]::ToString($nativeImage, $peHeader, 6) -cne '50-45-00-00-64-86' -or
+                    [BitConverter]::ToString($nativeImage, $peHeader + 24, 2) -cne '0B-02') {
+                    throw 'Packaged alpha.8 host reachability output is not x86-64 PE32+'
+                }
+            }
+            if ($nativeCase.Run) {
+                $nativeRun = Invoke-ScarpProcess -Executable $nativePath -Arguments @()
+                if ($nativeRun.ExitCode -ne 22 -or $nativeRun.Stdout.Length -ne 0 -or $nativeRun.Stderr.Length -ne 0) {
+                    throw "Packaged alpha.8 host reachability returned an unexpected result ($($nativeCase.Target))"
+                }
+            }
+        }
+    }
+    if ($version -cin @('0.0.8-alpha.9', '0.0.8-alpha.10')) {
+        # Use the bundled fixture by relative path so archived local-file
+        # coordinates can be checked without assuming the extraction path.
+        $diagnosticDirectory = Join-Path $extractedPackage 'examples/diagnostics'
+        $result = Invoke-ScarpProcess -Executable $executable -WorkingDirectory $diagnosticDirectory -Arguments @(
+            'check', '--diagnostic-format=json', 'type_error.srp'
+        )
+        $jsonText = [Text.Encoding]::UTF8.GetString($result.Stderr)
+        if ($result.ExitCode -ne 1 -or $result.Stdout.Length -ne 0 -or $jsonText.Contains([string][char]27)) {
+            throw 'Packaged diagnostic fixture stream is not clean JSON on stderr'
+        }
+        $actual = $jsonText | ConvertFrom-Json -ErrorAction Stop
+        $expected = Get-Content -LiteralPath (Join-Path $diagnosticDirectory 'type_error.diagnostic.json') -Raw | ConvertFrom-Json -ErrorAction Stop
+        if ($actual.schema_version -ne $expected.schema_version -or
+            $actual.severity -cne $expected.severity -or $actual.code -cne $expected.code -or
+            $actual.span_encoding -cne $expected.span_encoding -or
+            $actual.column_encoding -cne $expected.column_encoding -or
+            $actual.position_base -ne $expected.position_base -or
+            $actual.primary.path -cne $expected.primary.path -or
+            ($actual.primary.span -join ',') -cne ($expected.primary.span -join ',') -or
+            $actual.primary.start.line -ne $expected.primary.start.line -or
+            $actual.primary.start.column -ne $expected.primary.start.column -or
+            $actual.primary.end.line -ne $expected.primary.end.line -or
+            $actual.primary.end.column -ne $expected.primary.end.column) {
+            throw 'Packaged diagnostic fixture schema or source range differs'
+        }
+    }
+    if ($coverageVersion -in @('0.0.7-alpha.2', '0.0.7-alpha.3', '0.0.7-alpha.4', '0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1', '0.0.8-alpha.2', '0.0.8-alpha.3')) {
         $source = Join-Path $extractedPackage 'examples/native_bounded_entry.srp'
         $nativeObject = Join-Path $stagingRoot 'entry.o'
         $entry = Invoke-ScarpProcess -Executable $executable -Arguments @(
@@ -284,13 +356,30 @@ try {
         if ($entry.ExitCode -ne 0 -or $entry.Stderr.Length -ne 0) { throw 'Packaged native object command failed' }
         $abi = [Text.Encoding]::UTF8.GetString($entry.Stdout) | ConvertFrom-Json -ErrorAction Stop
         $objectBytes = [IO.File]::ReadAllBytes($nativeObject)
+        $boundedStackValid = $abi.peak_stack_bytes -eq 304
+        if ($version -cin @('0.0.8-alpha.6', '0.0.8-alpha.7', '0.0.8-alpha.8', '0.0.8-alpha.9', '0.0.8-alpha.10')) {
+            # Allocator changes can shrink the fixture before a version bump.
+            # Keep the original budget and validate the ABI and frame together.
+            $peak = $abi.peak_stack_bytes
+            $frame = $abi.callee_frame_bytes
+            $boundedStackValid = ($peak -is [long] -or $peak -is [int]) -and
+                ($frame -is [long] -or $frame -is [int]) -and
+                $abi.target -ceq 'x86_64-none' -and $abi.mode -ceq 'bounded-entry' -and
+                $abi.max_work -eq 1000 -and $abi.max_stack_bytes -eq 304 -and
+                $abi.integer_arguments -eq 2 -and $abi.call_stack_alignment -eq 16 -and
+                $abi.stack_argument_bytes -eq 0 -and
+                $frame -ge 0 -and $frame -le 304 -and
+                $abi.callee_stack_bytes -eq ($frame + 8) -and
+                $peak -ge ($frame + 24) -and $peak -le 304
+        }
         if ($abi.schema_version -ne 1 -or $abi.symbol -cne 'scarp_bounded_integer_entry' -or
-            $abi.peak_stack_bytes -ne 304 -or $abi.max_active_frames -ne 3 -or
-            $objectBytes.Length -lt 64 -or [BitConverter]::ToString($objectBytes, 0, 7) -cne '7F-45-4C-46-02-01-01') {
+            -not $boundedStackValid -or $abi.max_active_frames -ne 3 -or
+            $objectBytes.Length -lt 64 -or [BitConverter]::ToString($objectBytes, 0, 7) -cne '7F-45-4C-46-02-01-01' -or
+            ($version -cin @('0.0.8-alpha.6', '0.0.8-alpha.7', '0.0.8-alpha.8', '0.0.8-alpha.9', '0.0.8-alpha.10') -and [BitConverter]::ToString($objectBytes, 16, 4) -cne '01-00-3E-00')) {
             throw 'Packaged native object ABI or ELF64 header differs'
         }
     }
-    if ($version -in @('0.0.7-alpha.3', '0.0.7-alpha.4', '0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1')) {
+    if ($coverageVersion -in @('0.0.7-alpha.3', '0.0.7-alpha.4', '0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1', '0.0.8-alpha.2', '0.0.8-alpha.3')) {
         $source = Join-Path $extractedPackage 'examples/native_aggregate_locals.srp'
         $nativeObject = Join-Path $stagingRoot 'aggregate.o'
         $entry = Invoke-ScarpProcess -Executable $executable -Arguments @(
@@ -312,7 +401,7 @@ try {
             throw 'Packaged string operators differ from expected output'
         }
     }
-    if ($version -in @('0.0.7-alpha.4', '0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1')) {
+    if ($coverageVersion -in @('0.0.7-alpha.4', '0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1', '0.0.8-alpha.2', '0.0.8-alpha.3')) {
         $left = Join-Path $stagingRoot 'bigint-left.txt'
         $right = Join-Path $stagingRoot 'bigint-right.txt'
         $quotient = Join-Path $stagingRoot 'bigint-quotient.txt'
@@ -327,7 +416,7 @@ try {
             throw 'Packaged file-backed BigInt division differs from the exact result'
         }
     }
-    if ($version -in @('0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1')) {
+    if ($coverageVersion -in @('0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1', '0.0.8-alpha.2', '0.0.8-alpha.3')) {
         $decimal = Join-Path $stagingRoot 'bigint-codec-input.txt'
         $encoded = Join-Path $stagingRoot 'bigint-codec.scbi'
         $decoded = Join-Path $stagingRoot 'bigint-codec-output.txt'
@@ -506,19 +595,42 @@ try {
         }
         $json = Invoke-ScarpProcess -Executable $executable -Arguments @('modules', '--json', $source)
         if ($json.ExitCode -ne 0 -or $json.Stderr.Length -ne 0) { throw "Packaged $example JSON inspection failed" }
-        $metadata = [System.Text.Encoding]::UTF8.GetString($json.Stdout) | ConvertFrom-Json -AsHashtable
+        $metadata = [System.Text.Encoding]::UTF8.GetString($json.Stdout) | ConvertFrom-Json -AsHashtable -NoEnumerate
+        # Inspect serialized signatures, not types inferred only inside a body.
+        # In type_introspection, describe<T>(value: T) exposes a nonprimitive
+        # type parameter even though its result is string and the array is local.
         $expectedSchema = if ($example -in @('variant_validation', 'ui_event_patterns', 'typed_submission', 'typed_propagation', 'task_panel_state', 'structured_pattern_coverage')) { 5 }
         elseif ($example -in @('app_state', 'typed_dynamic_lists', 'persistent_list_updates', 'native_aggregate_locals', 'native_nested_aggregate_locals')) { 4 }
         elseif ($example -in @('fixed_arrays', 'array_updates', 'array_concat', 'array_reordering', 'list_reordering', 'typed_maps', 'persistent_maps', 'map_projections', 'core_collections')) { 3 }
-        elseif ($example -in @('tuples', 'core_input_tuple', 'data_destructure', 'tensor_learning')) { 2 }
+        elseif ($example -in @('tuples', 'core_input_tuple', 'data_destructure', 'tensor_learning', 'type_introspection')) { 2 }
         else { 1 }
-        if ($metadata.schema_version -ne $expectedSchema -or $metadata.entry -ne 0 -or $metadata.modules.Count -lt 1) {
+        if ($metadata -isnot [System.Collections.IDictionary] -or
+            ($metadata.schema_version -isnot [int] -and $metadata.schema_version -isnot [long]) -or
+            $metadata.schema_version -ne $expectedSchema -or
+            ($metadata.entry -isnot [int] -and $metadata.entry -isnot [long]) -or $metadata.entry -ne 0 -or
+            $metadata.modules -isnot [array] -or $metadata.modules.Count -lt 1) {
             throw "Packaged $example JSON schema failed: expected schema $expectedSchema, entry 0 and at least one module; got schema $($metadata.schema_version), entry $($metadata.entry) and $($metadata.modules.Count) modules"
+        }
+        if ($example -ceq 'type_introspection') {
+            $module = $metadata.modules[0]
+            if ($metadata.modules.Count -ne 1 -or $module.id -ne 0 -or $module.symbols -isnot [array]) {
+                throw 'Packaged type_introspection module inventory differs'
+            }
+            $describeSymbols = @($module.symbols | Where-Object { $_.name -ceq 'describe' -and $_.kind -ceq 'function' })
+            if ($describeSymbols.Count -ne 1 -or $describeSymbols[0].result -cne 'string' -or
+                $describeSymbols[0].parameters -isnot [array] -or $describeSymbols[0].parameters.Count -ne 1 -or
+                $describeSymbols[0].parameters[0].name -cne 'value' -or $describeSymbols[0].parameters[0].type -cne 'T' -or
+                $describeSymbols[0].type_parameters -isnot [array] -or $describeSymbols[0].type_parameters.Count -ne 1 -or
+                $describeSymbols[0].type_parameters[0].name -cne 'T' -or
+                -not $describeSymbols[0].type_parameters[0].Contains('constraint') -or
+                $null -ne $describeSymbols[0].type_parameters[0].constraint) {
+                throw 'Packaged type_introspection generic signature differs'
+            }
         }
     }
     $interactiveExamples = @('typed_calculator', 'exact_integer')
     if ($contractVersion -in @('0.0.6-alpha.11', '0.0.6-alpha.12', '0.0.6-alpha.13', '0.0.6-alpha.14')) { $interactiveExamples += 'exact_decimal' }
-    if ($version -in @('0.0.6-alpha.17', '0.0.6-alpha.18', '0.0.6-alpha.19', '0.0.6-alpha.20', '0.0.7-alpha.1', '0.0.7-alpha.2', '0.0.7-alpha.3', '0.0.7-alpha.4', '0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1')) { $interactiveExamples += 'boolean_prompt' }
+    if ($coverageVersion -in @('0.0.6-alpha.17', '0.0.6-alpha.18', '0.0.6-alpha.19', '0.0.6-alpha.20', '0.0.7-alpha.1', '0.0.7-alpha.2', '0.0.7-alpha.3', '0.0.7-alpha.4', '0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1', '0.0.8-alpha.2', '0.0.8-alpha.3')) { $interactiveExamples += 'boolean_prompt' }
     foreach ($example in $interactiveExamples) {
         $source = Join-Path $extractedPackage "examples/interactive/$example.srp"
         $inputPath = Join-Path $extractedPackage "examples/interactive/$example.stdin"
@@ -528,7 +640,7 @@ try {
             throw "Packaged interactive $example output differs"
         }
     }
-    if ($version -in @('0.0.6-alpha.17', '0.0.6-alpha.18', '0.0.6-alpha.19', '0.0.6-alpha.20', '0.0.7-alpha.1', '0.0.7-alpha.2', '0.0.7-alpha.3', '0.0.7-alpha.4', '0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1')) {
+    if ($coverageVersion -in @('0.0.6-alpha.17', '0.0.6-alpha.18', '0.0.6-alpha.19', '0.0.6-alpha.20', '0.0.7-alpha.1', '0.0.7-alpha.2', '0.0.7-alpha.3', '0.0.7-alpha.4', '0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1', '0.0.8-alpha.2', '0.0.8-alpha.3')) {
         $source = Join-Path $extractedPackage 'examples/interactive/boolean_prompt.srp'
         $invalidInput = [Text.Encoding]::UTF8.GetBytes("invalid`n")
         $invalidBoolean = Invoke-ScarpProcess -Executable $executable -Arguments @(

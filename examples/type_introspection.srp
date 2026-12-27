@@ -1,0 +1,13 @@
+// Static type introspection does not evaluate its operand.
+pure funcra describe<T>(value: T) -> string {
+    return type_of(value);
+}
+
+bind number = 10;
+bind pair = (number, "Scarp");
+bind readings = [array: 1, 2, 3];
+print(type_of(number));
+print(type_of(pair));
+print(type_of(readings));
+print(describe(true));
+print(type_of(1 / 0));

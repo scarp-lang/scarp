@@ -13,7 +13,7 @@ mod artifact;
 
 pub use artifact::{
     write_elf64_linux_executable_new, write_elf64_object_new, write_flat_entry_new,
-    write_pe32plus_uefi_application_new,
+    write_pe32plus_uefi_application_new, write_pe32plus_windows_executable_new,
 };
 
 /// Experimental compiler-owned standalone Linux x86-64 image.
@@ -24,7 +24,7 @@ pub struct LinuxExecutable {
     pub peak_stack_bytes: u32,
 }
 
-/// Compile a file of supported pure integer functions with a zero-argument
+/// Compile a file of supported integer functions with a zero-argument
 /// `main` entry to an ET_EXEC image without a linker or libc. A successful
 /// result in 0..=125 becomes the exit status. Other values yield 126. A
 /// checked runtime failure yields 128 plus the nonzero native error status.
@@ -34,6 +34,25 @@ pub fn emit_elf64_linux_executable(
     max_stack_bytes: u32,
 ) -> Result<LinuxExecutable, Diagnostic> {
     crate::scalar_ir::emit_linux_executable(source, max_work, max_stack_bytes)
+}
+
+/// Experimental Windows x86-64 PE32+ console executable.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WindowsExecutable {
+    pub image: Vec<u8>,
+    pub max_active_frames: usize,
+    pub peak_stack_bytes: u32,
+}
+
+/// Emit a bounded, parameterless integer main as a PE32+ executable.
+/// The entry bridge uses the Microsoft x64 ABI for ExitProcess. Internal
+/// calls use Scarp's private checked scalar ABI. Exit statuses match Linux.
+pub fn emit_pe32plus_windows_executable(
+    source: &str,
+    max_work: u32,
+    max_stack_bytes: u32,
+) -> Result<WindowsExecutable, Diagnostic> {
+    crate::scalar_ir::emit_windows_executable(source, max_work, max_stack_bytes)
 }
 
 /// Experimental OS-free x86-64 UEFI application image.

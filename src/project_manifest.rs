@@ -33,10 +33,27 @@ struct Lexer<'a> {
 }
 
 impl Lexer<'_> {
+    fn location(&self, offset: usize) -> (usize, usize) {
+        let mut chars = self.src[..offset].chars().peekable();
+        let (mut line, mut column) = (1, 1);
+        while let Some(ch) = chars.next() {
+            if matches!(ch, '\r' | '\n') {
+                // Treat CRLF as one newline, and accept bare CR just as the
+                // manifest comment scanner does.
+                if ch == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                line += 1;
+                column = 1;
+            } else {
+                column += 1;
+            }
+        }
+        (line, column)
+    }
+
     fn error(&self, offset: usize, message: &str) -> String {
-        let prefix = &self.src[..offset];
-        let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
-        let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+        let (line, column) = self.location(offset);
         format!("scarp.project:{line}:{column}: {message}")
     }
 
@@ -54,7 +71,7 @@ impl Lexer<'_> {
                 continue;
             }
             if bytes[self.pos] == b'/' && bytes.get(self.pos + 1) == Some(&b'/') {
-                while self.pos < bytes.len() && bytes[self.pos] != b'\n' {
+                while self.pos < bytes.len() && !matches!(bytes[self.pos], b'\r' | b'\n') {
                     self.pos += 1;
                 }
                 continue;
@@ -135,13 +152,21 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn expect(&mut self, kind: Kind) -> Result<(), String> {
+    fn expect(&mut self, kind: Kind, expected: &'static str) -> Result<usize, String> {
+        let offset = self.token.offset;
         if self.token.kind != kind {
-            return Err(self
-                .lexer
-                .error(self.token.offset, &format!("expected {kind:?}")));
+            return Err(self.lexer.error(offset, expected));
         }
-        self.bump()
+        self.bump()?;
+        Ok(offset)
+    }
+
+    fn missing_close(&self, opening: usize, block: &str) -> String {
+        let (line, column) = self.lexer.location(opening);
+        self.lexer.error(
+            self.token.offset,
+            &format!("missing closing brace for {block} opened at {line}:{column}"),
+        )
     }
 
     fn quoted(&mut self) -> Result<String, String> {
@@ -225,7 +250,7 @@ pub fn parse(source: &str) -> Result<Manifest, String> {
         },
     };
     parser.bump()?;
-    parser.expect(Kind::Word("project".into()))?;
+    parser.expect(Kind::Word("project".into()), "expected project declaration")?;
     let name_offset = parser.token.offset;
     let name = parser.quoted()?;
     if !valid_name(&name) {
@@ -234,27 +259,28 @@ pub fn parse(source: &str) -> Result<Manifest, String> {
             "project name must be 1..96 UTF-8 bytes without separators or controls",
         ));
     }
-    parser.expect(Kind::Open)?;
+    let opening = parser.expect(Kind::Open, "expected '{' after project name")?;
     let (mut version, mut entry, mut kind) = (None, None, None);
     let mut dependencies = false;
     while parser.token.kind != Kind::Close {
         if parser.token.kind == Kind::End {
-            return Err(parser
-                .lexer
-                .error(parser.token.offset, "missing closing project brace"));
+            return Err(parser.missing_close(opening, "project block"));
         }
         let at = parser.token.offset;
         let key = match parser.token.kind.clone() {
             Kind::Word(key) => key,
             _ => return Err(parser.lexer.error(at, "expected a project field")),
         };
-        parser.bump()?;
         if key == "dependencies" {
             if dependencies {
                 return Err(parser.lexer.error(at, "duplicate dependencies block"));
             }
-            dependencies = true;
-            parser.expect(Kind::Open)?;
+            parser.bump()?;
+            let dependency_opening =
+                parser.expect(Kind::Open, "expected '{' after dependencies")?;
+            if parser.token.kind == Kind::End {
+                return Err(parser.missing_close(dependency_opening, "dependencies block"));
+            }
             if parser.token.kind != Kind::Close {
                 return Err(parser.lexer.error(
                     parser.token.offset,
@@ -262,11 +288,11 @@ pub fn parse(source: &str) -> Result<Manifest, String> {
                 ));
             }
             parser.bump()?;
+            dependencies = true;
             continue;
         }
-        parser.expect(Kind::Colon)?;
-        let value_offset = parser.token.offset;
-        let value = parser.quoted()?;
+        // Point to the unsupported or duplicate key, even if the token
+        // after it is also malformed.
         let field = match key.as_str() {
             "version" => &mut version,
             "entry" => &mut entry,
@@ -277,20 +303,33 @@ pub fn parse(source: &str) -> Result<Manifest, String> {
                     .error(at, &format!("unsupported project field '{key}'")))
             }
         };
-        if field.replace((value, value_offset)).is_some() {
+        if field.is_some() {
             return Err(parser
                 .lexer
                 .error(at, &format!("duplicate project field '{key}'")));
         }
+        parser.bump()?;
+        parser.expect(Kind::Colon, "expected ':' after project field name")?;
+        let value_offset = parser.token.offset;
+        *field = Some((parser.quoted()?, value_offset));
     }
-    parser.bump()?;
-    parser.expect(Kind::End)?;
-    let (version, version_offset) =
-        version.ok_or_else(|| parser.lexer.error(0, "missing required 'version' field"))?;
-    let (entry, entry_offset) =
-        entry.ok_or_else(|| parser.lexer.error(0, "missing required 'entry' field"))?;
+    let closing = parser.expect(Kind::Close, "expected '}' after the project fields")?;
+    parser.expect(
+        Kind::End,
+        "expected end of manifest after the project block",
+    )?;
+    let (version, version_offset) = version.ok_or_else(|| {
+        parser
+            .lexer
+            .error(closing, "missing required 'version' field")
+    })?;
+    let (entry, entry_offset) = entry.ok_or_else(|| {
+        parser
+            .lexer
+            .error(closing, "missing required 'entry' field")
+    })?;
     let (kind, kind_offset) =
-        kind.ok_or_else(|| parser.lexer.error(0, "missing required 'type' field"))?;
+        kind.ok_or_else(|| parser.lexer.error(closing, "missing required 'type' field"))?;
     if !valid_version(&version) {
         return Err(parser
             .lexer

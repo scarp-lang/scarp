@@ -7,6 +7,15 @@ pub(crate) enum NativeProfile {
     Scalar,
     Firmware,
     Kernel,
+    Linux,
+    Windows,
+    LocalInspection,
+}
+
+impl NativeProfile {
+    pub(crate) const fn native_addresses(self) -> bool {
+        matches!(self, Self::Linux | Self::Windows | Self::Kernel)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,9 +64,15 @@ impl RegionWidth {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeValueOp {
+    AddressOf,
     Load64,
     Exchange64,
     CompareExchange64,
+    FetchAdd64,
+    FetchSub64,
+    FetchAnd64,
+    FetchOr64,
+    FetchXor64,
     VolatileLoad(RegionWidth),
     VolatileStore(RegionWidth),
     MoveBytes,
@@ -72,8 +87,18 @@ pub(crate) enum NativeValueOp {
 impl NativeValueOp {
     pub(crate) const fn arity(self) -> usize {
         match self {
-            Self::Load64 | Self::VolatileLoad(_) | Self::Map(_) | Self::DebugByte => 1,
-            Self::Exchange64 | Self::VolatileStore(_) => 2,
+            Self::AddressOf
+            | Self::Load64
+            | Self::VolatileLoad(_)
+            | Self::Map(_)
+            | Self::DebugByte => 1,
+            Self::Exchange64
+            | Self::FetchAdd64
+            | Self::FetchSub64
+            | Self::FetchAnd64
+            | Self::FetchOr64
+            | Self::FetchXor64
+            | Self::VolatileStore(_) => 2,
             Self::CompareExchange64 | Self::MoveBytes | Self::CpuId => 3,
             Self::MapCount | Self::Timestamp | Self::ReadCr3 => 0,
         }
@@ -90,7 +115,7 @@ impl NativeValueOp {
     pub(crate) const fn result_type(self) -> ValueType {
         match self {
             Self::VolatileLoad(width) => width.value_type(),
-            Self::MoveBytes => ValueType::Usize,
+            Self::AddressOf | Self::MoveBytes => ValueType::Usize,
             _ => ValueType::Integer,
         }
     }
@@ -111,8 +136,14 @@ impl NativeIntrinsic {
             "kernel_fence" => Statement(NativeStatement::Fence),
             "x86_breakpoint" => Statement(NativeStatement::Breakpoint),
             "qemu_debug_byte" => Value(NativeValueOp::DebugByte),
+            "address_of" => Value(NativeValueOp::AddressOf),
             "kernel_load64" => Value(NativeValueOp::Load64),
             "kernel_exchange64" => Value(NativeValueOp::Exchange64),
+            "kernel_fetch_add64" => Value(NativeValueOp::FetchAdd64),
+            "kernel_fetch_sub64" => Value(NativeValueOp::FetchSub64),
+            "kernel_fetch_and64" => Value(NativeValueOp::FetchAnd64),
+            "kernel_fetch_or64" => Value(NativeValueOp::FetchOr64),
+            "kernel_fetch_xor64" => Value(NativeValueOp::FetchXor64),
             "kernel_compare_exchange64" => Value(NativeValueOp::CompareExchange64),
             "kernel_volatile_load_u8" => Value(NativeValueOp::VolatileLoad(Byte)),
             "kernel_volatile_load_u16" => Value(NativeValueOp::VolatileLoad(Word)),
@@ -137,12 +168,25 @@ impl NativeIntrinsic {
     }
 
     pub(crate) const fn available(self, profile: NativeProfile) -> bool {
+        // Only these unprivileged queries are shared with the desktop
+        // executables. Their argument checks and ABI preservation are still
+        // enforced by the emitter; other kernel operations stay unavailable.
+        if matches!(
+            self,
+            Self::Value(NativeValueOp::Timestamp | NativeValueOp::CpuId)
+        ) && matches!(profile, NativeProfile::Linux | NativeProfile::Windows)
+        {
+            return true;
+        }
+        if matches!(self, Self::Value(NativeValueOp::AddressOf)) {
+            return profile.native_addresses() || matches!(profile, NativeProfile::LocalInspection);
+        }
         matches!(profile, NativeProfile::Kernel)
             || matches!(
                 (self, profile),
                 (
                     Self::Statement(NativeStatement::Pause),
-                    NativeProfile::Firmware
+                    NativeProfile::Firmware | NativeProfile::Linux | NativeProfile::Windows
                 )
             )
     }

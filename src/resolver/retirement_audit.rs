@@ -14,8 +14,8 @@ use super::{
 use std::collections::VecDeque;
 
 fn read_slots(expression: &ResolvedExpression, initialized: &[bool]) -> Result<(), String> {
-    for slot in expression.slots.iter().flatten() {
-        if !initialized.get(*slot).copied().unwrap_or(false) {
+    for slot in expression.runtime_read_slots() {
+        if !initialized.get(slot).copied().unwrap_or(false) {
             return Err(format!("read from uninitialized or retired slot {slot}"));
         }
     }

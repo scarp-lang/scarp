@@ -170,6 +170,47 @@ fn host_kernel_work_and_payload_limits_have_exact_boundaries() {
 }
 
 #[test]
+fn integer_sum_narrows_only_the_final_result() {
+    assert_eq!(
+        output(concat!(
+            "print(ints_sum([integer:9223372036854775807,1,-1]),",
+            "ints_sum([integer:-9223372036854775808,-1,1]),",
+            "ints_sum([integer:1,9223372036854775807,-1]),",
+            "ints_sum([integer:]));"
+        )),
+        b"9223372036854775807 -9223372036854775808 9223372036854775807 0\n"
+    );
+    for values in [[i64::MAX, 1], [i64::MIN, -1]] {
+        assert_eq!(
+            numeric::evaluate(Builtin::IntsSum, &[ints(&values)], 2)
+                .unwrap_err()
+                .kind,
+            Kind::ArithmeticOverflow
+        );
+    }
+}
+
+#[test]
+fn integer_sum_handles_extreme_prefixes_at_full_visible_length() {
+    let half = MAX_VECTOR_LENGTH / 2;
+    let mut values = vec![i64::MAX; half];
+    values.resize(MAX_VECTOR_LENGTH, i64::MIN);
+    let full = ints(&values);
+    let input = std::slice::from_ref(&full);
+    assert_eq!(
+        numeric::evaluate_with_vector_limit(Builtin::IntsSum, input, MAX_VECTOR_LENGTH as u64, 0)
+            .unwrap(),
+        Value::Integer(-(half as i64))
+    );
+    assert_eq!(
+        numeric::evaluate(Builtin::IntsSum, input, MAX_VECTOR_LENGTH as u64 - 1)
+            .unwrap_err()
+            .kind,
+        Kind::ExecutionLimit
+    );
+}
+
+#[test]
 fn bounds_overflow_and_failed_updates_are_atomic() {
     for (expression, kind) in [
         (

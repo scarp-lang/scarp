@@ -52,10 +52,8 @@ fn count(shape: &[usize]) -> Result<usize, Diagnostic> {
     crate::value::tensor_element_count(shape).ok_or_else(|| length_error(Span::default()))
 }
 
-fn outer_inner(shape: &[usize], axis: usize) -> Result<(usize, usize, usize), Diagnostic> {
-    let outer = count(&shape[..axis])?;
-    let inner = count(&shape[axis + 1..])?;
-    Ok((outer, shape[axis], inner))
+fn outer_inner(shape: &[usize], axis: usize) -> Result<(usize, usize), Diagnostic> {
+    Ok((count(&shape[..axis])?, count(&shape[axis + 1..])?))
 }
 
 fn charge_work(
@@ -104,36 +102,35 @@ pub(crate) fn reduce_axis_with_budget(
     let (shape, rank) = output_shape(input, axis, keep_dims)?;
     let shape = &shape[..rank];
     let output_count = count(shape)?;
-    let (outer, extent, inner) = outer_inner(input.shape(), axis)?;
-    if extent == 0 && output_count != 0 {
+    if output_count == 0 {
+        // A non-reduced zero axis leaves no slices to visit. An unused
+        // prefix or suffix product can exceed the nonempty tensor limit.
+        return finish(Vec::new(), shape);
+    }
+    let extent = input.shape()[axis];
+    if extent == 0 {
         return Err(domain(
             Span::default(),
             "maximum, minimum and norm reductions require a nonempty reduced axis",
         ));
     }
+    let (outer, inner) = outer_inner(input.shape(), axis)?;
     charge_work(budget, output_count, extent, operation)?;
     let mut output = buffer(output_count, budget, Span::default())?;
-    if output_count == 0 {
-        return finish(output, shape);
-    }
     debug_assert_eq!(output_count, outer * inner);
     for outer_index in 0..outer {
         for inner_index in 0..inner {
             let first = outer_index * extent * inner + inner_index;
             let value = match operation {
-                TensorReduction::Maximum => {
-                    let mut best = input.cells()[first].get();
-                    for offset in 1..extent {
-                        best = best.max(input.cells()[first + offset * inner].get());
-                    }
-                    best
-                }
-                TensorReduction::Minimum => {
-                    let mut best = input.cells()[first].get();
-                    for offset in 1..extent {
-                        best = best.min(input.cells()[first + offset * inner].get());
-                    }
-                    best
+                TensorReduction::Maximum | TensorReduction::Minimum => {
+                    let selected = extreme_index(
+                        input,
+                        first,
+                        inner,
+                        extent,
+                        operation == TensorReduction::Maximum,
+                    );
+                    input.cells()[selected].get()
                 }
                 TensorReduction::L1Norm => {
                     let terms = (0..extent)
@@ -149,6 +146,34 @@ pub(crate) fn reduce_axis_with_budget(
         }
     }
     finish(output, shape)
+}
+
+// Choose the same source cell in both passes. Strict comparison preserves
+// the first occurrence of every tie, including the sign bit of signed zero.
+fn extreme_index(
+    input: &NumericTensor,
+    first: usize,
+    inner: usize,
+    extent: usize,
+    maximum: bool,
+) -> usize {
+    let cells = input.cells();
+    let mut selected = first;
+    let mut best = cells[first].get();
+    for offset in 1..extent {
+        let index = first + offset * inner;
+        let candidate = cells[index].get();
+        let better = if maximum {
+            candidate > best
+        } else {
+            candidate < best
+        };
+        if better {
+            best = candidate;
+            selected = index;
+        }
+    }
+    selected
 }
 
 fn l2_components(
@@ -248,22 +273,25 @@ pub(crate) fn reduce_axis_backward_with_budget(
             "tensor reduction backward requires the exact forward output shape",
         ));
     }
-    let (outer, extent, inner) = outer_inner(input.shape(), axis)?;
     let output_count = upstream.len();
-    if extent == 0 && output_count != 0 {
+    if output_count == 0 {
+        // The exact upstream shape has a non-reduced zero axis, so
+        // the original gradient shape is empty too.
+        return finish(Vec::new(), input.shape());
+    }
+    let extent = input.shape()[axis];
+    if extent == 0 {
         return Err(domain(
             Span::default(),
             "maximum, minimum and norm reductions require a nonempty reduced axis",
         ));
     }
+    let (outer, inner) = outer_inner(input.shape(), axis)?;
     // One full input pass plus the forward-style scan needed for extrema/norms.
     charge_work(budget, output_count, extent, operation)?;
     budget.charge(input.len() as u64 * 4, Span::default())?;
     let mut gradient = buffer(input.len(), budget, Span::default())?;
     gradient.resize(input.len(), finite_number(0.0, Span::default())?);
-    if input.is_empty() {
-        return finish(gradient, input.shape());
-    }
     debug_assert_eq!(output_count, outer * inner);
     for outer_index in 0..outer {
         for inner_index in 0..inner {
@@ -275,21 +303,14 @@ pub(crate) fn reduce_axis_backward_with_budget(
             let first = outer_index * extent * inner + inner_index;
             match operation {
                 TensorReduction::Maximum | TensorReduction::Minimum => {
-                    let mut selected = 0;
-                    let mut best = input.cells()[first].get();
-                    for offset in 1..extent {
-                        let candidate = input.cells()[first + offset * inner].get();
-                        let better = match operation {
-                            TensorReduction::Maximum => candidate > best,
-                            TensorReduction::Minimum => candidate < best,
-                            _ => unreachable!(),
-                        };
-                        if better {
-                            best = candidate;
-                            selected = offset;
-                        }
-                    }
-                    gradient[first + selected * inner] = finite_number(g, Span::default())?;
+                    let selected = extreme_index(
+                        input,
+                        first,
+                        inner,
+                        extent,
+                        operation == TensorReduction::Maximum,
+                    );
+                    gradient[selected] = finite_number(g, Span::default())?;
                 }
                 TensorReduction::L1Norm => {
                     for offset in 0..extent {

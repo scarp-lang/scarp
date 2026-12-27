@@ -27,14 +27,18 @@ pub(super) fn spelling_hint<'a>(
 
 // No path with <= limit edits can leave |row - col| <= limit: the
 // difference itself is a lower bound on insertions and deletions.
-// Keep only that band live, resetting its adjacent sentinels on reuse.
+// This is optimal string alignment: one adjacent pair may be exchanged
+// for one edit, and a transposition consumes both symbols on each side.
+// Keep only the band of the current and previous two rows live.
 fn bounded_distance(left: &[u8], right: &[u8], limit: usize) -> Option<usize> {
     if left.len().abs_diff(right.len()) > limit {
         return None;
     }
     let rejected = (limit + 1) as u8;
+    let mut two_back = [rejected; 65];
     let mut previous = [rejected; 65];
     let mut next = [rejected; 65];
+    let mut previous_reachable = true;
     for (col, cell) in previous[..=limit.min(right.len())].iter_mut().enumerate() {
         *cell = col as u8;
     }
@@ -52,16 +56,24 @@ fn bounded_distance(left: &[u8], right: &[u8], limit: usize) -> Option<usize> {
         }
         let mut reachable = start == 0;
         for col in start.max(1)..=end {
-            let distance = (next[col - 1] + 1)
+            let mut distance = (next[col - 1] + 1)
                 .min(previous[col] + 1)
-                .min(previous[col - 1] + u8::from(byte != right[col - 1]))
-                .min(rejected);
+                .min(previous[col - 1] + u8::from(byte != right[col - 1]));
+            if row >= 2 && col >= 2 && byte == right[col - 2] && left[row - 2] == right[col - 1] {
+                // The offset of (row - 2, col - 2) is unchanged, so it
+                // always belongs to the corresponding live band.
+                distance = distance.min(two_back[col - 2] + 1);
+            }
+            let distance = distance.min(rejected);
             next[col] = distance;
             reachable |= distance < rejected;
         }
-        if !reachable {
+        // A transposition may jump over one unreachable row, not two.
+        if !reachable && !previous_reachable {
             return None;
         }
+        previous_reachable = reachable;
+        std::mem::swap(&mut two_back, &mut previous);
         std::mem::swap(&mut previous, &mut next);
     }
     let distance = usize::from(previous[right.len()]);
@@ -85,6 +97,9 @@ mod tests {
                 table[i + 1][j + 1] = (table[i][j] + usize::from(a != b))
                     .min(table[i][j + 1] + 1)
                     .min(table[i + 1][j] + 1);
+                if i > 0 && j > 0 && a == &right[j - 1] && b == &left[i - 1] {
+                    table[i + 1][j + 1] = table[i + 1][j + 1].min(table[i - 1][j - 1] + 1);
+                }
             }
         }
         table[left.len()][right.len()]
@@ -136,6 +151,27 @@ mod tests {
         }
         compare_limits(&[b'm'; 64], &[b'n'; 64]);
         compare_limits("préfix".as_bytes(), "préfas".as_bytes());
+    }
+
+    #[test]
+    fn transpositions_keep_rank_and_band_boundaries() {
+        assert_eq!(bounded_distance(b"ab", b"ba", 0), None);
+        assert_eq!(bounded_distance(b"ab", b"ba", 1), Some(1));
+        assert_eq!(bounded_distance(b"abcd", b"badc", 2), Some(2));
+        assert_eq!(bounded_distance(b"ab", b"bca", 2), None);
+        assert_eq!(
+            spelling_hint("shfit_count", ["shawt_count", "shift_count"].into_iter()),
+            Some("shift_count")
+        );
+        let name = [b'a'; 64];
+        for i in 0..63 {
+            let mut left = name;
+            left[i] = b'b';
+            let mut right = left;
+            right.swap(i, i + 1);
+            compare_limits(&left, &right);
+            assert_eq!(bounded_distance(&left, &right, 1), Some(1));
+        }
     }
 
     #[test]

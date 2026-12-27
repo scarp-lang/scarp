@@ -136,12 +136,20 @@ struct PendingOutput<'a> {
     values: Vec<PrintValue<'a>>,
 }
 
+#[derive(Clone, Copy)]
+enum InvocationSite {
+    /// The executed call expression in Scarp source.
+    SourceCall(Span),
+    /// A Rust-host entry has a source declaration, but no Scarp call expression.
+    HostDeclaration(Span),
+}
+
 struct Frame<'a> {
     function: Option<usize>,
-    call_span: Span,
-    /// Up to 15 earlier call sites from terminal self-transfers. The active
-    /// call site is stored separately to keep total diagnostics bounded.
-    tail_sites: Vec<Span>,
+    invocation_site: Option<InvocationSite>,
+    /// Up to 15 earlier invocation origins from terminal self-transfers.
+    /// The active origin is separate to keep total diagnostics bounded.
+    tail_sites: Vec<InvocationSite>,
     operations: &'a [ResolvedOperation],
     retirement: Option<&'a RetirementPlan>,
     previous_operation: Option<usize>,
@@ -394,7 +402,7 @@ fn run_plan<'a>(
         }
         Frame {
             function: Some(id),
-            call_span: span,
+            invocation_site: Some(InvocationSite::HostDeclaration(span)),
             tail_sites: Vec::new(),
             operations: &function.statements,
             retirement: function.retirement.as_deref(),
@@ -420,7 +428,7 @@ fn run_plan<'a>(
         }
         Frame {
             function: None,
-            call_span: Span::default(),
+            invocation_site: None,
             tail_sites: Vec::new(),
             operations: &program.statements,
             retirement: program.retirement.as_deref(),
@@ -604,14 +612,16 @@ fn run_plan<'a>(
                             // Keep a bounded source trace of the logical
                             // invocations, without retaining their storage.
                             tail_sites = std::mem::take(&mut frame.tail_sites);
-                            if tail_sites.len() == 15 {
-                                tail_sites.remove(0);
+                            if let Some(site) = frame.invocation_site {
+                                if tail_sites.len() == 15 {
+                                    tail_sites.remove(0);
+                                }
+                                tail_sites.push(site);
                             }
-                            tail_sites.push(frame.call_span);
                         }
                         let new_frame = Frame {
                             function: Some(*id),
-                            call_span: span,
+                            invocation_site: Some(InvocationSite::SourceCall(span)),
                             tail_sites,
                             operations: &function.statements,
                             retirement: function.retirement.as_deref(),
@@ -1129,15 +1139,25 @@ fn run_plan<'a>(
     outcome.map_err(|mut error| {
         let mut remaining = 16;
         for frame in frames.iter().rev().filter(|f| f.function.is_some()) {
-            let name = &program.function_metadata(frame.function.unwrap()).name;
-            for span in
-                std::iter::once(frame.call_span).chain(frame.tail_sites.iter().rev().copied())
+            let name = bounded_trace_name(&program.function_metadata(frame.function.unwrap()).name);
+            for site in frame
+                .invocation_site
+                .into_iter()
+                .chain(frame.tail_sites.iter().rev().copied())
             {
                 if remaining == 0 {
                     break;
                 }
-                error =
-                    error.with_related(span, format!("called funcra {} here", bounded_name(name)));
+                let (span, message) = match site {
+                    InvocationSite::SourceCall(span) => {
+                        (span, format!("called funcra {name} here"))
+                    }
+                    InvocationSite::HostDeclaration(span) => (
+                        span,
+                        format!("funcra {name} entered from the host; declaration shown"),
+                    ),
+                };
+                error = error.with_related(span, message);
                 remaining -= 1;
             }
             if remaining == 0 {
@@ -1170,6 +1190,30 @@ fn bounded_name(name: &str) -> String {
     name.chars().take(80).collect()
 }
 
+fn bounded_trace_name(name: &str) -> String {
+    const LIMIT: usize = 80;
+    let Some((end, _)) = name.char_indices().nth(LIMIT) else {
+        return name.to_owned();
+    };
+    let Some((qualifier, symbol)) = name.rsplit_once("::") else {
+        return name[..end].to_owned();
+    };
+
+    // Qualified runtime names end with the declaration. Keep its name ahead
+    // of the directory prefix; the related location still carries the full path.
+    let symbol_len = symbol.chars().take(LIMIT + 1).count();
+    let Some(prefix_budget) = LIMIT.checked_sub(symbol_len + 3).filter(|n| *n > 0) else {
+        return symbol.chars().take(LIMIT).collect();
+    };
+    // Three scalars are reserved for the ellipsis and the two colons.
+    let start = qualifier
+        .char_indices()
+        .rev()
+        .nth(prefix_budget - 1)
+        .map_or(0, |(offset, _)| offset);
+    format!("…{}::{symbol}", &qualifier[start..])
+}
+
 fn charge_capture(
     value: &PrintValue<'_>,
     used: &mut usize,
@@ -1180,20 +1224,8 @@ fn charge_capture(
     // Validation applies the same limit without formatting or retaining values.
     let payload = match value {
         PrintValue::String(text) => text.len(),
-        PrintValue::Value(Value::Tuple(tuple)) => tuple.capture_bytes(),
-        PrintValue::Value(Value::Array(array)) => array.capture_bytes(),
-        PrintValue::Value(Value::Record(record)) => record.capture_bytes(),
-        PrintValue::Value(Value::Variant(variant)) => variant.capture_bytes(),
-        PrintValue::Value(Value::BigInt(number)) => number
-            .payload_bytes()
-            .max(number.decimal_digits() + usize::from(number.is_negative())),
-        PrintValue::Value(Value::Decimal(_)) => 48,
-        PrintValue::Value(Value::String(text)) => text.len(),
-        PrintValue::Value(Value::Vector(vector)) => vector.len().saturating_mul(8),
-        PrintValue::Value(Value::Integers(vector)) => vector.len().saturating_mul(8),
-        PrintValue::Value(Value::Tensor(tensor)) => tensor.capture_bytes(),
-        PrintValue::Value(Value::Tile(tile)) => tile.len().saturating_mul(8).saturating_add(16),
-        _ => 8,
+        PrintValue::Value(value) => value.output_capture_bytes(false),
+        PrintValue::Flush => 8, // Preserve the existing fixed accounting for a flush event.
     };
     charge_capture_bytes(payload, used, options, span)
 }
@@ -1238,7 +1270,7 @@ fn charge_capture_bytes(
 #[cfg(test)]
 mod retirement_runtime_tests {
     use super::{Completion, Frame, Stage, Workspace};
-    use crate::{diagnostics::Span, value::Value};
+    use crate::value::Value;
     use std::sync::Arc;
 
     #[test]
@@ -1249,7 +1281,7 @@ mod retirement_runtime_tests {
         let tuple = TupleValue::new(vec![Value::String(owned)]).unwrap();
         let mut frame = Frame {
             function: Some(0),
-            call_span: Span::default(),
+            invocation_site: None,
             tail_sites: Vec::new(),
             operations: &[],
             retirement: None,
@@ -1290,7 +1322,7 @@ mod retirement_runtime_tests {
         environment[2] = Value::String(owned_local.clone());
         let mut frame = Frame {
             function: Some(0),
-            call_span: Span::default(),
+            invocation_site: None,
             tail_sites: Vec::new(),
             operations: &function.statements,
             retirement: function.retirement.as_deref(),
@@ -1336,7 +1368,7 @@ mod retirement_runtime_tests {
         let returned: Arc<str> = Arc::from("returned through an immutable alias");
         let mut frame = Frame {
             function: Some(0),
-            call_span: Span::default(),
+            invocation_site: None,
             tail_sites: Vec::new(),
             operations: &function.statements,
             retirement: function.retirement.as_deref(),
@@ -1382,7 +1414,7 @@ mod retirement_runtime_tests {
         let (c, c_owned) = make("c");
         let mut frame = Frame {
             function: Some(0),
-            call_span: Span::default(),
+            invocation_site: None,
             tail_sites: Vec::new(),
             operations: &function.statements,
             retirement: function.retirement.as_deref(),
@@ -1511,6 +1543,48 @@ mod last_use_runtime_tests {
                 assert!(events.is_empty());
                 assert!(reader.watched.iter().all(|value| value.upgrade().is_none()));
             }
+        }
+    }
+
+    #[test]
+    fn type_introspection_does_not_keep_payload_live_across_input() {
+        let body = r#"
+            funcra f(payload: string, live: string) -> string {
+                bind incoming = read_line();
+                assert(type_of((payload, (live, type_of(payload)))) ==
+                    "tuple<string, tuple<string, string>>");
+                return incoming + live;
+            }
+        "#;
+        let ensures = r#"
+            funcra f(payload: string, live: string) -> string
+                ensures type_of(payload) == "string";
+            {
+                bind incoming = read_line();
+                return incoming + live;
+            }
+        "#;
+        for source in [body, ensures] {
+            let program = crate::compile(source).unwrap();
+            let retired: Arc<str> = Arc::from("only mentioned in type_of");
+            let live: Arc<str> = Arc::from("used at runtime");
+            let mut reader = Observer {
+                reader: Cursor::new(b"input: "),
+                watched: vec![Arc::downgrade(&retired), Arc::downgrade(&live)],
+                seen: None,
+            };
+            let (value, events) = prepare_named_call(
+                &program,
+                0,
+                vec![Some(Value::String(retired)), Some(Value::String(live))],
+                true,
+                ExecutionOptions::default(),
+                &mut InputState::new(Some(&mut reader), InputLimits::default()),
+            )
+            .unwrap();
+            assert_eq!(reader.seen.as_deref(), Some([false, true].as_slice()));
+            assert_eq!(value.as_str(), Some("input: used at runtime"));
+            assert!(events.is_empty());
         }
     }
 

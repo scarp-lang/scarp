@@ -79,3 +79,56 @@ fn duplicate_commas_and_empty_groups_have_distinct_diagnostics() {
         assert!(error.message.contains("requires at least one member"));
     }
 }
+
+#[test]
+fn empty_and_missing_comma_spans_separate_removal_from_insertion() {
+    for (group, shown) in [("( )", "( )"), ("[ ]", "[ ]"), ("{ }", "{ }")] {
+        let source = format!("// नमस्ते 🌍\r\nbind {group} = item;");
+        let error = scarp::parse(&source).unwrap_err();
+        assert_eq!(error.kind, DiagnosticKind::UnexpectedToken);
+        assert_eq!(&source[error.span.start..error.span.end], shown);
+    }
+
+    let source = "// नमस्ते 🌍\r\nbind [first, (second /* optional note */ )] = item;";
+    let error = scarp::parse(source).unwrap_err();
+    let insertion = source.find(")]").unwrap();
+    assert_eq!(error.kind, DiagnosticKind::UnexpectedToken);
+    assert_eq!((error.span.start, error.span.end), (insertion, insertion));
+    assert_eq!(error.help.as_deref(), Some("write the pattern as (value,)"));
+    let mut fixed = source.to_owned();
+    fixed.insert(insertion, ',');
+    scarp::parse(&fixed).unwrap();
+}
+
+#[test]
+fn depth_limit_reports_the_entered_group_instead_of_the_parent() {
+    let forms = [
+        ("(", ",)", "tuple", DiagnosticKind::TupleLimit),
+        ("[", "]", "array", DiagnosticKind::ArrayLimit),
+        ("{x: ", "}", "record", DiagnosticKind::RecordField),
+    ];
+    let prefix = "// नमस्ते 🌍\r\nbind ";
+    for &(outer, outer_end, _, _) in &forms {
+        for &(inner, inner_end, kind, expected) in &forms {
+            let allowed = format!(
+                "{prefix}{}{inner}value{inner_end}{} = item;",
+                outer.repeat(31),
+                outer_end.repeat(31)
+            );
+            scarp::parse(&allowed).unwrap();
+            let error_at = prefix.len() + 32 * outer.len();
+            let excess = format!(
+                "{prefix}{}{inner}value{inner_end}{} = item;",
+                outer.repeat(32),
+                outer_end.repeat(32)
+            );
+            let error = scarp::parse(&excess).unwrap_err();
+            assert_eq!(error.kind, expected, "{outer:?}, {inner:?}");
+            assert_eq!((error.span.start, error.span.end), (error_at, error_at + 1));
+            assert_eq!(
+                error.message,
+                format!("{kind} destructuring pattern exceeds 32 levels")
+            );
+        }
+    }
+}

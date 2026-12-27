@@ -12,6 +12,7 @@ pub(crate) mod retirement;
 mod variants;
 pub(crate) use variants::MatchTarget;
 mod type_info;
+mod unevaluated;
 
 use crate::types::{SourceType, TypeConstraint, TypeId, TypeLimits, TypeRegistryBuilder};
 pub use callable::{
@@ -29,7 +30,7 @@ use crate::{
         FunctionDeclaration, OutputTarget, PatternKind, PrintArgument, Program, Statement,
     },
     diagnostics::{Diagnostic, DiagnosticKind, Span},
-    native_platform::{NativeIntrinsic, NativeProfile},
+    native_platform::{NativeIntrinsic, NativeProfile, NativeValueOp},
     numeric::Builtin,
     parser::MAX_BLOCK_DEPTH,
     value::{type_mismatch, ValueType},
@@ -193,10 +194,22 @@ pub(crate) enum ResolvedArgument {
 pub(crate) struct ResolvedExpression {
     pub syntax: Expression,
     pub slots: Vec<Option<usize>>,
+    // Only present when a compile-time-only operand can differ from slots.
+    runtime_reads: Option<Box<[usize]>>,
     pub kind: SourceType,
     pub types: Vec<TypeId>,
     pub calls: Vec<Option<ResolvedCall>>,
     pub node_metadata: std::collections::BTreeMap<usize, NodeMetadata>,
+}
+
+impl ResolvedExpression {
+    fn runtime_read_slots(&self) -> impl Iterator<Item = usize> + '_ {
+        let (syntax_slots, filtered) = match self.runtime_reads.as_deref() {
+            Some(reads) => (&[][..], reads),
+            None => (self.slots.as_slice(), &[][..]),
+        };
+        syntax_slots.iter().flatten().chain(filtered).copied()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -338,6 +351,11 @@ pub(crate) enum ResolvedCall {
         parameters: Vec<usize>,
     },
     Builtin(Builtin),
+    /// Canonical static type text; the operand is never evaluated.
+    TypeOf {
+        text: String,
+        signature: TypeId,
+    },
     BigIntTuple(BigIntTupleIntrinsic),
     Array(ArrayIntrinsic),
     List(ListIntrinsic),
@@ -387,7 +405,9 @@ impl BigIntTupleIntrinsic {
 
 pub(crate) fn is_builtin_name(name: &str) -> bool {
     use crate::numeric::source_autodiff;
-    BigIntTupleIntrinsic::named(name).is_some()
+    name == "type_of"
+        || name == "address_of"
+        || BigIntTupleIntrinsic::named(name).is_some()
         || crate::value::fixed_integer::named_cast(name).is_some()
         || crate::value::fixed_integer::intrinsics::Intrinsic::named(name).is_some()
         || name == source_autodiff::VALUE_GRAD
@@ -944,10 +964,7 @@ impl<'a> Resolver<'a> {
                                 }
                             ),
                         )
-                        .with_related(
-                            declaration,
-                            format!("function declares result type {expected} here"),
-                        );
+                        .with_related(declaration, crate::diagnostics::RETURN_FUNCTION_NOTE);
                         if let Some(value) = &value {
                             error = error.with_related(
                                 value.syntax.nodes()[value.syntax.root()].span,
@@ -1080,7 +1097,7 @@ impl<'a> Resolver<'a> {
                             marker,
                             format!("enclosing funcra must return option or result, found {outer}"),
                         )
-                        .with_related(*declared, "the result type is declared here")
+                        .with_related(*declared, crate::diagnostics::RETURN_FUNCTION_NOTE)
                     })?;
                     let (success_tag, failure_tag) = if input.name().starts_with("option<")
                         && output.name().starts_with("option<")
@@ -1097,7 +1114,7 @@ impl<'a> Resolver<'a> {
                             marker,
                             format!("cannot propagate {} from a funcra returning {outer}", value.kind),
                         )
-                        .with_related(*declared, "the enclosing result type is declared here")
+                        .with_related(*declared, crate::diagnostics::RETURN_FUNCTION_NOTE)
                         .with_help("use option-to-option propagation or result-to-result with an identical error type"));
                     };
                     let success = input.cases()[success_tag].1.as_ref().expect("payload case");
@@ -1195,7 +1212,8 @@ impl<'a> Resolver<'a> {
             }
         }
         check_name(&name, name_span)?;
-        let binding = lookup(&self.scopes, &name).ok_or_else(|| unknown_name(&name, name_span))?;
+        let binding = lookup(&self.scopes, &name)
+            .ok_or_else(|| unknown_scoped_name(&self.scopes, &name, name_span, true))?;
         if !binding.mutable {
             return Err(Diagnostic::new(
                     DiagnosticKind::ImmutableAssignment,
@@ -1267,9 +1285,12 @@ impl<'a> Resolver<'a> {
             expected_type.clone()
         };
         let value = self.expression_with_expected(value, Some(&rhs))?;
+        let value_span = value.syntax.nodes()[value.syntax.root()].span;
         match operator {
             AssignmentOperator::Compound(_) if integer_count => {
-                require_type(&value.kind, ValueType::Integer, operator_span)?;
+                require_type(&value.kind, ValueType::Integer, value_span).map_err(|error| {
+                    error.with_related(declaration, "the target binding is declared here")
+                })?;
             }
             AssignmentOperator::Compound(op) if expected_type.as_tensor().is_some() => {
                 use crate::numeric::source_tensor::{tensor_shape, TensorCall};
@@ -1295,31 +1316,30 @@ impl<'a> Resolver<'a> {
                 } else {
                     ValueType::Integer
                 };
-                require_type(&value.kind, right_type, operator_span).map_err(|error| {
+                require_type(&value.kind, right_type, value_span).map_err(|error| {
                     error.with_related(declaration, "the target binding is declared here")
                 })?;
             }
             AssignmentOperator::Compound(operator) if operator.is_integer_only() => {
                 require_integer_operation(&expected_type, operator, operator_span)
-                    .and_then(|_| require_type(&value.kind, &expected_type, operator_span))
+                    .and_then(|_| require_type(&value.kind, &expected_type, value_span))
                     .map_err(|error| {
                         error.with_related(declaration, "the target binding is declared here")
                     })?;
             }
             AssignmentOperator::Set if value.kind != expected_type => {
-                let span = value.syntax.nodes()[value.syntax.root()].span;
-                return Err(type_mismatch(span, expected_type, value.kind)
+                return Err(type_mismatch(value_span, expected_type, value.kind)
                     .with_related(declaration, "the binding's type is established here"));
             }
             AssignmentOperator::Compound(_)
                 if !expected_type.is_numeric() || value.kind != expected_type =>
             {
-                let (expected, found) = if expected_type.is_numeric() {
-                    (expected_type, value.kind)
+                let (span, expected, found) = if expected_type.is_numeric() {
+                    (value_span, expected_type, value.kind)
                 } else {
-                    (ValueType::Integer.into(), expected_type)
+                    (operator_span, ValueType::Integer.into(), expected_type)
                 };
-                return Err(type_mismatch(operator_span, expected, found)
+                return Err(type_mismatch(span, expected, found)
                     .with_related(declaration, "the target binding is declared here"));
             }
             _ => {}
@@ -1826,16 +1846,32 @@ fn resolve_collection_call(
                     "array_fill requires a nonnegative integer literal length",
                 ));
             };
-            let kind = usize::try_from(*length)
+            let length = usize::try_from(*length)
                 .ok()
-                .and_then(|length| SourceType::array(&types[first], length))
+                .filter(|&length| length <= crate::types::MAX_ARRAY_LENGTH)
                 .ok_or_else(|| {
                     Diagnostic::new(
                         DiagnosticKind::ArrayLimit,
                         count_node.span,
-                        "array_fill exceeds fixed array length or expanded shape limits",
+                        format!(
+                            "array_fill length must be between 0 and {}",
+                            crate::types::MAX_ARRAY_LENGTH
+                        ),
                     )
                 })?;
+            let seed_span = syntax.nodes()[first].span;
+            require_value(&types[first], seed_span)?;
+            let kind = SourceType::array(&types[first], length).ok_or_else(|| {
+                Diagnostic::new(
+                    DiagnosticKind::ArrayLimit,
+                    node.span,
+                    "array_fill result exceeds fixed array shape limits",
+                )
+                .with_related(
+                    seed_span,
+                    "this value's type is repeated in the resulting array",
+                )
+            })?;
             return Ok(Some((kind, ResolvedCall::Array(operation))));
         }
         let array = types[first].as_array().ok_or_else(|| {
@@ -2057,8 +2093,9 @@ fn resolve_expression(
     } else {
         std::collections::BTreeMap::new()
     };
-    let mut slots = Vec::with_capacity(syntax.nodes().len());
+    let mut slots: Vec<Option<usize>> = Vec::with_capacity(syntax.nodes().len());
     let mut calls = Vec::with_capacity(syntax.nodes().len());
+    let mut has_type_query = false;
     let mut types: Vec<SourceType> = Vec::with_capacity(syntax.nodes().len());
     let mut node_metadata = std::collections::BTreeMap::new();
     for index in 0..syntax.nodes.len() {
@@ -2427,6 +2464,20 @@ fn resolve_expression(
                         let result = match intrinsic {
                             NativeIntrinsic::Statement(_) => ValueType::Unit,
                             NativeIntrinsic::Value(op) => {
+                                if op == NativeValueOp::AddressOf {
+                                    let operand = arguments[0].expression;
+                                    if !matches!(
+                                        &syntax.nodes()[operand].kind,
+                                        ExpressionKind::Name(_)
+                                    ) || slots[operand].is_none()
+                                    {
+                                        return Err(Diagnostic::new(
+                                            DiagnosticKind::CallArguments,
+                                            syntax.nodes()[operand].span,
+                                            "address_of requires a named integer binding, not a temporary",
+                                        ));
+                                    }
+                                }
                                 for (index, argument) in arguments.iter().enumerate() {
                                     require_type(
                                         &types[argument.expression],
@@ -2451,6 +2502,38 @@ fn resolve_expression(
                         argument.span,
                         format!("builtin {name:?} does not accept explicit type arguments"),
                     ));
+                }
+                if name == "type_of" && !names.contains_key(name) {
+                    if arguments.len() != 1 || arguments[0].label.is_some() {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::CallArguments,
+                            *function_span,
+                            "type_of requires exactly one positional expression",
+                        ));
+                    }
+                    let operand = arguments[0].expression;
+                    let operand_type = &types[operand];
+                    let operand_span = syntax.nodes()[operand].span;
+                    require_value(operand_type, operand_span)?;
+                    let parameter = operand_type
+                        .intern(resolver.registry)
+                        .map_err(|error| type_info::failure(error, operand_span))?;
+                    let signature = resolver
+                        .registry
+                        .intern(crate::types::TypeKind::Function {
+                            parameters: vec![parameter].into(),
+                            result: ValueType::String.id(),
+                            effect: crate::types::FunctionEffect::Pure,
+                        })
+                        .map_err(|error| type_info::failure(error, *function_span))?;
+                    slots.push(None);
+                    has_type_query = true;
+                    calls.push(Some(ResolvedCall::TypeOf {
+                        text: operand_type.to_string(),
+                        signature,
+                    }));
+                    types.push(ValueType::String.into());
+                    continue;
                 }
                 // Preserve existing user function names; kernels occupy call
                 // position only when no user declaration has this name.
@@ -2766,7 +2849,8 @@ fn resolve_expression(
                     ));
                 }
                 check_name(name, node.span)?;
-                let binding = lookup(scopes, name).ok_or_else(|| unknown_name(name, node.span))?;
+                let binding = lookup(scopes, name)
+                    .ok_or_else(|| unknown_scoped_name(scopes, name, node.span, false))?;
                 (binding.kind.clone(), Some(binding.slot))
             }
             ExpressionKind::Group { expression } => (types[*expression].clone(), None),
@@ -2964,9 +3048,11 @@ fn resolve_expression(
                 .map_err(|e| type_info::failure(e, node.span))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let runtime_reads = has_type_query.then(|| unevaluated::runtime_reads(&syntax, &slots, &calls));
     Ok(ResolvedExpression {
         syntax,
         slots,
+        runtime_reads,
         kind,
         types,
         calls,
@@ -3024,7 +3110,13 @@ fn check_native_intrinsic(
             span,
             "this intrinsic is unavailable in the selected execution environment",
         )
-        .with_help("use a compatible x86-64 UEFI firmware or kernel target"));
+        .with_help(
+            if intrinsic == NativeIntrinsic::Value(NativeValueOp::AddressOf) {
+                "use explicit local address inspection or a compatible native Linux/Windows/kernel target"
+            } else {
+                "use a compatible x86-64 UEFI firmware or kernel target"
+            },
+        ));
     }
     if !has_no_type_arguments
         || arguments.len() != intrinsic.arity()
@@ -3170,6 +3262,61 @@ pub(crate) fn unknown_name(name: &str, span: Span) -> Diagnostic {
     .with_help("declare the variable with bind or var before using it in this scope")
 }
 
+fn unique_nearby_binding<'a>(
+    scopes: &'a [Scope],
+    name: &str,
+    mutable_only: bool,
+) -> Option<&'a str> {
+    if !(3..=64).contains(&name.len()) || !name.is_ascii() {
+        return None;
+    }
+    let mut suggestion = None;
+    for scope in scopes.iter().rev() {
+        for candidate in scope.keys() {
+            if !(3..=64).contains(&candidate.len())
+                || !candidate.is_ascii()
+                || suggestion == Some(candidate.as_str())
+                || !single_identifier_edit(name.as_bytes(), candidate.as_bytes())
+            {
+                continue;
+            }
+            // Resolve through the same lexical view as the failed lookup:
+            // a hidden mutable declaration cannot make its immutable shadow assignable.
+            if mutable_only && !lookup(scopes, candidate).is_some_and(|binding| binding.mutable) {
+                continue;
+            }
+            if suggestion.is_some() {
+                return None;
+            }
+            suggestion = Some(candidate.as_str());
+        }
+    }
+    suggestion
+}
+
+fn single_identifier_edit(left: &[u8], right: &[u8]) -> bool {
+    if left.len().abs_diff(right.len()) > 1 {
+        return false;
+    }
+    let prefix = left.iter().zip(right).take_while(|(a, b)| a == b).count();
+    let (a, b) = (&left[prefix..], &right[prefix..]);
+    if a.len() == b.len() {
+        return !a.is_empty()
+            && (a[1..] == b[1..]
+                || (a.len() >= 2 && a[0] == b[1] && a[1] == b[0] && a[2..] == b[2..]));
+    }
+    let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
+    short == &long[1..]
+}
+
+fn unknown_scoped_name(scopes: &[Scope], name: &str, span: Span, mutable_only: bool) -> Diagnostic {
+    let diagnostic = unknown_name(name, span);
+    match unique_nearby_binding(scopes, name, mutable_only) {
+        Some(candidate) => diagnostic.with_help(format!("did you mean {candidate:?}?")),
+        None => diagnostic,
+    }
+}
+
 fn loop_control(span: Span) -> Diagnostic {
     Diagnostic::new(
         DiagnosticKind::LoopControl,
@@ -3240,5 +3387,53 @@ mod retirement_plan_tests {
         assert!(transfers
             .iter()
             .all(|(_, slots)| !slots.contains(&0) && !slots.contains(&2)));
+    }
+}
+
+#[cfg(test)]
+mod name_diagnostic_tests {
+    fn help(source: &str) -> String {
+        let Err(diagnostic) = crate::compile(source) else {
+            panic!("expected an unknown-name diagnostic");
+        };
+        diagnostic.help.unwrap()
+    }
+
+    #[test]
+    fn suggests_only_a_unique_visible_neighbor() {
+        assert!(help("bind number = 1; print(numbr);").contains(r#"did you mean "number"?"#));
+        assert!(help("bind number = 1; print(nubmer);").contains(r#"did you mean "number"?"#));
+        assert!(
+            !help("bind counter = 1; bind coumter = 2; print(coulter);").contains("did you mean")
+        );
+        assert!(!help("if true { bind hidden = 1; } print(hiddden);").contains("did you mean"));
+    }
+
+    #[test]
+    fn assignment_suggestion_respects_mutability_and_shadowing() {
+        assert!(help("var number = 1; numbr = 2;").contains(r#"did you mean "number"?"#));
+        assert!(!help("bind number = 1; numbr = 2;").contains("did you mean"));
+        assert!(
+            !help("var number = 1; if true { bind number = 2; numbr = 3; }")
+                .contains("did you mean")
+        );
+    }
+}
+
+#[cfg(test)]
+mod assignment_diagnostic_tests {
+    #[test]
+    fn rejected_compound_operands_point_at_rhs_and_name_the_target() {
+        for (source, rhs) in [
+            (r#"var word = "scarp"; word += 5;"#, "5"),
+            (r#"var count = 8; count += "more";"#, r#""more""#),
+            (r#"var mask = 8; mask &= "more";"#, r#""more""#),
+        ] {
+            let Err(diagnostic) = crate::compile(source) else {
+                panic!("expected an incompatible-operand diagnostic");
+            };
+            assert_eq!(&source[diagnostic.span.start..diagnostic.span.end], rhs);
+            assert_eq!(diagnostic.related.len(), 1);
+        }
     }
 }

@@ -141,6 +141,15 @@ pub(super) fn evaluate(
             // clusters. The operation preserves each scalar's UTF-8 encoding.
             budget.charge(u64::try_from(text.len()).unwrap_or(u64::MAX).max(1), span)?;
             let mut result = reserve(text.len(), budget, span)?;
+            if text.len() >= 64 && text.is_ascii() {
+                // ASCII bytes are complete scalars. Reverse the already charged
+                // buffer in place without decoding and re-encoding each byte.
+                result.push_str(text);
+                let mut bytes = result.into_bytes();
+                bytes.reverse();
+                let reversed = String::from_utf8(bytes).expect("reversed ASCII is valid UTF-8");
+                return Ok(Value::from(reversed));
+            }
             for scalar in text.chars().rev() {
                 result.push(scalar);
             }

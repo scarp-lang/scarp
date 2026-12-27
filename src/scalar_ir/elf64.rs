@@ -4,10 +4,13 @@
 mod executable;
 mod fixed_intrinsics;
 mod fixed_width;
+mod indexed;
 mod layout;
+mod relax;
 mod temporaries;
 mod uefi;
 mod uefi_kernel;
+mod windows;
 
 use self::layout::{
     frame_bytes, slot_offset, stack_argument_offset, FileRegion, ObjectLayout, ELF_HEADER_BYTES,
@@ -21,7 +24,7 @@ use super::{
 };
 use crate::{
     ast::BinaryOperator,
-    diagnostics::{Diagnostic, Span},
+    diagnostics::{Diagnostic, DiagnosticKind, Span},
     native_object::{
         CheckedElf64Kernel, FlatEntry, FreestandingCallLayout, FreestandingEntry, LinuxExecutable,
         UefiApplication, UefiKernel, UefiKernelError, CHECKED_KERNEL_ARRAY_INDEX,
@@ -29,7 +32,7 @@ use crate::{
         CHECKED_KERNEL_INTEGER_OVERFLOW, CHECKED_KERNEL_INVALID_SHIFT, CHECKED_KERNEL_REPEAT_COUNT,
         CHECKED_KERNEL_WORK_LIMIT,
     },
-    native_platform::{NativeIntrinsic, NativeProfile, NativeStatement},
+    native_platform::{NativeIntrinsic, NativeProfile, NativeStatement, NativeValueOp},
 };
 use std::borrow::Cow;
 
@@ -48,11 +51,14 @@ struct Code {
     branches_to_failure: Vec<usize>,
     failure_spans: Vec<Span>,
     call_fixups: Vec<(usize, usize)>,
+    host_relatives: Vec<relax::Site>,
     // Keep the two existing kernel encodings byte-for-byte compatible.
     compact_function: bool,
     metered: bool,
     console: Option<uefi::ConsoleLiterals>,
     profile: NativeProfile,
+    // The active source item owns any bytes emitted on its behalf.
+    emission_span: Span,
 }
 
 // Second opcode byte of a near conditional branch (0F 8x rel32).
@@ -83,25 +89,32 @@ impl Code {
             branches_to_failure: Vec::new(),
             failure_spans: Vec::new(),
             call_fixups: Vec::new(),
+            host_relatives: Vec::new(),
             compact_function,
             metered: false,
             console: None,
             profile: NativeProfile::Scalar,
+            emission_span: Span::default(),
         })
     }
 
     fn push(&mut self, bytes: &[u8]) -> Result<(), Diagnostic> {
-        if self
-            .data
-            .len()
-            .checked_add(bytes.len())
-            .filter(|n| *n <= MAX_TEXT_BYTES)
-            .is_none()
-        {
-            return Err(failure());
+        if bytes.len() > MAX_TEXT_BYTES - self.data.len() {
+            return Err(Diagnostic::new(
+                DiagnosticKind::NativeUnsupported,
+                self.emission_span,
+                format!("native machine code exceeds the {MAX_TEXT_BYTES}-byte text size limit"),
+            )
+            .with_help("compile a smaller native program or run the source with the interpreter"));
         }
         // Bounded growth is fallible: an estimated capacity need not be exact.
-        self.data.try_reserve(bytes.len()).map_err(|_| failure())?;
+        self.data.try_reserve(bytes.len()).map_err(|_| {
+            Diagnostic::new(
+                DiagnosticKind::NativeUnsupported,
+                self.emission_span,
+                "could not reserve memory for native machine code",
+            )
+        })?;
         self.data.extend_from_slice(bytes);
         Ok(())
     }
@@ -154,6 +167,8 @@ impl Code {
         match home {
             TemporaryHome::Stack(slot) => self.stack_operand(0x8b, register, slot_offset(slot)?),
             TemporaryHome::R11 => self.move_register(register, TEMPORARY_REGISTER),
+            TemporaryHome::R9 => self.move_register(register, 9),
+            TemporaryHome::R8 => self.move_register(register, 8),
         }
     }
 
@@ -161,6 +176,8 @@ impl Code {
         match home {
             TemporaryHome::Stack(slot) => self.store_rax(slot),
             TemporaryHome::R11 => self.move_register(TEMPORARY_REGISTER, 0),
+            TemporaryHome::R9 => self.move_register(9, 0),
+            TemporaryHome::R8 => self.move_register(8, 0),
         }
     }
 
@@ -209,7 +226,19 @@ impl Code {
         self.push(&[0xc3])
     }
 
+    fn record_host_relative(&mut self, kind: relax::Kind) -> Result<(), Diagnostic> {
+        if matches!(self.profile, NativeProfile::Linux | NativeProfile::Windows) {
+            self.host_relatives.try_reserve(1).map_err(|_| failure())?;
+            self.host_relatives.push(relax::Site {
+                start: self.data.len(),
+                kind,
+            });
+        }
+        Ok(())
+    }
+
     fn jump(&mut self) -> Result<usize, Diagnostic> {
+        self.record_host_relative(relax::Kind::Jump)?;
         self.push(&[0xe9])?; // jmp rel32
         let displacement = self.data.len();
         self.push(&[0; 4])?;
@@ -221,6 +250,7 @@ impl Code {
         self.branches_to_failure
             .try_reserve(1)
             .map_err(|_| failure())?;
+        self.record_host_relative(relax::Kind::Call)?;
         self.push(&[0xe8])?; // call rel32
         let displacement = self.data.len();
         self.push(&[0; 4])?;
@@ -327,7 +357,9 @@ impl Code {
     }
 
     fn near_branch(&mut self, condition: Condition) -> Result<usize, Diagnostic> {
-        self.push(&[0x0f, condition as u8])?;
+        let opcode = condition as u8;
+        self.record_host_relative(relax::Kind::Conditional(opcode))?;
+        self.push(&[0x0f, opcode])?;
         let displacement = self.data.len();
         self.push(&[0; 4])?;
         Ok(displacement)
@@ -515,6 +547,7 @@ fn text(program: &ScalarProgramIr, checked_arithmetic: bool) -> Result<Code, Dia
         packed: None,
     };
     for (slot, expr) in program.integer_stores() {
+        code.emission_span = expr.steps.first().map_or(Span::default(), |step| step.span);
         expression(&mut code, expr, &slots, checked_arithmetic, None, None)?;
         code.store_rax(slot)?;
     }
@@ -546,13 +579,34 @@ fn expression(
         };
         match home {
             TemporaryHome::Stack(slot) => Ok(TemporaryHome::Stack(slots.temporary(slot)?)),
-            TemporaryHome::R11 => Ok(TemporaryHome::R11),
+            TemporaryHome::R11 | TemporaryHome::R9 | TemporaryHome::R8 => Ok(home),
         }
     };
+    let has_internal_edges = expr
+        .steps
+        .iter()
+        .any(|step| matches!(step.kind, Operation::Branch { .. } | Operation::Jump { .. }));
+    let enclosing_span = code.emission_span;
+    let mut previous_index = None;
     for step in &expr.steps {
+        code.emission_span = step.span;
         if control_flow {
             offsets.push(code.data.len());
         }
+        let can_reuse_index = if let Operation::Index {
+            dst,
+            index,
+            ref elements,
+        } = step.kind
+        {
+            let position = (index, elements.len());
+            let reuse = !has_internal_edges && previous_index == Some(position);
+            previous_index = (dst != index).then_some(position);
+            reuse
+        } else {
+            previous_index = None;
+            false
+        };
         match step.kind {
             Operation::Work => code.charge_work(step.span)?,
             Operation::Integer { dst, value } => {
@@ -564,12 +618,25 @@ fn expression(
                 code.store_temporary(home(dst)?)?;
             }
             Operation::Load { dst, slot } => {
+                if layout.and_then(|layout| layout.borrowed_local(dst)) == Some(slot) {
+                    continue;
+                }
                 code.load_rax(slots.local(slot)?)?;
                 code.store_temporary(home(dst)?)?;
             }
-            Operation::Move { dst, src } => {
-                code.load_temporary(home(src)?, 0)?;
+            Operation::AddressOf { dst, slot } if code.profile.native_addresses() => {
+                // LEA computes the original local's effective address without
+                // dereferencing it. Use the same stack mapping as local loads.
+                code.stack_operand(0x8d, 0, slot_offset(slots.local(slot)?)?)?;
                 code.store_temporary(home(dst)?)?;
+            }
+            Operation::Move { dst, src } => {
+                let source = home(src)?;
+                let target = home(dst)?;
+                if source != target {
+                    code.load_temporary(source, 0)?;
+                    code.store_temporary(target)?;
+                }
             }
             Operation::FixedCast { dst, src } if code.metered => {
                 let from =
@@ -640,17 +707,29 @@ fn expression(
                 index,
                 ref elements,
             } if code.metered => {
-                code.load_temporary(home(index)?, 1)?;
-                // Unsigned comparison also rejects negative signed indices.
-                code.push(&[0x48, 0x83, 0xf9, elements.len() as u8])?; // cmp rcx, len
-                let span_id = code.record_failure_span(step.span)?;
-                code.branch_to_failure(Condition::AboveEqual, CHECKED_KERNEL_ARRAY_INDEX, span_id)?;
-                code.load_temporary(home(elements[0])?, 0)?;
-                for (position, &element) in elements.iter().enumerate().skip(1) {
-                    code.load_temporary(home(element)?, 2)?;
-                    code.push(&[0x48, 0x83, 0xf9, position as u8])?; // cmp rcx, position
-                    code.push(&[0x48, 0x0f, 0x44, 0xc2])?; // cmove rax, rdx
+                if !can_reuse_index {
+                    code.load_temporary(home(index)?, 1)?;
+                    // Unsigned comparison also rejects negative signed indices.
+                    code.push(&[0x48, 0x83, 0xf9, elements.len() as u8])?; // cmp rcx, len
+                    let span_id = code.record_failure_span(step.span)?;
+                    code.branch_to_failure(
+                        Condition::AboveEqual,
+                        CHECKED_KERNEL_ARRAY_INDEX,
+                        span_id,
+                    )?;
                 }
+                // Each selector preserves RCX. Reuse is limited to adjacent
+                // selections in a straight-line expression with identical
+                // index/length and no intervening write to the index.
+                let mut homes = [TemporaryHome::R11; super::aggregates::MAX_AGGREGATE_LANES];
+                let homes = homes.get_mut(..elements.len()).ok_or_else(failure)?;
+                for (physical, &element) in homes.iter_mut().zip(elements) {
+                    *physical = match layout.and_then(|layout| layout.borrowed_local(element)) {
+                        Some(local) => TemporaryHome::Stack(slots.local(local)?),
+                        None => home(element)?,
+                    };
+                }
+                code.load_indexed_lane(homes)?;
                 code.store_temporary(home(dst)?)?;
             }
             Operation::Branch {
@@ -669,6 +748,31 @@ fn expression(
             }
             Operation::Jump { target } if control_flow => {
                 branches.push((code.jump()?, target));
+            }
+            // The host timestamp has zero operands. Keep its lowering in
+            // an independent match arm so CPU-query and other host intrinsic
+            // features can be developed and merged separately.
+            Operation::Native {
+                dst,
+                op: NativeValueOp::Timestamp,
+                ..
+            } if matches!(code.profile, NativeProfile::Linux | NativeProfile::Windows) => {
+                code.kernel_value(NativeValueOp::Timestamp, step.span)?;
+                code.store_temporary(home(dst)?)?;
+            }
+            Operation::Native {
+                dst,
+                op: NativeValueOp::CpuId,
+                ref arguments,
+            } if matches!(code.profile, NativeProfile::Linux | NativeProfile::Windows) => {
+                let [leaf, subleaf, selector] = arguments.as_slice() else {
+                    return Err(invalid(step.span));
+                };
+                code.load_temporary(home(*leaf)?, 1)?;
+                code.load_temporary(home(*subleaf)?, 0)?;
+                code.load_temporary(home(*selector)?, 8)?;
+                code.kernel_value(NativeValueOp::CpuId, step.span)?;
+                code.store_temporary(home(dst)?)?;
             }
             Operation::Call {
                 dst,
@@ -720,6 +824,7 @@ fn expression(
         offsets.push(code.data.len());
         resolve_branches(&mut code.data, &offsets, branches)?;
     }
+    code.emission_span = enclosing_span;
     if let Some(destination) = destination {
         for (offset, register) in expr.results().enumerate() {
             code.load_temporary(home(register)?, 0)?;
@@ -772,7 +877,7 @@ fn plan_function<'a>(
         let value = value.optimize_verified(call_arities)?;
         let mut layout = TemporaryLayout::plan_verified(&value)?;
         if call_arities.is_some() {
-            layout.allocate_r11(&value);
+            layout.allocate_registers(&value);
         }
         max_registers = max_registers.max(layout.count());
         for instruction in &value.steps {
@@ -823,6 +928,10 @@ fn append_function(
     let registers = &INTEGER_ARGUMENT_REGISTERS[..register_count];
     let stack_size = layout.frame_bytes;
     let slots = &layout.slots;
+    code.emission_span = program
+        .operations()
+        .first()
+        .map_or(Span::default(), |step| step.span);
     code.allocate_stack(stack_size)?;
     if let Some(depth) = slots.call_depth {
         code.store_argument(depth, TEMPORARY_REGISTER)?;
@@ -844,6 +953,7 @@ fn append_function(
     let mut branches = Vec::new();
     let mut returns = Vec::new();
     for (step, planned) in program.operations().iter().zip(&layout.expressions) {
+        code.emission_span = step.span;
         offsets.push(code.data.len());
         if step.charge_work {
             code.charge_work(step.span)?;
@@ -930,7 +1040,7 @@ fn append_function(
                     NativeStatement::Breakpoint => code.push(&[0xcc])?,        // int3
                 }
             }
-            ProgramOp::Evaluate { .. } if code.profile == NativeProfile::Kernel => {}
+            ProgramOp::Evaluate { .. } if code.profile.native_addresses() => {}
             _ => return Err(invalid(step.span)),
         }
     }
@@ -1088,7 +1198,7 @@ pub(super) fn emit_linux_executable(
     max_work: u32,
     max_stack_bytes: u32,
 ) -> Result<LinuxExecutable, Diagnostic> {
-    let lowered = bounded_entry_text(graph, max_work, max_stack_bytes, NativeProfile::Scalar, 0)?;
+    let lowered = bounded_entry_text(graph, max_work, max_stack_bytes, NativeProfile::Linux, 0)?;
     if lowered.layout.integer_arguments != 0 {
         return Err(crate::diagnostics::Diagnostic::new(
             crate::diagnostics::DiagnosticKind::NativeUnsupported,
@@ -1098,6 +1208,25 @@ pub(super) fn emit_linux_executable(
     }
     Ok(LinuxExecutable {
         image: executable::image(&lowered.code.data)?,
+        max_active_frames: lowered.stack.frames,
+        peak_stack_bytes: lowered.stack.bytes,
+    })
+}
+
+pub(super) fn emit_windows_executable(
+    graph: &ScalarCallGraph,
+    max_work: u32,
+    max_stack_bytes: u32,
+) -> Result<crate::native_object::WindowsExecutable, Diagnostic> {
+    let lowered = bounded_entry_text(
+        graph,
+        max_work,
+        max_stack_bytes,
+        NativeProfile::Windows,
+        windows::ENTRY_FRAME_BYTES,
+    )?;
+    Ok(crate::native_object::WindowsExecutable {
+        image: windows::image(&lowered.code.data)?,
         max_active_frames: lowered.stack.frames,
         peak_stack_bytes: lowered.stack.bytes,
     })
@@ -1200,7 +1329,7 @@ fn bounded_entry_text(
                 body,
                 Some(&arities),
                 recursion_frames.is_some(),
-                profile != NativeProfile::Scalar,
+                matches!(profile, NativeProfile::Firmware | NativeProfile::Kernel),
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -1256,6 +1385,10 @@ fn bounded_entry_text(
         let target = targets.get(callee).copied().flatten().ok_or_else(failure)?;
         patch_relative_branch(&mut code.data, displacement, target)?;
     }
+    // Host body address expressions are frame-relative. Inline table and
+    // return-epilogue branches span only fixed, untracked byte sequences.
+    // Firmware and flat/object encodings retain their existing layouts.
+    relax::compact(&mut code.data, &code.host_relatives, &mut entry_bytes)?;
     Ok(BoundedEntryText {
         code,
         layout: entry_layout,

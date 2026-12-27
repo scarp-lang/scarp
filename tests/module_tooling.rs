@@ -260,6 +260,34 @@ fn spelling_repairs_are_deterministic_and_never_suggest_private_members() {
 }
 
 #[test]
+fn adjacent_swaps_prefer_one_edit_alias_and_public_member_repairs() {
+    for (name, suggestion) in [
+        ("shfit_count.shift_count", "alias \"shift_count\""),
+        ("shift_count.shfit_count", "shift_count.shift_count"),
+    ] {
+        let source = format!(
+            "import \"lib.srp\" as shawt_count; import \"lib.srp\" as shift_count; print({name});"
+        );
+        let error = modules::compile_with_loader(
+            "main.srp",
+            &loader(&[
+                ("main.srp", &source),
+                (
+                    "lib.srp",
+                    "pub bind shawt_count=1; bind shfiz_count=3; pub bind shift_count=2;",
+                ),
+            ]),
+            ModuleLimits::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.diagnostic.kind, Kind::ModuleSymbol);
+        let help = error.diagnostic.help.unwrap();
+        assert!(help.contains(suggestion), "{help}");
+        assert!(!help.contains("shfiz_count"));
+    }
+}
+
+#[test]
 fn qualified_symbol_repair_handles_maximum_eligible_name_length() {
     let exact = format!("a{}z", "bc".repeat(31));
     let misspelled = format!("a{}z", "bc".repeat(30));

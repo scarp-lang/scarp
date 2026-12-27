@@ -11,6 +11,24 @@ fn coverage_error(span: Span, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::MatchCoverage, span, message)
 }
 
+// Built-in variants carry the span of an application or synthesized result,
+// not the span of a declaration. Report the subject which chose the cases
+// instead of calling that implementation detail a source declaration.
+fn with_match_domain(
+    diagnostic: Diagnostic,
+    variant: &crate::types::VariantType,
+    subject_span: Span,
+) -> Diagnostic {
+    if variant.builtin_arguments().is_some() {
+        diagnostic.with_related(
+            subject_span,
+            format!("the match subject has type {}", variant.name()),
+        )
+    } else {
+        diagnostic.with_related(variant.declaration_span(), "variant declared here")
+    }
+}
+
 pub(super) fn constructor(
     kind: SourceType,
     constructor: &VariantConstructor,
@@ -129,9 +147,13 @@ impl Resolver<'_> {
                 .enumerate()
                 .find(|(_, (name, _))| name == &arm.tag)
                 .ok_or_else(|| {
-                    case_error(
-                        arm.tag_span,
-                        format!("{} has no case {:?}", layout.name(), arm.tag),
+                    with_match_domain(
+                        case_error(
+                            arm.tag_span,
+                            format!("{} has no case {:?}", layout.name(), arm.tag),
+                        ),
+                        layout,
+                        subject_span,
                     )
                 })?;
             if let Some(first) = covered[tag].replace(arm.tag_span) {
@@ -160,11 +182,14 @@ impl Resolver<'_> {
                 .map(|((tag, _), _)| tag.as_str())
                 .collect::<Vec<_>>();
             if !missing.is_empty() {
-                return Err(coverage_error(
-                    span,
-                    format!("non-exhaustive match, missing {}", missing.join(", ")),
-                )
-                .with_related(layout.declaration_span(), "variant declared here"));
+                return Err(with_match_domain(
+                    coverage_error(
+                        span,
+                        format!("non-exhaustive match, missing {}", missing.join(", ")),
+                    ),
+                    layout,
+                    subject_span,
+                ));
             }
         }
 
