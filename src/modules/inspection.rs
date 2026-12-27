@@ -4,7 +4,10 @@ use crate::{
     diagnostics::{Location, LocationTracker},
     resolver::FunctionInfo,
 };
-use std::{collections::HashSet, ops::Range};
+use std::{
+    collections::{HashSet, VecDeque},
+    ops::Range,
+};
 
 /// A validated import declaration. All spans use the program's source map.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,7 +87,83 @@ impl Inspection {
     }
 }
 
+/// A shortest route through a statically checked source graph.
+pub struct ImportRoute<'a> {
+    pub(super) program: &'a ModuleProgram,
+    pub(super) source: SourceId,
+    pub(super) target: SourceId,
+    pub(super) imports: Vec<&'a ImportInfo>,
+}
+
+impl ImportRoute<'_> {
+    /// Import declarations in traversal order, retaining parallel edge aliases.
+    pub fn imports(&self) -> &[&ImportInfo] {
+        &self.imports
+    }
+
+    /// Write a route without emitting source contents or evaluating statements.
+    pub fn write_text(&self, out: &mut impl io::Write) -> io::Result<()> {
+        let files = &self.program.sources.files;
+        writeln!(
+            out,
+            "import route [{}] {:?} -> [{}] {:?}: {} hops",
+            self.source,
+            files[self.source].name,
+            self.target,
+            files[self.target].name,
+            self.imports.len()
+        )?;
+        for import in &self.imports {
+            writeln!(
+                out,
+                "  [{}] {:?} imports {:?} as {:?} -> [{}] {:?}",
+                import.source,
+                files[import.source].name,
+                import.path,
+                import.alias,
+                import.target,
+                files[import.target].name
+            )?;
+        }
+        Ok(())
+    }
+}
+
 impl ModuleProgram {
+    /// Shortest directed route; equal lengths favor earlier declarations.
+    /// Unknown/unreachable IDs return None. A valid identity route has no hops.
+    pub fn import_path(&self, source: SourceId, target: SourceId) -> Option<ImportRoute<'_>> {
+        self.modules.get(source)?;
+        self.modules.get(target)?;
+        let mut route = ImportRoute {
+            program: self,
+            source,
+            target,
+            imports: Vec::new(),
+        };
+        let mut previous = vec![None; self.modules.len()];
+        let mut work = VecDeque::from([source]);
+        while let Some(id) = work.pop_front() {
+            if id == target {
+                let mut id = id;
+                while id != source {
+                    let hop: &ImportInfo = previous[id]?;
+                    route.imports.push(hop);
+                    id = hop.source;
+                }
+                route.imports.reverse();
+                return Some(route);
+            }
+            for import in self.imports_in(id)? {
+                if import.target != source && previous[import.target].is_none() {
+                    previous[import.target] = Some(import);
+                    work.push_back(import.target);
+                }
+            }
+        }
+        None
+    }
+
     /// All import declarations, in module discovery then declaration order.
     pub fn imports(&self) -> &[ImportInfo] {
         &self.inspection.imports

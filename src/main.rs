@@ -45,7 +45,7 @@ Commands:
   native-exe <target> ... -o <file>  Emit bounded x86-64 Linux, Windows, UEFI or kernel images
   native-object [--json] <target> <mode> ... -o <file>  Emit an experimental relocatable object
   inspect ast <file.srp>           Show the parsed syntax tree (development)
-  inspect modules [--json] <file.srp|directory>  Inspect statically checked modules
+  inspect modules [--why=ID] [--json] <file.srp|directory>  Inspect statically checked modules
   explain E####                   Explain a real diagnostic code
   help [command [subcommand]]     Show contextual CLI guidance (also guide)
   guide [command [subcommand]]    Alias for help
@@ -104,7 +104,7 @@ const INSPECT_HELP: &str = "Usage:
   scarp inspect references [--json] <file.srp|project-directory>
   scarp inspect tokens [--] <file.srp>
   scarp inspect ast [--] <file.srp>
-  scarp inspect modules [--json] [--] <file.srp|project-directory>
+  scarp inspect modules [--why=ID] [--json] [--] <file.srp|project-directory>
 
 Read-only frontend or module inspection. Tokens only lexes the entry file; AST
 parses it without loading imports, resolving names or executing code. Modules
@@ -147,12 +147,14 @@ only source/parser errors with the existing diagnostic schema.
 ";
 
 const INSPECT_MODULES_HELP: &str =
-    "Usage: scarp inspect modules [--json] [--] <file.srp|project-directory>
+    "Usage: scarp inspect modules [--why=ID] [--json] [--] <file.srp|project-directory>
 
 Statically check the source module graph and list real imports, dependencies,
 declarations and typed signatures without executing runtime statements.
 An explicit project directory resolves scarp.project or legacy Scarp.project.
---json emits existing schema-version-1 module metadata; --diagnostic-format=json
+--why=ID explains a shortest import route from entry to the inventory source ID.
+Ties use declaration order. With --why, --json emits scarp.import-route v1.
+Without --why, --json emits existing module metadata; --diagnostic-format=json
 selects JSON stderr only for actual errors.
 ";
 
@@ -786,6 +788,8 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
     } else {
         None
     };
+    let inspect_modules = args.first().is_some_and(|command| command == "inspect")
+        && args.get(1).is_some_and(|topic| topic == "modules");
     let inspect_ast = args.first().is_some_and(|command| command == "inspect")
         && args.get(1).is_some_and(|topic| topic == "ast");
     // Keep user-facing help tied to the original inspect topic, not the
@@ -878,9 +882,10 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         input_file,
         interactive,
         json,
+        why,
         json_diagnostics,
         color,
-    } = match invocation(&args) {
+    } = match invocation(&args, inspect_modules) {
         Ok(invocation) => invocation,
         Err(message) => {
             return file_usage_error(
@@ -981,6 +986,25 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             }
         };
         return if command == "modules" {
+            if let Some(target) = why {
+                let Some(route) = program.import_path(0, target) else {
+                    return file_usage_error(
+                        &format!("no reachable module with source ID {target}; run inspect modules to list source IDs"),
+                        INSPECT_MODULES_HELP,
+                        errors,
+                        json_diagnostics,
+                    );
+                };
+                return write_formatted_output(
+                    if json {
+                        route.write_json(output)
+                    } else {
+                        route.write_text(output)
+                    },
+                    errors,
+                    json_diagnostics,
+                );
+            }
             write_formatted_output(
                 if json {
                     program.write_inspection_json(output)

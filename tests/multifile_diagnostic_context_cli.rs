@@ -345,3 +345,64 @@ fn nested_unicode_lex_error_preserves_local_byte_span_and_scalar_column() {
         assert!(middle < root, "{json}");
     }
 }
+
+#[test]
+fn inspect_why_preserves_unicode_crlf_byte_spans_without_execution() {
+    let work = Fixture::new();
+    let prefix = "// caf\u{e9}\r\n";
+    let imported = "\"caf\u{e9}.srp\"";
+    let entry = work.file(
+        "main.srp",
+        &format!("{prefix}import {imported} as dependency;\r\nprint(1/0);"),
+    );
+    work.file("caf\u{e9}.srp", "pub bind value = 1;");
+    let run = |flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_scarp"))
+            .current_dir(&work.0)
+            .args(["inspect", "modules"])
+            .args(flags)
+            .arg(&entry)
+            .output()
+            .unwrap()
+    };
+
+    let inventory = run(&["--json"]);
+    assert!(inventory.status.success(), "{}", stderr(&inventory));
+    assert!(String::from_utf8(inventory.stdout)
+        .unwrap()
+        .contains("\"modules\":["));
+    let route = run(&["--why=1", "--json"]);
+    assert!(route.status.success(), "{}", stderr(&route));
+    let json = String::from_utf8(route.stdout).unwrap();
+    let path_start = prefix.len() + "import ".len();
+    let path_end = path_start + imported.len();
+    let alias_start = path_end + " as ".len();
+    let alias_end = alias_start + "dependency".len();
+    assert_eq!(
+        json,
+        format!(
+            "{{\"schema_version\":1,\"kind\":\"scarp.import-route\",\"source\":0,\"target\":1,\"imports\":[{{\"source\":0,\"target\":1,\"path\":\"caf\u{e9}.srp\",\"alias\":\"dependency\",\"span\":[{},{}],\"path_span\":[{path_start},{path_end}],\"alias_span\":[{alias_start},{alias_end}]}}]}}\n",
+            prefix.len(),
+            alias_end + 1
+        )
+    );
+    let text = run(&["--why=1"]);
+    assert!(text.status.success(), "{}", stderr(&text));
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("caf\u{e9}.srp") && text.contains("1 hops"));
+    let entry_route = run(&["--why=0", "--json"]);
+    assert!(entry_route.status.success(), "{}", stderr(&entry_route));
+    assert!(String::from_utf8(entry_route.stdout)
+        .unwrap()
+        .contains("\"imports\":[]"));
+
+    for flags in [
+        &["--why=999", "--json"][..],
+        &["--why=-1"][..],
+        &["--why=0", "--why=1"][..],
+    ] {
+        let invalid = run(flags);
+        assert_eq!(invalid.status.code(), Some(2), "{}", stderr(&invalid));
+        assert!(invalid.stdout.is_empty());
+    }
+}

@@ -496,3 +496,43 @@ fn random_access_spans_match_direct_locations_in_long_utf8_modules() {
         assert_eq!(eof.start, location(source, source.len()));
     }
 }
+
+#[test]
+fn import_routes_use_fewest_hops_then_first_declared_edge() {
+    let program = compile(&[
+        (
+            "main.srp",
+            "import \"left.srp\" as left;\nimport \"right.srp\" as right;\nimport \"direct.srp\" as direct;",
+        ),
+        (
+            "left.srp",
+            "import \"common.srp\" as first;\nimport \"common.srp\" as second;\nimport \"direct.srp\" as indirect;",
+        ),
+        ("right.srp", "import \"common.srp\" as via_right;"),
+        ("common.srp", ""),
+        ("direct.srp", ""),
+    ]);
+    let direct = program.imports_in(0).unwrap()[2].target;
+    let left = program.imports_in(0).unwrap()[0].target;
+    let common = program.imports_in(left).unwrap()[0].target;
+    let route = program.import_path(0, common).unwrap();
+    let aliases: Vec<_> = route
+        .imports()
+        .iter()
+        .map(|hop| hop.alias.as_str())
+        .collect();
+    assert_eq!(aliases, ["left", "first"]);
+    assert_eq!(
+        program.import_path(0, direct).unwrap().imports()[0].alias,
+        "direct"
+    );
+    assert_eq!(program.import_path(0, direct).unwrap().imports().len(), 1);
+    assert!(program
+        .import_path(common, common)
+        .unwrap()
+        .imports()
+        .is_empty());
+    assert!(program.import_path(common, 0).is_none());
+    assert!(program.import_path(0, usize::MAX).is_none());
+    assert!(program.import_path(usize::MAX, 0).is_none());
+}

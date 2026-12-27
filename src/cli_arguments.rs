@@ -199,11 +199,15 @@ pub(crate) struct Invocation<'a> {
     pub input_file: Option<&'a OsStr>,
     pub interactive: bool,
     pub json: bool,
+    pub why: Option<usize>,
     pub json_diagnostics: bool,
     pub color: ColorPolicy,
 }
 
-pub(crate) fn invocation(args: &[OsString]) -> Result<Invocation<'_>, String> {
+pub(crate) fn invocation(
+    args: &[OsString],
+    inspect_modules: bool,
+) -> Result<Invocation<'_>, String> {
     let command = args.first().ok_or("expected a command and a file path")?;
     let mut options = ExecutionOptions::default();
     let mut input_limits = InputLimits::default();
@@ -213,6 +217,7 @@ pub(crate) fn invocation(args: &[OsString]) -> Result<Invocation<'_>, String> {
     let mut seen = Vec::new();
     let mut literal = false;
     let mut json = false;
+    let mut why = None;
     let mut format = None;
     let mut color = None;
     while let Some(argument) = args.get(cursor) {
@@ -276,6 +281,23 @@ pub(crate) fn invocation(args: &[OsString]) -> Result<Invocation<'_>, String> {
             .is_some_and(|arg| arg.starts_with("--no-color="))
         {
             return Err("--no-color does not take a value".into());
+        }
+        if let Some(id) = argument.to_str().and_then(|arg| arg.strip_prefix("--why=")) {
+            if !inspect_modules {
+                return Err("--why is only available for inspect modules".into());
+            }
+            if why.is_some() {
+                return Err("--why cannot be repeated".into());
+            }
+            if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err("--why requires a decimal source ID".into());
+            }
+            why = Some(
+                id.parse()
+                    .map_err(|_| "--why source ID exceeds the supported range")?,
+            );
+            cursor += 1;
+            continue;
         }
         if command == "modules" && argument == "--json" {
             if json {
@@ -386,6 +408,7 @@ pub(crate) fn invocation(args: &[OsString]) -> Result<Invocation<'_>, String> {
         input_file,
         interactive: interactive || command == "exec",
         json,
+        why,
         json_diagnostics: format.unwrap_or(false),
         color: color.unwrap_or(ColorPolicy::Auto),
     })
