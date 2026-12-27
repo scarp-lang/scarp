@@ -152,7 +152,7 @@ const INSPECT_MODULES_HELP: &str =
 Statically check the source module graph and list real imports, dependencies,
 declarations and typed signatures without executing runtime statements.
 An explicit project directory resolves scarp.project or legacy Scarp.project.
---why=ID explains a shortest import route from entry to the inventory source ID.
+--why=ID (or --why ID) explains a shortest import route to the inventory source ID.
 Ties use declaration order. With --why, --json emits scarp.import-route v1.
 Without --why, --json emits existing module metadata; --diagnostic-format=json
 selects JSON stderr only for actual errors.
@@ -792,6 +792,8 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         && args.get(1).is_some_and(|topic| topic == "modules");
     let inspect_ast = args.first().is_some_and(|command| command == "inspect")
         && args.get(1).is_some_and(|topic| topic == "ast");
+    // Read formatting intent before inspect topics are rewritten as aliases.
+    let format_hint = diagnostic_format_hint(&args);
     // Keep user-facing help tied to the original inspect topic, not the
     // legacy parser alias used for its shared source-file options.
     let inspect_help = if args.first().is_some_and(|command| command == "inspect") {
@@ -824,7 +826,6 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             }
         }
     }
-    let format_hint = diagnostic_format_hint(&args);
     if args.first().is_some_and(|command| command == "explain") {
         return match args.as_slice() {
             [_, flag] if flag == "--help" || flag == "-h" => {
