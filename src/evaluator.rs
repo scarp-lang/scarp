@@ -1212,6 +1212,11 @@ impl Workspace {
                                 ));
                             }
                             budget.charge((next_len + map.kind().node_count() + 1) as u64, span)?;
+                            // An insertion shifts the existing suffix. Include that
+                            // work in preflight, before reserving or copying a snapshot.
+                            if operation == MapIntrinsic::Set && found.is_none() {
+                                budget.charge((map.len() - insertion) as u64, span)?;
+                            }
                             let bytes = MapValue::allocation_bytes(
                                 map.key_type(),
                                 map.value_type(),
@@ -1247,9 +1252,6 @@ impl Workspace {
                                     if let Some(index) = found {
                                         entries[index] = new_pair;
                                     } else {
-                                        // Count the suffix shift, including the
-                                        // worst-case descending-key insertion.
-                                        budget.charge((entries.len() - insertion) as u64, span)?;
                                         entries.insert(insertion, new_pair);
                                     }
                                 }

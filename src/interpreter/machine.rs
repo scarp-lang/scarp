@@ -1625,6 +1625,54 @@ mod last_use_runtime_tests {
     }
 
     #[test]
+    fn map_insertion_preflights_suffix_work_before_snapshot_allocation() {
+        let initial = "bind sample = [map: 2: 20, 3: 30, 4: 40];";
+        let insert = format!("{initial} bind updated = map_set(sample, 1, 10);");
+        let execute = |source: &str, max_steps, max_array_bytes| {
+            let program = crate::compile(source).unwrap();
+            let mut usage = ExecutionUsage::default();
+            let result = run_plan(
+                &program,
+                None,
+                false,
+                ExecutionOptions {
+                    limits: crate::ExecutionLimits {
+                        max_steps,
+                        ..crate::ExecutionLimits::default()
+                    },
+                    max_array_bytes,
+                    ..ExecutionOptions::default()
+                },
+                &mut InputState::new(None, InputLimits::default()),
+                &mut usage,
+            )
+            .map(|_| ());
+            (result, usage)
+        };
+
+        let (result, baseline) = execute(initial, u64::MAX, usize::MAX);
+        result.unwrap();
+        let (result, full) = execute(&insert, u64::MAX, usize::MAX);
+        result.unwrap();
+        assert!(full.array_bytes > baseline.array_bytes);
+
+        // The final insertion shifts three entries. With one step fewer than
+        // a successful run, the interpreter must not charge the new backing.
+        let (result, refused) = execute(&insert, full.steps - 1, usize::MAX);
+        assert_eq!(result.unwrap_err().kind, DiagnosticKind::ExecutionLimit);
+        assert_eq!(refused.array_bytes, baseline.array_bytes);
+
+        // If both budgets are insufficient, the work check still wins. With
+        // sufficient work, this very same byte quota refuses the snapshot.
+        let (result, refused) = execute(&insert, full.steps - 1, baseline.array_bytes);
+        assert_eq!(result.unwrap_err().kind, DiagnosticKind::ExecutionLimit);
+        assert_eq!(refused.array_bytes, baseline.array_bytes);
+        let (result, refused) = execute(&insert, full.steps, baseline.array_bytes);
+        assert_eq!(result.unwrap_err().kind, DiagnosticKind::MapAllocation);
+        assert_eq!(refused.array_bytes, baseline.array_bytes);
+    }
+
+    #[test]
     fn last_use_and_lexical_execution_have_identical_usage_and_diagnostics() {
         let source = r#"
             pure funcra guarded(kind: option<string>, reference: string) -> option<string>
