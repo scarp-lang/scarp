@@ -186,7 +186,9 @@ fn straight_line_entry_uses_r11_and_a_smaller_frame() {
     let code = &bytes[start..start + read(header + 32)];
     assert_eq!(&code[..6], &[0x41, 0xba, 100, 0, 0, 0]); // mov r10d, 100
     assert_eq!(&code[6..13], &[0x48, 0x81, 0xec, 24, 0, 0, 0]); // sub rsp, 24
-    assert!(code.windows(3).any(|bytes| bytes == [0x49, 0x89, 0xc3])); // mov r11, rax
+    assert!(code
+        .windows(4)
+        .any(|bytes| bytes == [0x4c, 0x8b, 0x1c, 0x24])); // mov r11, [rsp]
     assert!(code.windows(3).any(|bytes| bytes == [0x4c, 0x89, 0xd8])); // mov rax, r11
 }
 
@@ -690,7 +692,13 @@ int main(int argc, char **argv) {{
     let start = read(header + 24);
     let code = &bytes[start..start + read(header + 32)];
     assert!(code.windows(3).any(|bytes| bytes == [0x49, 0x89, 0xc3]));
-    assert!(code.windows(3).any(|bytes| bytes == [0x49, 0x89, 0xc1]));
+    // The literal now initializes R9D directly; a 32-bit write zero-extends
+    // to the full R9 lane without the old RAX bounce.
+    assert!(
+        code.windows(6)
+            .any(|bytes| bytes == [0x41, 0xb9, 2, 0, 0, 0]),
+        "expected a direct literal write to R9D"
+    );
     let inputs = [-9, -3, 0, 2, 3, 7, 100];
     for (input, row) in inputs.into_iter().zip(invoke(&artifact, 1, &inputs)) {
         assert_eq!(row, ((input + 2) * (input - 3), 0, 0));
