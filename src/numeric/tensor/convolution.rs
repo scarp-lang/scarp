@@ -157,6 +157,67 @@ fn charge_product(
     budget.charge(work, Span::default())
 }
 
+// Average pools divide by the full window, including implicit padding.
+// Preserve the ordered compensated sum for ordinary windows and subnormals;
+// only retry when the undivided sum of a finite window overflows.
+fn pool_mean(
+    terms: impl Iterator<Item = f64> + Clone,
+    extent: usize,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<FiniteFloat, Diagnostic> {
+    let denominator = extent as f64;
+    if let Ok(sum) = compensated(terms.clone().map(Ok), span) {
+        return finite_number(sum / denominator, span);
+    }
+
+    // Divide before summing to keep small cancellation residuals whenever
+    // possible. Meter the repeat scan before starting it.
+    charge_product(budget, &[extent], 2)?;
+    let small_threshold = f64::MIN_POSITIVE * denominator;
+    let mut scale = 0.0_f64;
+    let mut has_small = false;
+    let average = compensated(
+        terms.clone().filter_map(|value| {
+            let magnitude = value.abs();
+            scale = scale.max(magnitude);
+            if magnitude == 0.0 {
+                return None;
+            }
+            if magnitude < small_threshold {
+                has_small = true;
+                return None;
+            }
+            Some(Ok(value / denominator))
+        }),
+        span,
+    );
+    if let Ok(mut average) = average {
+        if has_small {
+            // Terms whose individual quotients would be subnormal must
+            // accumulate before division. These bounded magnitudes cannot
+            // overflow a sum within any supported pooling window.
+            charge_product(budget, &[extent], 2)?;
+            let small_sum = compensated(
+                terms
+                    .clone()
+                    .filter(|value| value.abs() < small_threshold)
+                    .map(Ok),
+                span,
+            )?;
+            average += small_sum / denominator;
+        }
+        return finite_number(average.clamp(-scale, scale), span);
+    }
+
+    // Division rounding can still overflow a same-sign sum. Normalize by
+    // the maximum magnitude and bound the resulting mean before rescaling.
+    charge_product(budget, &[extent], 3)?;
+    let scale = terms.clone().map(f64::abs).fold(0.0_f64, f64::max);
+    let normalized = compensated(terms.map(|value| Ok(value / scale)), span)?;
+    finite_number((normalized / denominator).clamp(-1.0, 1.0) * scale, span)
+}
+
 pub(crate) fn conv1d_shape(
     input_shape: &[usize],
     kernel_shape: &[usize],
@@ -928,18 +989,14 @@ pub(crate) fn avg_pool1d_with_budget(
         4 + plan.rank as u64,
     )?;
     let mut output = buffer(plan.output_count(), budget, span)?;
-    let denominator = window as f64;
     for batch in 0..plan.batches {
         let input_base = batch * plan.input_len;
         for out in 0..plan.output_len {
             let terms = (0..window).filter_map(|k| {
                 let source = plan.source_position(out, k)?;
-                Some(Ok(input.cells()[input_base + source].get()))
+                Some(input.cells()[input_base + source].get())
             });
-            output.push(finite_number(
-                compensated(terms, span)? / denominator,
-                span,
-            )?);
+            output.push(pool_mean(terms, window, budget, span)?);
         }
     }
     finish(output, &shape[..rank])
@@ -1161,7 +1218,7 @@ pub(crate) fn avg_pool2d_with_budget(
         &[plan.output_count(), window_height, window_width],
         5 + plan.rank as u64,
     )?;
-    let denominator = (window_height * window_width) as f64;
+    let window_area = window_height * window_width;
     let mut output = buffer(plan.output_count(), budget, span)?;
     for batch in 0..plan.batches {
         let input_base = batch * plan.input_plane();
@@ -1171,15 +1228,10 @@ pub(crate) fn avg_pool2d_with_budget(
                     (0..window_width).filter_map(move |kx| {
                         let iy = plan.source_y(oy, ky)?;
                         let ix = plan.source_x(ox, kx)?;
-                        Some(Ok(
-                            input.cells()[input_base + iy * plan.input_width + ix].get()
-                        ))
+                        Some(input.cells()[input_base + iy * plan.input_width + ix].get())
                     })
                 });
-                output.push(finite_number(
-                    compensated(terms, span)? / denominator,
-                    span,
-                )?);
+                output.push(pool_mean(terms, window_area, budget, span)?);
             }
         }
     }
