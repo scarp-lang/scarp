@@ -281,26 +281,8 @@ fn imported_functions_and_cached_module_diagnostics_keep_source_spans() {
 }
 
 #[test]
-fn constant_and_native_subsets_reject_conditional_expressions() {
+fn binding_only_native_subsets_reject_conditional_expressions() {
     let expression = "if true { 1 } else { 2 }";
-    let mut loader = MemorySourceLoader::new();
-    loader
-        .insert("main.srp", "import \"lib.srp\" as lib;")
-        .unwrap();
-    let library = format!("pub bind number = {expression};");
-    loader.insert("lib.srp", &library).unwrap();
-    let Err(error) = modules::compile_with_loader("main.srp", &loader, ModuleLimits::default())
-    else {
-        panic!("expected module constant rejection");
-    };
-    assert_eq!(error.diagnostic.kind, Kind::ModuleSyntax);
-    let span = error
-        .sources
-        .locate_span(error.diagnostic.span)
-        .unwrap()
-        .span;
-    assert_eq!(&library[span.start..span.end], expression);
-
     let source = format!("bind number = {expression}; print(number);");
     for error in [
         scarp::c_backend::emit_c(&source).unwrap_err(),

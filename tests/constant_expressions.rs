@@ -627,3 +627,111 @@ fn string_operators_fold_exported_constants() {
     ];
     assert_eq!(output(&files), "[éé]\n".as_bytes());
 }
+
+#[test]
+fn scalar_constant_conditionals_are_lazy_and_use_earlier_constants() {
+    let main = r#"import "lib.srp" as lib; print(lib.selected, lib.label);"#;
+    let lib = r#"
+        bind enabled = false;
+        bind fallback = 9;
+        pub bind selected: integer = if enabled {
+            1 / 0
+        } elif fallback == 9 {
+            if true { fallback } else { 9223372036854775807 + 1 }
+        } else { 0 };
+        pub bind label: string = if enabled { "other" } else { "selected" };
+    "#;
+    assert_eq!(
+        output(&[("main.srp", main), ("lib.srp", lib)]),
+        b"9 selected\n"
+    );
+}
+
+#[test]
+fn unselected_arms_still_require_scalar_types_and_valid_references() {
+    for (source, kind, token) in [
+        (
+            "pub bind value = if 1 { 5 } else { 6 };",
+            Kind::TypeMismatch,
+            "1",
+        ),
+        (
+            "pub bind value = if true { 5 } else { false };",
+            Kind::TypeMismatch,
+            "false",
+        ),
+        (
+            "pub bind value = if true { 5 } else { missing };",
+            Kind::UnknownName,
+            "missing",
+        ),
+        (
+            "pub bind value = if true { 5 } else { later }; pub bind later = 6;",
+            Kind::ModuleSymbol,
+            "later",
+        ),
+        (
+            "pub bind value = if true { 5 } else { value };",
+            Kind::ModuleCycle,
+            "value",
+        ),
+        (
+            "pub bind value = if true { 5 } else { sqrt(4.0) };",
+            Kind::ModuleSyntax,
+            "sqrt",
+        ),
+        (
+            "pub bind value = if true { 5 } else { 1 / 0 };",
+            Kind::DivisionByZero,
+            "/",
+        ),
+    ] {
+        // Select the failing arithmetic only in the final row.
+        let source = if kind == Kind::DivisionByZero {
+            source.replace("if true", "if false")
+        } else {
+            source.to_owned()
+        };
+        let error = compile(&[("main.srp", &source)]).unwrap_err();
+        assert_eq!(error.diagnostic.kind, kind, "{source}");
+        let span = error.diagnostic.span;
+        assert_eq!(&source[span.start..span.end], token, "{source}");
+    }
+}
+
+#[test]
+fn constant_conditionals_charge_dead_nodes_but_not_dead_evaluation_tasks() {
+    let source = "pub bind selected = if true { 5 } else { (6 + 7) * (8 + 9) };";
+    let minimum = |source: &str| {
+        (0..64)
+            .find(|&max_steps| {
+                limited(
+                    source,
+                    ConstantLimits {
+                        max_nodes: 100,
+                        max_steps,
+                    },
+                    10_000,
+                )
+                .is_ok()
+            })
+            .expect("fixture fits the task search range")
+    };
+    let selected = minimum(source);
+    assert_eq!(
+        selected,
+        minimum("pub bind selected = if true { 5 } else { 6 };")
+    );
+    assert!(selected < minimum(&source.replace("if true", "if false")));
+    let error = limited(
+        source,
+        ConstantLimits {
+            max_nodes: 4,
+            max_steps: 100,
+        },
+        10_000,
+    )
+    .unwrap_err();
+    assert_eq!(error.diagnostic.kind, Kind::ModuleLimit);
+    assert!(error.diagnostic.message.contains("initializer node"));
+}

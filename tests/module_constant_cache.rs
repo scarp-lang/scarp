@@ -518,3 +518,46 @@ fn computed_text_uses_expansion_bytes_even_without_constant_references() {
         assert_eq!(&source[span.start..span.end], name);
     }
 }
+
+#[test]
+fn conditional_constant_cache_replays_costs_and_validates_unselected_dependencies() {
+    let main = r#"import "lib.srp" as lib;
+        pub bind selected = if lib.pick { lib.value } else { lib.fallback };
+        print(selected);"#;
+    let source = |lib| loader(&[("main.srp", main), ("lib.srp", lib)]);
+    let original = source("pub bind pick = true; pub bind value = 5; pub bind fallback = 9;");
+    let switched = source("pub bind pick = false; pub bind value = 5; pub bind fallback = 9;");
+    let broken = source("pub bind pick = true; pub bind value = 5; bind fallback = 9;");
+    let mut cache = ConstantCache::new(ConstantCacheLimits::default());
+    let before = cached(&original, &mut cache);
+    let reused = cached(&original, &mut cache);
+    assert_eq!(output(&before), "5\n");
+    assert_eq!(output(&reused), "5\n");
+    assert_eq!(
+        before.constant_dependencies(),
+        reused.constant_dependencies()
+    );
+    assert_eq!(before.constant_dependencies().len(), 3);
+    assert_eq!(output(&cached(&switched, &mut cache)), "9\n");
+    fn resolve(
+        input: &dyn SourceLoader,
+        cache: Option<&mut ConstantCache>,
+        max_steps: u64,
+    ) -> Result<ModuleProgram, ModuleDiagnostic> {
+        compile(
+            input,
+            ModuleLimits::default(),
+            ConstantLimits {
+                max_nodes: 100,
+                max_steps,
+            },
+            cache,
+        )
+    }
+    let warm = resolve(&broken, Some(&mut cache), 100).unwrap_err();
+    let cold = resolve(&broken, None, 100).unwrap_err();
+    assert_same_error(&warm, &cold, Kind::ModuleVisibility);
+    let warm = resolve(&original, Some(&mut cache), 5).unwrap_err();
+    let cold = resolve(&original, None, 5).unwrap_err();
+    assert_same_error(&warm, &cold, Kind::ModuleLimit);
+}
