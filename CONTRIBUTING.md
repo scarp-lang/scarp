@@ -6,8 +6,8 @@ language feature.
 
 Maintain public tutorials and language guides in the
 [Scarp Docs repository](https://github.com/scarp-lang/scarp-docs). Use the
-[English maintenance guide](https://scarp-lang.github.io/scarp-docs/project/maintenance)
-or [हिन्दी रखरखाव मार्गदर्शिका](https://scarp-lang.github.io/scarp-docs/hi/project/maintenance)
+[English contribution guide](https://scarp-lang.github.io/scarp-docs/community/contributing)
+or [हिन्दी रखरखाव मार्गदर्शिका](https://scarp-lang.github.io/scarp-docs/hi/community/contributing)
 to verify version pins and both languages. Keep runnable examples, design
 records, and release verification in the compiler repository.
 

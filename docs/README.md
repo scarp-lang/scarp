@@ -2,7 +2,7 @@
 
 Public guides are maintained on [Scarp Docs in English](https://scarp-lang.github.io/scarp-docs/)
 and [Scarp Docs in हिन्दी](https://scarp-lang.github.io/scarp-docs/hi/).
-Start with the [release-aware learning path](https://scarp-lang.github.io/scarp-docs/guide/learning-path).
+Start with the [practical workbook](https://scarp-lang.github.io/scarp-docs/tutorials/practical-workbook).
 The links below index compiler-specific references, implementation history and
 release evidence in this checkout.
 
