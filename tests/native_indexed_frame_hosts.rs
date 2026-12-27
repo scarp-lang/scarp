@@ -54,3 +54,54 @@ fn native_nested_strided_lanes_keep_bounds_and_frame_slots() {
         );
     }
 }
+
+#[test]
+fn native_conditional_index_lanes_preserve_short_circuit_and_bounds() {
+    let root = std::env::temp_dir().join(format!(
+        "scarp-native-conditional-index-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    for (mode, index, expected) in [
+        (0, i64::MIN, Some(5)),
+        (0, 4, Some(5)),
+        (1, 0, Some(11)),
+        (1, 1, Some(23)),
+        (1, 3, Some(51)),
+        (1, -1, None),
+        (1, 4, None),
+        (1, i64::MAX, None),
+    ] {
+        let source = format!(
+            "pure funcra select(mode: integer, index: integer) -> integer {{
+                bind values = [array: 11, 23, 37, 51];
+                return if mode > 0 {{ values[index] }} else {{ 5 }};
+            }}
+            pure funcra main() -> integer {{ return select({mode}, {index}); }}"
+        );
+        let mut stdout = Vec::new();
+        let interpreted = scarp::run(&format!("{source}\nprint(main());"), &mut stdout);
+        let image = emit(&source, 2000, 4096).unwrap();
+        let exe = root.join(format!("mode-{mode}-index-{index}.exe"));
+        write(&exe, &image.image).unwrap();
+        let status = std::process::Command::new(&exe).status().unwrap().code();
+        std::fs::remove_file(exe).unwrap();
+        if let Some(expected) = expected {
+            interpreted.unwrap();
+            assert_eq!(stdout, format!("{expected}\n").as_bytes());
+            assert_eq!(status, Some(expected), "mode={mode} index={index}");
+        } else {
+            assert!(matches!(
+                interpreted,
+                Err(scarp::RunError::Diagnostic(diag))
+                    if diag.kind == scarp::diagnostics::DiagnosticKind::ArrayIndex
+            ));
+            assert_eq!(
+                status,
+                Some(128 + CHECKED_KERNEL_ARRAY_INDEX as i32),
+                "mode={mode} index={index}"
+            );
+        }
+    }
+    std::fs::remove_dir(root).unwrap();
+}
