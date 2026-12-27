@@ -618,7 +618,7 @@ class ReleaseAssets(unittest.TestCase):
             subprocess.run(["git", "-C", str(source), "add", "--", str(publication)], check=True)
             subprocess.run([
                 "git", "-C", str(source), "-c", "user.name=Release Fixture",
-                "-c", "user.email=fixture@example.invalid",
+                "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
                 "commit", "--quiet", "-m", "invalid candidate-only alpha3 notes",
             ], check=True)
             commit = subprocess.check_output(
@@ -692,7 +692,7 @@ class ReleaseAssets(unittest.TestCase):
         )
         subprocess.run([
             "git", "-C", str(source), "-c", "user.name=Release Fixture",
-            "-c", "user.email=fixture@example.invalid",
+            "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
             "commit", "--quiet", "-m", "approved alpha2 public notes",
         ], check=True)
         commit = subprocess.check_output(
