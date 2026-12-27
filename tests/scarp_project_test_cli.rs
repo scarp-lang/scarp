@@ -170,16 +170,36 @@ fn absent_test_directory_behaves_like_an_empty_suite() {
 #[test]
 fn tests_reject_bad_usage_and_accept_help() {
     let ws = Workspace::new();
-    for args in [
-        &["test", "--unknown"][..],
-        &["test", "one", "two"][..],
-        &["test", "--diagnostic-format=json", "."][..],
-    ] {
+    for args in [&["test", "--unknown"][..], &["test", "one", "two"][..]] {
         let result = command(args, &ws.0);
         assert_eq!(result.status.code(), Some(2), "{args:?}: {result:?}");
         assert!(result.stdout.is_empty());
         assert!(String::from_utf8_lossy(&result.stderr).contains("Usage: scarp test"));
     }
+    let rejected = command(
+        &[
+            "test",
+            "--diagnostic-format=json",
+            "--diagnostic-format",
+            "json",
+        ],
+        &ws.0,
+    );
+    assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+    assert!(rejected.stdout.is_empty());
+    let usage = String::from_utf8(rejected.stderr).unwrap();
+    assert_eq!(usage.lines().count(), 1, "{usage}");
+    assert!(usage.contains("\"schema_version\":1"));
+    assert!(usage.contains("cannot be repeated"));
+    assert!(usage.contains("Usage: scarp test"));
+
+    let missing = command(&["test", "--diagnostic-format=json", "."], &ws.0);
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+    assert!(missing.stdout.is_empty());
+    let diagnostic = String::from_utf8(missing.stderr).unwrap();
+    assert_eq!(diagnostic.lines().count(), 1, "{diagnostic}");
+    assert!(diagnostic.contains("\"schema_version\":1"));
+    assert!(diagnostic.contains("could not open scarp.project"));
     for args in [&["test", "--help"][..], &["guide", "test"][..]] {
         let result = command(args, &ws.0);
         assert!(result.status.success(), "{args:?}: {result:?}");
