@@ -314,6 +314,9 @@ fn native_fixed_intrinsics_match_the_interpreter_at_each_width() {
                     return 18;
                 }}
                 {signed_cases}
+                if bits_leading_zeros(one << top) != 0 {{ return 23; }}
+                if saturating_add(one, one) != two or saturating_sub(two, one) != one
+                    or saturating_mul(two, two) != to_{kind}(4) {{ return 24; }}
                 return 0;
             }}
             pure funcra main() -> integer {{ return verify(0) + verify(1) * 2; }}"
