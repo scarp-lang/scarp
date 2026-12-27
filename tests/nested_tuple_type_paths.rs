@@ -8,7 +8,7 @@ fn module_loader(source: &str) -> MemorySourceLoader {
     files
         .insert(
             "entry.srp",
-            &format!("import \"support.srp\" as support;\n{source}"),
+            format!("import \"support.srp\" as support;\n{source}"),
         )
         .unwrap();
     files
