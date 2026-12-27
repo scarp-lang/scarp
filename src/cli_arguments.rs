@@ -98,10 +98,13 @@ pub(crate) fn unknown_name(kind: &str, arg: &OsStr, candidates: &[&'static str])
     message
 }
 
-fn unknown_option(command: &OsStr, argument: &OsStr) -> String {
+fn unknown_option(command: &OsStr, argument: &OsStr, inspect_modules: bool) -> String {
     let mut candidates = vec!["--color", "--diagnostic-format", "--help", "--no-color"];
     if command == "modules" {
         candidates.push("--json");
+        if inspect_modules {
+            candidates.push("--why");
+        }
     }
     if execution_command(command) {
         candidates.extend(["--input-file", "--interactive"]);
@@ -148,9 +151,8 @@ fn input_file_operand(path: &OsStr) -> bool {
 // Do not treat the target filename or the literal arguments after -- as options.
 pub(crate) fn diagnostic_format_hint(args: &[OsString]) -> bool {
     let mut args = args.iter().peekable();
-    if args.next().is_some_and(|command| command == "inspect") {
-        args.next();
-    }
+    let inspect_modules = args.next().is_some_and(|command| command == "inspect")
+        && args.next().is_some_and(|topic| topic == "modules");
     let mut json = false;
     while let Some(arg) = args.next().and_then(|arg| arg.to_str()) {
         if let Some(value) = arg.strip_prefix("--diagnostic-format=") {
@@ -173,6 +175,12 @@ pub(crate) fn diagnostic_format_hint(args: &[OsString]) -> bool {
             || matches!(arg, "--no-color" | "--interactive" | "--json")
         {
             continue;
+        } else if inspect_modules && arg.starts_with("--why=") {
+            continue;
+        } else if inspect_modules && arg == "--why" {
+            if !args.next().is_some_and(|value| input_file_operand(value)) {
+                break;
+            }
         } else if arg == "--input-file" {
             if !args.next().is_some_and(|value| input_file_operand(value)) {
                 break;
@@ -282,13 +290,23 @@ pub(crate) fn invocation(
         {
             return Err("--no-color does not take a value".into());
         }
-        if let Some(id) = argument.to_str().and_then(|arg| arg.strip_prefix("--why=")) {
+        let why_inline = argument.to_str().and_then(|arg| arg.strip_prefix("--why="));
+        if argument == "--why" || why_inline.is_some() {
             if !inspect_modules {
                 return Err("--why is only available for inspect modules".into());
             }
             if why.is_some() {
                 return Err("--why cannot be repeated".into());
             }
+            let (id, advance) = match why_inline {
+                Some(id) => (id, 1),
+                None => (
+                    args.get(cursor + 1)
+                        .and_then(|id| id.to_str())
+                        .ok_or("--why requires a decimal source ID")?,
+                    2,
+                ),
+            };
             if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
                 return Err("--why requires a decimal source ID".into());
             }
@@ -296,7 +314,7 @@ pub(crate) fn invocation(
                 id.parse()
                     .map_err(|_| "--why source ID exceeds the supported range")?,
             );
-            cursor += 1;
+            cursor += advance;
             continue;
         }
         if command == "modules" && argument == "--json" {
@@ -336,7 +354,7 @@ pub(crate) fn invocation(
         let flag = match argument.to_str() {
             Some(flag) if EXECUTION_LIMITS.contains(&flag) => flag,
             _ if argument.to_string_lossy().starts_with('-') => {
-                return Err(unknown_option(command, argument));
+                return Err(unknown_option(command, argument, inspect_modules));
             }
             _ => break,
         };
