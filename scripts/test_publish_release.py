@@ -20,7 +20,7 @@ COMMIT = "a" * 40
 
 class PublicationGates(unittest.TestCase):
     def test_manual_only_versions_refuse_automated_publication_without_side_effects(self):
-        for version in ("0.0.8-alpha.9", "0.0.8-alpha.10"):
+        for version in ("0.0.8-alpha.9", "0.0.8-alpha.10", "0.0.9-alpha.1"):
             with self.subTest(version=version):
                 request = {
                     "version": version,
