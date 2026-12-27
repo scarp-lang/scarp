@@ -1601,6 +1601,71 @@ mod last_use_runtime_tests {
     }
 
     #[test]
+    fn literal_dead_arms_release_payloads_before_blocking_input() {
+        // These are ordinary source programs. Even a check known false stays
+        // in the interpreter; test the actual frame while read_line blocks.
+        for (condition, branch, release_before_input) in [
+            ("false", "if CONDITION { print(payload); }", true),
+            ("((true))", "if CONDITION {} else { print(payload); }", true),
+            ("false", "while CONDITION { print(payload); }", true),
+            (
+                "((false))",
+                "if CONDITION { print(payload); } elif true {}",
+                true,
+            ),
+            ("selected", "if CONDITION { print(payload); }", false),
+            ("not true", "if CONDITION { print(payload); }", false),
+            (
+                "true",
+                "if CONDITION { assert(text_len(payload) > 0); }",
+                false,
+            ),
+            (
+                "false",
+                "if CONDITION {} else { assert(text_len(payload) > 0); }",
+                false,
+            ),
+        ] {
+            let branch = branch.replace("CONDITION", condition);
+            let source = format!(
+                "funcra f(payload: string, selected: boolean) -> string {{
+                    bind response = read_line();
+                    {branch}
+                    return response;
+                }}"
+            );
+            let program = crate::compile(&source).unwrap();
+            let lexical = without_plan(&program);
+            for (candidate, expected) in [(&program, !release_before_input), (&lexical, true)] {
+                let owned: Arc<str> = Arc::from("referenced in only one arm");
+                let weak = Arc::downgrade(&owned);
+                let mut reader = Observer {
+                    reader: Cursor::new(b"answer\n"),
+                    watched: vec![weak.clone()],
+                    seen: None,
+                };
+                let (value, output) = prepare_named_call(
+                    candidate,
+                    0,
+                    vec![Some(Value::String(owned)), Some(Value::Boolean(false))],
+                    true,
+                    ExecutionOptions::default(),
+                    &mut InputState::new(Some(&mut reader), InputLimits::default()),
+                )
+                .unwrap();
+                assert_eq!(
+                    reader.seen.as_deref(),
+                    Some([expected].as_slice()),
+                    "{source}"
+                );
+                assert_eq!(value.as_str(), Some("answer"), "{source}");
+                assert!(output.is_empty(), "{source}");
+                assert!(weak.upgrade().is_none(), "{source}");
+            }
+        }
+    }
+
+    #[test]
     fn captured_output_keeps_an_independent_reference_to_a_retired_value() {
         let program = crate::compile(
             "funcra f(payload: string) -> string { print(payload); return read_line(); }",
