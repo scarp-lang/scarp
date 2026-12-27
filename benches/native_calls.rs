@@ -108,6 +108,17 @@ fn main() {
         samples,
         batch,
     );
+    run(
+        "conditional_index_lanes",
+        "pure funcra entry(mode: integer, index: integer) -> integer {
+            bind values = [array: 11, 23, 37, 51];
+            return if mode > 0 { values[index] } else { 5 };
+        }\nprint(entry(1, 2));",
+        "entry",
+        b"37\n",
+        samples,
+        batch,
+    );
     for (name, signature) in [
         (
             "concrete_integer_call",

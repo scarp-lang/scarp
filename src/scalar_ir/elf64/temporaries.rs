@@ -317,6 +317,20 @@ impl TemporaryLayout {
 
     fn plan_branches(expression: &ScalarExpressionIr) -> Result<Self, Diagnostic> {
         let registers = expression.registers.len();
+        // Borrow only within pure branch-bearing expressions. A call or an
+        // observed address could make a local's storage visible beyond this
+        // scan; keep the snapshots in those cases, even on disjoint paths.
+        let local_lanes = if expression.steps.iter().any(|step| {
+            matches!(
+                step.kind,
+                Operation::Call { .. } | Operation::AddressOf { .. }
+            )
+        }) {
+            Vec::new()
+        } else {
+            borrowed_index_lanes(expression)
+        };
+        let needs_slot = |register: usize| !local_lanes.get(register).is_some_and(Option::is_some);
         let mut targets = LivenessTargets::new(expression)?;
         let mut conflicts = register_sets(registers)?;
         let mut written = RegisterSet::EMPTY;
@@ -330,20 +344,28 @@ impl TemporaryLayout {
             let mut outgoing = targets.outgoing(pc, &step.kind, fallthrough)?;
 
             let (writes, reads, arguments) = step.kind.register_accesses();
-            let inputs = reads.into_iter().flatten().chain(arguments.iter().copied());
+            let inputs = reads
+                .into_iter()
+                .flatten()
+                .chain(arguments.iter().copied())
+                .filter(|&register| needs_slot(register));
+            let writes = writes
+                .into_iter()
+                .flatten()
+                .filter(|&register| needs_slot(register));
             let coalescible_source = match step.kind {
                 Operation::Move { src, .. } if !outgoing.contains(src) => Some(src),
                 _ => None,
             };
-            for dst in writes.into_iter().flatten() {
+            for dst in writes.clone() {
                 written.insert(dst);
                 outgoing.remove(dst);
             }
-            for dst in writes.into_iter().flatten() {
+            for dst in writes.clone() {
                 // A store cannot overwrite anything still live after it.
                 // Keep the two destinations and all operands separate at dispatch.
                 let mut neighbors = outgoing;
-                for src in inputs.clone().chain(writes.into_iter().flatten()) {
+                for src in inputs.clone().chain(writes.clone()) {
                     // A Move reads before writing. If the old source is
                     // dead on every successor, its storage can become the
                     // destination's without corrupting a live value.
@@ -365,8 +387,11 @@ impl TemporaryLayout {
             // Every argument is live at dispatch, even when evaluated in
             // separate short-circuit arms within its own subexpression.
             for (index, &left) in arguments.iter().enumerate() {
+                if !needs_slot(left) {
+                    continue;
+                }
                 for &right in &arguments[index + 1..] {
-                    if left != right {
+                    if left != right && needs_slot(right) {
                         conflicts[left].insert(right);
                         conflicts[right].insert(left);
                     }
@@ -397,7 +422,7 @@ impl TemporaryLayout {
         }
         Ok(Self {
             slots,
-            local_lanes: Vec::new(),
+            local_lanes,
             count,
             r11: None,
             r9: None,
@@ -624,6 +649,42 @@ mod tests {
         let layout = plan(&ir).unwrap();
         assert_eq!(layout.borrowed_local(2), None);
         assert!(layout.home(2).is_ok());
+    }
+
+    #[test]
+    fn conditional_index_lanes_borrow_in_call_free_expressions() {
+        let source = "pure funcra entry(mode: integer, index: integer) -> integer {
+            bind values = [array: 11, 23, 37, 51];
+            return if mode > 0 { values[index] } else { index };
+        }";
+        let resolved = crate::compile(source).unwrap();
+        let program = ScalarProgramIr::lower_bounded_integer_function(&resolved, 16).unwrap();
+        let ir = program
+            .operations()
+            .iter()
+            .find_map(|step| match &step.kind {
+                ProgramOp::Return { value } => Some(value.clone()),
+                _ => None,
+            })
+            .expect("compiled return expression");
+        assert!(ir
+            .steps
+            .iter()
+            .any(|step| matches!(step.kind, Operation::Branch { .. })));
+        let layout = plan(&ir).unwrap();
+        let elements = ir
+            .steps
+            .iter()
+            .find_map(|step| match &step.kind {
+                Operation::Index { elements, .. } => Some(elements),
+                _ => None,
+            })
+            .expect("conditional array access lowers to Index");
+        assert_eq!(elements.len(), 4);
+        assert!(elements.iter().all(|&element| {
+            layout.borrowed_local(element).is_some() && layout.home(element).is_err()
+        }));
+        assert!(layout.home(ir.root).is_ok());
     }
 
     #[test]
