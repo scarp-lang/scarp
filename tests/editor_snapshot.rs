@@ -256,3 +256,97 @@ fn clone_is_read_only_and_safe_for_separate_host_threads() {
     handle.join().unwrap();
     assert!(editor.ensure_current(&version).is_ok());
 }
+
+#[test]
+fn position_based_references_use_the_current_symbol_after_ids_shift() {
+    let before = "bind wanted=1; print(wanted);";
+    let after = "bind decoy=2;\r\nbind wanted=1;\r\nprint(decoy,wanted);";
+    let old = compile(&[("main.srp", before)]);
+    let current = compile(&[("main.srp", after)]);
+    let old_id = old
+        .index()
+        .symbols()
+        .iter()
+        .find(|s| s.name.as_ref() == "wanted")
+        .unwrap()
+        .id;
+    let editor = EditorSnapshot::new(current.index(), &[8], EditorLimits::default()).unwrap();
+    assert_eq!(
+        editor.symbols().symbol(old_id).unwrap().name.as_ref(),
+        "decoy"
+    );
+
+    // The host looks up the edited file's symbol by cursor, without reusing
+    // the numeric ID assigned by the old index.
+    let position = P::new(1, 5);
+    let references: Vec<_> = editor
+        .find_references_at(&[8], 0, position)
+        .unwrap()
+        .unwrap()
+        .collect();
+    assert_eq!(references.len(), 1);
+    let loc = references[0].location;
+    assert_eq!(&after[loc.span.start..loc.span.end], "wanted");
+    assert_eq!(editor.utf16_range(&[8], loc).unwrap().start, P::new(2, 12));
+    assert!(editor
+        .find_references_at(&[8], 0, P::new(1, 4))
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        editor.find_references_at(&[7], 0, position).err(),
+        Some(EditorQueryError::StaleVersion {
+            source: 0,
+            indexed: 8,
+            current: 7
+        }),
+    );
+}
+
+#[test]
+fn position_based_reference_requests_distinguish_empty_results_and_malformed_queries() {
+    let main = "import \"lib.srp\" as l;\r\nprint(\"\u{1f680}\", l.answer);\n";
+    let lib = "pub bind answer=42;\r\nbind unused=1;";
+    let compiled = compile(&[("main.srp", main), ("lib.srp", lib)]);
+    let versions = [3, 19];
+    let editor = EditorSnapshot::new(compiled.index(), &versions, EditorLimits::default()).unwrap();
+    let use_site = editor
+        .byte_to_utf16(&versions, 0, main.find("answer").unwrap())
+        .unwrap();
+    let selected = editor
+        .find_references_at(&versions, 0, use_site)
+        .unwrap()
+        .unwrap()
+        .next()
+        .unwrap();
+    let definition = editor
+        .goto_definition(&versions, 0, use_site)
+        .unwrap()
+        .unwrap();
+    assert_eq!(definition.location.unwrap().source, 1);
+    assert_eq!(selected.target, definition.id);
+    assert_eq!(selected.location.source, 0);
+    assert_eq!(
+        editor
+            .find_references_at(&versions, 1, P::new(1, 5))
+            .unwrap()
+            .unwrap()
+            .count(),
+        0,
+    );
+    assert_eq!(
+        editor.find_references_at(&versions, 0, P::new(1, 8)).err(),
+        Some(EditorQueryError::InvalidCoordinate), // midpoint of the rocket's surrogate pair
+    );
+    assert_eq!(
+        editor.find_references_at(&versions, 2, P::new(0, 0)).err(),
+        Some(EditorQueryError::UnknownSource),
+    );
+    assert_eq!(
+        editor.find_references_at(&[3, 20], 0, use_site).err(),
+        Some(EditorQueryError::StaleVersion {
+            source: 1,
+            indexed: 19,
+            current: 20
+        }),
+    );
+}
