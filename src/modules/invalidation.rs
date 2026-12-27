@@ -197,7 +197,7 @@ impl InvalidationSnapshot {
         self.identities.get(source).map(String::as_str)
     }
 
-    fn id_for(&self, identity: &str) -> Option<SourceId> {
+    pub(super) fn id_for(&self, identity: &str) -> Option<SourceId> {
         self.identity_order
             .binary_search_by(|&id| self.identities[id].as_str().cmp(identity))
             .ok()
@@ -211,6 +211,15 @@ impl InvalidationSnapshot {
     /// Passing no changes is an assertion from the caller, not a check
     /// that files are unchanged. It never authorizes a compiler cache hit.
     pub fn plan_edits(&self, changed: &[&str]) -> Result<EditImpact, InvalidationError> {
+        self.plan_edit_roots(changed).map(|(impact, _)| impact)
+    }
+
+    /// Return the directly edited source IDs as a second sorted set for
+    /// front-end retention, distinct from the transitive semantic closure.
+    pub(super) fn plan_edit_roots(
+        &self,
+        changed: &[&str],
+    ) -> Result<(EditImpact, Vec<SourceId>), InvalidationError> {
         if changed.len() > self.limits.max_changed_files {
             return Err(InvalidationError::EditLimit);
         }
@@ -233,19 +242,27 @@ impl InvalidationSnapshot {
             match self.id_for(identity) {
                 Some(id) => roots.push(id),
                 None => {
-                    return Ok(EditImpact {
-                        affected: (0..self.file_count()).collect(),
-                        unknown_identity: true,
-                        must_rediscover: true,
-                    });
+                    return Ok((
+                        EditImpact {
+                            affected: (0..self.file_count()).collect(),
+                            unknown_identity: true,
+                            must_rediscover: true,
+                        },
+                        Vec::new(),
+                    ));
                 }
             }
         }
-        Ok(EditImpact {
-            affected: self.closure(roots.iter()),
-            unknown_identity: false,
-            must_rediscover: !changed.is_empty(),
-        })
+        roots.sort_unstable();
+        roots.dedup();
+        Ok((
+            EditImpact {
+                affected: self.closure(roots.iter()),
+                unknown_identity: false,
+                must_rediscover: !changed.is_empty(),
+            },
+            roots,
+        ))
     }
 
     /// Exact source-content, diagnostic metadata and resolved-target comparison

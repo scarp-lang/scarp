@@ -142,12 +142,19 @@ impl SyntaxCache {
     /// without disturbing the FIFO order of other successfully parsed files.
     /// Counters remain lifetime cumulative; this is not secure memory erasure.
     pub fn evict_identity(&mut self, identity: &str) -> usize {
+        self.evict_matching_identity(|candidate| candidate == identity)
+    }
+
+    pub(super) fn evict_matching_identity(
+        &mut self,
+        mut matches: impl FnMut(&str) -> bool,
+    ) -> usize {
         let mut removed = 0usize;
         let mut source_bytes = 0usize;
         let mut identity_bytes = 0usize;
         let mut nodes = 0usize;
         self.entries.retain(|entry| {
-            if entry.identity == identity {
+            if matches(&entry.identity) {
                 removed += 1;
                 source_bytes += entry.source.len();
                 identity_bytes += entry.identity.len();
