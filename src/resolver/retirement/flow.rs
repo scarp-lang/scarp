@@ -1,6 +1,6 @@
 //! Extract reads, definitions, and edge writes from resolved statements.
 
-use super::AnalysisBudget;
+use super::{literal_condition, AnalysisBudget};
 use crate::resolver::{DestructureStep, ResolvedArgument, ResolvedExpression, ResolvedStatement};
 
 #[derive(Debug)]
@@ -86,7 +86,18 @@ impl<'a> Flow<'a> {
             }
             JumpIfFalse { condition, target } => {
                 flow.expression(condition, budget)?;
-                flow.edge(*target, &[]);
+                // Charge the literal probe separately from collecting reads.
+                let (known, inspected) = literal_condition(condition);
+                budget.consume(inspected)?;
+                match known {
+                    Some(true) => flow.edge(next, &[]),
+                    Some(false) => flow.edge(*target, &[]),
+                    None => {
+                        flow.edge(*target, &[]);
+                        flow.edge(next, &[]);
+                    }
+                }
+                return Some(flow);
             }
             Store { slot, value } | Propagate { slot, value, .. } => {
                 flow.expression(value, budget)?;
