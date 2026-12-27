@@ -22,6 +22,17 @@ const EXECUTION_LIMITS: &[&str] = &[
     "--max-input-reads",
 ];
 
+fn execution_limit(arg: &str) -> Option<(&'static str, Option<&str>)> {
+    let (name, value) = arg
+        .split_once('=')
+        .map_or((arg, None), |(name, value)| (name, Some(value)));
+    EXECUTION_LIMITS
+        .iter()
+        .copied()
+        .find(|&flag| flag == name)
+        .map(|flag| (flag, value))
+}
+
 pub(crate) fn is_help(arg: &OsStr) -> bool {
     arg == "--help" || arg == "-h"
 }
@@ -181,14 +192,17 @@ pub(crate) fn diagnostic_format_hint(args: &[OsString]) -> bool {
             if !args.next().is_some_and(|value| input_file_operand(value)) {
                 break;
             }
+        } else if arg.starts_with("--input-file=") {
+            continue;
         } else if arg == "--input-file" {
             if !args.next().is_some_and(|value| input_file_operand(value)) {
                 break;
             }
-        } else if EXECUTION_LIMITS.contains(&arg) {
-            if args
-                .next()
-                .map_or(true, |value| value.to_string_lossy().starts_with("--"))
+        } else if let Some((_, value)) = execution_limit(arg) {
+            if value.is_none()
+                && args
+                    .next()
+                    .map_or(true, |value| value.to_string_lossy().starts_with("--"))
             {
                 break;
             }
@@ -336,23 +350,33 @@ pub(crate) fn invocation(
             cursor += 1;
             continue;
         }
-        if argument == "--input-file" {
+        let input_inline = argument
+            .to_str()
+            .and_then(|arg| arg.strip_prefix("--input-file="));
+        if argument == "--input-file" || input_inline.is_some() {
             if !execution_command(command) {
                 return Err("--input-file is available only for executable programs".into());
             }
             if input_file.is_some() {
                 return Err("--input-file cannot be repeated".into());
             }
-            let path = args
-                .get(cursor + 1)
-                .filter(|path| input_file_operand(path))
-                .ok_or("--input-file requires a path")?;
-            input_file = Some(path.as_os_str());
-            cursor += 2;
+            let (path, advance) = match input_inline {
+                Some(path) if !path.is_empty() => (OsStr::new(path), 1),
+                Some(_) => return Err("--input-file requires a path".into()),
+                None => (
+                    args.get(cursor + 1)
+                        .filter(|path| input_file_operand(path))
+                        .map(OsString::as_os_str)
+                        .ok_or("--input-file requires a path")?,
+                    2,
+                ),
+            };
+            input_file = Some(path);
+            cursor += advance;
             continue;
         }
-        let flag = match argument.to_str() {
-            Some(flag) if EXECUTION_LIMITS.contains(&flag) => flag,
+        let (flag, value_inline) = match argument.to_str().and_then(execution_limit) {
+            Some(limit) => limit,
             _ if argument.to_string_lossy().starts_with('-') => {
                 return Err(unknown_option(command, argument, inspect_modules));
             }
@@ -366,10 +390,15 @@ pub(crate) fn invocation(
                 "execution limit options cannot be repeated: {flag}"
             ));
         }
-        let digits = args
-            .get(cursor + 1)
-            .and_then(|value| value.to_str())
-            .ok_or_else(|| format!("expected a decimal execution limit after {flag}"))?;
+        let (digits, advance) = match value_inline {
+            Some(digits) => (digits, 1),
+            None => (
+                args.get(cursor + 1)
+                    .and_then(|value| value.to_str())
+                    .ok_or_else(|| format!("expected a decimal execution limit after {flag}"))?,
+                2,
+            ),
+        };
         if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(format!(
                 "execution limits must contain decimal digits only: {flag}"
@@ -407,7 +436,7 @@ pub(crate) fn invocation(
             }
         }
         seen.push(flag);
-        cursor += 2;
+        cursor += advance;
     }
     let filename = args.get(cursor).map(OsString::as_os_str);
     if filename.is_some() && cursor + 1 != args.len() {
