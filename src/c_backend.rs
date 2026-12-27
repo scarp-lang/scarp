@@ -19,7 +19,7 @@ pub fn emit_c(source: &str) -> Result<String, Diagnostic> {
 /// Emit an opt-in, freestanding C11 translation unit from a statically
 /// resolved plan. All unsupported forms are rejected before emission.
 pub fn emit_program(program: &ResolvedProgram) -> Result<String, Diagnostic> {
-    let requirements = crate::native_preflight::inspect(program)?;
+    let requirements = crate::native_preflight::inspect_c11(program)?;
     crate::scalar_ir::verify_program(program)?;
     let mut out = format!(
         "/* Scarp freestanding C11 unit. Caller supplies workspace and output. */\n#define SCARP_SLOT_COUNT {}\n#define SCARP_TEMP_COUNT {}\n",
@@ -203,6 +203,21 @@ enum Task {
     Finish(usize),
     Logical(usize),
     Close(usize),
+    ConditionalArm {
+        node: usize,
+        arm: usize,
+    },
+    ConditionalGuard {
+        node: usize,
+        condition: usize,
+        result: usize,
+        next: usize,
+    },
+    ConditionalResult {
+        node: usize,
+        result: usize,
+        next: Option<usize>,
+    },
 }
 fn emit_expression(out: &mut String, id: usize, expression: &ResolvedExpression) {
     writeln!(
@@ -249,6 +264,12 @@ fn emit_expression(out: &mut String, id: usize, expression: &ResolvedExpression)
                     ExpressionKind::Logical { left, .. } => {
                         tasks.push(Task::Logical(index));
                         tasks.push(Task::Visit(*left));
+                    }
+                    ExpressionKind::Conditional { .. } => {
+                        tasks.push(Task::ConditionalArm {
+                            node: index,
+                            arm: 0,
+                        });
                     }
                     _ => unreachable!("unsupported syntax checked before emission"),
                 }
@@ -316,6 +337,63 @@ fn emit_expression(out: &mut String, id: usize, expression: &ResolvedExpression)
                 .unwrap();
                 tasks.push(Task::Close(index));
                 tasks.push(Task::Visit(right));
+            }
+            Task::ConditionalArm { node, arm } => {
+                let ExpressionKind::Conditional {
+                    branches,
+                    otherwise,
+                } = &expression.syntax.nodes()[node].kind
+                else {
+                    unreachable!("conditional arm refers to its enclosing expression");
+                };
+                if let Some(branch) = branches.get(arm) {
+                    tasks.push(Task::ConditionalGuard {
+                        node,
+                        condition: branch.condition,
+                        result: branch.result,
+                        next: arm + 1,
+                    });
+                    tasks.push(Task::Visit(branch.condition));
+                } else {
+                    tasks.push(Task::ConditionalResult {
+                        node,
+                        result: *otherwise,
+                        next: None,
+                    });
+                    tasks.push(Task::Visit(*otherwise));
+                }
+            }
+            Task::ConditionalGuard {
+                node,
+                condition,
+                result,
+                next,
+            } => {
+                // The interpreter charges the reached guard decision in
+                // addition to evaluation of the guard itself.
+                step(out, expression.syntax.nodes()[condition].span);
+                writeln!(
+                    out,
+                    "if(!w->values[{condition}]) goto cond{node}_arm{next};"
+                )
+                .unwrap();
+                tasks.push(Task::ConditionalResult {
+                    node,
+                    result,
+                    next: Some(next),
+                });
+                tasks.push(Task::Visit(result));
+            }
+            Task::ConditionalResult { node, result, next } => {
+                writeln!(out, "w->values[{node}]=w->values[{result}];").unwrap();
+                // Copies and branches are lowering details, not source work.
+                // Flat labels avoid extra C block nesting for long elif chains.
+                if let Some(arm) = next {
+                    writeln!(out, "goto cond{node}_end;\ncond{node}_arm{arm}:;").unwrap();
+                    tasks.push(Task::ConditionalArm { node, arm });
+                } else {
+                    writeln!(out, "cond{node}_end:;").unwrap();
+                }
             }
             Task::Close(index) => {
                 let ExpressionKind::Logical {

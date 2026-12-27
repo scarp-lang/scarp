@@ -464,3 +464,91 @@ fn freestanding_scalar_object_has_no_undefined_symbols_when_requested() {
         assert_eq!(&bytes[..4], b"\x7fELF");
     }
 }
+
+#[test]
+fn scalar_conditional_expressions_match_selected_paths_and_exact_work() {
+    let Some(cc) = compiler() else { return };
+    let sources = [
+        (
+            "print(if true { 42 } elif 1 / 0 == 0 { 0 } else { 1 / 0 });",
+            12,
+        ),
+        (
+            "print(if false { 1 / 0 } elif true { 7 } else { 1 / 0 });",
+            12,
+        ),
+        ("print(if false { 0 } elif false { 1 } else { -5 });", 14),
+        (
+            "var ready = false; ready = if 1 < 2 { not ready } else { false }; print(ready);",
+            19,
+        ),
+        (
+            "print((if true { (if false { 1 / 0 } else { 3 }) } else { 4 }) + 5);",
+            19,
+        ),
+        (
+            "print((if false { true } else { false }) and (1 / 0 == 0));",
+            15,
+        ),
+        (
+            "var total=0; repeat (if true {2} else {1/0}) as i { total += if i==0 {2} else {3}; } print(total);",
+            55,
+        ),
+        (
+            "// नमस्ते 🌍\r\nprint(99); print(if false { 0 } elif 3 / 0 > 0 { 1 } else { 2 });",
+            20,
+        ),
+        (
+            "// नमस्ते 🌍\r\nprint(99); print(if true { 1 << 64 } else { 5 });",
+            16,
+        ),
+    ];
+    let cases = sources
+        .iter()
+        .flat_map(|&(source, max)| {
+            (0..=max).map(move |max_steps| {
+                (
+                    source,
+                    ExecutionLimits {
+                        max_steps,
+                        max_prints: 4,
+                    },
+                )
+            })
+        })
+        .chain([(
+            "print(if 1 / 0 == 0 { 1 } else { 2 });",
+            ExecutionLimits {
+                max_steps: 100,
+                max_prints: 0,
+            },
+        )])
+        .collect::<Vec<_>>();
+    for optimization in ["-O0", "-O2"] {
+        let results = native_batch(&cc, &cases, optimization);
+        assert_eq!(results.len(), cases.len());
+        for ((source, limits), actual) in cases.iter().zip(results) {
+            assert_eq!(
+                actual,
+                reference(source, *limits, 1),
+                "{optimization}, {} steps: {source}",
+                limits.max_steps
+            );
+        }
+    }
+}
+
+#[test]
+fn long_conditional_chains_do_not_need_deep_c_blocks() {
+    let Some(cc) = compiler() else { return };
+    let source = format!(
+        "print(if false {{ 1 / 0 }}{} else {{ 42 }});",
+        " elif false { 1 / 0 }".repeat(220)
+    );
+    let limits = ExecutionLimits::default();
+    let emitted = c_backend::emit_c(&source).unwrap();
+    assert_eq!(emitted, c_backend::emit_c(&source).unwrap());
+    let expected = "0:0:0:34320a";
+    assert_eq!(reference(&source, limits, 1), expected);
+    assert_eq!(native(&cc, &source, limits, "-O2", false, 1), expected);
+}
