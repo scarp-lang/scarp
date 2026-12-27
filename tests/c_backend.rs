@@ -466,89 +466,206 @@ fn freestanding_scalar_object_has_no_undefined_symbols_when_requested() {
 }
 
 #[test]
-fn scalar_conditional_expressions_match_selected_paths_and_exact_work() {
+fn scalar_preflight_enforces_exact_expression_and_utf8_payload_boundaries() {
+    fn rejected_at(source: &str, statement: &str) {
+        assert!(scarp::compile(source).is_ok());
+        let error = c_backend::emit_c(source).unwrap_err();
+        assert_eq!(error.kind, DiagnosticKind::NativeUnsupported);
+        assert_eq!(error.span.start, source.rfind(statement).unwrap());
+    }
+
+    let binary_terms = "+1".repeat(511);
+    let node_limit = format!("print((0{binary_terms}));");
+    let exact = c_backend::emit_c(&node_limit).unwrap();
+    assert!(exact.contains("#define SCARP_TEMP_COUNT 1024\n"));
+
+    let total_limit = node_limit.repeat(16);
+    assert!(c_backend::emit_c(&total_limit).is_ok());
+    rejected_at(&format!("{total_limit}print(0);"), "print(0);");
+
+    // The payload budget is UTF-8 bytes, not scalar characters, array
+    // terminators, or newline bytes written separately by the host.
+    let half = char::from_u32(0xe9).unwrap().to_string().repeat(16_384);
+    let literal = format!(r#"print("{half}");"#);
+    let payload_limit = literal.repeat(2);
+    assert!(c_backend::emit_c(&payload_limit).is_ok());
+    rejected_at(&format!(r#"{payload_limit}print("x");"#), r#"print("x");"#);
+}
+
+#[test]
+fn c11_loop_control_and_lazy_output_match_at_adjacent_work_and_print_limits() {
     let Some(cc) = compiler() else { return };
-    let sources = [
-        (
-            "print(if true { 42 } elif 1 / 0 == 0 { 0 } else { 1 / 0 });",
-            12,
-        ),
-        (
-            "print(if false { 1 / 0 } elif true { 7 } else { 1 / 0 });",
-            12,
-        ),
-        ("print(if false { 0 } elif false { 1 } else { -5 });", 14),
-        (
-            "var ready = false; ready = if 1 < 2 { not ready } else { false }; print(ready);",
-            19,
-        ),
-        (
-            "print((if true { (if false { 1 / 0 } else { 3 }) } else { 4 }) + 5);",
-            19,
-        ),
-        (
-            "print((if false { true } else { false }) and (1 / 0 == 0));",
-            15,
-        ),
-        (
-            "var total=0; repeat (if true {2} else {1/0}) as i { total += if i==0 {2} else {3}; } print(total);",
-            55,
-        ),
-        (
-            "// नमस्ते 🌍\r\nprint(99); print(if false { 0 } elif 3 / 0 > 0 { 1 } else { 2 });",
-            20,
-        ),
-        (
-            "// नमस्ते 🌍\r\nprint(99); print(if true { 1 << 64 } else { 5 });",
-            16,
-        ),
-    ];
-    let cases = sources
-        .iter()
-        .flat_map(|&(source, max)| {
-            (0..=max).map(move |max_steps| {
-                (
-                    source,
-                    ExecutionLimits {
-                        max_steps,
-                        max_prints: 4,
-                    },
-                )
-            })
+    let source = r#"
+        var sum = 0;
+        repeat 4 as i {
+            if i == 1 { continue; }
+            if i == 3 { break; }
+            {
+                var value = 0;
+                if i == 0 { value = 4; }
+                elif i == 2 { value = 7; }
+                else { value = 1 / 0; }
+                sum += value;
+                print((i == 0) or ((i == 2) and (value == 7)));
+            }
+        }
+        print(sum);
+    "#;
+    let limits = |max_steps, max_prints| ExecutionLimits {
+        max_steps,
+        max_prints,
+    };
+    assert_eq!(
+        reference(source, ExecutionLimits::default(), 1),
+        "0:0:0:747275650a747275650a31310a"
+    );
+    let minimum = (0..256)
+        .find(|&steps| reference(source, limits(steps, 3), 1).starts_with("0:"))
+        .expect("bounded fixture completes");
+    assert!(minimum > 2);
+    let cases = [0, 1, 2, 3, 4]
+        .into_iter()
+        .flat_map(|prints| {
+            [
+                0,
+                1,
+                minimum / 2,
+                minimum - 2,
+                minimum - 1,
+                minimum,
+                minimum + 1,
+            ]
+            .into_iter()
+            .map(move |steps| (source, limits(steps, prints)))
         })
-        .chain([(
-            "print(if 1 / 0 == 0 { 1 } else { 2 });",
-            ExecutionLimits {
-                max_steps: 100,
-                max_prints: 0,
-            },
-        )])
         .collect::<Vec<_>>();
     for optimization in ["-O0", "-O2"] {
-        let results = native_batch(&cc, &cases, optimization);
-        assert_eq!(results.len(), cases.len());
-        for ((source, limits), actual) in cases.iter().zip(results) {
+        let actual = native_batch(&cc, &cases, optimization);
+        assert_eq!(actual.len(), cases.len());
+        for ((_, budget), native) in cases.iter().zip(actual) {
             assert_eq!(
-                actual,
-                reference(source, *limits, 1),
-                "{optimization}, {} steps: {source}",
-                limits.max_steps
+                native,
+                reference(source, *budget, 1),
+                "{optimization} {budget:?}"
             );
         }
     }
 }
 
 #[test]
-fn long_conditional_chains_do_not_need_deep_c_blocks() {
+fn c11_host_write_failures_stop_at_the_exact_callback_and_allow_workspace_reuse() {
     let Some(cc) = compiler() else { return };
-    let source = format!(
-        "print(if false {{ 1 / 0 }}{} else {{ 42 }});",
-        " elif false { 1 / 0 }".repeat(220)
+    let source = "print(\"alpha\");\r\nprint(\"β\");\r\nprint(\"omega\");";
+    let starts = ["print(\"alpha\")", "print(\"β\")", "print(\"omega\")"]
+        .map(|needle| source.find(needle).unwrap());
+    let host = r#"
+#include "program.c"
+#include <string.h>
+
+struct capture_state {
+    size_t calls;
+    size_t fail_on;
+    size_t used;
+    uint8_t bytes[32];
+};
+
+static int capture(void *context, const uint8_t *bytes, size_t count) {
+    struct capture_state *state = context;
+    ++state->calls;
+    if (state->calls == state->fail_on || count == 0 ||
+        count > sizeof state->bytes - state->used)
+        return 1;
+    memcpy(state->bytes + state->used, bytes, count);
+    state->used += count;
+    return 0;
+}
+
+int main(void) {
+    static struct scarp_workspace workspace;
+    static const uint8_t output[] = {
+        97,108,112,104,97,10,206,178,10,111,109,101,103,97,10
+    };
+    const size_t prefixes[] = {0, 5, 6, 8, 9, 14};
+    const uint64_t starts[] = {@STARTS@};
+    struct capture_state state = {0};
+    const struct scarp_host host = {&state, capture};
+    size_t failure;
+    uint32_t checked;
+    uint64_t check_start, check_end;
+
+    for (failure = 1; failure <= 6; ++failure) {
+        state = (struct capture_state){0};
+        state.fail_on = failure;
+        if (scarp_run(&workspace, &host, UINT64_C(10000), 3) != SCARP_OUTPUT_ERROR)
+            return 10 + (int)failure;
+        if (state.calls != failure || state.used != prefixes[failure-1])
+            return 20 + (int)failure;
+        if (memcmp(state.bytes, output, state.used) != 0)
+            return 30 + (int)failure;
+        if (workspace.error_start != starts[(failure-1)/2] ||
+            workspace.error_end <= workspace.error_start)
+            return 40 + (int)failure;
+
+        state = (struct capture_state){0};
+        if (scarp_run(&workspace, &host, UINT64_C(10000), 3) != 0)
+            return 50 + (int)failure;
+        if (state.calls != 6 || state.used != sizeof output ||
+            memcmp(state.bytes, output, sizeof output) != 0 ||
+            workspace.error_start != 0 || workspace.error_end != 0)
+            return 60 + (int)failure;
+    }
+
+    state = (struct capture_state){0};
+    checked = scarp_validate(&workspace, UINT64_C(10000), 2);
+    check_start = workspace.error_start;
+    check_end = workspace.error_end;
+    if (checked != 18u || check_start != starts[2] || check_end <= check_start)
+        return 70;
+    if (scarp_run(&workspace, &host, UINT64_C(10000), 2) != checked ||
+        state.calls != 0 || state.used != 0 ||
+        workspace.error_start != check_start || workspace.error_end != check_end)
+        return 71;
+    if (scarp_run(&workspace, 0, UINT64_C(10000), 3) != SCARP_OUTPUT_ERROR ||
+        workspace.error_start != starts[0])
+        return 72;
+    return 0;
+}
+"#
+    .replace(
+        "@STARTS@",
+        &format!("{}, {}, {}", starts[0], starts[1], starts[2]),
     );
-    let limits = ExecutionLimits::default();
-    let emitted = c_backend::emit_c(&source).unwrap();
-    assert_eq!(emitted, c_backend::emit_c(&source).unwrap());
-    let expected = "0:0:0:34320a";
-    assert_eq!(reference(&source, limits, 1), expected);
-    assert_eq!(native(&cc, &source, limits, "-O2", false, 1), expected);
+
+    let directory = Directory::new();
+    fs::write(
+        directory.0.join("program.c"),
+        c_backend::emit_c(source).unwrap(),
+    )
+    .unwrap();
+    fs::write(directory.0.join("host.c"), host).unwrap();
+    for optimization in ["-O0", "-O2"] {
+        let executable = directory.0.join(format!("host{optimization}.exe"));
+        let built = Command::new(&cc)
+            .current_dir(&directory.0)
+            .args([
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                optimization,
+                "host.c",
+                "-o",
+            ])
+            .arg(&executable)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "{}: {}",
+            optimization,
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let result = Command::new(&executable).output().unwrap();
+        assert!(result.status.success(), "{optimization}: {result:?}");
+    }
 }
