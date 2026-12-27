@@ -227,20 +227,49 @@ impl Code {
         self.store_rax(index)
     }
 
-    /// MOV does not change arithmetic flags. Writing EAX zero-extends; C7
-    /// with REX.W sign-extends its immediate. All other values need imm64.
-    fn integer_rax(&mut self, value: i64) -> Result<(), Diagnostic> {
+    /// MOV preserves arithmetic flags. A 32-bit GPR write zero-extends;
+    /// C7 with REX.W sign-extends imm32. Prefer the shorter zero-extending
+    /// encoding for nonnegative values, including values above i32::MAX.
+    fn integer_register(&mut self, register: u8, value: i64) -> Result<(), Diagnostic> {
         if self.compact_function {
             if let Ok(unsigned) = u32::try_from(value) {
-                self.push(&[0xb8])?; // mov eax, imm32
+                if register >= 8 {
+                    self.push(&[0x41])?; // REX.B selects r8d..r15d.
+                }
+                self.push(&[0xb8 + (register & 7)])?;
                 return self.push(&unsigned.to_le_bytes());
             }
             if let Ok(signed) = i32::try_from(value) {
-                self.push(&[0x48, 0xc7, 0xc0])?; // mov rax, sign-extended imm32
+                self.push(&[0x48 | (register >> 3), 0xc7, 0xc0 | (register & 7)])?;
                 return self.push(&signed.to_le_bytes());
             }
         }
-        self.immediate64(0, value as u64)
+        self.immediate64(register, value as u64)
+    }
+
+    fn integer_rax(&mut self, value: i64) -> Result<(), Diagnostic> {
+        self.integer_register(0, value)
+    }
+
+    fn integer_temporary(&mut self, home: TemporaryHome, value: i64) -> Result<(), Diagnostic> {
+        if self.compact_function {
+            match home {
+                TemporaryHome::R11 => return self.integer_register(TEMPORARY_REGISTER, value),
+                TemporaryHome::R9 => return self.integer_register(9, value),
+                TemporaryHome::R8 => return self.integer_register(8, value),
+                TemporaryHome::Stack(slot) => {
+                    // Unlike a 32-bit register write, a 32-bit memory write
+                    // would leave the upper half untouched. Emit a 64-bit
+                    // store using C7 only when its sign extension is exact.
+                    if let Ok(signed) = i32::try_from(value) {
+                        self.stack_operand(0xc7, 0, slot_offset(slot)?)?;
+                        return self.push(&signed.to_le_bytes());
+                    }
+                }
+            }
+        }
+        self.integer_rax(value)?;
+        self.store_temporary(home)
     }
 
     fn immediate64(&mut self, register: u8, value: u64) -> Result<(), Diagnostic> {
@@ -638,8 +667,10 @@ fn expression(
         match step.kind {
             Operation::Work => code.charge_work(step.span)?,
             Operation::Integer { dst, value } => {
-                code.integer_rax(value)?;
-                code.store_temporary(home(dst)?)?;
+                code.integer_temporary(home(dst)?, value)?;
+            }
+            Operation::Boolean { dst, value } if control_flow && code.compact_function => {
+                code.integer_temporary(home(dst)?, u8::from(value).into())?;
             }
             Operation::Boolean { dst, value } if control_flow => {
                 code.push(&[0xb8, u8::from(value), 0, 0, 0])?; // mov eax, imm32
@@ -1633,6 +1664,46 @@ mod encoding_tests {
         let mut code = Code::new(1, false).unwrap();
         code.load_rax(0).unwrap();
         assert_eq!(code.data, [0x48, 0x8b, 0x84, 0x24, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn compact_literals_target_full_width_temporary_homes() {
+        use TemporaryHome::{Stack, R11, R8, R9};
+        let cases: &[(TemporaryHome, i64, &[u8])] = &[
+            (R11, i64::from(u32::MAX), &[0x41, 0xbb, 255, 255, 255, 255]),
+            (R9, i64::from(i32::MIN), &[0x49, 0xc7, 0xc1, 0, 0, 0, 128]),
+            (R8, i64::MIN, &[0x49, 0xb8, 0, 0, 0, 0, 0, 0, 0, 128]),
+            (Stack(0), 0, &[0x48, 0xc7, 0x04, 0x24, 0, 0, 0, 0]),
+            (
+                Stack(15),
+                -1,
+                &[0x48, 0xc7, 0x44, 0x24, 120, 255, 255, 255, 255],
+            ),
+            (
+                Stack(16),
+                i64::from(i32::MAX),
+                &[0x48, 0xc7, 0x84, 0x24, 128, 0, 0, 0, 255, 255, 255, 127],
+            ),
+            (
+                Stack(0),
+                i64::from(u32::MAX),
+                &[0xb8, 255, 255, 255, 255, 0x48, 0x89, 0x04, 0x24],
+            ),
+        ];
+        for &(home, value, expected) in cases {
+            let mut code = Code::new(1, true).unwrap();
+            code.integer_temporary(home, value).unwrap();
+            assert_eq!(code.data, expected, "{home:?} <- {value}");
+        }
+        let mut legacy = Code::new(1, false).unwrap();
+        legacy.integer_temporary(Stack(0), -1).unwrap();
+        assert_eq!(
+            legacy.data,
+            [
+                0x48, 0xb8, 255, 255, 255, 255, 255, 255, 255, 255, 0x48, 0x89, 0x84, 0x24, 0, 0,
+                0, 0
+            ]
+        );
     }
 
     #[test]
