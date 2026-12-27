@@ -139,7 +139,7 @@ impl Shape {
 }
 
 /// Checked structural metadata; private fields prevent invalid host shapes.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug)]
 pub struct TupleType {
     elements: Box<[SourceType]>,
     tuple_depth: usize,
@@ -158,7 +158,7 @@ impl TupleType {
 }
 
 /// Checked type of an immutable, fixed-length array.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug)]
 pub struct ArrayType {
     element: SourceType,
     length: usize,
@@ -198,7 +198,7 @@ impl TensorType {
 
 /// A dynamically sized, immutable list with one exact element type.
 /// The runtime limits visible entries separately from this type descriptor.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug)]
 pub struct ListType {
     element: SourceType,
     shape: Shape,
@@ -211,7 +211,7 @@ impl ListType {
 
 /// Deterministic typed map. Key types are integer, bigint, boolean or string.
 /// Values use the same bounded composite type model as lists and arrays.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug)]
 pub struct MapType {
     key: SourceType,
     value: SourceType,
@@ -225,6 +225,30 @@ impl MapType {
         &self.value
     }
 }
+
+// Shape includes spelling metrics used by diagnostics and resource gates.
+// These caches are not type identity: two aliases of the same declaration
+// can have different display lengths while their nested type IDs agree.
+macro_rules! structural_identity {
+    ($ty:ty, $($field:ident),+ $(,)?) => {
+        impl PartialEq for $ty {
+            fn eq(&self, other: &Self) -> bool {
+                true $(&& self.$field == other.$field)+
+            }
+        }
+        impl Eq for $ty {}
+        impl std::hash::Hash for $ty {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                $(std::hash::Hash::hash(&self.$field, state);)+
+            }
+        }
+    };
+}
+
+structural_identity!(TupleType, elements);
+structural_identity!(ArrayType, element, length);
+structural_identity!(ListType, element);
+structural_identity!(MapType, key, value);
 
 /// Immutable layout owned by one resolved program.
 #[derive(Debug)]
