@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.9-alpha.1 - candidate under validation
+
+- Begin the experimental v0.0.9 compiler series without adding dependencies.
+- Carry forward extracted-package execution and diagnostic verification.
+- Publish only after validating the exact candidate and its package checksums.
+
 ## 0.0.8-alpha.10 - candidate under validation
 
 - Keep the full native-package and schema-1 JSON diagnostic smoke checks

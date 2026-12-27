@@ -204,7 +204,7 @@ def main():
     version = request["version"]
     if not re.fullmatch(r"\d+\.\d+\.\d+-(?:alpha|beta)\.\d+", version):
         raise ValueError("only an explicitly requested alpha or beta version may be published")
-    if version in {"0.0.8-alpha.9", "0.0.8-alpha.10"}:
+    if version in {"0.0.8-alpha.9", "0.0.8-alpha.10", "0.0.9-alpha.1"}:
         raise ValueError(f"Scarp v{version} is manual-only; automated publication is disabled")
     if not publication_window_open(request):
         return

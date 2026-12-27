@@ -231,19 +231,19 @@ class ReleaseAssets(unittest.TestCase):
         return files
 
     def test_current_native_releases_require_exact_git_source(self):
-        for version in ("0.0.8-alpha.6", "0.0.8-alpha.7", "0.0.8-alpha.8", "0.0.8-alpha.9", "0.0.8-alpha.10"):
+        for version in ("0.0.8-alpha.6", "0.0.8-alpha.7", "0.0.8-alpha.8", "0.0.8-alpha.9", "0.0.8-alpha.10", "0.0.9-alpha.1"):
             with self.subTest(version=version):
                 self.assertEqual(verifier.package_coverage_version(version), "0.0.8-alpha.3")
                 with self.assertRaisesRegex(ValueError, "requires the exact Git source directory"):
                     verifier.verify(self.directory, version, COMMIT)
 
     def test_core_release_fixture_uses_archive_member_paths(self):
-        for version in ("0.0.8-alpha.6", "0.0.8-alpha.7", "0.0.8-alpha.8", "0.0.8-alpha.9", "0.0.8-alpha.10"):
+        for version in ("0.0.8-alpha.6", "0.0.8-alpha.7", "0.0.8-alpha.8", "0.0.8-alpha.9", "0.0.8-alpha.10", "0.0.9-alpha.1"):
             with self.subTest(version=version):
                 files = self.core_release_files(version)
                 self.assertIn("examples/bindings.srp", files)
                 self.assertIn(f"docs/releases/v{version}-publication.md", files)
-                if version in {"0.0.8-alpha.8", "0.0.8-alpha.9", "0.0.8-alpha.10"}:
+                if version in {"0.0.8-alpha.8", "0.0.8-alpha.9", "0.0.8-alpha.10", "0.0.9-alpha.1"}:
                     self.assertIn(f"docs/releases/v{version}.md", files)
                     self.assertIn("docs/native-linux-executable.md", files)
                     self.assertIn("examples/native_host_reachable.srp", files)
@@ -291,7 +291,7 @@ class ReleaseAssets(unittest.TestCase):
                     verifier.verify(self.directory, version, commit, source)
 
     def test_alpha9_and_alpha10_require_native_and_diagnostic_members_even_with_valid_checksums(self):
-        for version in ("0.0.8-alpha.9", "0.0.8-alpha.10"):
+        for version in ("0.0.8-alpha.9", "0.0.8-alpha.10", "0.0.9-alpha.1"):
             full = self.core_release_files(version)
             full.update({name: b"fixture" for name in (
                 "LICENSE", "README.md", "CHANGELOG.md", "CONTRIBUTING.md",
@@ -572,7 +572,7 @@ class ReleaseAssets(unittest.TestCase):
         )
         subprocess.run([
             "git", "-C", str(source), "-c", "user.name=Release Fixture",
-            "-c", "user.email=fixture@example.invalid", "commit", "--quiet",
+            "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet",
             "-m", "approved alpha3 public notes",
         ], check=True)
         commit = subprocess.check_output(
@@ -744,7 +744,7 @@ class ReleaseAssets(unittest.TestCase):
             subprocess.run(["git", "-C", str(source), "add", "--", str(publication)], check=True)
             subprocess.run([
                 "git", "-C", str(source), "-c", "user.name=Release Fixture",
-                "-c", "user.email=fixture@example.invalid", "commit", "--quiet",
+                "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet",
                 "-m", "invalid candidate-only publication notes",
             ], check=True)
             commit = subprocess.check_output(
@@ -792,7 +792,7 @@ class ReleaseAssets(unittest.TestCase):
             files[name] = data
         subprocess.run(["git", "-C", str(source), "add", "--", notes, navigation], check=True)
         subprocess.run(["git", "-C", str(source), "-c", "user.name=Release Fixture",
-                        "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "approved alpha6"], check=True)
+                        "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "approved alpha6"], check=True)
         commit = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
         self.build(version=version, commit=commit, extra_files=files)
         self.assertEqual(len(verifier.verify(self.directory, version, commit, source).splitlines()), 3)
@@ -902,7 +902,7 @@ class ReleaseAssets(unittest.TestCase):
         path.parent.mkdir()
         path.write_bytes(data)
         subprocess.run(["git", "-C", str(source), "add", ".github/release-metadata.json"], check=True)
-        subprocess.run(["git", "-C", str(source), "-c", "user.name=Release Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "metadata"], check=True)
+        subprocess.run(["git", "-C", str(source), "-c", "user.name=Release Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "metadata"], check=True)
         commit = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
         files["RELEASE-METADATA.json"] = data
         return source, commit, files
@@ -935,7 +935,7 @@ class ReleaseAssets(unittest.TestCase):
         )
         subprocess.run(
             ["git", "-C", str(source), "-c", "user.name=Release Fixture",
-             "-c", "user.email=fixture@example.invalid", "commit",
+             "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit",
              "--quiet", "-m", "approved alpha4 notes"],
             check=True,
         )
@@ -959,7 +959,7 @@ class ReleaseAssets(unittest.TestCase):
         (source / example).parent.mkdir(parents=True, exist_ok=True)
         (source / example).write_bytes(files[example])
         subprocess.run(["git", "-C", str(source), "add", example], check=True)
-        subprocess.run(["git", "-C", str(source), "-c", "user.name=Release Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "example"], check=True)
+        subprocess.run(["git", "-C", str(source), "-c", "user.name=Release Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "example"], check=True)
         commit = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
         self.build(version="0.0.5-alpha.3", commit=commit, extra_files=files)
         self.assertEqual(len(verifier.verify(self.directory, "0.0.5-alpha.3", commit, source).splitlines()), 3)
@@ -1113,7 +1113,7 @@ class ReleaseAssets(unittest.TestCase):
         subprocess.run(["git", "-C", str(source), "add", "."], check=True)
         subprocess.run([
             "git", "-C", str(source), "-c", "user.name=Release Fixture",
-            "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "fixture",
+            "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "fixture",
         ], check=True)
         commit = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
         return source, commit, files
@@ -1162,7 +1162,7 @@ class ReleaseAssets(unittest.TestCase):
         subprocess.run(["git", "-C", str(source), "add", "docs/floats.md"], check=True)
         subprocess.run([
             "git", "-C", str(source), "-c", "user.name=Release Fixture",
-            "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "float guide",
+            "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "float guide",
         ], check=True)
         commit = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
         self.build(version="0.0.4-alpha.1", commit=commit, extra_files=files)
