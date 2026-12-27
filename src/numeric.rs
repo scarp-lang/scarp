@@ -975,19 +975,53 @@ fn compensated(
 
 fn mean(values: &NumericVector, span: Span) -> Result<f64, Diagnostic> {
     let floats = || values.as_slice().iter().map(|value| value.get());
+    let count = values.len() as f64;
     if let Ok(sum) = compensated(floats().map(Ok), span) {
-        return Ok(sum / values.len() as f64);
+        return Ok(sum / count);
     }
-    // Average terms before summing to retain tiny cancellation residuals that
-    // maximum-magnitude normalization could underflow away.
-    if let Ok(average) = compensated(floats().map(|value| Ok(value / values.len() as f64)), span) {
-        return Ok(average);
+
+    // Divide ordinary terms before summing if the undivided reduction
+    // overflowed. Keep terms whose quotients would be subnormal separate:
+    // rounding each one before addition can erase a representable mean.
+    let small_threshold = count * f64::MIN_POSITIVE;
+    let mut has_small = false;
+    let mut scale = 0.0_f64;
+    let divided = compensated(
+        floats().filter_map(|value| {
+            let magnitude = value.abs();
+            scale = scale.max(magnitude);
+            if magnitude == 0.0 {
+                return None;
+            }
+            if magnitude < small_threshold {
+                has_small = true;
+                return None;
+            }
+            Some(Ok(value / count))
+        }),
+        span,
+    );
+    if let Ok(mut average) = divided {
+        if has_small {
+            // Summing these bounded magnitudes cannot overflow. This pass
+            // and the normalization fallback below are mutually exclusive,
+            // so all paths remain within the kernel's four prepaid scans.
+            let small_sum = compensated(
+                floats()
+                    .filter(|value| value.abs() < small_threshold)
+                    .map(Ok),
+                span,
+            )?;
+            average += small_sum / count;
+        }
+        return Ok(average.clamp(-scale, scale));
     }
-    // Preserve the compensated fast path for cancellation/subnormals, but avoid
-    // overflowing a sum when only its finite mean was requested.
+
+    // The scaled sum can still overflow due to rounding near MAX. Recover
+    // with maximum-magnitude normalization and bound the rescaled result.
     let scale = floats().map(f64::abs).fold(0.0, f64::max);
     let normalized = compensated(floats().map(|value| Ok(value / scale)), span)?;
-    let fraction = (normalized / values.len() as f64).clamp(-1.0, 1.0);
+    let fraction = (normalized / count).clamp(-1.0, 1.0);
     Ok(finite_number(fraction * scale, span)?.get())
 }
 
