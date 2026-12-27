@@ -707,9 +707,20 @@ fn parameter_expectations(
         return Vec::new();
     };
     let function = &resolver.functions[id];
-    let bindings = if !function.type_parameters.is_empty()
-        && (type_arguments.is_some() || expected.is_some())
-    {
+    let mut pending = Vec::with_capacity(arguments.len());
+    for (index, argument) in arguments.iter().enumerate() {
+        let parameter = match &argument.label {
+            Some((label, _)) => function.parameters.iter().find(|p| &p.name == label),
+            None => function.parameters.get(index),
+        };
+        if let Some(parameter) = parameter {
+            pending.push((argument.expression, &parameter.kind, parameter.span));
+        }
+    }
+
+    let bindings = if function.type_parameters.is_empty() {
+        None
+    } else {
         let explicit = type_arguments.as_deref().map_or(&[][..], Vec::as_slice);
         Inference::new(
             function,
@@ -725,21 +736,17 @@ fn parameter_expectations(
             },
             *function_span,
         )
-        .and_then(|inference| inference.contextual_bindings(expected, *function_span))
+        .and_then(|mut inference| {
+            // Preserve existing explicit types and outer result context. A
+            // context-independent argument can fill only a remaining hole.
+            inference.apply_context(expected, *function_span)?;
+            if !inference.explicit {
+                infer_syntax_witnesses(syntax, &pending, resolver, &mut inference)?;
+            }
+            inference.contextual_bindings(None, *function_span)
+        })
         .ok()
-    } else {
-        None
     };
-    let mut pending = Vec::with_capacity(arguments.len());
-    for (index, argument) in arguments.iter().enumerate() {
-        let parameter = match &argument.label {
-            Some((label, _)) => function.parameters.iter().find(|p| &p.name == label),
-            None => function.parameters.get(index),
-        };
-        if let Some(parameter) = parameter {
-            pending.push((argument.expression, &parameter.kind, parameter.span));
-        }
-    }
 
     let mut known = Vec::new();
     // Retain the original left-to-right discovery order while walking the
@@ -769,4 +776,65 @@ fn parameter_expectations(
         }
     }
     known
+}
+
+/// A literal, resolved binding, or fully declared nominal/call result is a
+/// type witness without first specializing another unknown generic call. This
+/// pass supplies context, not validation: the ordinary pass still checks
+/// every argument, constructor payload, condition and constraint bottom-up.
+fn infer_syntax_witnesses(
+    syntax: &Expression,
+    arguments: &[(usize, &SourceType, Span)],
+    resolver: &mut Resolver<'_>,
+    inference: &mut Inference<'_>,
+) -> Result<(), Diagnostic> {
+    let mut pending = arguments.to_vec();
+    let mut cursor = 0;
+    while let Some(&(index, template, span)) = pending.get(cursor) {
+        cursor += 1;
+        if !template.has_parameter() {
+            continue;
+        }
+        let node = &syntax.nodes()[index];
+        let actual = match &node.kind {
+            ExpressionKind::Integer(_) => Some(ValueType::Integer.into()),
+            ExpressionKind::Float(_) => Some(ValueType::Float.into()),
+            ExpressionKind::Decimal(_) => Some(ValueType::Decimal.into()),
+            ExpressionKind::Boolean(_) => Some(ValueType::Boolean.into()),
+            ExpressionKind::String(_) => Some(ValueType::String.into()),
+            ExpressionKind::Name(name) => lookup(&resolver.scopes, name).map(|b| b.kind.clone()),
+            ExpressionKind::Record { name, .. } => resolver
+                .layouts
+                .get(name)
+                .filter(|kind| kind.as_record().is_some())
+                .cloned(),
+            ExpressionKind::Variant(constructor) => {
+                resolver.variant_constructor_type(constructor).ok()
+            }
+            ExpressionKind::UserCall {
+                name,
+                type_arguments: None,
+                ..
+            } => resolver
+                .names
+                .get(name)
+                .map(|&id| &resolver.functions[id])
+                .filter(|function| function.type_parameters.is_empty())
+                .map(|function| function.result.clone()),
+            _ => None,
+        };
+        if let Some(actual) = actual {
+            // A later context-free witness cannot replace an earlier hint.
+            // Inference of actual arguments still diagnoses all conflicts.
+            inference.unify(template, &actual, node.span, true)?;
+        } else {
+            project_context(&node.kind, template, |child, kind| {
+                pending.push((child, kind, span));
+            });
+        }
+        if inference.inferred.iter().all(Option::is_some) {
+            break;
+        }
+    }
+    Ok(())
 }
