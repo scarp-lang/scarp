@@ -118,6 +118,15 @@ but outdated definition. Missing files, malformed coordinates and unknown
 symbol IDs have different errors. `goto_definition` returns `Ok(None)`
 only for a valid source location that does not select a symbol.
 
+For a Find References request at the editor cursor, prefer
+`EditorSnapshot::find_references_at(&current_versions, source, position)`.
+It resolves the symbol and returns its reference iterator from the same
+validated snapshot. `Ok(None)` means the cursor selects no symbol;
+`Ok(Some(iterator))` may contain no references when the symbol is unused.
+The lower-level `find_references` accepts a dense index-local ID and can only
+check its range. After an edit, an in-range number from the old index may
+refer to a different symbol, so do not reuse an ID from a previous snapshot.
+
 The editor owns revision bookkeeping: increment the affected file's revision
 whenever its contents change, and recompile/rebuild the whole snapshot before
 continuing queries. The library cannot detect an edit if the caller reuses a
