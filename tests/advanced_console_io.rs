@@ -486,6 +486,92 @@ fn explicit_interactive_flush_errors_are_source_located() {
     );
 }
 
+#[derive(Default)]
+struct InterruptibleFlush {
+    output: Vec<u8>,
+    interruptions_left: u64,
+    attempts: u64,
+}
+
+impl Write for InterruptibleFlush {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.output.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.attempts += 1;
+        if self.interruptions_left == 0 {
+            Ok(())
+        } else {
+            self.interruptions_left -= 1;
+            Err(io::ErrorKind::Interrupted.into())
+        }
+    }
+}
+
+#[test]
+fn explicit_interactive_flush_retries_without_replaying_published_bytes() {
+    for (source, stdout_selected) in [
+        (r#"write("first"); ewrite("second"); flush_stdout();"#, true),
+        (
+            r#"ewrite("first"); write("second"); flush_stderr();"#,
+            false,
+        ),
+    ] {
+        let mut selected = InterruptibleFlush {
+            interruptions_left: 1,
+            ..Default::default()
+        };
+        let mut other = InterruptibleFlush::default();
+        let (stdout, stderr) = if stdout_selected {
+            (&mut selected, &mut other)
+        } else {
+            (&mut other, &mut selected)
+        };
+        scarp::run_with_interactive_input(source, &mut Cursor::new(b""), stdout, stderr).unwrap();
+        assert_eq!(selected.attempts, 2);
+        assert_eq!(selected.output, b"first");
+        assert_eq!(other.attempts, 0);
+        assert_eq!(other.output, b"second");
+    }
+}
+
+#[test]
+fn repeated_explicit_flush_interruptions_are_bounded_and_source_located() {
+    let source = r#"write("visible"); ewrite("unpublished"); flush_stdout();"#;
+    let mut stdout = InterruptibleFlush {
+        interruptions_left: 100,
+        ..Default::default()
+    };
+    let mut stderr = Vec::new();
+    let failure = diagnostic(
+        scarp::run_with_interactive_input_and_options(
+            source,
+            &mut Cursor::new(b""),
+            &mut stdout,
+            &mut stderr,
+            ExecutionOptions {
+                limits: scarp::ExecutionLimits {
+                    max_steps: 16,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            InputLimits::default(),
+        )
+        .unwrap_err(),
+    );
+    assert_eq!(failure.kind, Kind::ExecutionLimit);
+    assert_eq!(
+        &source[failure.span.start..failure.span.end],
+        "flush_stdout()"
+    );
+    assert!(stdout.attempts > 1 && stdout.attempts <= 17);
+    assert_eq!(stdout.output, b"visible");
+    assert!(stderr.is_empty());
+}
+
 #[test]
 fn flush_calls_share_print_and_capture_budgets() {
     let program = scarp::compile("flush_stdout(); flush_stderr();").unwrap();
