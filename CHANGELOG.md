@@ -3,6 +3,11 @@
 ## 0.0.9-alpha.1 - candidate under validation
 
 - Begin the experimental v0.0.9 compiler series without adding dependencies.
+- Infer context for empty and return-only generic arguments from typed sibling arguments.
+- Report the first malformed UTF-8 byte in direct source inspection.
+- Explain the shortest declaration route to an imported module with `scarp inspect modules --why=ID`.
+- Charge ordered map insertion work before copying values.
+- Reuse frame storage for eligible conditional native index expressions.
 - Carry forward extracted-package execution and diagnostic verification.
 - Publish only after validating the exact candidate and its package checksums.
 
