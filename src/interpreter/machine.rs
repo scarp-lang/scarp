@@ -494,7 +494,19 @@ fn run_plan<'a>(
                                         kept += 1;
                                     }
                                 }
-                                writer.flush().map_err(failure)?;
+                                // Interrupted is retryable, just as for prompt
+                                // flushing. Meter retries without replaying bytes.
+                                loop {
+                                    match writer.flush() {
+                                        Ok(()) => break,
+                                        Err(error)
+                                            if error.kind() == std::io::ErrorKind::Interrupted =>
+                                        {
+                                            budget.charge(1, span)?;
+                                        }
+                                        Err(error) => return Err(failure(error)),
+                                    }
+                                }
                                 events.truncate(kept);
                             } else if capture {
                                 events.push(OutputEvent::flush(target));
