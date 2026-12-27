@@ -114,7 +114,6 @@ class ReleaseDocConsistencyTests(unittest.TestCase):
         version = package_version()
         self.assertEqual(version, PACKAGE_VERSION)
         needles = {
-            "README.md": (f"docs/releases/v{PUBLISHED_VERSION}-validation.md", f"latest published prerelease is\n[{PUBLISHED_VERSION}]"),
             "docs/README.md": (f"**{PUBLISHED_VERSION} prerelease**", f"latest published prerelease is\n[{PUBLISHED_VERSION}]"),
             "docs/compatibility.md": (f"`{PUBLISHED_VERSION}` is **a published GitHub prerelease**", f"latest published prerelease is\n[{PUBLISHED_VERSION}]"),
             "docs/reference/cli.md": (f"v{PUBLISHED_VERSION}",),
@@ -296,11 +295,22 @@ class ReleaseDocConsistencyTests(unittest.TestCase):
                     notes,
                 )
 
+    def test_readme_links_to_prerelease_index_and_distinguishes_main(self):
+        text = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertRegex(
+            text, r"\]\(https://github\.com/scarp-lang/scarp/releases\)"
+        )
+        self.assertNotIn("/releases/latest", text)
+        self.assertIn("scarp exec hello.srp", text)
+        self.assertIn("Alpha software", text)
+        self.assertIn("`main` may be ahead", text)
+        self.assertIn("(CHANGELOG.md)", text)
+
     def test_latest_published_anchor_and_immutable_candidate_snapshot(self):
         version = PUBLISHED_VERSION
         self.assertEqual(PACKAGE_VERSION, package_version())
         for filename in (
-            "README.md", "docs/README.md", "docs/compatibility.md",
+            "docs/README.md", "docs/compatibility.md",
             "docs/reference/cli.md", "docs/releasing.md",
         ):
             with self.subTest(file=filename):
@@ -343,7 +353,7 @@ class ReleaseDocConsistencyTests(unittest.TestCase):
             self.assertNotIn(ALPHA6_SOURCE, (request.get("source_commit"), request.get("resume_commit")))
         self.assert_no_reused_alpha4_authorization()
         for filename in (
-            "README.md", "docs/README.md", "docs/compatibility.md",
+            "docs/README.md", "docs/compatibility.md",
             "docs/reference/cli.md", "docs/development/feature-matrix.md",
             "CHANGELOG.md", "docs/topk-selection.md",
             "docs/temperature-softmax.md",
