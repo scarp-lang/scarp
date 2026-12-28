@@ -128,8 +128,8 @@ fn unsupported_scalar_subject_still_requires_a_variant() {
 }
 
 #[test]
-fn boolean_match_is_not_silently_lowered_to_native_scalar_code() {
+fn boolean_match_is_lowered_to_native_scalar_control_flow() {
     let compiled = scarp::compile("match on true { case true {} case false {} }").unwrap();
-    let err = scarp::c_backend::emit_program(&compiled).unwrap_err();
-    assert_eq!(err.kind, DiagnosticKind::NativeUnsupported);
+    let c = scarp::c_backend::emit_program(&compiled).expect("emit typed boolean dispatch");
+    assert!(c.contains("pc=value?1:2;"));
 }
