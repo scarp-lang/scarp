@@ -43,9 +43,24 @@ impl NativeCase {
         let image = emit(source, budget, 4096).unwrap_or_else(|error| panic!("{name}: {error:?}"));
         let exe = self.0.join(format!("{name}.exe"));
         write(&exe, &image.image).unwrap();
-        Command::new(exe)
-            .status()
-            .unwrap()
+        let mut retries = 0;
+        let status = loop {
+            match Command::new(&exe).status() {
+                // A Linux runner can briefly hold a newly written executable
+                // busy. Retry only ETXTBSY, never a compiler or program failure.
+                Err(error)
+                    if cfg!(target_os = "linux")
+                        && error.raw_os_error() == Some(26)
+                        && retries < 5 =>
+                {
+                    retries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                result => break result,
+            }
+        };
+        status
+            .unwrap_or_else(|error| panic!("{name}: {error}"))
             .code()
             .expect("native executable must exit normally")
     }
