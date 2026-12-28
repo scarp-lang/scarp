@@ -41,11 +41,24 @@ impl Temp {
             .unwrap_or_else(|error| panic!("{case}: native compiler: {error:?}"));
         let exe = self.0.join(format!("{case}.exe"));
         write(&exe, &image.image).unwrap();
-        assert_eq!(
-            Command::new(exe).status().unwrap().code(),
-            Some(0),
-            "{case}"
-        );
+        // Parallel Linux spawns may transiently inherit a writer before
+        // close-on-exec runs. Retry only that launch error, not the exit status.
+        for attempt in 0..=4 {
+            match Command::new(&exe).status() {
+                Ok(status) => {
+                    assert_eq!(status.code(), Some(0), "{case}");
+                    return;
+                }
+                Err(error)
+                    if cfg!(target_os = "linux")
+                        && error.raw_os_error() == Some(26)
+                        && attempt < 4 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("{case}: cannot launch {}: {error}", exe.display()),
+            }
+        }
     }
 }
 

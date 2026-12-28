@@ -195,10 +195,14 @@ fn literal_diagnostic_spans_are_utf8_byte_exact() {
 }
 
 #[test]
-fn native_scalar_backend_rejects_literal_dispatch() {
+fn native_scalar_backend_lowers_integer_but_rejects_text_dispatch() {
     let program = scarp::compile("match on 7 { case 7 {} case _ {} }").unwrap();
+    let c = scarp::c_backend::emit_program(&program).expect("emit integer literal dispatch");
+    assert!(c.contains("if(value==INT64_C(7))"));
+
+    let text = scarp::compile(r#"match on "x" { case "x" {} case _ {} }"#).unwrap();
     assert_eq!(
-        scarp::c_backend::emit_program(&program).unwrap_err().kind,
+        scarp::c_backend::emit_program(&text).unwrap_err().kind,
         DiagnosticKind::NativeUnsupported
     );
 }
