@@ -25,6 +25,10 @@ output path, registry or network action is created here.
 
 - Scalar i64 integers and booleans, with checked arithmetic, bit operations,
   comparison and short-circuit boolean logic.
+- Exact integer and Boolean `match on` statements. The subject is evaluated
+  once per pass, each attempted integer comparison is metered in source
+  order, and only the selected arm runs. Text and tagged variant matching
+  remain outside the C11 scalar subset.
 - `bind` / `var` slots, compound assignments, blocks, `if` / `while`, and
   `repeat COUNT as index` counted loops (one-time count snapshot, zero-based
   immutable index, bounded advancement). `break` / `continue` follow the

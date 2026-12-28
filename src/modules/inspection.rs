@@ -9,6 +9,11 @@ use std::{
     ops::Range,
 };
 
+pub(super) struct ImpactReport {
+    pub waves: Vec<Vec<SourceId>>,
+    pub next_hops: Vec<Option<SourceId>>,
+}
+
 /// A validated import declaration. All spans use the program's source map.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportInfo {
@@ -267,19 +272,44 @@ impl ModuleProgram {
         (processed == impact.len()).then_some(waves)
     }
 
-    pub(super) fn validated_impact_waves(
+    pub(super) fn validated_impact_report(
         &self,
         source: SourceId,
         files: &[(SourceId, usize)],
-    ) -> io::Result<Vec<Vec<SourceId>>> {
+    ) -> io::Result<ImpactReport> {
         if self.module_impact(source).as_deref() != Some(files) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "module impact does not match this source",
             ));
         }
-        self.waves_for_impact(files)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cyclic impact graph"))
+        let waves = self
+            .waves_for_impact(files)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cyclic impact graph"))?;
+        let mut distances = vec![None; self.modules.len()];
+        for &(id, distance) in files {
+            distances[id] = Some(distance);
+        }
+        let mut next_hops = Vec::with_capacity(files.len());
+        for &(id, distance) in files {
+            let next_hop = if let Some(shorter) = distance.checked_sub(1) {
+                // A shortest route always starts with an import one hop closer.
+                // Break ties by source ID, independently of declaration order.
+                let hop = self.inspection.forward[id]
+                    .iter()
+                    .copied()
+                    .filter(|&dependency| distances[dependency] == Some(shorter))
+                    .min()
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "missing impact witness")
+                    })?;
+                Some(hop)
+            } else {
+                None
+            };
+            next_hops.push(next_hop);
+        }
+        Ok(ImpactReport { waves, next_hops })
     }
 
     /// Write an impact report. The input pairs are returned by `module_impact`.
@@ -289,20 +319,24 @@ impl ModuleProgram {
         files: &[(SourceId, usize)],
         out: &mut impl io::Write,
     ) -> io::Result<()> {
-        let waves = self.validated_impact_waves(source, files)?;
+        let report = self.validated_impact_report(source, files)?;
         writeln!(
             out,
             "module impact for [{source}]: {} affected",
             files.len()
         )?;
-        for &(id, distance) in files {
+        for (&(id, distance), next_hop) in files.iter().zip(report.next_hops) {
             let file = self.sources.files.get(id).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "invalid impact source ID")
             })?;
-            writeln!(out, "  [{id}] {:?}: {distance} hops", file.name)?;
+            write!(out, "  [{id}] {:?}: {distance} hops", file.name)?;
+            if let Some(hop) = next_hop {
+                write!(out, " via [{hop}]")?;
+            }
+            writeln!(out)?;
         }
         writeln!(out, "rebuild waves (dependency first):")?;
-        for (index, wave) in waves.iter().enumerate() {
+        for (index, wave) in report.waves.iter().enumerate() {
             write!(out, "  wave {index}:")?;
             for id in wave {
                 write!(out, " [{id}]")?;

@@ -4,7 +4,7 @@
 //! language features fail before any generated artifact is returned.
 
 use crate::{
-    ast::{BinaryOperator, ExpressionKind, LogicalOperator},
+    ast::{BinaryOperator, ExpressionKind, LogicalOperator, MatchLiteral},
     diagnostics::{Diagnostic, Span},
     resolver::{ResolvedArgument, ResolvedExpression, ResolvedProgram, ResolvedStatement},
     value::ValueType,
@@ -31,7 +31,9 @@ pub fn emit_program(program: &ResolvedProgram) -> Result<String, Diagnostic> {
         match &operation.kind {
             ResolvedStatement::Store { value, .. }
             | ResolvedStatement::Update { value, .. }
-            | ResolvedStatement::RepeatInit { count: value, .. } => {
+            | ResolvedStatement::RepeatInit { count: value, .. }
+            | ResolvedStatement::Match { value, .. }
+            | ResolvedStatement::MatchLiteral { value, .. } => {
                 emit_expression(&mut out, index, value)
             }
             ResolvedStatement::JumpIfFalse { condition, .. } => {
@@ -111,6 +113,37 @@ pub fn emit_program(program: &ResolvedProgram) -> Result<String, Diagnostic> {
                     index + 1
                 )
                 .unwrap();
+            }
+            ResolvedStatement::Match { dispatch, .. } => {
+                let [when_false, when_true] = dispatch.as_ref() else {
+                    unreachable!("scalar preflight checked boolean dispatch");
+                };
+                writeln!(
+                    out,
+                    "if(!scarp_e{index}(w,&value)) return 0;\npc=value?{}:{};",
+                    when_true.instruction, when_false.instruction
+                )
+                .unwrap();
+            }
+            ResolvedStatement::MatchLiteral {
+                cases, otherwise, ..
+            } => {
+                writeln!(out, "if(!scarp_e{index}(w,&value)) return 0;").unwrap();
+                for (literal, target) in cases.iter() {
+                    let MatchLiteral::Integer(key) = literal else {
+                        unreachable!("scalar preflight checked integer literal");
+                    };
+                    step(&mut out, operation.span);
+                    // This break leaves the enclosing pc-switch, not the
+                    // execution loop; the selected target runs next.
+                    writeln!(
+                        out,
+                        "if(value=={}) {{ pc={target}; break; }}",
+                        integer(*key)
+                    )
+                    .unwrap();
+                }
+                writeln!(out, "pc={otherwise};").unwrap();
             }
             ResolvedStatement::Jump { target } | ResolvedStatement::LoopControl { target, .. } => {
                 writeln!(out, "pc={target};").unwrap();

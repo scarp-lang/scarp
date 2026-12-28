@@ -1524,7 +1524,7 @@ impl<'a> Resolver<'a> {
         for branch in branches {
             let condition = self.expression(branch.condition)?;
             let condition_span = condition.syntax.nodes()[condition.syntax.root()].span;
-            require_type(&condition.kind, ValueType::Boolean, condition_span)?;
+            require_conditional_guard(&condition.kind, condition_span)?;
             let guard = self.emit(
                 ResolvedStatement::JumpIfFalse {
                     condition,
@@ -2901,9 +2901,8 @@ fn resolve_expression(
                 let first_span = syntax.nodes()[first].span;
                 require_value(kind, first_span)?;
                 for branch in branches {
-                    require_type(
+                    require_conditional_guard(
                         &types[branch.condition],
-                        ValueType::Boolean,
                         syntax.nodes()[branch.condition].span,
                     )?;
                 }
@@ -2915,7 +2914,11 @@ fn resolve_expression(
                 {
                     require_type(&types[result], kind, syntax.nodes()[result].span).map_err(
                         |error| {
-                            error.with_related(first_span, "the first branch has this result type")
+                            error
+                                .with_related(first_span, "the first branch has this result type")
+                                .with_help(
+                                    "give every branch the same result type; for different outcomes, construct cases of one named variant and inspect them with 'match on'",
+                                )
                         },
                     )?;
                 }
@@ -3185,6 +3188,13 @@ fn fixed_type(kind: &SourceType) -> bool {
         .is_some()
 }
 
+fn require_conditional_guard(kind: &SourceType, span: Span) -> Result<(), Diagnostic> {
+    require_type(kind, ValueType::Boolean, span).map_err(|error| {
+        error.with_help(
+            "if and elif need a Boolean guard; use true or false, a comparison, or a Boolean value",
+        )
+    })
+}
 pub(crate) fn require_type(
     found: impl Into<SourceType>,
     expected: impl Into<SourceType>,

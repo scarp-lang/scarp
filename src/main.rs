@@ -40,7 +40,7 @@ Commands:
   project info [--json] [directory]  Display validated project metadata
   launch <directory>               Execute a Scarp project entrypoint
   run [directory|file.srp]          Run a project or legacy source file
-  test [--json|--json=v2] [--list] [--require-tests] [--filter SUBSTRING] [directory]  Project tests
+  test [--json|--json=v2] [--list] [--require-tests] [--filter SUBSTRING] [--shard INDEX/TOTAL] [directory]  Project tests
   bigint add|sub|mul|div|div-wide [options] <left> <right> <new-output>  Calculate with decimal files
   bigint encode|decode [options] <input> <new-output>  Convert a BigInt file
   native-exe <target> ... -o <file>  Emit bounded x86-64 Linux, Windows, UEFI or kernel images
@@ -71,6 +71,7 @@ Examples:
   scarp test --list modern-demo
   scarp test --require-tests modern-demo
   scarp test --filter math modern-demo
+  scarp test --shard 1/2 modern-demo
   scarp launch demo
   scarp verify examples/hello.srp
   scarp inspect tokens examples/hello.srp
@@ -211,7 +212,7 @@ Use scarp verify DIRECTORY and scarp run DIRECTORY afterwards.
 ";
 
 const TEST_HELP: &str =
-    "Usage: scarp test [--json|--json=v2] [--diagnostic-format=json|text] [--list] [--require-tests] [--filter SUBSTRING] [--] [project-directory]
+    "Usage: scarp test [--json|--json=v2] [--diagnostic-format=json|text] [--list] [--require-tests] [--filter SUBSTRING] [--shard INDEX/TOTAL] [--] [project-directory]
 
 Run the immediate tests/*.srp files, or list them without source execution.
 Without a directory argument, use the current project directory.
@@ -224,6 +225,9 @@ and failure phases. Choose at most one JSON flag.
 --require-tests returns exit status 1 when no selected test files are discovered,
 even for --list/--json; the zero-test report remains visible for CI tooling.
 --filter SUBSTRING selects filenames containing a case-sensitive UTF-8 substring.
+--shard INDEX/TOTAL selects one 1-based shard (1 <= INDEX <= TOTAL <= 64).
+After filtering, sharded tests are selected by sorted filename ordinal with
+stride TOTAL; listing and both JSON report versions use the same selection.
 It does not support regex/globs; use 1..128 bytes, no leading dash, separators,
 colon or control characters. An empty selection reports zero tests.
 Files are sorted lexicographically, limited to 64, and checked for symlinks.
@@ -673,6 +677,7 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         let mut list_only = false;
         let mut require_tests = false;
         let mut filter: Option<String> = None;
+        let mut shard = None;
         let mut separator = false;
         let mut directory = None;
         let mut arguments = args.iter().skip(1).peekable();
@@ -748,6 +753,31 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                     return file_usage_error("--filter must be a valid UTF-8 filename substring (1–128 bytes, without separators or control characters)", TEST_HELP, errors, json_diagnostics);
                 };
                 filter = Some(value.to_owned());
+            } else if !separator
+                && (arg == "--shard" || arg.to_str().is_some_and(|arg| arg.starts_with("--shard=")))
+            {
+                if shard.is_some() {
+                    return file_usage_error(
+                        "--shard cannot be repeated",
+                        TEST_HELP,
+                        errors,
+                        json_diagnostics,
+                    );
+                }
+                let value = if arg == "--shard" {
+                    arguments.next().and_then(|value| value.to_str())
+                } else {
+                    arg.to_str().and_then(|arg| arg.strip_prefix("--shard="))
+                };
+                shard = value.and_then(project_tests::Shard::parse);
+                if shard.is_none() {
+                    return file_usage_error(
+                        "--shard requires INDEX/TOTAL with 1 <= INDEX <= TOTAL <= 64",
+                        TEST_HELP,
+                        errors,
+                        json_diagnostics,
+                    );
+                }
             } else if !separator && arg.to_string_lossy().starts_with('-') {
                 if arg.to_string_lossy().starts_with("--json=") {
                     return file_usage_error(
@@ -764,6 +794,7 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                         "--list",
                         "--require-tests",
                         "--filter",
+                        "--shard",
                         "--diagnostic-format",
                     ],
                 );
@@ -787,9 +818,12 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                 version: json,
                 diagnostic_json: json_diagnostics,
             },
-            list_only,
-            require_tests,
-            filter.as_deref(),
+            project_tests::Selection {
+                list_only,
+                require_tests,
+                filter: filter.as_deref(),
+                shard,
+            },
         );
     }
     if args

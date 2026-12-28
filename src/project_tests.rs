@@ -38,6 +38,39 @@ pub fn valid_filter(value: &str) -> bool {
             .any(|ch| ch.is_control() || matches!(ch, '/' | '\\' | ':'))
 }
 
+/// One deterministic, 1-based partition of an already sorted test selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shard {
+    index: usize,
+    total: usize,
+}
+
+impl Shard {
+    pub fn parse(value: &str) -> Option<Self> {
+        fn decimal(value: &str) -> Option<usize> {
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            value.parse().ok()
+        }
+
+        let (index, total) = value.split_once('/')?;
+        let (index, total) = (decimal(index)?, decimal(total)?);
+        (index != 0 && index <= total && total <= MAX_TESTS).then_some(Self { index, total })
+    }
+
+    fn contains(self, ordinal: usize) -> bool {
+        ordinal % self.total == self.index - 1
+    }
+}
+
+pub struct Selection<'a> {
+    pub list_only: bool,
+    pub require_tests: bool,
+    pub filter: Option<&'a str>,
+    pub shard: Option<Shard>,
+}
+
 fn discover(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let test_dir = root.join("tests");
     let metadata = match fs::symlink_metadata(&test_dir) {
@@ -374,10 +407,14 @@ pub fn run(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
     format: ReportFormat,
-    list_only: bool,
-    require_tests: bool,
-    filter: Option<&str>,
+    selection: Selection<'_>,
 ) -> u8 {
+    let Selection {
+        list_only,
+        require_tests,
+        filter,
+        shard,
+    } = selection;
     let ReportFormat {
         version: json,
         diagnostic_json: json_diagnostics,
@@ -403,6 +440,14 @@ pub fn run(
                     .strip_prefix("tests/")
                     .is_some_and(|filename| filename.contains(fragment))
             })
+            .collect(),
+        None => files,
+    };
+    let files: Vec<_> = match shard {
+        Some(shard) => files
+            .into_iter()
+            .enumerate()
+            .filter_map(|(ordinal, case)| shard.contains(ordinal).then_some(case))
             .collect(),
         None => files,
     };

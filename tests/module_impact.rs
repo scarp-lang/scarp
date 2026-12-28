@@ -102,7 +102,7 @@ fn impact_json_is_separate_and_never_contains_source_contents() {
         .unwrap();
     assert_eq!(
         String::from_utf8(json).unwrap(),
-        format!("{{\"schema_version\":1,\"kind\":\"scarp.module-impact\",\"source\":{main},\"affected\":[{{\"source\":{main},\"distance\":0,\"name\":\"main.srp\"}}],\"rebuild_waves\":[[{main}]]}}\n")
+        format!("{{\"schema_version\":1,\"kind\":\"scarp.module-impact\",\"source\":{main},\"affected\":[{{\"source\":{main},\"distance\":0,\"name\":\"main.srp\",\"next_hop\":null}}],\"rebuild_waves\":[[{main}]]}}\n")
     );
 }
 

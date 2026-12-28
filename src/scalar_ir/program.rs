@@ -10,7 +10,7 @@ mod execute;
 
 use super::{aggregates, invalid, IntegerWidth, ScalarExpressionIr};
 use crate::{
-    ast::{BinaryOperator, OutputTarget},
+    ast::{BinaryOperator, MatchLiteral, OutputTarget},
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     native_platform::{NativeIntrinsic, NativeProfile, NativeStatement},
     resolver::{ResolvedArgument, ResolvedCall, ResolvedProgram, ResolvedStatement},
@@ -92,6 +92,11 @@ pub(in crate::scalar_ir) enum ProgramOp {
         condition: ScalarExpressionIr,
         target: usize,
     },
+    Dispatch {
+        subject: ScalarExpressionIr,
+        cases: Vec<(i64, usize)>,
+        otherwise: usize,
+    },
     Jump {
         target: usize,
     },
@@ -115,15 +120,24 @@ pub(in crate::scalar_ir) enum ProgramOp {
 }
 
 impl ProgramOp {
-    fn successors(&self, pc: usize) -> [Option<usize>; 2] {
-        match self {
-            Self::Return { .. } => [None, None],
-            Self::Jump { target } | Self::LoopControl { target, .. } => [Some(*target), None],
-            Self::JumpIfFalse { target, .. } | Self::RepeatGuard { target, .. } => {
-                [Some(pc + 1), Some(*target)]
+    fn successors(&self, pc: usize) -> impl Iterator<Item = usize> + '_ {
+        let (edges, cases): (_, &[(i64, usize)]) = match self {
+            Self::Return { .. } => ([None, None], &[]),
+            Self::Jump { target } | Self::LoopControl { target, .. } => {
+                ([Some(*target), None], &[])
             }
-            _ => [Some(pc + 1), None],
-        }
+            Self::JumpIfFalse { target, .. } | Self::RepeatGuard { target, .. } => {
+                ([Some(pc + 1), Some(*target)], &[])
+            }
+            Self::Dispatch {
+                cases, otherwise, ..
+            } => ([Some(*otherwise), None], cases),
+            _ => ([Some(pc + 1), None], &[]),
+        };
+        edges
+            .into_iter()
+            .flatten()
+            .chain(cases.iter().map(|&(_, target)| target))
     }
 
     pub(super) fn expression(&self) -> Option<&ScalarExpressionIr> {
@@ -135,6 +149,7 @@ impl ProgramOp {
             | Self::JumpIfFalse {
                 condition: value, ..
             }
+            | Self::Dispatch { subject: value, .. }
             | Self::PrintValue { value }
             | Self::Evaluate { value } => Some(value),
             _ => None,
@@ -150,6 +165,7 @@ impl ProgramOp {
             | Self::JumpIfFalse {
                 condition: value, ..
             }
+            | Self::Dispatch { subject: value, .. }
             | Self::PrintValue { value }
             | Self::Evaluate { value } => Some(value),
             _ => None,
@@ -261,6 +277,9 @@ impl ScalarProgramIr {
                 ResolvedStatement::JumpIfFalse { target, .. }
                 | ResolvedStatement::Jump { target }
                     if *target <= len && (bounded || *target > pc) => {}
+                ResolvedStatement::Match { value, .. } if value.kind == ValueType::Boolean => {}
+                ResolvedStatement::MatchLiteral { value, .. }
+                    if value.kind == ValueType::Integer => {}
                 ResolvedStatement::LoopControl { target, .. } if bounded && *target <= len => {}
                 ResolvedStatement::RepeatInit { .. } | ResolvedStatement::RepeatNext { .. }
                     if bounded => {}
@@ -395,6 +414,39 @@ impl ScalarProgramIr {
                     condition: lower_expression(condition)?,
                     target: *target,
                 },
+                ResolvedStatement::Match { value, dispatch }
+                    if value.kind == ValueType::Boolean =>
+                {
+                    let [when_false, when_true] = dispatch.as_ref() else {
+                        return Err(invalid(statement.span));
+                    };
+                    if when_false.payload.is_some() || when_true.payload.is_some() {
+                        return Err(invalid(statement.span));
+                    }
+                    ProgramOp::Dispatch {
+                        subject: lower_expression(value)?,
+                        cases: vec![(0, when_false.instruction)],
+                        otherwise: when_true.instruction,
+                    }
+                }
+                ResolvedStatement::MatchLiteral {
+                    value,
+                    cases,
+                    otherwise,
+                } if value.kind == ValueType::Integer => {
+                    let lowered = cases
+                        .iter()
+                        .map(|(literal, target)| match literal {
+                            MatchLiteral::Integer(key) => Ok((*key, *target)),
+                            MatchLiteral::Text(_) => Err(invalid(statement.span)),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    ProgramOp::Dispatch {
+                        subject: lower_expression(value)?,
+                        cases: lowered,
+                        otherwise: *otherwise,
+                    }
+                }
                 ResolvedStatement::Jump { target } => ProgramOp::Jump { target: *target },
                 ResolvedStatement::LoopControl { target, retire } => ProgramOp::LoopControl {
                     target: *target,
@@ -632,6 +684,7 @@ impl ScalarProgramIr {
                         if *slot >= parameters => {}
                     ProgramOp::JumpIfFalse { target, .. } | ProgramOp::Jump { target }
                         if self.bounded || *target > pc => {}
+                    ProgramOp::Dispatch { .. } => {}
                     ProgramOp::LoopControl { retire, .. }
                         if self.bounded && retire.iter().all(|s| *s >= parameters) => {}
                     ProgramOp::RepeatInit {
@@ -734,6 +787,33 @@ impl ScalarProgramIr {
                     }
                     Some(condition)
                 }
+                ProgramOp::Dispatch {
+                    subject,
+                    cases,
+                    otherwise,
+                } => {
+                    self.check_expression(subject, None, span, call_arities)?;
+                    let valid_subject = match subject.registers[subject.root] {
+                        ValueType::Boolean => matches!(cases.as_slice(), [(0, _)]),
+                        ValueType::Integer => cases.len() <= crate::types::MAX_VARIANT_CASES,
+                        _ => false,
+                    };
+                    if subject.result_width != 1
+                        || !valid_subject
+                        || *otherwise > len
+                        || *otherwise <= pc
+                        || cases
+                            .iter()
+                            .any(|&(_, target)| target <= pc || target > len)
+                        || cases
+                            .iter()
+                            .enumerate()
+                            .any(|(i, &(key, _))| cases[..i].iter().any(|&(seen, _)| key == seen))
+                    {
+                        return Err(invalid(span));
+                    }
+                    Some(subject)
+                }
                 ProgramOp::Jump { target } => {
                     if *target > len {
                         return Err(invalid(span));
@@ -814,6 +894,48 @@ mod tests {
 
     fn function_ir(source: &str) -> ScalarProgramIr {
         ScalarProgramIr::lower_integer_function(&compile(source).unwrap(), 6).unwrap()
+    }
+
+    #[test]
+    fn dispatch_rejects_repeated_keys_bad_fallback_and_backward_arm() {
+        let source =
+            "match on 7 { case 3 { print(3); } case 7 { print(7); } case _ { print(0); } }";
+        for defect in 0..4 {
+            let mut ir = program(source);
+            let len = ir.steps.len();
+            let ProgramOp::Dispatch {
+                cases, otherwise, ..
+            } = &mut ir.steps[0].kind
+            else {
+                panic!("integer match did not lower to dispatch");
+            };
+            match defect {
+                0 => cases[1].0 = cases[0].0,
+                1 => *otherwise = len + 1,
+                2 => cases[0].1 = 0,
+                _ => cases.resize(crate::types::MAX_VARIANT_CASES + 1, (90, 1)),
+            }
+            assert_eq!(
+                ir.verify().unwrap_err().kind,
+                DiagnosticKind::NativeUnsupported
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_checks_initialization_along_every_incoming_edge() {
+        let source = "match on 7 { case 3 { print(3); } case 7 { print(7); } case _ { print(0); } } bind value = 8; print(value);";
+        let mut ir = program(source);
+        let read = ir.steps.len() - 1;
+        let ProgramOp::Dispatch { cases, .. } = &mut ir.steps[0].kind else {
+            panic!("integer match did not lower to dispatch");
+        };
+        // A single non-first comparison edge now bypasses the store.
+        cases[1].1 = read;
+        assert_eq!(
+            ir.verify().unwrap_err().kind,
+            DiagnosticKind::NativeUnsupported
+        );
     }
 
     #[test]

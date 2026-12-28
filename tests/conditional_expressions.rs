@@ -277,6 +277,19 @@ fn imported_functions_and_cached_module_diagnostics_keep_source_spans() {
         let location = error.sources.locate_span(error.diagnostic.span).unwrap();
         assert_eq!(&library[location.span.start..location.span.end], "\"त्रुटि\"");
         assert_eq!(location.start.line, 2);
+        assert_eq!(error.diagnostic.related.len(), 1);
+        let sibling = error
+            .sources
+            .locate_span(error.diagnostic.related[0].span)
+            .unwrap();
+        assert_eq!(sibling.source, location.source);
+        assert_eq!(&library[sibling.span.start..sibling.span.end], "1");
+        assert!(error
+            .diagnostic
+            .help
+            .as_deref()
+            .unwrap()
+            .contains("same result type"));
     }
 }
 
@@ -425,4 +438,53 @@ fn valid_conditional_result_and_non_closing_diagnostics_retain_their_behavior() 
         .message
         .contains("cannot be a conditional result"));
     assert!(diagnostic.related.is_empty());
+}
+
+#[test]
+fn invalid_if_and_elif_guards_explain_the_boolean_requirement() {
+    for source in [
+        "bind value = if true { 1 } elif 42 { 2 } else { 3 };",
+        "if false { print(1); } elif 42 { print(2); }",
+        "bind value = if (if false { 0 } else { 42 }) { 1 } else { 2 };",
+    ] {
+        let error = scarp::compile(source).unwrap_err();
+        assert_eq!(error.kind, Kind::TypeMismatch);
+        assert!(
+            error.message.contains("expected boolean"),
+            "{source}: {error:?}"
+        );
+        let span = selected(source, &error);
+        assert!(
+            span == "42" || span == "(if false { 0 } else { 42 })",
+            "{span:?}"
+        );
+        assert!(error.help.as_deref().unwrap().contains("Boolean guard"));
+        assert!(error.related.is_empty());
+    }
+}
+
+#[test]
+fn conditional_mismatch_locates_both_inferred_generic_results() {
+    let source = r#"
+        pure funcra identify<T>(value: T) -> T { return value; }
+        bind value = if false { identify(1) } else { identify("word") };
+    "#;
+    let error = scarp::compile(source).unwrap_err();
+    assert_eq!(error.kind, Kind::TypeMismatch);
+    assert_eq!(selected(source, &error), "identify(\"word\")");
+    assert!(error.message.contains("expected integer, found string"));
+    assert_eq!(error.related.len(), 1);
+    let first = error.related[0].span;
+    assert_eq!(&source[first.start..first.end], "identify(1)");
+    assert!(error.help.as_deref().unwrap().contains("one named variant"));
+
+    let source = r#"
+        variant Answer { Number(integer), Word(string) }
+        bind answer = if false { new Answer::Number(1) } else { new Answer::Word("word") };
+        match on answer {
+            case Number(value) { print(value); }
+            case Word(value) { print(value); }
+        }
+    "#;
+    assert_eq!(run(source), "word\n");
 }

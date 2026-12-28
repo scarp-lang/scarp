@@ -445,3 +445,156 @@ fn v2_bounded_related_notes_keep_the_entry_import_for_deep_failures() {
     let stderr = String::from_utf8(unrestricted.stderr).unwrap();
     assert_eq!(stderr.matches(anchor).count(), 10, "{stderr}");
 }
+
+#[test]
+fn shard_stride_partitions_filtered_sorted_files_and_controls_execution() {
+    let ws = Workspace::new();
+    let root = project(&ws, "sharded");
+    for (name, source) in [
+        ("math-z", "assert(true);"),
+        ("math-m", "assert(false);"),
+        ("a-other", "assert(false);"),
+        ("math-b", "assert(true);"),
+        ("math-y", "assert(true);"),
+    ] {
+        fs::write(root.join(format!("tests/{name}.srp")), source).unwrap();
+    }
+
+    for (spec, paths) in [("1/2", ["math-b", "math-y"]), ("2/2", ["math-m", "math-z"])] {
+        for version in ["--json", "--json=v2"] {
+            let output = cli(
+                &[
+                    "test", version, "--list", "--filter", "math", "--shard", spec,
+                ],
+                &root,
+            );
+            assert!(output.status.success(), "{output:?}");
+            let report = String::from_utf8(output.stdout).unwrap();
+            let expected = paths.map(|name| format!("\"path\":\"tests/{name}.srp\""));
+            assert!(report.contains("\"discovered\":2"), "{report}");
+            assert_eq!(report.matches("\"path\":\"tests/").count(), 2, "{report}");
+            assert!(
+                report.find(&expected[0]).unwrap() < report.find(&expected[1]).unwrap(),
+                "{report}"
+            );
+        }
+    }
+
+    let passing = cli(
+        &["test", "--json=v2", "--filter", "math", "--shard=1/2"],
+        &root,
+    );
+    let failing = cli(
+        &["test", "--json=v2", "--shard=2/2", "--filter", "math"],
+        &root,
+    );
+    assert!(passing.status.success(), "{passing:?}");
+    assert_eq!(failing.status.code(), Some(1), "{failing:?}");
+    assert!(String::from_utf8(passing.stdout)
+        .unwrap()
+        .contains("\"passed\":2,\"failed\":0"));
+    assert!(String::from_utf8(failing.stdout)
+        .unwrap()
+        .contains("\"passed\":1,\"failed\":1"));
+
+    let unsharded = cli(&["test", "--list", "--json=v2"], &root);
+    let single = cli(&["test", "--list", "--json=v2", "--shard=1/1"], &root);
+    assert_eq!(unsharded.stdout, single.stdout);
+}
+
+#[test]
+fn shard_empty_selection_and_invalid_options_keep_existing_report_contracts() {
+    let ws = Workspace::new();
+    let root = project(&ws, "empty-shard");
+    fs::write(root.join("tests/one.srp"), "assert(true);").unwrap();
+    let empty = cli(&["test", "--list", "--json=v2", "--shard", "64/64"], &root);
+    let required = cli(
+        &[
+            "test",
+            "--list",
+            "--json=v2",
+            "--shard",
+            "64/64",
+            "--require-tests",
+        ],
+        &root,
+    );
+    assert!(empty.status.success(), "{empty:?}");
+    assert_eq!(required.status.code(), Some(1), "{required:?}");
+    assert_eq!(empty.stdout, required.stdout);
+    assert!(empty.stderr.is_empty() && required.stderr.is_empty());
+    assert!(String::from_utf8(empty.stdout)
+        .unwrap()
+        .contains("\"discovered\":0"));
+
+    for spec in [
+        "",
+        "0/2",
+        "2/1",
+        "1/0",
+        "1/65",
+        "1/2/3",
+        "1/ 2",
+        "+1/2",
+        "1/999999999999999999999999",
+    ] {
+        let output = cli(
+            &[
+                "test",
+                "--diagnostic-format=json",
+                &format!("--shard={spec}"),
+            ],
+            &root,
+        );
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{spec}: {output:?}"
+        );
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            message.starts_with('{') && message.contains("INDEX/TOTAL"),
+            "{message}"
+        );
+    }
+    for flags in [&["--shard"][..], &["--shard=1/2", "--shard", "2/2"][..]] {
+        let mut args = vec!["test"];
+        args.extend_from_slice(flags);
+        let output = cli(&args, &root);
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{flags:?}: {output:?}"
+        );
+        assert!(String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("--shard"));
+    }
+}
+
+#[test]
+fn shard_cannot_bypass_full_suite_discovery_limits() {
+    let ws = Workspace::new();
+    let root = project(&ws, "shard-limits");
+    for index in 0..65 {
+        fs::write(
+            root.join(format!("tests/case-{index:02}.srp")),
+            "assert(true);",
+        )
+        .unwrap();
+    }
+    let output = cli(
+        &[
+            "test",
+            "--list",
+            "--json",
+            "--filter",
+            "case-00",
+            "--shard=1/64",
+        ],
+        &root,
+    );
+    assert!(
+        !output.status.success() && output.stdout.is_empty(),
+        "{output:?}"
+    );
+    assert!(String::from_utf8(output.stderr).unwrap().contains("64"));
+}
