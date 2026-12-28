@@ -1,9 +1,9 @@
-error[E0039]: circular import reaches "cycle.srp"
+error[E0039]: circular import reaches "cycle.srp" via "cycle.srp" as "cycle" (2 import edges)
  --> loop.srp:1:8
   |
 1 | import "cycle.srp" as cycle;
   |        ^^^^^^^^^^^
- = note: this import continues the cycle
+ = note: import "loop.srp" as "loop" continues the cycle
  --> cycle.srp:1:8
   |
 1 | import "loop.srp" as loop;

@@ -137,7 +137,7 @@ fn v2_report_keeps_imported_primary_and_related_locations_project_relative() {
         text.contains("\"primary\":{\"path\":\"src/two.srp\""),
         "{text}"
     );
-    assert!(text.contains("\"related\":[{\"message\":\"this import continues the cycle\",\"location\":{\"path\":\"src/one.srp\""), "{text}");
+    assert!(text.contains(r#""related":[{"message":"import \"two.srp\" as \"two\" continues the cycle","location":{"path":"src/one.srp""#), "{text}");
     assert!(
         text.contains(r#"circular import reaches \"src/one.srp\""#),
         "{text}"
