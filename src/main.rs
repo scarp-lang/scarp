@@ -46,7 +46,7 @@ Commands:
   native-exe <target> ... -o <file>  Emit bounded x86-64 Linux, Windows, UEFI or kernel images
   native-object [--json] <target> <mode> ... -o <file>  Emit an experimental relocatable object
   inspect ast <file.srp>           Show the parsed syntax tree (development)
-  inspect modules [--why=ID] [--json] <file.srp|directory>  Inspect statically checked modules
+  inspect modules [--why=ID|--affected=ID] [--json] <file.srp|directory>  Inspect statically checked modules
   explain E####                   Explain a real diagnostic code
   help [command [subcommand]]     Show contextual CLI guidance (also guide)
   guide [command [subcommand]]    Alias for help
@@ -105,7 +105,7 @@ const INSPECT_HELP: &str = "Usage:
   scarp inspect references [--json] <file.srp|project-directory>
   scarp inspect tokens [--] <file.srp>
   scarp inspect ast [--] <file.srp>
-  scarp inspect modules [--why=ID] [--json] [--] <file.srp|project-directory>
+  scarp inspect modules [--why=ID|--affected=ID] [--json] [--] <file.srp|project-directory>
 
 Read-only frontend or module inspection. Tokens only lexes the entry file; AST
 parses it without loading imports, resolving names or executing code. Modules
@@ -148,14 +148,16 @@ only source/parser errors with the existing diagnostic schema.
 ";
 
 const INSPECT_MODULES_HELP: &str =
-    "Usage: scarp inspect modules [--why=ID] [--json] [--] <file.srp|project-directory>
+    "Usage: scarp inspect modules [--why=ID|--affected=ID] [--json] [--] <file.srp|project-directory>
 
 Statically check the source module graph and list real imports, dependencies,
 declarations and typed signatures without executing runtime statements.
 An explicit project directory resolves scarp.project or legacy Scarp.project.
 --why=ID (or --why ID) explains a shortest import route to the inventory source ID.
 Ties use declaration order. With --why, --json emits scarp.import-route v1.
-Without --why, --json emits existing module metadata; --diagnostic-format=json
+--affected=ID lists the changed module and its transitive importers by shortest distance.
+With --affected, --json emits scarp.module-impact v1. The query flags cannot be combined.
+Without a query flag, --json emits module metadata; --diagnostic-format=json
 selects JSON stderr only for actual errors.
 ";
 
@@ -929,6 +931,7 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
         interactive,
         json,
         why,
+        affected,
         json_diagnostics,
         color,
     } = match invocation(&args, inspect_modules) {
@@ -1032,6 +1035,25 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             }
         };
         return if command == "modules" {
+            if let Some(source) = affected {
+                let Some(files) = program.module_impact(source) else {
+                    return file_usage_error(
+                        &format!("no module with source ID {source}; run inspect modules to list source IDs"),
+                        INSPECT_MODULES_HELP,
+                        errors,
+                        json_diagnostics,
+                    );
+                };
+                return write_formatted_output(
+                    if json {
+                        program.write_module_impact_json(source, &files, output)
+                    } else {
+                        program.write_module_impact_text(source, &files, output)
+                    },
+                    errors,
+                    json_diagnostics,
+                );
+            }
             if let Some(target) = why {
                 let Some(route) = program.import_path(0, target) else {
                     return file_usage_error(

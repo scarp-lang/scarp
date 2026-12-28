@@ -53,6 +53,28 @@ impl super::inspection::ImportRoute<'_> {
 }
 
 impl ModuleProgram {
+    /// Write schema v1 impact data without reading or exposing source text.
+    pub fn write_module_impact_json(
+        &self,
+        source: SourceId,
+        files: &[(SourceId, usize)],
+        out: &mut impl io::Write,
+    ) -> io::Result<()> {
+        write!(out, "{{\"schema_version\":1,\"kind\":\"scarp.module-impact\",\"source\":{source},\"affected\":[")?;
+        for (index, &(id, distance)) in files.iter().enumerate() {
+            if index != 0 {
+                out.write_all(b",")?;
+            }
+            let file = self.sources.files.get(id).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid impact source ID")
+            })?;
+            write!(out, "{{\"source\":{id},\"distance\":{distance},\"name\":")?;
+            string(out, &file.name)?;
+            out.write_all(b"}")?;
+        }
+        out.write_all(b"]}\n")
+    }
+
     /// Variants use schema 5 and records use schema 4.
     pub fn inspection_schema_version(&self) -> u32 {
         if self

@@ -188,6 +188,56 @@ impl ModuleProgram {
     pub fn transitive_dependents(&self, source: SourceId) -> Option<Vec<SourceId>> {
         closure(&self.inspection.reverse, source)
     }
+    /// Files that may be affected by a change, including the changed file.
+    ///
+    /// Pairs contain the source ID and the minimum number of import edges
+    /// to that file from an affected importer. Equal distances are ordered by
+    /// source ID. The analysis is conservative: source changes that do not
+    /// alter exported behavior can still appear in this list.
+    pub fn module_impact(&self, source: SourceId) -> Option<Vec<(SourceId, usize)>> {
+        self.modules.get(source)?;
+        let mut distances = vec![None; self.modules.len()];
+        distances[source] = Some(0);
+        let mut work = VecDeque::from([source]);
+        while let Some(id) = work.pop_front() {
+            let next_distance = distances[id].unwrap() + 1;
+            for &importer in &self.inspection.reverse[id] {
+                if distances[importer].is_none() {
+                    distances[importer] = Some(next_distance);
+                    work.push_back(importer);
+                }
+            }
+        }
+        let mut result: Vec<_> = distances
+            .into_iter()
+            .enumerate()
+            .filter_map(|(id, distance)| distance.map(|distance| (id, distance)))
+            .collect();
+        result.sort_unstable_by_key(|&(id, distance)| (distance, id));
+        Some(result)
+    }
+
+    /// Write an impact report. The input pairs are returned by `module_impact`.
+    pub fn write_module_impact_text(
+        &self,
+        source: SourceId,
+        files: &[(SourceId, usize)],
+        out: &mut impl io::Write,
+    ) -> io::Result<()> {
+        writeln!(
+            out,
+            "module impact for [{source}]: {} affected",
+            files.len()
+        )?;
+        for &(id, distance) in files {
+            let file = self.sources.files.get(id).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid impact source ID")
+            })?;
+            writeln!(out, "  [{id}] {:?}: {distance} hops", file.name)?;
+        }
+        Ok(())
+    }
+
     /// Pair original module symbols with borrowed resolved function metadata.
     /// FunctionInfo.name is an internal execution identity; use SymbolInfo.name
     /// for the original declaration name. No defaults/contracts are evaluated.

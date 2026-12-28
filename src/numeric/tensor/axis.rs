@@ -124,6 +124,93 @@ fn charge_work(budget: &mut Budget, units: usize, per_cell: u64) -> Result<(), D
     budget.charge(work, Span::default())
 }
 
+// A finite binary64 is an integer times 2^-1074 and occupies at most
+// 2,098 bits in those units. The axis length is at most u64::MAX, so
+// 34 limbs cover the sum even when every value has the same sign.
+const MEAN_SUM_LIMBS: usize = 34;
+type MeanSum = [u64; MEAN_SUM_LIMBS];
+
+fn add_mean_limb(sum: &mut MeanSum, mut index: usize, mut value: u64) {
+    while value != 0 {
+        let (word, carry) = sum[index].overflowing_add(value);
+        sum[index] = word;
+        value = u64::from(carry);
+        index += 1;
+    }
+}
+
+fn rounded_overflow_mean(values: impl Iterator<Item = f64>, count: u64) -> f64 {
+    let mut positive = [0; MEAN_SUM_LIMBS];
+    let mut negative = [0; MEAN_SUM_LIMBS];
+    const FRACTION_MASK: u64 = (1 << 52) - 1;
+    for value in values {
+        let bits = value.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as usize;
+        let mantissa = (bits & FRACTION_MASK) | (u64::from(exponent != 0) << 52);
+        let shift = exponent.saturating_sub(1);
+        let index = shift / 64;
+        let offset = shift % 64;
+        let sum = if bits >> 63 == 0 {
+            &mut positive
+        } else {
+            &mut negative
+        };
+        add_mean_limb(sum, index, mantissa << offset);
+        if offset != 0 {
+            add_mean_limb(sum, index + 1, mantissa >> (64 - offset));
+        }
+    }
+
+    let negative_sum = negative.iter().rev().cmp(positive.iter().rev()).is_gt();
+    let (mut magnitude, other) = if negative_sum {
+        (negative, positive)
+    } else {
+        (positive, negative)
+    };
+    let mut borrow = false;
+    for (word, rhs) in magnitude.iter_mut().zip(other) {
+        let (diff, rhs_borrow) = word.overflowing_sub(rhs);
+        let (diff, carry_borrow) = diff.overflowing_sub(u64::from(borrow));
+        *word = diff;
+        borrow = rhs_borrow || carry_borrow;
+    }
+    debug_assert!(!borrow);
+
+    // Divide the exact magnitude by the axis length without rounding.
+    let mut remainder = 0_u128;
+    let divisor = u128::from(count);
+    for word in magnitude.iter_mut().rev() {
+        let digit = (remainder << 64) | u128::from(*word);
+        *word = (digit / divisor) as u64;
+        remainder = digit % divisor;
+    }
+    let bit_count = magnitude
+        .iter()
+        .rposition(|&word| word != 0)
+        .map_or(0, |i| i * 64 + (64 - magnitude[i].leading_zeros() as usize));
+    let shift = bit_count.saturating_sub(53);
+    let index = shift / 64;
+    let offset = shift % 64;
+    let mut significand = magnitude[index] >> offset;
+    if offset != 0 {
+        significand |= magnitude[index + 1] << (64 - offset);
+    }
+    let round_up = if shift == 0 {
+        remainder * 2 > divisor || (remainder * 2 == divisor && significand & 1 != 0)
+    } else {
+        let guard_index = (shift - 1) / 64;
+        let guard_mask = 1_u64 << ((shift - 1) % 64);
+        let guard = magnitude[guard_index] & guard_mask != 0;
+        let sticky = remainder != 0
+            || magnitude[guard_index] & (guard_mask - 1) != 0
+            || magnitude[..guard_index].iter().any(|&word| word != 0);
+        guard && (sticky || significand & 1 != 0)
+    };
+    // Carry out of the significand naturally increments the encoded exponent.
+    let encoded = ((shift as u64) << 52) + significand + u64::from(round_up);
+    f64::from_bits(encoded | (u64::from(negative_sum) << 63))
+}
+
 fn stable_mean(
     cells: &[FiniteFloat],
     plan: AxisPlan,
@@ -131,30 +218,16 @@ fn stable_mean(
     budget: &mut Budget,
     span: Span,
 ) -> Result<f64, Diagnostic> {
-    let denominator = plan.extent as f64;
-    let values = || (0..plan.extent).map(|axis| Ok(cells[plan.input_index(group, axis)].get()));
-    if let Ok(sum) = compensated(values(), span) {
-        return Ok(sum / denominator);
+    let values = || (0..plan.extent).map(|axis| cells[plan.input_index(group, axis)].get());
+    if let Ok(sum) = compensated(values().map(Ok), span) {
+        return Ok(sum / plan.extent as f64);
     }
-    charge_work(budget, plan.extent, 2)?;
-    if let Ok(average) = compensated(
-        (0..plan.extent).map(|axis| Ok(cells[plan.input_index(group, axis)].get() / denominator)),
-        span,
-    ) {
-        return Ok(average);
-    }
-    charge_work(budget, plan.extent, 3)?;
-    let scale = (0..plan.extent)
-        .map(|axis| cells[plan.input_index(group, axis)].get().abs())
-        .fold(0.0_f64, f64::max);
-    if scale == 0.0 {
-        return Ok(0.0);
-    }
-    let normalized = compensated(
-        (0..plan.extent).map(|axis| Ok(cells[plan.input_index(group, axis)].get() / scale)),
-        span,
-    )?;
-    finite_number((normalized / denominator).clamp(-1.0, 1.0) * scale, span).map(FiniteFloat::get)
+
+    // Charge for two bounded limb carries per element and the bounded
+    // comparison, subtraction, division and rounding passes per group.
+    charge_work(budget, plan.extent, (2 * MEAN_SUM_LIMBS + 4) as u64)?;
+    charge_work(budget, MEAN_SUM_LIMBS, 6)?;
+    Ok(rounded_overflow_mean(values(), plan.extent as u64))
 }
 
 fn stable_l2_group(

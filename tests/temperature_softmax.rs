@@ -117,6 +117,48 @@ fn overflowed_score_subtraction_is_recovered_after_temperature_scaling() {
 }
 
 #[test]
+fn overflowed_difference_uses_the_exact_scaled_overflow_boundary() {
+    // Both ordinary subtraction and rescaling with rounded intermediates
+    // overflow here, but the exact quotient rounds to the largest finite float.
+    let finite_scores = [-7.815_355_201_255_694e307, 1.664_558_149_044_929_3e308];
+    let finite_temperature = 1.360_684_769_682_81;
+    assert_eq!(
+        numbers(Builtin::LogSoftmaxTemp, &finite_scores, finite_temperature),
+        vec![-f64::MAX, 0.0]
+    );
+
+    // Separately dividing the inputs used to round this true overflow to MAX.
+    let overflow_scores = [-7.278_312_580_476_55e307, 1.701_432_818_016_613e308];
+    let overflow_temperature = 1.351_322_997_765_313_2;
+    let args = values(&overflow_scores, overflow_temperature);
+    assert_eq!(
+        numeric::evaluate(Builtin::LogSoftmaxTemp, &args, 8)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber
+    );
+    assert_eq!(
+        numbers(Builtin::SoftmaxTemp, &overflow_scores, overflow_temperature),
+        vec![0.0, 1.0]
+    );
+}
+
+#[test]
+fn overflowed_difference_keeps_the_smallest_possible_secondary_magnitude() {
+    let midpoint_gap = f64::from_bits((1023 + 970) << 52);
+    let just_above_one = f64::from_bits(1.0_f64.to_bits() + 1);
+    let scores = [-f64::MAX, midpoint_gap];
+    let args = values(&scores, 1.0);
+    assert_eq!(
+        numeric::evaluate(Builtin::LogSoftmaxTemp, &args, 8)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber
+    );
+    assert!(numbers(Builtin::LogSoftmaxTemp, &scores, just_above_one)[0].is_finite());
+}
+
+#[test]
 fn tiny_temperatures_allow_softmax_underflow_but_reject_nonfinite_log_output() {
     let tiny = f64::from_bits(1);
     let args = values(&[0.0, 1.0], tiny);

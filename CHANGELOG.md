@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- Use a concrete conditional sibling as context for generic calls in nested
+  tuples and fixed arrays; keep incompatible branch types a static error.
+- Add `scarp inspect modules --affected=ID` for a deterministic list of
+  transitive importers with shortest hop counts, without running user code.
+- Map valid file-local UTF-8 byte spans back into linked source coordinates.
+- Fold scalar integer identity operations without discarding operand faults
+  or changing execution work charges.
+- Preserve cancellation when a tensor-axis mean needs an overflow fallback
+  and classify temperature-scaled logit overflow at the rounding boundary.
+- Cover nested record opener locations in text and JSON, including CRLF and
+  non-ASCII text on the same line.
+
 ## 0.0.9-alpha.1 - candidate under validation
 
 - Begin the experimental v0.0.9 compiler series without adding dependencies.

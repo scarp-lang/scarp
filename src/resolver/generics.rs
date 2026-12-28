@@ -588,6 +588,37 @@ pub(super) fn call_expectations(
                     pending.push((payload, kind.clone()));
                 }
             }
+            ExpressionKind::Conditional {
+                branches,
+                otherwise,
+            } => {
+                let results = || {
+                    branches
+                        .iter()
+                        .map(|branch| branch.result)
+                        .chain(std::iter::once(*otherwise))
+                };
+                // Only agreement among independently known siblings can hint
+                // at an unresolved branch; this is not a union or coercion.
+                // Outer expectations are enqueued later and take precedence.
+                let mut witness = None;
+                let mut conflict = false;
+                for result in results() {
+                    let Some(kind) = direct_syntax_witness(syntax, result, resolver)
+                        .filter(|kind| !kind.has_parameter())
+                    else {
+                        continue;
+                    };
+                    if witness.as_ref().is_some_and(|previous| previous != &kind) {
+                        conflict = true;
+                        break;
+                    }
+                    witness = Some(kind);
+                }
+                if let Some(kind) = witness.filter(|_| !conflict) {
+                    pending.extend(results().map(|result| (result, kind.clone())));
+                }
+            }
             ExpressionKind::UserCall { .. } => {
                 pending.extend(parameter_expectations(syntax, index, None, resolver));
             }
@@ -852,6 +883,63 @@ fn declared_receiver_type<'a>(
     Some(kind)
 }
 
+fn direct_syntax_witness(
+    syntax: &Expression,
+    index: usize,
+    resolver: &mut Resolver<'_>,
+) -> Option<SourceType> {
+    let node = &syntax.nodes()[index];
+    match &node.kind {
+        ExpressionKind::Integer(_) => Some(ValueType::Integer.into()),
+        ExpressionKind::Float(_) => Some(ValueType::Float.into()),
+        ExpressionKind::Decimal(_) => Some(ValueType::Decimal.into()),
+        ExpressionKind::Boolean(_) => Some(ValueType::Boolean.into()),
+        ExpressionKind::String(_) => Some(ValueType::String.into()),
+        ExpressionKind::Name(name) => lookup(&resolver.scopes, name).map(|b| b.kind.clone()),
+        // The explicit annotations on empty literals are independent
+        // witnesses even though there is no element node to inspect.
+        ExpressionKind::Array {
+            empty_element_type: Some(element),
+            ..
+        } => resolver
+            .annotation(element, node.span)
+            .ok()
+            .and_then(|element| SourceType::array(element, 0)),
+        ExpressionKind::List {
+            empty_element_type: Some(element),
+            ..
+        } => resolver
+            .annotation(element, node.span)
+            .ok()
+            .and_then(SourceType::list),
+        ExpressionKind::Map {
+            empty_types: Some((key, value)),
+            ..
+        } => resolver
+            .annotation(key, node.span)
+            .ok()
+            .zip(resolver.annotation(value, node.span).ok())
+            .and_then(|(key, value)| SourceType::map(key, value)),
+        ExpressionKind::Record { name, .. } => resolver
+            .layouts
+            .get(name)
+            .filter(|kind| kind.as_record().is_some())
+            .cloned(),
+        ExpressionKind::Variant(constructor) => resolver.variant_constructor_type(constructor).ok(),
+        ExpressionKind::UserCall {
+            name,
+            type_arguments: None,
+            ..
+        } => resolver
+            .names
+            .get(name)
+            .map(|&id| &resolver.functions[id])
+            .filter(|function| function.type_parameters.is_empty())
+            .map(|function| function.result.clone()),
+        _ => None,
+    }
+}
+
 /// A literal, resolved binding, or fully declared nominal/call result is a
 /// type witness without first specializing another unknown generic call. This
 /// pass supplies context, not validation: the ordinary pass still checks
@@ -870,57 +958,7 @@ fn infer_syntax_witnesses(
             continue;
         }
         let node = &syntax.nodes()[index];
-        let actual = match &node.kind {
-            ExpressionKind::Integer(_) => Some(ValueType::Integer.into()),
-            ExpressionKind::Float(_) => Some(ValueType::Float.into()),
-            ExpressionKind::Decimal(_) => Some(ValueType::Decimal.into()),
-            ExpressionKind::Boolean(_) => Some(ValueType::Boolean.into()),
-            ExpressionKind::String(_) => Some(ValueType::String.into()),
-            ExpressionKind::Name(name) => lookup(&resolver.scopes, name).map(|b| b.kind.clone()),
-            // The explicit annotations on empty literals are independent
-            // witnesses even though there is no element node to inspect.
-            ExpressionKind::Array {
-                empty_element_type: Some(element),
-                ..
-            } => resolver
-                .annotation(element, node.span)
-                .ok()
-                .and_then(|element| SourceType::array(element, 0)),
-            ExpressionKind::List {
-                empty_element_type: Some(element),
-                ..
-            } => resolver
-                .annotation(element, node.span)
-                .ok()
-                .and_then(SourceType::list),
-            ExpressionKind::Map {
-                empty_types: Some((key, value)),
-                ..
-            } => resolver
-                .annotation(key, node.span)
-                .ok()
-                .zip(resolver.annotation(value, node.span).ok())
-                .and_then(|(key, value)| SourceType::map(key, value)),
-            ExpressionKind::Record { name, .. } => resolver
-                .layouts
-                .get(name)
-                .filter(|kind| kind.as_record().is_some())
-                .cloned(),
-            ExpressionKind::Variant(constructor) => {
-                resolver.variant_constructor_type(constructor).ok()
-            }
-            ExpressionKind::UserCall {
-                name,
-                type_arguments: None,
-                ..
-            } => resolver
-                .names
-                .get(name)
-                .map(|&id| &resolver.functions[id])
-                .filter(|function| function.type_parameters.is_empty())
-                .map(|function| function.result.clone()),
-            _ => None,
-        };
+        let actual = direct_syntax_witness(syntax, index, resolver);
         if let Some(actual) = actual {
             // A later context-free witness cannot replace an earlier hint.
             // Inference of actual arguments still diagnoses all conflicts.
