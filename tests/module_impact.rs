@@ -54,7 +54,7 @@ fn impact_deduplicates_parallel_imports_and_orders_shortest_distances() {
     let core = id(&graph, "core.srp");
     let leaf = id(&graph, "leaf.srp");
 
-    let mut equally_close = vec![left, right, main];
+    let mut equally_close = [left, right, main];
     equally_close.sort_unstable();
     assert_eq!(
         graph.module_impact(core),
@@ -75,6 +75,20 @@ fn impact_deduplicates_parallel_imports_and_orders_shortest_distances() {
     );
     assert_eq!(graph.module_impact(main), Some(vec![(main, 0)]));
     assert_eq!(graph.module_impact(usize::MAX), None);
+    let mut middle_wave = vec![left, right];
+    middle_wave.sort_unstable();
+    // Main imports core directly, so its shortest distance is one. It must
+    // still rebuild after both other imports that also depend on core.
+    assert_eq!(
+        graph.module_rebuild_waves(core),
+        Some(vec![vec![core], middle_wave.clone(), vec![main]])
+    );
+    assert_eq!(
+        graph.module_rebuild_waves(leaf),
+        Some(vec![vec![leaf], vec![core], middle_wave, vec![main]])
+    );
+    assert_eq!(graph.module_rebuild_waves(main), Some(vec![vec![main]]));
+    assert_eq!(graph.module_rebuild_waves(usize::MAX), None);
 }
 
 #[test]
@@ -88,8 +102,25 @@ fn impact_json_is_separate_and_never_contains_source_contents() {
         .unwrap();
     assert_eq!(
         String::from_utf8(json).unwrap(),
-        format!("{{\"schema_version\":1,\"kind\":\"scarp.module-impact\",\"source\":{main},\"affected\":[{{\"source\":{main},\"distance\":0,\"name\":\"main.srp\"}}]}}\n")
+        format!("{{\"schema_version\":1,\"kind\":\"scarp.module-impact\",\"source\":{main},\"affected\":[{{\"source\":{main},\"distance\":0,\"name\":\"main.srp\"}}],\"rebuild_waves\":[[{main}]]}}\n")
     );
+}
+
+#[test]
+fn impact_writers_reject_mismatched_results_before_output() {
+    let graph = fixture();
+    let leaf = id(&graph, "leaf.srp");
+    let wrong = graph.module_impact(0).unwrap();
+    for supplied in [&[][..], wrong.as_slice()] {
+        let mut output = Vec::new();
+        for result in [
+            graph.write_module_impact_text(leaf, supplied, &mut output),
+            graph.write_module_impact_json(leaf, supplied, &mut output),
+        ] {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+        assert!(output.is_empty());
+    }
 }
 
 #[test]
@@ -142,6 +173,7 @@ fn impact_cli_accepts_both_flag_forms_and_preserves_existing_modes() {
     assert!(json.contains("\"kind\":\"scarp.module-impact\""));
     assert!(json.contains("\"source\":1,\"distance\":0"));
     assert!(json.contains("\"source\":0,\"distance\":1"));
+    assert!(json.contains("\"rebuild_waves\":[[1],[0]]"));
 
     let human = cli(&["inspect", "modules", "--affected=0", target]);
     assert!(human.status.success(), "{human:?}");

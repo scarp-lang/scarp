@@ -5,8 +5,9 @@
 - Use a concrete conditional sibling as context for generic calls in nested
   tuples and fixed arrays; keep incompatible branch types a static error.
 - Add `scarp inspect modules --affected=ID` for a deterministic list of
-  transitive importers with shortest hop counts, without running user code.
+  transitive importers, shortest hop counts, and dependency-first build waves.
 - Map valid file-local UTF-8 byte spans back into linked source coordinates.
+- Identify the path and alias at each edge of an import cycle.
 - Fold scalar integer identity operations without discarding operand faults
   or changing execution work charges.
 - Preserve cancellation when a tensor-axis mean needs an overflow fallback

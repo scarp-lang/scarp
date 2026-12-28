@@ -60,6 +60,7 @@ impl ModuleProgram {
         files: &[(SourceId, usize)],
         out: &mut impl io::Write,
     ) -> io::Result<()> {
+        let waves = self.validated_impact_waves(source, files)?;
         write!(out, "{{\"schema_version\":1,\"kind\":\"scarp.module-impact\",\"source\":{source},\"affected\":[")?;
         for (index, &(id, distance)) in files.iter().enumerate() {
             if index != 0 {
@@ -71,6 +72,13 @@ impl ModuleProgram {
             write!(out, "{{\"source\":{id},\"distance\":{distance},\"name\":")?;
             string(out, &file.name)?;
             out.write_all(b"}")?;
+        }
+        out.write_all(b"],\"rebuild_waves\":[")?;
+        for (index, wave) in waves.iter().enumerate() {
+            if index != 0 {
+                out.write_all(b",")?;
+            }
+            ids(out, wave)?;
         }
         out.write_all(b"]}\n")
     }

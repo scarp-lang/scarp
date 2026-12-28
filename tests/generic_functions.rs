@@ -746,3 +746,44 @@ fn conditional_sibling_context_never_accepts_conflicting_types() {
     "#;
     assert_eq!(scarp::compile(source).unwrap_err().kind, Kind::TypeMismatch);
 }
+
+#[test]
+fn conditional_literal_witnesses_infer_nested_shapes_without_intermediate_bindings() {
+    let source = r#"
+        pure funcra vacant<T>() -> list<T> { return [list: <T>]; }
+        bind selected = if true {
+            (vacant(), [array: vacant(), vacant()])
+        } else { (([list: 3, 4], [array: [list: "a"], [list: "b"]])) };
+        bind reversed = if false { [array: [list: 3]] } else { [array: vacant()] };
+        print(list_len(selected[0]), array_len(selected[1]), list_len(selected[1][1]),
+              list_len(reversed[0]));
+    "#;
+    assert_eq!(run(source), "0 2 0 0\n");
+}
+
+#[test]
+fn conditional_literal_witness_requires_every_element_and_exact_shape() {
+    let prelude = "pure funcra vacant<T>() -> list<T> { return [list: <T>]; }";
+    let malformed = format!(
+        "{prelude} bind wrong = if true {{ [array: vacant()] }} else {{ [array: [list: 3], [list: 4]] }};"
+    );
+    // Wrong fixed-array width cannot supply element context to the generic call.
+    assert_eq!(
+        scarp::compile(&malformed).unwrap_err().kind,
+        Kind::GenericArguments
+    );
+    let heterogeneous = format!(
+        "{prelude} bind wrong = if false {{ [array: [list: 3], [list: true]] }} else {{ [array: vacant(), vacant()] }};"
+    );
+    assert_eq!(
+        scarp::compile(&heterogeneous).unwrap_err().kind,
+        Kind::TypeMismatch
+    );
+    let underdetermined = format!(
+        "{prelude} bind wrong = if true {{ [array: vacant()] }} else {{ [array: vacant()] }};"
+    );
+    assert_eq!(
+        scarp::compile(&underdetermined).unwrap_err().kind,
+        Kind::GenericArguments
+    );
+}

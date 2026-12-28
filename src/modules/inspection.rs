@@ -217,6 +217,71 @@ impl ModuleProgram {
         Some(result)
     }
 
+    /// Dependency-first waves of affected modules, with stable source-ID order.
+    ///
+    /// Only dependencies among affected modules constrain the waves: any
+    /// unaffected dependencies are assumed to have been built already.
+    /// Each module appears once. Modules in the same wave have no import edge
+    /// between them, so a build orchestrator may process those in parallel.
+    pub fn module_rebuild_waves(&self, source: SourceId) -> Option<Vec<Vec<SourceId>>> {
+        self.waves_for_impact(&self.module_impact(source)?)
+    }
+
+    fn waves_for_impact(&self, impact: &[(SourceId, usize)]) -> Option<Vec<Vec<SourceId>>> {
+        let mut affected = vec![false; self.modules.len()];
+        for &(id, _) in impact {
+            affected[id] = true;
+        }
+        let mut unfinished = vec![0; self.modules.len()];
+        let mut wave = Vec::new();
+        for &(id, _) in impact {
+            unfinished[id] = self.inspection.forward[id]
+                .iter()
+                .filter(|&&dependency| affected[dependency])
+                .count();
+            if unfinished[id] == 0 {
+                wave.push(id);
+            }
+        }
+        let mut waves = Vec::new();
+        let mut processed = 0;
+        while !wave.is_empty() {
+            wave.sort_unstable();
+            let mut next_wave = Vec::new();
+            for &id in &wave {
+                for &importer in &self.inspection.reverse[id] {
+                    if affected[importer] {
+                        unfinished[importer] -= 1;
+                        if unfinished[importer] == 0 {
+                            next_wave.push(importer);
+                        }
+                    }
+                }
+            }
+            processed += wave.len();
+            waves.push(wave);
+            wave = next_wave;
+        }
+        // Validated module programs are acyclic. Do not return an incomplete
+        // plan if that invariant is broken by a future graph producer.
+        (processed == impact.len()).then_some(waves)
+    }
+
+    pub(super) fn validated_impact_waves(
+        &self,
+        source: SourceId,
+        files: &[(SourceId, usize)],
+    ) -> io::Result<Vec<Vec<SourceId>>> {
+        if self.module_impact(source).as_deref() != Some(files) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "module impact does not match this source",
+            ));
+        }
+        self.waves_for_impact(files)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cyclic impact graph"))
+    }
+
     /// Write an impact report. The input pairs are returned by `module_impact`.
     pub fn write_module_impact_text(
         &self,
@@ -224,6 +289,7 @@ impl ModuleProgram {
         files: &[(SourceId, usize)],
         out: &mut impl io::Write,
     ) -> io::Result<()> {
+        let waves = self.validated_impact_waves(source, files)?;
         writeln!(
             out,
             "module impact for [{source}]: {} affected",
@@ -234,6 +300,14 @@ impl ModuleProgram {
                 io::Error::new(io::ErrorKind::InvalidInput, "invalid impact source ID")
             })?;
             writeln!(out, "  [{id}] {:?}: {distance} hops", file.name)?;
+        }
+        writeln!(out, "rebuild waves (dependency first):")?;
+        for (index, wave) in waves.iter().enumerate() {
+            write!(out, "  wave {index}:")?;
+            for id in wave {
+                write!(out, " [{id}]")?;
+            }
+            writeln!(out)?;
         }
         Ok(())
     }

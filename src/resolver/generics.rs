@@ -604,7 +604,7 @@ pub(super) fn call_expectations(
                 let mut witness = None;
                 let mut conflict = false;
                 for result in results() {
-                    let Some(kind) = direct_syntax_witness(syntax, result, resolver)
+                    let Some(kind) = conditional_result_witness(syntax, result, resolver)
                         .filter(|kind| !kind.has_parameter())
                     else {
                         continue;
@@ -881,6 +881,69 @@ fn declared_receiver_type<'a>(
             .1;
     }
     Some(kind)
+}
+
+/// Read a literal's structural evidence without resolving calls or running
+/// their bodies. A worklist keeps stack usage independent of literal depth.
+/// Return no hint if any member is unknown, heterogeneous, or over a shape limit.
+fn conditional_result_witness(
+    syntax: &Expression,
+    index: usize,
+    resolver: &mut Resolver<'_>,
+) -> Option<SourceType> {
+    enum Work {
+        Visit(usize),
+        Tuple(usize),
+        Array(usize),
+        List(usize),
+    }
+    let mut work = vec![Work::Visit(index)];
+    let mut values = Vec::new();
+    while let Some(item) = work.pop() {
+        match item {
+            Work::Visit(index) => {
+                let (elements, finish) = match &syntax.nodes()[index].kind {
+                    ExpressionKind::Group { expression } => {
+                        work.push(Work::Visit(*expression));
+                        continue;
+                    }
+                    ExpressionKind::Tuple { elements } => (elements, Work::Tuple(elements.len())),
+                    ExpressionKind::Array { elements, .. } if !elements.is_empty() => {
+                        (elements, Work::Array(elements.len()))
+                    }
+                    ExpressionKind::List { elements, .. } if !elements.is_empty() => {
+                        (elements, Work::List(elements.len()))
+                    }
+                    _ => {
+                        values.push(direct_syntax_witness(syntax, index, resolver)?);
+                        continue;
+                    }
+                };
+                work.push(finish);
+                work.extend(elements.iter().rev().copied().map(Work::Visit));
+            }
+            Work::Tuple(count) => {
+                let members = values.split_off(values.len() - count);
+                values.push(SourceType::tuple(members)?);
+            }
+            Work::Array(count) | Work::List(count) => {
+                let start = values.len() - count;
+                let first = &values[start];
+                if !values[start + 1..].iter().all(|member| member == first) {
+                    return None;
+                }
+                let kind = match item {
+                    Work::Array(_) => SourceType::array(first, count),
+                    Work::List(_) => SourceType::list(first),
+                    _ => unreachable!(),
+                }?;
+                values.truncate(start);
+                values.push(kind);
+            }
+        }
+    }
+    debug_assert_eq!(values.len(), 1);
+    values.pop()
 }
 
 fn direct_syntax_witness(
