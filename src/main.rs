@@ -156,7 +156,8 @@ An explicit project directory resolves scarp.project or legacy Scarp.project.
 --why=ID (or --why ID) explains a shortest import route to the inventory source ID.
 Ties use declaration order. With --why, --json emits scarp.import-route v1.
 --affected=ID lists the changed module and its transitive importers by shortest distance.
-With --affected, --json emits scarp.module-impact v1. The query flags cannot be combined.
+The impact report also lists dependency-first rebuild waves. With --affected, --json
+emits scarp.module-impact v1. The query flags cannot be combined.
 Without a query flag, --json emits module metadata; --diagnostic-format=json
 selects JSON stderr only for actual errors.
 ";

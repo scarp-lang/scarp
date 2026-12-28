@@ -200,6 +200,28 @@ impl Code {
         }
     }
 
+    /// Set ZF from the entire verified Boolean home. Both branch polarities
+    /// consume only ZF, so CMP with immediate zero and TEST with itself are
+    /// interchangeable here. In compact functions neither form writes RAX.
+    fn test_temporary_zero(&mut self, home: TemporaryHome) -> Result<(), Diagnostic> {
+        if !self.compact_function {
+            self.load_temporary(home, 0)?;
+            return self.push(&[0x48, 0x85, 0xc0]); // test rax, rax
+        }
+        let register = match home {
+            TemporaryHome::Stack(slot) => {
+                self.stack_operand(0x83, 7, slot_offset(slot)?)?; // cmp qword [rsp+disp], imm8
+                return self.push(&[0]);
+            }
+            TemporaryHome::R8 => 8,
+            TemporaryHome::R9 => 9,
+            TemporaryHome::R11 => TEMPORARY_REGISTER,
+        };
+        let low = register & 7;
+        let rex = 0x48 | ((register >> 3) * 5);
+        self.push(&[rex, 0x85, 0xc0 | (low << 3) | low])
+    }
+
     fn store_temporary(&mut self, home: TemporaryHome) -> Result<(), Diagnostic> {
         match home {
             TemporaryHome::Stack(slot) => self.store_rax(slot),
@@ -790,8 +812,7 @@ fn expression(
                 when_true,
                 target,
             } if control_flow => {
-                code.load_temporary(home(condition)?, 0)?;
-                code.push(&[0x48, 0x85, 0xc0])?; // test rax, rax
+                code.test_temporary_zero(home(condition)?)?;
                 let condition = if when_true {
                     Condition::NotEqual
                 } else {
@@ -1568,6 +1589,35 @@ fn object_with_entry(
 #[cfg(test)]
 mod encoding_tests {
     use super::*;
+
+    #[test]
+    fn compact_branch_zero_tests_cover_every_home_and_stack_displacement_width() {
+        use TemporaryHome::{Stack, R11, R8, R9};
+        let cases: &[(TemporaryHome, &[u8])] = &[
+            (R8, &[0x4d, 0x85, 0xc0]),
+            (R9, &[0x4d, 0x85, 0xc9]),
+            (R11, &[0x4d, 0x85, 0xdb]),
+            (Stack(0), &[0x48, 0x83, 0x3c, 0x24, 0]),
+            (Stack(15), &[0x48, 0x83, 0x7c, 0x24, 120, 0]),
+            (Stack(16), &[0x48, 0x83, 0xbc, 0x24, 128, 0, 0, 0, 0]),
+            (Stack(257), &[0x48, 0x83, 0xbc, 0x24, 8, 8, 0, 0, 0]),
+        ];
+        for &(home, expected) in cases {
+            for (condition, opcode) in [(Condition::Equal, 0x84), (Condition::NotEqual, 0x85)] {
+                let mut code = Code::new(1, true).unwrap();
+                code.test_temporary_zero(home).unwrap();
+                assert_eq!(code.data, expected, "{home:?}");
+                code.near_branch(condition).unwrap();
+                assert_eq!(&code.data[expected.len()..], &[0x0f, opcode, 0, 0, 0, 0]);
+            }
+        }
+        let mut code = Code::new(1, false).unwrap();
+        code.test_temporary_zero(Stack(0)).unwrap();
+        assert_eq!(
+            code.data,
+            &[0x48, 0x8b, 0x84, 0x24, 0, 0, 0, 0, 0x48, 0x85, 0xc0]
+        );
+    }
 
     #[test]
     fn compact_copies_use_the_actual_homes_and_keep_full_displacements() {

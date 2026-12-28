@@ -629,24 +629,34 @@ impl ModuleGraph {
                 .map_err(|e| self.annotate_import_error(&stack, load_error(e, import.span)))?;
             let child = if let Some(&child) = known.get(&identity) {
                 if active[child] {
+                    let cycle_start = stack.iter().position(|&(node, _)| node == child).unwrap();
+                    let cycle_length = stack.len() - cycle_start;
                     let mut error = Diagnostic::new(
                         Kind::ModuleCycle,
                         import.span,
                         format!(
-                            "circular import reaches {:?}",
-                            self.sources.files[child].name
+                            "circular import reaches {:?} via {:?} as {:?} ({cycle_length} import {})",
+                            self.sources.files[child].name,
+                            import.path,
+                            import.alias,
+                            if cycle_length == 1 { "edge" } else { "edges" },
                         ),
                     )
-                    .with_help(
-                        "remove an import edge; mutually recursive functions belong in one module",
-                    );
-                    let cycle_start = stack.iter().position(|&(node, _)| node == child).unwrap();
+                    .with_help(if cycle_length == 1 {
+                        "remove the self-import; declarations in the same module need no import"
+                    } else {
+                        "remove an import edge; mutually recursive functions belong in one module"
+                    });
                     // The closing edge is primary. Related spans are only the
                     // remaining actual edges in this cycle, not its prefix.
                     for &(node, next) in &stack[cycle_start..stack.len() - 1] {
+                        let edge = &self.modules[node].imports[next - 1];
                         error = error.with_related(
-                            self.modules[node].imports[next - 1].span,
-                            "this import continues the cycle",
+                            edge.span,
+                            format!(
+                                "import {:?} as {:?} continues the cycle",
+                                edge.path, edge.alias
+                            ),
                         );
                     }
                     return Err(error);
