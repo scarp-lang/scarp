@@ -391,6 +391,9 @@ mod tests {
             "(true or ((1 / 0) == 0)) and (x < 10)",
             "(false and ((1 / 0) == 0)) or (x < 10)",
             "if true { 1 / 0 } else { 42 }",
+            "(((x * 1) + 0) & -1) >>> 0",
+            "(x / 0) + 0",
+            "((x + 1) * 1) << 0",
         ] {
             let source = format!("// चयन\r\nbind x = 0; print({expression});");
             let ir = ScalarProgramIr::lower(&compile(&source).unwrap()).unwrap();
@@ -404,7 +407,7 @@ mod tests {
                 .unwrap();
             let optimized = original.optimize_verified(None).unwrap();
             assert!(optimized.steps.len() < original.steps.len());
-            for input in [-1, 0, 7] {
+            for input in [i64::MIN, -1, 0, 7, i64::MAX] {
                 let storage = [Value::Integer(input)];
                 for max_work in 0..=40 {
                     let evaluate = |ir: &ScalarExpressionIr| {

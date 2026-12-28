@@ -114,7 +114,7 @@ fn unknown_option(command: &OsStr, argument: &OsStr, inspect_modules: bool) -> S
     if command == "modules" {
         candidates.push("--json");
         if inspect_modules {
-            candidates.push("--why");
+            candidates.extend(["--why", "--affected"]);
         }
     }
     if execution_command(command) {
@@ -184,11 +184,11 @@ pub(crate) fn diagnostic_format_hint(args: &[OsString]) -> bool {
             }
         } else if arg.starts_with("--color=")
             || arg.starts_with("--input-file=")
-            || (inspect_modules && arg.starts_with("--why="))
+            || (inspect_modules && (arg.starts_with("--why=") || arg.starts_with("--affected=")))
             || matches!(arg, "--no-color" | "--interactive" | "--json")
         {
             continue;
-        } else if inspect_modules && arg == "--why" {
+        } else if inspect_modules && matches!(arg, "--why" | "--affected") {
             if !args.next().is_some_and(|value| input_file_operand(value)) {
                 break;
             }
@@ -220,6 +220,7 @@ pub(crate) struct Invocation<'a> {
     pub interactive: bool,
     pub json: bool,
     pub why: Option<usize>,
+    pub affected: Option<usize>,
     pub json_diagnostics: bool,
     pub color: ColorPolicy,
 }
@@ -238,6 +239,7 @@ pub(crate) fn invocation(
     let mut literal = false;
     let mut json = false;
     let mut why = None;
+    let mut affected = None;
     let mut format = None;
     let mut color = None;
     while let Some(argument) = args.get(cursor) {
@@ -301,6 +303,35 @@ pub(crate) fn invocation(
             .is_some_and(|arg| arg.starts_with("--no-color="))
         {
             return Err("--no-color does not take a value".into());
+        }
+        let affected_inline = argument
+            .to_str()
+            .and_then(|arg| arg.strip_prefix("--affected="));
+        if argument == "--affected" || affected_inline.is_some() {
+            if !inspect_modules {
+                return Err("--affected is only available for inspect modules".into());
+            }
+            if affected.is_some() {
+                return Err("--affected cannot be repeated".into());
+            }
+            let (id, advance) = match affected_inline {
+                Some(id) => (id, 1),
+                None => (
+                    args.get(cursor + 1)
+                        .and_then(|id| id.to_str())
+                        .ok_or("--affected requires a decimal source ID")?,
+                    2,
+                ),
+            };
+            if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err("--affected requires a decimal source ID".into());
+            }
+            affected = Some(
+                id.parse()
+                    .map_err(|_| "--affected source ID exceeds the supported range")?,
+            );
+            cursor += advance;
+            continue;
         }
         let why_inline = argument.to_str().and_then(|arg| arg.strip_prefix("--why="));
         if argument == "--why" || why_inline.is_some() {
@@ -436,6 +467,9 @@ pub(crate) fn invocation(
         seen.push(flag);
         cursor += advance;
     }
+    if why.is_some() && affected.is_some() {
+        return Err("--why and --affected cannot be combined".into());
+    }
     let filename = args.get(cursor).map(OsString::as_os_str);
     if filename.is_some() && cursor + 1 != args.len() {
         let message = if !literal && args[cursor + 1].to_string_lossy().starts_with('-') {
@@ -454,6 +488,7 @@ pub(crate) fn invocation(
         interactive: interactive || command == "exec",
         json,
         why,
+        affected,
         json_diagnostics: format.unwrap_or(false),
         color: color.unwrap_or(ColorPolicy::Auto),
     })

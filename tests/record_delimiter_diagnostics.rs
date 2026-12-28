@@ -125,3 +125,51 @@ fn field_interior_diagnostics_and_valid_forms_are_unchanged() {
     assert!(valid.status.success(), "{valid:?}");
     assert!(valid.stderr.is_empty() && !valid.stdout.is_empty());
 }
+
+#[test]
+fn nested_record_diagnostic_uses_innermost_opener_and_scalar_column() {
+    let fixture = Fixture::new();
+    // Distinguish bytes from scalar columns on the very line with both openers.
+    let line = "bind a = new Outer { name: \"\u{732b}\", inner: new Inner { x: 1 ]";
+    let source = format!("// nested record\r\n{line}");
+    let open = source.rfind('{').unwrap();
+    let bad = source.rfind(']').unwrap();
+    let column = line[..line.rfind('{').unwrap()].chars().count() + 1;
+    let json = stderr(fixture.run(&source, true));
+    assert!(
+        json.contains(&format!(",\"span\":[{bad},{}],", bad + 1)),
+        "{json}"
+    );
+    let related = json.split_once("\"related\":[").unwrap().1;
+    assert!(
+        related.starts_with("{\"message\":\"this opens the record literal\""),
+        "{json}"
+    );
+    assert!(
+        related.contains(&format!(
+            ",\"span\":[{open},{}],\"start\":{{\"line\":2,\"column\":{column}}}",
+            open + 1
+        )),
+        "{json}"
+    );
+    let text = stderr(fixture.run(&source, false));
+    assert!(text.contains("expected '}', found ]"), "{text}");
+    assert_eq!(text.matches("this opens the record literal").count(), 1);
+}
+
+#[test]
+fn valid_nested_records_do_not_attach_spurious_closer_diagnostics() {
+    let fixture = Fixture::new();
+    for source in [
+        "bind a = new Outer { inner: new Inner {} };",
+        "bind a = new Outer { inner: new Inner { x: 1, }, };",
+        "bind a = new Outer { inner: new Inner { x: 1 }, name: \"\u{732b}\" };",
+    ] {
+        for json in [false, true] {
+            let output = fixture.run(source, json);
+            assert!(output.status.success(), "{source}: {output:?}");
+            assert!(output.stderr.is_empty(), "{source}: {output:?}");
+            assert!(!output.stdout.is_empty(), "{source}: {output:?}");
+        }
+    }
+}

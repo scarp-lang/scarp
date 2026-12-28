@@ -19,11 +19,12 @@ pure funcra weighted(a: integer, b: integer, c: integer, d: integer,
 }
 pure funcra through(flag: integer, high: integer, low: integer) -> integer {
     bind initialized = if flag != 0 { high } else { low };
+    bind forwarded = (((initialized + 0) * 1) & -1) >>> 0;
     bind weighted_value = weighted(1, 2, 3, 4, 5, 6);
-    return if initialized == high {
+    return if forwarded == high {
         weighted_value
     } else {
-        if initialized == low { weighted_value - 29 } else { 0 }
+        if forwarded == low { weighted_value - 29 } else { 0 }
     };
 }
 ";

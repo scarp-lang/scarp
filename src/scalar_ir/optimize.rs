@@ -1,7 +1,7 @@
 //! Constant propagation and dead definitions in verified native expressions.
 
-use super::{invalid, Diagnostic, Operation, ScalarExpressionIr, Span, Unary};
-use crate::{evaluator, value::Value};
+use super::{invalid, Diagnostic, Operation, ScalarExpressionIr, Span, Unary, ValueType};
+use crate::{ast::BinaryOperator, evaluator, value::Value};
 use std::{borrow::Cow, collections::HashMap};
 
 // Limit pending forward-branch facts, not programs. The optimizer is
@@ -87,6 +87,39 @@ fn constant_index_source(operation: &Operation, known: &[Option<Constant>]) -> O
         return None;
     };
     elements.get(usize::try_from(index).ok()?).copied()
+}
+
+// These identities preserve every i64 value and cannot fail, including
+// at MIN/MAX. Rewrite only the result, not the evaluation of either
+// operand: earlier work charges, calls, and faulting definitions still run.
+fn integer_identity_source(
+    operation: &Operation,
+    known: &[Option<Constant>],
+    registers: &[ValueType],
+) -> Option<usize> {
+    use BinaryOperator::*;
+    let Operation::Binary {
+        op, left, right, ..
+    } = *operation
+    else {
+        return None;
+    };
+    if registers[left] != ValueType::Integer || registers[right] != ValueType::Integer {
+        return None;
+    }
+    match (op, known[left], known[right]) {
+        (Add | BitOr | BitXor, Some(Constant::Integer(0)), _)
+        | (Multiply, Some(Constant::Integer(1)), _)
+        | (BitAnd, Some(Constant::Integer(-1)), _) => Some(right),
+        (
+            Add | Subtract | BitOr | BitXor | ShiftLeft | ShiftRight | UnsignedRight,
+            _,
+            Some(Constant::Integer(0)),
+        )
+        | (Multiply, _, Some(Constant::Integer(1)))
+        | (BitAnd, _, Some(Constant::Integer(-1))) => Some(left),
+        _ => None,
+    }
 }
 
 fn constant_branch_target(
@@ -237,13 +270,14 @@ impl ScalarExpressionIr {
             let (writes, _, _) = step.kind.register_accesses();
             match writes {
                 [Some(dst), None] => {
-                    let indexed = constant_index_source(&step.kind, known);
-                    let value = indexed
+                    let forwarded = constant_index_source(&step.kind, known)
+                        .or_else(|| integer_identity_source(&step.kind, known, &self.registers));
+                    let value = forwarded
                         .map(|source| known[source])
                         .unwrap_or_else(|| constant_result(&step.kind, known, step.span));
-                    if let Some(source) = indexed {
-                        // All lanes have the verified destination type. The
-                        // original work charge remains even if dispatch is gone.
+                    if let Some(source) = forwarded {
+                        // The verified destination type and original work
+                        // charge remain unchanged when dispatch is gone.
                         rewrites.push((
                             pc,
                             value.map_or(Operation::Move { dst, src: source }, |constant| {
@@ -444,6 +478,56 @@ mod tests {
                 (expected, operation) => panic!("expected {expected:?}, got {operation:?}"),
             }
         }
+    }
+
+    #[test]
+    fn integer_identities_forward_unknown_values_without_removing_work() {
+        for expression in [
+            "x + 0", "0 + x", "x - 0", "x * 1", "1 * x", "x | 0", "0 | x", "x ^ 0", "0 ^ x",
+            "x & -1", "-1 & x", "x << 0", "x >> 0", "x >>> 0",
+        ] {
+            let ir = lower(expression);
+            let optimized = ir.optimize_verified(None).unwrap();
+            assert_eq!(work_spans(&optimized), work_spans(&ir), "{expression}");
+            assert!(
+                matches!(optimized.steps.last().unwrap().kind,
+                Operation::Move { dst, .. } if dst == ir.root),
+                "{expression}"
+            );
+            assert!(
+                !optimized.steps.iter().any(|step| literal(&step.kind)),
+                "{expression}"
+            );
+        }
+    }
+
+    #[test]
+    fn integer_identities_do_not_replace_nonidentity_or_faulting_operations() {
+        for expression in ["0 - x", "x * -1", "x << 64", "1 >> x", "x & 0", "x + 1"] {
+            let ir = lower(expression);
+            let optimized = ir.optimize_verified(None).unwrap();
+            assert!(
+                matches!(
+                    optimized.steps.last().unwrap().kind,
+                    Operation::Binary { .. }
+                ),
+                "{expression}"
+            );
+        }
+        let ir = lower("(x / 0) + 0");
+        let optimized = ir.optimize_verified(None).unwrap();
+        assert_eq!(work_spans(&optimized), work_spans(&ir));
+        assert!(optimized.steps.iter().any(|step| matches!(
+            step.kind,
+            Operation::Binary {
+                op: BinaryOperator::Divide,
+                ..
+            }
+        )));
+        assert!(matches!(
+            optimized.steps.last().unwrap().kind,
+            Operation::Move { .. }
+        ));
     }
 
     #[test]

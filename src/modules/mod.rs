@@ -97,6 +97,23 @@ impl SourceMap {
     pub fn source(&self, id: SourceId) -> Option<&str> {
         self.files.get(id).map(|file| &self.text[file.range()])
     }
+    /// Convert a file-local UTF-8 byte range into a span in this source map.
+    ///
+    /// Both endpoints must be character boundaries in the named source. An
+    /// empty range at EOF is valid, including for an empty source. The returned
+    /// span is only meaningful in this source map.
+    pub fn global_span(&self, source: SourceId, local: Span) -> Option<Span> {
+        let file = self.files.get(source)?;
+        let text = self.source(source)?;
+        if local.end < local.start
+            || !text.is_char_boundary(local.start)
+            || !text.is_char_boundary(local.end)
+        {
+            return None;
+        }
+        Some(Span::new(file.start + local.start, file.start + local.end))
+    }
+
     /// Locate a valid span within one source, including zero-width EOF spans.
     /// Cross-source, reversed, out-of-range and non-UTF-8-boundary spans are None.
     pub fn locate_span(&self, span: Span) -> Option<SourceLocation> {

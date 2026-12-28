@@ -708,3 +708,41 @@ fn generic_map_key_constraint_crosses_module_boundaries() {
     assert_eq!(output, b"one\n9\nmissing\n");
     assert!(errors.is_empty());
 }
+
+#[test]
+fn conditional_sibling_infers_generic_factories_through_nested_collections() {
+    let source = r#"
+        pure funcra vacant<T>() -> list<T> { return [list: <T>]; }
+        bind witness = ([list: <integer>], [array: [list: <string>], [list: <string>]]);
+        bind selected = if true {
+            (vacant(), [array: vacant(), if false { vacant() } else { vacant() }])
+        } else { witness };
+        print(list_len(selected[0]), array_len(selected[1]), list_len(selected[1][1]));
+        bind fallback = if false { vacant() } elif false { vacant() } else { [list: <integer>] };
+        print(list_len(fallback));
+        bind forward = if false { [list: <string>] } else { vacant() };
+        print(list_len(forward));
+    "#;
+    let mut out = Vec::new();
+    scarp::run(source, &mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "0 2 0\n0\n0\n");
+}
+
+#[test]
+fn conditional_sibling_context_never_accepts_conflicting_types() {
+    let source = r#"
+        pure funcra vacant<T>() -> list<T> { return [list: <T>]; }
+        bind mixed = if true { [list: <integer>] } elif true { vacant() } else { [list: <string>] };
+        print(list_len(mixed));
+    "#;
+    assert_eq!(
+        scarp::compile(source).unwrap_err().kind,
+        Kind::GenericArguments
+    );
+    let source = r#"
+        pure funcra vacant<T>() -> list<T> { return [list: <T>]; }
+        bind typed: list<integer> = if true { vacant() } else { [list: <string>] };
+        print(list_len(typed));
+    "#;
+    assert_eq!(scarp::compile(source).unwrap_err().kind, Kind::TypeMismatch);
+}
