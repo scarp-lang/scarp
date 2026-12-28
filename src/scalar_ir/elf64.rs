@@ -20,7 +20,7 @@ use self::temporaries::{TemporaryHome, TemporaryLayout};
 use super::{
     invalid,
     program::{LocalStorage, ProgramOp, ScalarCallGraph, ScalarProgramIr},
-    IntegerWidth, Operation, ScalarExpressionIr, Unary,
+    IntegerWidth, Operation, ScalarExpressionIr, Unary, ValueType,
 };
 use crate::{
     ast::BinaryOperator,
@@ -220,6 +220,68 @@ impl Code {
         let low = register & 7;
         let rex = 0x48 | ((register >> 3) * 5);
         self.push(&[rex, 0x85, 0xc0 | (low << 3) | low])
+    }
+
+    /// Emit the ordinary i64 F7 group in a compact destination when it
+    /// avoids moving the result through RAX. The caller owns the NEG overflow
+    /// check and must emit it immediately after a successful NEG.
+    fn try_compact_integer_unary(
+        &mut self,
+        destination: TemporaryHome,
+        source: TemporaryHome,
+        op: Unary,
+    ) -> Result<bool, Diagnostic> {
+        if !self.compact_function {
+            return Ok(false);
+        }
+        let extension = match op {
+            Unary::BitNot => 2,
+            Unary::Negate => 3,
+            Unary::Not => return Ok(false),
+        };
+        let register = match destination {
+            TemporaryHome::R8 => 8,
+            TemporaryHome::R9 => 9,
+            TemporaryHome::R11 => TEMPORARY_REGISTER,
+            TemporaryHome::Stack(slot) if destination == source => {
+                self.stack_operand(0xf7, extension, slot_offset(slot)?)?;
+                return Ok(true);
+            }
+            TemporaryHome::Stack(_) => return Ok(false),
+        };
+        self.copy_temporary(destination, source)?;
+        let rex = 0x48 | (register >> 3);
+        self.push(&[rex, 0xf7, 0xc0 | (extension << 3) | (register & 7)])?;
+        Ok(true)
+    }
+
+    /// A verified Boolean occupies a canonical zero/one at its whole home.
+    /// Reuse a dying stack slot or update the allocated register directly.
+    fn not_boolean(
+        &mut self,
+        destination: TemporaryHome,
+        source: TemporaryHome,
+    ) -> Result<(), Diagnostic> {
+        if self.compact_function {
+            let register = match destination {
+                TemporaryHome::R8 => Some(8),
+                TemporaryHome::R9 => Some(9),
+                TemporaryHome::R11 => Some(TEMPORARY_REGISTER),
+                TemporaryHome::Stack(slot) if destination == source => {
+                    self.stack_operand(0x83, 6, slot_offset(slot)?)?; // xor qword [rsp+disp], imm8
+                    return self.push(&[1]);
+                }
+                TemporaryHome::Stack(_) => None,
+            };
+            if let Some(register) = register {
+                self.copy_temporary(destination, source)?;
+                let rex = 0x48 | (register >> 3);
+                return self.push(&[rex, 0x83, 0xf0 | (register & 7), 1]);
+            }
+        }
+        self.load_temporary(source, 0)?;
+        self.push(&[0x83, 0xf0, 0x01])?; // xor eax, 1
+        self.store_temporary(destination)
     }
 
     fn store_temporary(&mut self, home: TemporaryHome) -> Result<(), Diagnostic> {
@@ -741,7 +803,21 @@ fn expression(
                     code.store_temporary(home(overflow)?)?;
                 }
             }
+            Operation::Unary {
+                dst,
+                src,
+                op: Unary::Not,
+            } if control_flow => code.not_boolean(home(dst)?, home(src)?)?,
             Operation::Unary { dst, src, op } => {
+                if expr.registers[src] == ValueType::Integer
+                    && (op == Unary::BitNot || (checked && op == Unary::Negate))
+                    && code.try_compact_integer_unary(home(dst)?, home(src)?, op)?
+                {
+                    if op == Unary::Negate {
+                        code.guard_overflow(step.span)?;
+                    }
+                    continue;
+                }
                 code.load_temporary(home(src)?, 0)?;
                 if let Some(width) = IntegerWidth::fixed(expr.registers[src]) {
                     code.fixed_unary(op, width, step.span)?;
@@ -754,8 +830,6 @@ fn expression(
                         code.push(&[0x48, 0xf7, 0xd8])?; // neg rax
                         code.guard_overflow(step.span)?;
                     }
-                    // A verified Boolean is canonical zero or one.
-                    Unary::Not if control_flow => code.push(&[0x83, 0xf0, 0x01])?,
                     _ => return Err(invalid(step.span)),
                 }
                 code.store_temporary(home(dst)?)?;
@@ -1066,6 +1140,35 @@ fn append_function(
             ProgramOp::JumpIfFalse { target, .. } => {
                 code.push(&[0x48, 0x85, 0xc0])?; // test rax, rax
                 branches.push((code.near_branch(Condition::Equal)?, *target));
+            }
+            ProgramOp::Dispatch {
+                subject,
+                cases,
+                otherwise,
+            } => {
+                // The subject has already been evaluated once into RAX. Keep
+                // it intact across the comparisons, including full-i64 keys.
+                let charge_comparisons = subject.registers[subject.root] == ValueType::Integer;
+                for &(key, target) in cases {
+                    // Integer literal matching pays per attempted comparison,
+                    // in authored order, even when all of them miss.
+                    if charge_comparisons {
+                        code.charge_work(step.span)?;
+                    }
+                    match i32::try_from(key) {
+                        Ok(0) => code.push(&[0x48, 0x85, 0xc0])?, // test rax, rax
+                        Ok(imm) => {
+                            code.push(&[0x48, 0x3d])?; // cmp rax, sign-extended imm32
+                            code.push(&imm.to_le_bytes())?;
+                        }
+                        Err(_) => {
+                            code.integer_register(1, key)?; // mov rcx, imm64
+                            code.push(&[0x48, 0x39, 0xc8])?; // cmp rax, rcx
+                        }
+                    }
+                    branches.push((code.near_branch(Condition::Equal)?, target));
+                }
+                branches.push((code.jump()?, *otherwise));
             }
             ProgramOp::Jump { target } => branches.push((code.jump()?, *target)),
             ProgramOp::RepeatInit {
@@ -1589,6 +1692,99 @@ fn object_with_entry(
 #[cfg(test)]
 mod encoding_tests {
     use super::*;
+
+    #[test]
+    fn compact_integer_unary_encodes_the_final_home_without_clobbering_rax() {
+        use TemporaryHome::{Stack, R11, R8, R9};
+        let cases: &[(TemporaryHome, TemporaryHome, &[u8])] = &[
+            (R8, R8, &[0x49, 0xf7, 0xd0]),
+            (R9, R9, &[0x49, 0xf7, 0xd1]),
+            (R11, R11, &[0x49, 0xf7, 0xd3]),
+            (R8, R11, &[0x4d, 0x89, 0xd8, 0x49, 0xf7, 0xd0]),
+            (
+                R9,
+                Stack(16),
+                &[0x4c, 0x8b, 0x8c, 0x24, 128, 0, 0, 0, 0x49, 0xf7, 0xd1],
+            ),
+            (Stack(0), Stack(0), &[0x48, 0xf7, 0x14, 0x24]),
+            (Stack(15), Stack(15), &[0x48, 0xf7, 0x54, 0x24, 120]),
+            (
+                Stack(16),
+                Stack(16),
+                &[0x48, 0xf7, 0x94, 0x24, 128, 0, 0, 0],
+            ),
+            (
+                Stack(257),
+                Stack(257),
+                &[0x48, 0xf7, 0x94, 0x24, 8, 8, 0, 0],
+            ),
+        ];
+        for &(dst, src, not_expected) in cases {
+            for op in [Unary::BitNot, Unary::Negate] {
+                let mut code = Code::new(1, true).unwrap();
+                assert!(code.try_compact_integer_unary(dst, src, op).unwrap());
+                let mut expected = not_expected.to_vec();
+                if op == Unary::Negate {
+                    let group = expected.iter().position(|&byte| byte == 0xf7).unwrap();
+                    expected[group + 1] |= 0x08; // F7 /3 instead of /2.
+                }
+                assert_eq!(code.data, expected, "{op:?} {src:?} -> {dst:?}");
+            }
+        }
+        let mut compact = Code::new(1, true).unwrap();
+        assert!(!compact
+            .try_compact_integer_unary(Stack(1), Stack(0), Unary::Negate)
+            .unwrap());
+        assert!(!compact
+            .try_compact_integer_unary(R8, R8, Unary::Not)
+            .unwrap());
+        assert!(compact.data.is_empty());
+        let mut legacy = Code::new(1, false).unwrap();
+        assert!(!legacy
+            .try_compact_integer_unary(Stack(0), Stack(0), Unary::Negate)
+            .unwrap());
+        assert!(legacy.data.is_empty());
+    }
+
+    #[test]
+    fn compact_boolean_not_targets_the_verified_destination_home() {
+        use TemporaryHome::{Stack, R11, R8, R9};
+        let cases: &[(TemporaryHome, TemporaryHome, &[u8])] = &[
+            (R8, R8, &[0x49, 0x83, 0xf0, 1]),
+            (R9, R9, &[0x49, 0x83, 0xf1, 1]),
+            (R11, R11, &[0x49, 0x83, 0xf3, 1]),
+            (R8, R11, &[0x4d, 0x89, 0xd8, 0x49, 0x83, 0xf0, 1]),
+            (R9, Stack(0), &[0x4c, 0x8b, 0x0c, 0x24, 0x49, 0x83, 0xf1, 1]),
+            (Stack(0), Stack(0), &[0x48, 0x83, 0x34, 0x24, 1]),
+            (Stack(15), Stack(15), &[0x48, 0x83, 0x74, 0x24, 120, 1]),
+            (
+                Stack(16),
+                Stack(16),
+                &[0x48, 0x83, 0xb4, 0x24, 128, 0, 0, 0, 1],
+            ),
+            (
+                Stack(1),
+                Stack(0),
+                &[
+                    0x48, 0x8b, 0x04, 0x24, 0x83, 0xf0, 1, 0x48, 0x89, 0x44, 0x24, 8,
+                ],
+            ),
+        ];
+        for &(dst, src, expected) in cases {
+            let mut code = Code::new(1, true).unwrap();
+            code.not_boolean(dst, src).unwrap();
+            assert_eq!(code.data, expected, "{src:?} -> {dst:?}");
+        }
+        let mut legacy = Code::new(1, false).unwrap();
+        legacy.not_boolean(Stack(0), Stack(0)).unwrap();
+        assert_eq!(
+            legacy.data,
+            [
+                0x48, 0x8b, 0x84, 0x24, 0, 0, 0, 0, 0x83, 0xf0, 1, 0x48, 0x89, 0x84, 0x24, 0, 0, 0,
+                0
+            ]
+        );
+    }
 
     #[test]
     fn compact_branch_zero_tests_cover_every_home_and_stack_displacement_width() {

@@ -669,3 +669,69 @@ int main(void) {
         assert!(result.status.success(), "{optimization}: {result:?}");
     }
 }
+
+#[test]
+fn c11_scalar_matches_keep_branch_order_faults_and_work_budgets() {
+    let Some(cc) = compiler() else {
+        return;
+    };
+    let good = r#"
+        var result = 0;
+        repeat 5 as i {
+            match on i == 2 {
+                case false {
+                    match on i - 9223372036854775807 {
+                        case -9223372036854775807 { result += 1; }
+                        case -9223372036854775806 { continue; }
+                        case _ { result += i; }
+                    }
+                }
+                case true { result += 20; }
+            }
+        }
+        match on result {
+            case 28 { print(result); }
+            case _ { print(1 / 0); }
+        }
+    "#;
+    let fault = "print(9); match on 1 / 0 { case 2 { print(1); } case _ { print(2); } }";
+    let miss = "match on -9223372036854775808 { case 0 {} case 1 {} case _ { print(2); } }";
+    let mut cases = vec![
+        (good, ExecutionLimits::default()),
+        (fault, ExecutionLimits::default()),
+    ];
+    // Compare every boundary until success, including the extra cost of
+    // an unsuccessful comparison and otherwise-empty named arms.
+    for work in 0..16 {
+        cases.push((
+            miss,
+            ExecutionLimits {
+                max_steps: work,
+                ..ExecutionLimits::default()
+            },
+        ));
+    }
+    let expected = cases
+        .iter()
+        .map(|(source, limits)| reference(source, *limits, 1))
+        .collect::<Vec<_>>();
+    for optimization in ["-O0", "-O2"] {
+        assert_eq!(native_batch(&cc, &cases, optimization), expected);
+    }
+    assert_eq!(expected[0], "0:0:0:32380a");
+}
+
+#[test]
+fn c11_boolean_wildcard_only_still_evaluates_subject() {
+    let source = "match on (7 / 0 == 0) { case _ { print(99); } }";
+    let c = c_backend::emit_c(source).expect("emit typed boolean match");
+    assert!(c.contains("pc=value?1:1;"));
+    let Some(cc) = compiler() else {
+        return;
+    };
+    let limits = ExecutionLimits::default();
+    assert_eq!(
+        native(&cc, source, limits, "-O2", false, 1),
+        reference(source, limits, 1)
+    );
+}

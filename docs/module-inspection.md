@@ -140,3 +140,13 @@ Existing public ModuleInfo/SymbolInfo/SymbolKind fields remain unchanged. JSON
 output, watch mode, incremental recompilation, LSP, package resolution, re-exports
 and module initialization remain separate work. See
 [Proposal 0030](proposals/0030-module-inspection.md) for this slice's contract.
+
+### Explain a module's rebuild impact
+
+Run `scarp inspect modules entry.srp --affected=ID` to see the conservative
+set of affected modules and their dependency-first rebuild waves. Add
+`--json` for machine-readable results. Each affected row includes
+`next_hop`, the source ID of a directly imported module one step closer to
+the changed module. It is `null` for the changed module itself. Follow
+these IDs until the changed module to reconstruct a shortest import route.
+When multiple shortest routes exist, each step chooses the smaller source ID.

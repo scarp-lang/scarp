@@ -1,6 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.0.9-alpha.2 - candidate under validation
+
+- Lower integer and Boolean matching in native x86-64 functions and C11
+  scalar scripts. Preserve evaluation order and charge each attempted
+  integer comparison.
+- Split a deterministic, filtered project test inventory across CI jobs
+  with `scarp test --shard INDEX/TOTAL`.
+- Explain each affected importer's shortest rebuild route with a next hop.
+- Improve conditional map inference and explain incompatible predicates and
+  branches without creating implicit unions.
+- Improve quantile interpolation near endpoints.
+- Keep scalar unary operations in their final native register or reused slot
+  when possible, while preserving signed overflow faults.
 
 - Use a concrete conditional sibling as context for generic calls in nested
   tuples and fixed arrays; keep incompatible branch types a static error.

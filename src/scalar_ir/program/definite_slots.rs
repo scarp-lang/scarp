@@ -161,7 +161,7 @@ fn needs_expression(known: SlotSet, expression: &ScalarExpressionIr) -> Result<(
 
 impl ScalarProgramIr {
     /// Verify initializations without evaluating any branch or loop. A
-    /// conditional's two successors are both possible; loops reach a fixed
+    /// branch's successors are all possible; loops reach a fixed
     /// point by intersecting guaranteed slots on every incoming edge.
     ///
     /// A slot can become initialized only after Store/Update/RepeatInit,
@@ -214,7 +214,7 @@ impl ScalarProgramIr {
                 }
                 _ => {}
             }
-            for target in step.successors(pc).into_iter().flatten() {
+            for target in step.successors(pc) {
                 join(target, next, &mut states, &mut queued, &mut pending);
             }
         }
@@ -252,7 +252,10 @@ impl ScalarProgramIr {
                 ProgramOp::RepeatNext { index_slot } => {
                     needs_slot(known, *index_slot, span)?;
                 }
-                ProgramOp::JumpIfFalse { condition, .. } => {
+                ProgramOp::JumpIfFalse { condition, .. }
+                | ProgramOp::Dispatch {
+                    subject: condition, ..
+                } => {
                     needs_expression(known, condition)?;
                 }
                 ProgramOp::Jump { .. }

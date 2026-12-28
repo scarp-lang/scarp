@@ -108,6 +108,31 @@ fn extreme_values_interpolate_without_overflow() {
 }
 
 #[test]
+fn quantile_preserves_the_near_upper_endpoint_after_cancellation() {
+    let tiny = f64::from_bits(969_u64 << 52); // 2^-54
+    let fraction = f64::from_bits(1.0_f64.to_bits() - 1); // 1 - 2^-53
+                                                          // Exact interpolation is -3 * 2^-54 + 2^-107, which rounds to
+                                                          // -3 * 2^-54. Starting at -1 loses the -2^-54 endpoint term.
+    let expected = -3.0 * tiny;
+    assert_eq!(
+        result(&[-1.0, -tiny], fraction).to_bits(),
+        expected.to_bits()
+    );
+    assert_eq!(
+        result(&[-tiny, -1.0], fraction).to_bits(),
+        expected.to_bits()
+    );
+    assert_eq!(
+        output("print(quantile([-1.0, -5.551115123125783e-17], 0.9999999999999999));")
+            .trim()
+            .parse::<f64>()
+            .unwrap()
+            .to_bits(),
+        expected.to_bits()
+    );
+}
+
+#[test]
 fn midpoint_ranks_round_subnormal_pairs_to_nearest_even() {
     let unit = f64::from_bits(1);
     assert_eq!(result(&[unit, 2.0 * unit], 0.5).to_bits(), 2);

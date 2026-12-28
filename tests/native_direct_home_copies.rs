@@ -21,10 +21,10 @@ pure funcra through(flag: integer, high: integer, low: integer) -> integer {
     bind initialized = if flag != 0 { high } else { low };
     bind forwarded = (((initialized + 0) * 1) & -1) >>> 0;
     bind weighted_value = weighted(1, 2, 3, 4, 5, 6);
-    return if forwarded == high {
+    return if not (forwarded != high) {
         weighted_value
     } else {
-        if forwarded == low { weighted_value - 29 } else { 0 }
+        if not (forwarded != low) { weighted_value - 29 } else { 0 }
     };
 }
 ";

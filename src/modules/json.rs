@@ -60,9 +60,9 @@ impl ModuleProgram {
         files: &[(SourceId, usize)],
         out: &mut impl io::Write,
     ) -> io::Result<()> {
-        let waves = self.validated_impact_waves(source, files)?;
+        let report = self.validated_impact_report(source, files)?;
         write!(out, "{{\"schema_version\":1,\"kind\":\"scarp.module-impact\",\"source\":{source},\"affected\":[")?;
-        for (index, &(id, distance)) in files.iter().enumerate() {
+        for (index, (&(id, distance), next_hop)) in files.iter().zip(report.next_hops).enumerate() {
             if index != 0 {
                 out.write_all(b",")?;
             }
@@ -71,10 +71,13 @@ impl ModuleProgram {
             })?;
             write!(out, "{{\"source\":{id},\"distance\":{distance},\"name\":")?;
             string(out, &file.name)?;
-            out.write_all(b"}")?;
+            match next_hop {
+                Some(hop) => write!(out, ",\"next_hop\":{hop}}}")?,
+                None => out.write_all(b",\"next_hop\":null}")?,
+            }
         }
         out.write_all(b"],\"rebuild_waves\":[")?;
-        for (index, wave) in waves.iter().enumerate() {
+        for (index, wave) in report.waves.iter().enumerate() {
             if index != 0 {
                 out.write_all(b",")?;
             }

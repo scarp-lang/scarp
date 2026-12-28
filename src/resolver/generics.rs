@@ -896,6 +896,7 @@ fn conditional_result_witness(
         Tuple(usize),
         Array(usize),
         List(usize),
+        Map(usize),
     }
     let mut work = vec![Work::Visit(index)];
     let mut values = Vec::new();
@@ -914,6 +915,14 @@ fn conditional_result_witness(
                     ExpressionKind::List { elements, .. } if !elements.is_empty() => {
                         (elements, Work::List(elements.len()))
                     }
+                    ExpressionKind::Map { entries, .. } if !entries.is_empty() => {
+                        work.push(Work::Map(entries.len()));
+                        for &(key, value) in entries.iter().rev() {
+                            work.push(Work::Visit(value));
+                            work.push(Work::Visit(key));
+                        }
+                        continue;
+                    }
                     _ => {
                         values.push(direct_syntax_witness(syntax, index, resolver)?);
                         continue;
@@ -925,6 +934,17 @@ fn conditional_result_witness(
             Work::Tuple(count) => {
                 let members = values.split_off(values.len() - count);
                 values.push(SourceType::tuple(members)?);
+            }
+            Work::Map(count) => {
+                let start = values.len() - 2 * count;
+                let mut entries = values[start..].chunks_exact(2);
+                let first = entries.next().expect("nonempty map witness");
+                if !entries.all(|entry| entry == first) {
+                    return None;
+                }
+                let kind = SourceType::map(&first[0], &first[1])?;
+                values.truncate(start);
+                values.push(kind);
             }
             Work::Array(count) | Work::List(count) => {
                 let start = values.len() - count;

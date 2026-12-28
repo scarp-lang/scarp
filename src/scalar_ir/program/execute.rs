@@ -210,6 +210,27 @@ impl ScalarProgramIr {
                         pc = *target;
                     }
                 }
+                ProgramOp::Dispatch {
+                    subject,
+                    cases,
+                    otherwise,
+                } => {
+                    let (key, meter_cases) = match subject.execute(&storage, &mut budget)? {
+                        Value::Integer(value) => (value, true),
+                        Value::Boolean(value) => (i64::from(value), false),
+                        _ => return Err(invalid(span)),
+                    };
+                    pc = *otherwise;
+                    for &(candidate, target) in cases {
+                        if meter_cases {
+                            budget.charge(1, span)?;
+                        }
+                        if candidate == key {
+                            pc = target;
+                            break;
+                        }
+                    }
+                }
                 ProgramOp::Jump { target } => pc = *target,
                 ProgramOp::LoopControl { target, retire } => {
                     for &slot in retire {

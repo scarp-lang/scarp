@@ -40,7 +40,8 @@ fn unsupported(span: Span) -> Diagnostic {
 fn verify_plan_shape(program: &ResolvedProgram) -> Result<(), Diagnostic> {
     let slot_count = program.binding_count();
     let operation_count = program.statements.len();
-    for operation in &program.statements {
+    for (index, operation) in program.statements.iter().enumerate() {
+        let valid_arm = |target: usize| target > index && target <= operation_count;
         if operation.span.start > operation.span.end {
             return Err(unsupported(operation.span));
         }
@@ -71,6 +72,19 @@ fn verify_plan_shape(program: &ResolvedProgram) -> Result<(), Diagnostic> {
                 *target <= operation_count && retire.iter().all(|slot| *slot < slot_count)
             }
             ResolvedStatement::Retire { slots } => slots.iter().all(|slot| *slot < slot_count),
+            ResolvedStatement::Match { dispatch, .. } => {
+                dispatch.len() == 2
+                    && dispatch
+                        .iter()
+                        .all(|arm| valid_arm(arm.instruction) && arm.payload.is_none())
+            }
+            ResolvedStatement::MatchLiteral {
+                cases, otherwise, ..
+            } => {
+                valid_arm(*otherwise)
+                    && cases.len() <= crate::types::MAX_VARIANT_CASES
+                    && cases.iter().all(|(_, target)| valid_arm(*target))
+            }
             _ => true,
         };
         if !valid {
@@ -335,6 +349,17 @@ fn inspect_subset(
             | ResolvedStatement::Update { value, .. }
             | ResolvedStatement::RepeatInit { count: value, .. } => Some(value),
             ResolvedStatement::JumpIfFalse { condition, .. } => Some(condition),
+            ResolvedStatement::Match { value, .. } if value.kind == ValueType::Boolean => {
+                Some(value)
+            }
+            ResolvedStatement::MatchLiteral { value, cases, .. }
+                if value.kind == ValueType::Integer
+                    && cases.iter().all(|(literal, _)| {
+                        matches!(literal, crate::ast::MatchLiteral::Integer(_))
+                    }) =>
+            {
+                Some(value)
+            }
             ResolvedStatement::Output {
                 arguments,
                 target: OutputTarget::Stdout,

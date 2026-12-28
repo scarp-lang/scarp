@@ -289,3 +289,26 @@ the project root. List mode and filters keep their existing behavior.
 An output mismatch reports the stream, zero-based byte offset, expected
 length and actual length. Expected and actual bytes are omitted from
 both JSON report versions. Project tests run without interactive prompts.
+
+### Split a suite into deterministic CI shards
+
+Use the same project snapshot and filter for every worker:
+
+```text
+scarp test --filter math --shard 1/3 .
+scarp test --filter math --shard 2/3 .
+scarp test --filter math --shard 3/3 .
+```
+
+The shard index starts at 1; the shard count must be between 1 and 64.
+Scarp validates discovery for the entire suite, applies the optional filename
+filter, sorts by filename, then assigns consecutive tests round-robin. For
+example, with six filtered tests, shard 2/3 runs the second and fifth.
+For a fixed snapshot every selected test belongs to exactly one shard.
+Adding or removing a file can change later assignments, so run all shards
+on the same revision. `--shard=2/3` is also accepted.
+
+`--list` and both JSON report versions use the same selection. Counts describe
+the selected shard, not the whole project, and the schemas are unchanged.
+Empty shards succeed by default. Add `--require-tests` to make an empty
+selection fail while still emitting its report.

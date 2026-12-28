@@ -35,7 +35,15 @@ fn interpolate(lower: f64, upper: f64, fraction: f64) -> f64 {
             lower * 0.5 + upper * 0.5
         }
     } else if lower.is_sign_negative() == upper.is_sign_negative() {
-        lower + (upper - lower) * fraction
+        // Interpolate from the nearer endpoint: in the upper half, forming
+        // lower + delta * fraction would cancel nearly all significant bits.
+        // Fusing the scale and addition also avoids rounding the step first.
+        let width = upper - lower;
+        if fraction < 0.5 {
+            width.mul_add(fraction, lower)
+        } else {
+            (-width).mul_add(1.0 - fraction, upper)
+        }
     } else {
         lower * (1.0 - fraction) + upper * fraction
     }

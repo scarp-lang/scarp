@@ -787,3 +787,47 @@ fn conditional_literal_witness_requires_every_element_and_exact_shape() {
         Kind::GenericArguments
     );
 }
+
+#[test]
+fn conditional_map_witness_infers_both_parameters_and_nested_collection_types() {
+    let source = r#"
+        pure funcra empty_map<K: MapKey, V>() -> map<K, V> { return [map: <K, V>]; }
+        pure funcra blank<T>() -> list<T> { return [list: <T>]; }
+        bind names = if true { empty_map() }
+                     else { ([map: "name": [list: 3], "alias": [list: 4]]) };
+        bind by_id = if false { [map: 7: ("seven", true), 8: ("eight", false)] }
+                     elif false { empty_map() } else { empty_map() };
+        bind nested = if true { [map: "name": blank()] }
+                      else { [map: "name": [list: 3], "alias": [list: 4]] };
+        print(map_len(names), list_len(map_get_or(names, "name", [list: <integer>])));
+        print(map_len(by_id), map_get_or(by_id, 7, ("absent", false))[0]);
+        print(map_len(nested), list_len(map_get_or(nested, "name", [list: <integer>])));
+    "#;
+    assert_eq!(run(source), "0 0\n0 absent\n1 0\n");
+}
+
+#[test]
+fn conditional_map_witness_never_guesses_keys_or_values_from_partial_evidence() {
+    let cases = [
+        (
+            "[map: \"name\": 1, 2: 3]",
+            "empty_map()",
+            Kind::TypeMismatch,
+        ),
+        (
+            "[map: \"name\": 1, \"alias\": true]",
+            "empty_map()",
+            Kind::TypeMismatch,
+        ),
+        ("[map: \"name\": 1]", "[map: 2: 3]", Kind::TypeMismatch),
+        ("empty_map()", "empty_map()", Kind::GenericArguments),
+    ];
+    for (left, right, expected) in cases {
+        let source = format!(
+            "pure funcra empty_map<K: MapKey, V>() -> map<K,V> {{ return [map: <K,V>]; }} \
+             bind result = if true {{ {left} }} else {{ {right} }};"
+        );
+        let error = scarp::compile(&source).unwrap_err();
+        assert_eq!(error.kind, expected, "{source}: {error:?}");
+    }
+}
