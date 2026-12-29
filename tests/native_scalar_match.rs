@@ -99,6 +99,51 @@ fn unordered_integer_arms_distinguish_full_width_endpoints_and_fallback() {
 }
 
 #[test]
+fn signed_byte_match_keys_use_compact_compares_in_native_code() {
+    let source = r#"
+        pure funcra select(x: integer) -> integer {
+            match on x {
+                case -129 { return 11; }
+                case -128 { return 12; }
+                case -1 { return 13; }
+                case 0 { return 14; }
+                case 1 { return 15; }
+                case 127 { return 16; }
+                case 128 { return 17; }
+                case _ { return 18; }
+            }
+        }
+
+        pure funcra main() -> integer {
+            if select(-129) != 11 { return 21; }
+            if select(-128) != 12 { return 22; }
+            if select(-1) != 13 { return 23; }
+            if select(0) != 14 { return 24; }
+            if select(1) != 15 { return 25; }
+            if select(127) != 16 { return 26; }
+            if select(128) != 17 { return 27; }
+            if select(255) != 18 { return 28; }
+            return 0;
+        }
+    "#;
+    agrees(source, 0);
+
+    let image = emit(source, 50_000, 8_192).unwrap().image;
+    let has_bytes = |bytes: &[u8]| image.windows(bytes.len()).any(|window| window == bytes);
+    for key in [-128_i8, -1, 1, 127] {
+        assert!(has_bytes(&[0x48, 0x83, 0xf8, key as u8]), "key {key}");
+        let mut old = vec![0x48, 0x3d];
+        old.extend_from_slice(&i32::from(key).to_le_bytes());
+        assert!(!has_bytes(&old), "key {key} still uses an imm32 compare");
+    }
+    for key in [-129_i32, 128] {
+        let mut bytes = vec![0x48, 0x3d];
+        bytes.extend_from_slice(&key.to_le_bytes());
+        assert!(has_bytes(&bytes), "key {key}");
+    }
+}
+
+#[test]
 fn boolean_dispatch_matches_both_orders_and_joins_live_slots() {
     agrees(
         r#"
