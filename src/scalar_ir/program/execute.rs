@@ -214,6 +214,7 @@ impl ScalarProgramIr {
                     subject,
                     cases,
                     otherwise,
+                    text_costs,
                 } => {
                     let (key, meter_cases) = match subject.execute(&storage, &mut budget)? {
                         Value::Integer(value) => (value, true),
@@ -221,9 +222,10 @@ impl ScalarProgramIr {
                         _ => return Err(invalid(span)),
                     };
                     pc = *otherwise;
-                    for &(candidate, target) in cases {
+                    for (index, &(candidate, target)) in cases.iter().enumerate() {
                         if meter_cases {
-                            budget.charge(1, span)?;
+                            let cost = text_costs.as_ref().map_or(1, |costs| costs[index]);
+                            budget.charge(u64::from(cost), span)?;
                         }
                         if candidate == key {
                             pc = target;
@@ -397,6 +399,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn native_text_match_preserves_value_and_work_boundaries() {
+        let long = "z".repeat(130);
+        let source = format!(
+            r#"match on (if false {{ "dead" }} else {{ if true {{ "caf\u{{e9}}" }} else {{ "no" }} }}) {{
+                case "{long}" {{ print(1); }}
+                case "cafe\u{{301}}" {{ print(2); }}
+                case "caf\u{{e9}}" {{
+                    match on "" {{ case "" {{ print(17); }} case _ {{ print(3); }} }}
+                }}
+                case _ {{ print(4); }}
+            }}
+            match on "ab" {{ case "a" {{ print(5); }} case _ {{ print(23); }} }}"#,
+        ).replace(r"\u{e9}", "\u{e9}").replace(r"\u{301}", "\u{301}");
+        let program = compile(&source).unwrap();
+        let ir = ScalarProgramIr::lower(&program).unwrap();
+        assert_eq!(
+            ir.execute(ExecutionOptions::default()).unwrap(),
+            b"17\n23\n"
+        );
+        for max_steps in 0..64 {
+            let options = ExecutionOptions {
+                limits: ExecutionLimits {
+                    max_steps,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut output = Vec::new();
+            match interpreter::execute_with_options(&program, &mut output, options) {
+                Ok(()) => assert_eq!(ir.execute(options).unwrap(), output),
+                Err(RunError::Diagnostic(error)) => {
+                    let actual = ir.execute(options).unwrap_err();
+                    assert_eq!((actual.kind, actual.span), (error.kind, error.span));
+                }
+                Err(error) => panic!("{error:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn native_text_match_uses_lazy_scalar_guard() {
+        let source = r#"match on (if true { "a" } elif 1 / 0 == 0 { "b" } else { "c" }) {
+            case "a" { print(9); }
+            case _ { print(0); }
+        }"#;
+        let program = compile(source).unwrap();
+        let ir = ScalarProgramIr::lower(&program).unwrap();
+        assert_eq!(ir.execute(ExecutionOptions::default()).unwrap(), b"9\n");
     }
 
     #[test]

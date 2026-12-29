@@ -311,6 +311,36 @@ fixtures use three temporary slots and one parameter slot. Independent host
 execution compares values, overflow and short-circuited division with the
 interpreter, including exact failure spans.
 
+## Native literal string matching
+
+Standalone Linux x86-64 and Windows x64 entry bodies can use
+`match on` with a string literal, or a lazy conditional whose results are
+string literals. For example:
+
+```scarp
+pure funcra main() -> integer {
+    match on (if true { "ready" } else { "" }) {
+        case "" { return 2; }
+        case "ready" { return 0; }
+        case _ { return 1; }
+    }
+}
+```
+
+Cases compare exact UTF-8 content, including empty strings and embedded NUL.
+No Unicode normalization, substring matching, or case folding is performed.
+The subject is evaluated once, and only reached guards and tried cases consume
+work. A tried case costs one unit plus one per started 64 bytes of its literal,
+in source order, even when it misses.
+
+The emitter uses match-local integer IDs for literals, not native text objects.
+Native text-match literals count toward the 65,536-byte compilation ceiling per
+body; the emitted program does not allocate those strings on a text heap.
+The interpreter's separate configurable cumulative text allocation quota does
+not define a native executable quota. Stored strings, dynamically produced
+strings, string-typed calls and general text operations remain interpreter
+features. The wildcard fallback remains required.
+
 ## Experimental scalar conditional expressions
 
 The checked and bounded integer-function emitters also accept expression-form
