@@ -204,9 +204,11 @@ pub(crate) fn diagnostic_format_hint(args: &[OsString]) -> bool {
             {
                 break;
             }
-        } else {
+        } else if arg == "--" || !arg.starts_with('-') {
             break;
         }
+        // An unknown flag has no recognized operand. The actual parser will
+        // report it; continue looking for the requested diagnostic format.
     }
     json
 }
