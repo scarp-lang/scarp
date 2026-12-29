@@ -122,3 +122,51 @@ fn route_id_errors_keep_option_arity_and_topic_boundaries() {
         );
     }
 }
+
+#[test]
+fn diagnostic_format_for_unknown_options_is_independent_of_option_order() {
+    for route in [&["check"][..], &["inspect", "ast"][..]] {
+        for option in ["--diagnostic-format=json", "--diagnostic-format"] {
+            let mut format = vec![option];
+            if option == "--diagnostic-format" {
+                format.push("json");
+            }
+            let mut first = route.to_vec();
+            first.extend_from_slice(&format);
+            first.extend(["--unknown-option", "examples/hello.srp"]);
+            let expected = usage_error(&first);
+            let mut last = route.to_vec();
+            last.push("--unknown-option");
+            last.extend(format);
+            last.push("examples/hello.srp");
+            let after_error = usage_error(&last);
+            assert_eq!(after_error, expected, "{last:?}");
+            assert_eq!(after_error.lines().count(), 1);
+            assert!(after_error.starts_with("{\"schema_version\":1,"));
+            assert!(after_error.contains("unknown option"));
+        }
+    }
+}
+
+#[test]
+fn diagnostic_format_hint_stops_at_filename_separator_or_required_operand() {
+    for tail in [
+        &["--", "--diagnostic-format=json"][..],
+        &["examples/hello.srp", "--diagnostic-format=json"][..],
+        &["--max-steps", "--diagnostic-format=json"][..],
+        &["--unknown=--diagnostic-format=json", "examples/hello.srp"][..],
+    ] {
+        let mut args = vec!["check", "--unknown-option"];
+        args.extend_from_slice(tail);
+        let error = usage_error(&args);
+        assert!(
+            error.starts_with("error: unknown option"),
+            "{args:?}: {error}"
+        );
+    }
+
+    let operand = usage_error(&["check", "--max-steps", "--diagnostic-format=json"]);
+    assert!(operand.starts_with("error: execution limits must contain decimal digits"));
+    let source_id = usage_error(&["inspect", "modules", "--why", "--diagnostic-format=json"]);
+    assert!(source_id.starts_with("error: --why requires a decimal source ID"));
+}
