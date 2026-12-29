@@ -411,3 +411,82 @@ fn legal_zero_length_fill_preserves_nested_element_type() {
         "0\n",
     );
 }
+
+#[test]
+fn homogeneous_collection_siblings_supply_context_without_annotations() {
+    runs(
+        "",
+        "bind values = [list: blank(), [list: 7]]; print(list_len(values[0]), values[1][0]);",
+        "0 7\n",
+    );
+    runs(
+        "",
+        "bind values = [array: ([list: true], blank()), ([list: false], [list: 9])]; print(list_len(values[0][1]), values[1][1][0]);",
+        "0 9\n",
+    );
+}
+
+#[test]
+fn map_keys_and_values_discover_sibling_types_independently() {
+    let input = source(
+        "pure funcra choose<T: MapKey>(items: list<T>) -> T { return items[0]; }",
+        "bind values = [map: choose(blank()): [list: 7], 2: blank()];",
+    );
+    scarp::compile(&input).expect("key and value have separate sibling witnesses");
+    runs(
+        "",
+        "bind values = [map: 1: [list: 7], 2: blank()]; print(list_len(map_values(values)[1]));",
+        "0\n",
+    );
+}
+
+#[test]
+fn explicit_types_and_conflicting_witnesses_remain_strict() {
+    runs(
+        "",
+        "bind values = [array: blank::<integer>(), [list: 7]]; print(list_len(values[0]));",
+        "0\n",
+    );
+    rejects(
+        "",
+        "bind values = [list: blank(), [list: 7], [list: true]];",
+        Kind::GenericArguments,
+        "cannot infer type parameter T",
+    );
+    rejects(
+        "",
+        "bind values = [list: blank::<boolean>(), [list: 7]];",
+        Kind::TypeMismatch,
+        "list<integer>",
+    );
+    rejects(
+        "",
+        "bind values: list<list<boolean>> = [list: blank(), [list: 7]];",
+        Kind::TypeMismatch,
+        "list<integer>",
+    );
+}
+
+#[test]
+fn inferred_context_does_not_override_an_incompatible_explicit_sibling() {
+    rejects(
+        "",
+        "bind values = [list: blank(), blank::<boolean>(), [list: 7]];",
+        Kind::TypeMismatch,
+        "list<boolean>",
+    );
+}
+
+#[test]
+fn a_wide_nested_literal_is_a_witness_for_an_unresolved_generic() {
+    let leaf = (0..128).map(|_| "7").collect::<Vec<_>>().join(", ");
+    let mut concrete = format!("[list: {leaf}]");
+    for _ in 0..5 {
+        concrete = format!("[list: {concrete}]");
+    }
+    runs(
+        "",
+        &format!("bind values = [list: blank(), {concrete}]; print(list_len(values[0]));"),
+        "0\n",
+    );
+}

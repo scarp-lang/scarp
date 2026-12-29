@@ -559,6 +559,7 @@ pub(super) fn call_expectations(
         return Ok(calls);
     }
     let mut pending = Vec::new();
+    let mut witnesses = vec![None; syntax.nodes().len()];
     for (index, node) in syntax.nodes().iter().enumerate() {
         match &node.kind {
             ExpressionKind::Record { name, fields, .. } => {
@@ -598,26 +599,38 @@ pub(super) fn call_expectations(
                         .map(|branch| branch.result)
                         .chain(std::iter::once(*otherwise))
                 };
-                // Only agreement among independently known siblings can hint
-                // at an unresolved branch; this is not a union or coercion.
-                // Outer expectations are enqueued later and take precedence.
-                let mut witness = None;
-                let mut conflict = false;
-                for result in results() {
-                    let Some(kind) = conditional_result_witness(syntax, result, resolver)
-                        .filter(|kind| !kind.has_parameter())
-                    else {
-                        continue;
-                    };
-                    if witness.as_ref().is_some_and(|previous| previous != &kind) {
-                        conflict = true;
-                        break;
-                    }
-                    witness = Some(kind);
-                }
-                if let Some(kind) = witness.filter(|_| !conflict) {
-                    pending.extend(results().map(|result| (result, kind.clone())));
-                }
+                seed_sibling_expectations(
+                    syntax,
+                    results(),
+                    resolver,
+                    &mut witnesses,
+                    &mut pending,
+                );
+            }
+            ExpressionKind::List { elements, .. } | ExpressionKind::Array { elements, .. } => {
+                seed_sibling_expectations(
+                    syntax,
+                    elements.iter().copied(),
+                    resolver,
+                    &mut witnesses,
+                    &mut pending,
+                );
+            }
+            ExpressionKind::Map { entries, .. } => {
+                seed_sibling_expectations(
+                    syntax,
+                    entries.iter().map(|&(key, _)| key),
+                    resolver,
+                    &mut witnesses,
+                    &mut pending,
+                );
+                seed_sibling_expectations(
+                    syntax,
+                    entries.iter().map(|&(_, value)| value),
+                    resolver,
+                    &mut witnesses,
+                    &mut pending,
+                );
             }
             ExpressionKind::UserCall { .. } => {
                 pending.extend(parameter_expectations(syntax, index, None, resolver));
@@ -642,6 +655,36 @@ pub(super) fn call_expectations(
         }
     }
     Ok(calls)
+}
+
+/// Agreement among independently known siblings can guide unresolved calls.
+/// Do not guess across conflicts or replace the outer type expectation, which
+/// is enqueued later and consumed first. Map keys and values use separate calls.
+fn seed_sibling_expectations(
+    syntax: &Expression,
+    indexes: impl Iterator<Item = usize> + Clone,
+    resolver: &mut Resolver<'_>,
+    witnesses: &mut [Option<Option<SourceType>>],
+    pending: &mut Vec<(usize, SourceType)>,
+) {
+    if indexes.clone().nth(1).is_none() {
+        return;
+    }
+    let mut witness = None;
+    for index in indexes.clone() {
+        let Some(kind) = sibling_type_witness(syntax, index, resolver, witnesses)
+            .filter(|kind| !kind.has_parameter())
+        else {
+            continue;
+        };
+        if witness.as_ref().is_some_and(|previous| previous != kind) {
+            return;
+        }
+        witness = Some(kind.clone());
+    }
+    if let Some(kind) = witness {
+        pending.extend(indexes.map(|index| (index, kind.clone())));
+    }
 }
 
 /// Structural projection never guesses the shape of a call or an unrelated
@@ -883,87 +926,88 @@ fn declared_receiver_type<'a>(
     Some(kind)
 }
 
-/// Read a literal's structural evidence without resolving calls or running
-/// their bodies. A worklist keeps stack usage independent of literal depth.
-/// Return no hint if any member is unknown, heterogeneous, or over a shape limit.
-fn conditional_result_witness(
+/// Read structural evidence without evaluating calls. Cache both success and
+/// failure by node so nested collections cannot repeatedly traverse a subtree.
+/// A worklist keeps stack usage independent of the expression's depth.
+fn sibling_type_witness<'a>(
     syntax: &Expression,
     index: usize,
     resolver: &mut Resolver<'_>,
-) -> Option<SourceType> {
+    witnesses: &'a mut [Option<Option<SourceType>>],
+) -> Option<&'a SourceType> {
     enum Work {
         Visit(usize),
-        Tuple(usize),
-        Array(usize),
-        List(usize),
-        Map(usize),
+        Finish(usize),
     }
+    let cached = |witnesses: &'a [Option<Option<SourceType>>], index: usize| {
+        witnesses[index].as_ref().and_then(Option::as_ref)
+    };
     let mut work = vec![Work::Visit(index)];
-    let mut values = Vec::new();
     while let Some(item) = work.pop() {
         match item {
+            Work::Visit(index) if witnesses[index].is_some() => {}
             Work::Visit(index) => {
-                let (elements, finish) = match &syntax.nodes()[index].kind {
-                    ExpressionKind::Group { expression } => {
-                        work.push(Work::Visit(*expression));
-                        continue;
+                let node = &syntax.nodes()[index].kind;
+                work.push(Work::Finish(index));
+                match node {
+                    ExpressionKind::Group { expression } => work.push(Work::Visit(*expression)),
+                    ExpressionKind::Tuple { elements }
+                    | ExpressionKind::Array { elements, .. }
+                    | ExpressionKind::List { elements, .. } => {
+                        work.extend(elements.iter().rev().copied().map(Work::Visit));
                     }
-                    ExpressionKind::Tuple { elements } => (elements, Work::Tuple(elements.len())),
-                    ExpressionKind::Array { elements, .. } if !elements.is_empty() => {
-                        (elements, Work::Array(elements.len()))
-                    }
-                    ExpressionKind::List { elements, .. } if !elements.is_empty() => {
-                        (elements, Work::List(elements.len()))
-                    }
-                    ExpressionKind::Map { entries, .. } if !entries.is_empty() => {
-                        work.push(Work::Map(entries.len()));
+                    ExpressionKind::Map { entries, .. } => {
                         for &(key, value) in entries.iter().rev() {
                             work.push(Work::Visit(value));
                             work.push(Work::Visit(key));
                         }
-                        continue;
                     }
-                    _ => {
-                        values.push(direct_syntax_witness(syntax, index, resolver)?);
-                        continue;
-                    }
+                    _ => {}
+                }
+            }
+            Work::Finish(index) => {
+                let get = |child: usize| witnesses[child].as_ref().and_then(Option::as_ref);
+                let homogeneous = |elements: &[usize]| {
+                    let (&first, rest) = elements.split_first()?;
+                    let first = get(first)?;
+                    rest.iter()
+                        .all(|&child| get(child) == Some(first))
+                        .then_some(first)
                 };
-                work.push(finish);
-                work.extend(elements.iter().rev().copied().map(Work::Visit));
-            }
-            Work::Tuple(count) => {
-                let members = values.split_off(values.len() - count);
-                values.push(SourceType::tuple(members)?);
-            }
-            Work::Map(count) => {
-                let start = values.len() - 2 * count;
-                let mut entries = values[start..].chunks_exact(2);
-                let first = entries.next().expect("nonempty map witness");
-                if !entries.all(|entry| entry == first) {
-                    return None;
-                }
-                let kind = SourceType::map(&first[0], &first[1])?;
-                values.truncate(start);
-                values.push(kind);
-            }
-            Work::Array(count) | Work::List(count) => {
-                let start = values.len() - count;
-                let first = &values[start];
-                if !values[start + 1..].iter().all(|member| member == first) {
-                    return None;
-                }
-                let kind = match item {
-                    Work::Array(_) => SourceType::array(first, count),
-                    Work::List(_) => SourceType::list(first),
-                    _ => unreachable!(),
-                }?;
-                values.truncate(start);
-                values.push(kind);
+                let kind = match &syntax.nodes()[index].kind {
+                    ExpressionKind::Group { expression } => get(*expression).cloned(),
+                    ExpressionKind::Tuple { elements } => elements
+                        .iter()
+                        .map(|&child| get(child).cloned())
+                        .collect::<Option<Vec<_>>>()
+                        .and_then(SourceType::tuple),
+                    ExpressionKind::Array { elements, .. } if !elements.is_empty() => {
+                        homogeneous(elements)
+                            .and_then(|member| SourceType::array(member, elements.len()))
+                    }
+                    ExpressionKind::List { elements, .. } if !elements.is_empty() => {
+                        homogeneous(elements).and_then(SourceType::list)
+                    }
+                    ExpressionKind::Map { entries, .. } if !entries.is_empty() => {
+                        let ((key, value), rest) = entries.split_first().expect("nonempty map");
+                        get(*key).zip(get(*value)).and_then(|(key, value)| {
+                            if rest
+                                .iter()
+                                .all(|&(k, v)| get(k) == Some(key) && get(v) == Some(value))
+                            {
+                                SourceType::map(key, value)
+                            } else {
+                                None
+                            }
+                        })
+                    }
+                    _ => direct_syntax_witness(syntax, index, resolver),
+                };
+                witnesses[index] = Some(kind);
             }
         }
     }
-    debug_assert_eq!(values.len(), 1);
-    values.pop()
+    cached(witnesses, index)
 }
 
 fn direct_syntax_witness(
