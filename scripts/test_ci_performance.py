@@ -1,8 +1,10 @@
 """Test the performance gate without assuming Linux /usr/bin/time is installed."""
 
 import importlib.util
+import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -89,6 +91,54 @@ class PerformanceGateTests(unittest.TestCase):
         self.assertFalse(performance.regression(0.005, 0.020, 1.5, 0.020))
         self.assertFalse(performance.regression(1, 1.2, 1.5, 0.020))
         self.assertTrue(performance.regression(0.03, 0.06, 1.5, 0.020))
+
+
+    def test_report_keeps_paired_measurements_and_full_commit_ids(self):
+        calls = {"base": 0, "head": 0}
+
+        def exercise(binary, workload, source, root):
+            key = binary.name
+            calls[key] += 1
+            elapsed = (0.050 if key == "base" else 0.200) + calls[key] / 1000
+            return elapsed, 4096 + calls[key]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "evidence" / "paired.json"
+            work = performance.workloads()[0]
+            real_paired_samples = performance.paired_samples
+
+            def run(binaries, workload, source, root, *, observations=None):
+                return real_paired_samples(binaries, workload, source, root, exercise,
+                                           observations=observations)
+
+            argv = ["ci_performance.py", "base", "head", "--baseline-commit", "a" * 40,
+                    "--candidate-commit", "b" * 40, "--report", str(report)]
+            with patch.object(sys, "argv", argv), \
+                 patch.object(performance, "workloads", return_value=(work,)), \
+                 patch.object(performance, "paired_samples", side_effect=run):
+                with self.assertRaisesRegex(SystemExit, "elapsed time regression"):
+                    performance.main()
+                data = json.loads(report.read_text(encoding="utf-8"))
+                self.assertEqual(data["schema_version"], 1)
+                self.assertEqual(data["baseline_commit"], "a" * 40)
+                self.assertEqual(data["candidate_commit"], "b" * 40)
+                row, = data["workloads"]
+                self.assertEqual(row["name"], work.name)
+                self.assertEqual(len(row["trial_order"]), 9)
+                self.assertEqual(row["trial_order"][:4],
+                                 ["baseline-first", "candidate-first"] * 2)
+                self.assertEqual(row["baseline"]["trials"][0]["peak_rss_kib"], 4098)
+                self.assertEqual(row["candidate"]["peak_rss_kib_median"], 4102)
+                self.assertEqual(data["failures"], [f"{work.name}: elapsed time regression"])
+                self.assertEqual(list(report.parent.iterdir()), [report])
+                with self.assertRaises(SystemExit):
+                    performance.main()
+                self.assertEqual(json.loads(report.read_text(encoding="utf-8")), data)
+
+    def test_commit_identity_rejects_short_or_nonhex_values(self):
+        for bad in ("abcdef0", "z" * 40, "A" * 40, "a" * 41):
+            with self.assertRaises(performance.argparse.ArgumentTypeError):
+                performance.git_commit(bad)
 
 
 if __name__ == "__main__":
