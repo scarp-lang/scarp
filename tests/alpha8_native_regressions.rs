@@ -221,12 +221,33 @@ fn executes(source: &str, expected: i32, frames: usize) {
     target_arch = "x86_64"
 ))]
 fn assert_process(path: &std::path::Path, expected: i32) {
-    let output = std::process::Command::new(path).output().unwrap();
+    let output = checked_process_output(path);
     assert_eq!(output.status.code(), Some(expected), "{output:?}");
     assert!(
         output.stdout.is_empty() && output.stderr.is_empty(),
         "{output:?}"
     );
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    target_arch = "x86_64"
+))]
+fn checked_process_output(path: &std::path::Path) -> std::process::Output {
+    for delay_ms in [5, 10, 20, 40, 80, 160] {
+        match std::process::Command::new(path).output() {
+            Ok(output) => return output,
+            // Linux ETXTBSY can occur transiently when another test inherits
+            // a writable descriptor during fork. Retry only failed launches.
+            Err(error) if cfg!(target_os = "linux") && error.raw_os_error() == Some(26) => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            Err(error) => panic!("launch {}: {error}", path.display()),
+        }
+    }
+    std::process::Command::new(path)
+        .output()
+        .unwrap_or_else(|error| panic!("launch {} after retries: {error}", path.display()))
 }
 
 #[test]
@@ -635,16 +656,30 @@ fn native_text_match_rejects_dynamic_subject() {
     );
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    target_arch = "x86_64"
+))]
 #[test]
-fn native_text_match_pe_weighted_immediate_boundary() {
+fn native_text_match_host_weighted_immediate_boundary() {
     const WORK_LIMIT_EXIT: i32 = 128 + scarp::native_object::CHECKED_KERNEL_WORK_LIMIT as i32;
     let scratch = Scratch::new();
     let run = |name: &str, source: &str, work: u32| {
-        let pe = emit_pe32plus_windows_executable(source, work, STACK).unwrap();
-        let path = scratch.path.join(format!("{name}-{work}.exe"));
-        write_pe32plus_windows_executable_new(&path, &pe.image).unwrap();
-        let output = std::process::Command::new(path).output().unwrap();
+        #[cfg(target_os = "linux")]
+        let path = {
+            let elf = emit_elf64_linux_executable(source, work, STACK).unwrap();
+            let path = scratch.path.join(format!("{name}-{work}"));
+            write_elf64_linux_executable_new(&path, &elf.image).unwrap();
+            path
+        };
+        #[cfg(target_os = "windows")]
+        let path = {
+            let pe = emit_pe32plus_windows_executable(source, work, STACK).unwrap();
+            let path = scratch.path.join(format!("{name}-{work}.exe"));
+            write_pe32plus_windows_executable_new(&path, &pe.image).unwrap();
+            path
+        };
+        let output = checked_process_output(&path);
         assert!(
             output.stdout.is_empty() && output.stderr.is_empty(),
             "{output:?}"
