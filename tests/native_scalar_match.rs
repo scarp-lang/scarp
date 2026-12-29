@@ -99,6 +99,124 @@ fn unordered_integer_arms_distinguish_full_width_endpoints_and_fallback() {
 }
 
 #[test]
+fn signed_byte_match_keys_use_compact_compares_in_native_code() {
+    let source = r#"
+        pure funcra select(x: integer) -> integer {
+            match on x {
+                case -129 { return 11; }
+                case -128 { return 12; }
+                case -1 { return 13; }
+                case 0 { return 14; }
+                case 1 { return 15; }
+                case 127 { return 16; }
+                case 128 { return 17; }
+                case _ { return 18; }
+            }
+        }
+
+        pure funcra main() -> integer {
+            if select(-129) != 11 { return 21; }
+            if select(-128) != 12 { return 22; }
+            if select(-1) != 13 { return 23; }
+            if select(0) != 14 { return 24; }
+            if select(1) != 15 { return 25; }
+            if select(127) != 16 { return 26; }
+            if select(128) != 17 { return 27; }
+            if select(255) != 18 { return 28; }
+            return 0;
+        }
+    "#;
+    agrees(source, 0);
+
+    let image = emit(source, 50_000, 8_192).unwrap().image;
+    let has_bytes = |bytes: &[u8]| image.windows(bytes.len()).any(|window| window == bytes);
+    for key in [-128_i8, -1, 1, 127] {
+        assert!(has_bytes(&[0x48, 0x83, 0xf8, key as u8]), "key {key}");
+        let mut old = vec![0x48, 0x3d];
+        old.extend_from_slice(&i32::from(key).to_le_bytes());
+        assert!(!has_bytes(&old), "key {key} still uses an imm32 compare");
+    }
+    for key in [-129_i32, 128] {
+        let mut bytes = vec![0x48, 0x3d];
+        bytes.extend_from_slice(&key.to_le_bytes());
+        assert!(has_bytes(&bytes), "key {key}");
+    }
+}
+
+#[test]
+fn generated_match_keys_cover_signed_byte_domain_and_wide_boundaries() {
+    use std::fmt::Write as _;
+
+    let small = (-128_i64..=127).collect::<Vec<_>>();
+    let wide = [
+        i64::MIN,
+        i64::from(i32::MIN) - 1,
+        i64::from(i32::MIN),
+        -65_536,
+        -257,
+        -129,
+        128,
+        255,
+        256,
+        65_536,
+        i64::from(i32::MAX),
+        i64::from(i32::MAX) + 1,
+        i64::from(u32::MAX),
+        i64::from(u32::MAX) + 1,
+        i64::MAX,
+    ];
+    // Keep each source program small and give each key a unique result. The
+    // actual native executable must select every arm and a wildcard miss.
+    for keys in small.chunks(16).chain(std::iter::once(wide.as_slice())) {
+        let mut source = String::from("pure funcra select(x: integer) -> integer { match on x {\n");
+        for (index, key) in keys.iter().enumerate() {
+            writeln!(source, "case {key} {{ return {}; }}", index + 1).unwrap();
+        }
+        source.push_str("case _ { return 100; } } }\npure funcra main() -> integer {\n");
+        for (index, key) in keys.iter().enumerate() {
+            writeln!(
+                source,
+                "if select({key}) != {} {{ return {}; }}",
+                index + 1,
+                index + 20,
+            )
+            .unwrap();
+        }
+        source.push_str("if select(300) != 100 { return 99; } return 0; }");
+        agrees(&source, 0);
+
+        let image = emit(&source, 50_000, 8_192).unwrap().image;
+        for &key in keys {
+            let bytes = if key == 0 {
+                vec![0x48, 0x85, 0xc0] // test rax, rax
+            } else if let Ok(byte) = i8::try_from(key) {
+                vec![0x48, 0x83, 0xf8, byte as u8] // cmp rax, imm8
+            } else if let Ok(word) = i32::try_from(key) {
+                let mut cmp = vec![0x48, 0x3d]; // cmp rax, imm32
+                cmp.extend_from_slice(&word.to_le_bytes());
+                cmp
+            } else {
+                let mut cmp = if let Ok(word) = u32::try_from(key) {
+                    let mut load = vec![0xb9]; // mov ecx, imm32
+                    load.extend_from_slice(&word.to_le_bytes());
+                    load
+                } else {
+                    let mut load = vec![0x48, 0xb9]; // mov rcx, imm64
+                    load.extend_from_slice(&key.to_le_bytes());
+                    load
+                };
+                cmp.extend_from_slice(&[0x48, 0x39, 0xc8]); // cmp rax, rcx
+                cmp
+            };
+            assert!(
+                image.windows(bytes.len()).any(|window| window == bytes),
+                "native match key {key} omitted expected compare {bytes:02x?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn boolean_dispatch_matches_both_orders_and_joins_live_slots() {
     agrees(
         r#"

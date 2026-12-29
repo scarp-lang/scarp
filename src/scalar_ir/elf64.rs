@@ -1168,6 +1168,9 @@ fn append_function(
                     }
                     match i32::try_from(key) {
                         Ok(0) => code.push(&[0x48, 0x85, 0xc0])?, // test rax, rax
+                        Ok(imm @ -128..=127) => {
+                            code.push(&[0x48, 0x83, 0xf8, imm as u8])?; // cmp rax, sign-extended imm8
+                        }
                         Ok(imm) => {
                             code.push(&[0x48, 0x3d])?; // cmp rax, sign-extended imm32
                             code.push(&imm.to_le_bytes())?;
