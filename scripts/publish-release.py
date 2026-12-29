@@ -26,6 +26,12 @@ WORKFLOWS = {
         "Package / aarch64-apple-darwin",
         "Release candidate / archives and source",
     },
+    ".github/workflows/compiler-quality.yml": {
+        "Code Quality", "Zero Dependencies", "Language Conformance",
+        "Compiler Fuzzing / deterministic frontend", "Memory Safety / Miri",
+        "Code Generation Correctness", "Code Coverage",
+        "Performance Regression", "Reproducible Builds",
+    },
 }
 
 
@@ -247,7 +253,7 @@ def main():
         return
     control_runs = verified_workflows(endpoint, head)
     if control_runs is None:
-        print("Waiting for successful Rust checks and native packages on this exact main commit.")
+        print("Waiting for successful Rust checks, compiler quality, and native packages on this exact main commit.")
         return
     selected = control_runs if commit == head else verified_workflows(endpoint, commit)
     if selected is None:

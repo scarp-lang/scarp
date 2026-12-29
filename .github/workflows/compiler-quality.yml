@@ -162,6 +162,16 @@ jobs:
           if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
             base="$(git rev-parse HEAD^)"
           fi
+          # Compare alpha.3 with the last published compiler even when the
+          # release-request commit lands after earlier alpha.3 integrations.
+          if grep -Fqx 'version = "0.0.9-alpha.3"' Cargo.toml; then
+            base=45233a9e7dac6742465377edbeba40a69a81ed59
+            published="$(git rev-parse 'refs/tags/v0.0.9-alpha.2^{commit}')"
+            if [[ "$published" != "$base" ]]; then
+              printf 'Published alpha.2 tag does not resolve to the approved baseline.\n' >&2
+              exit 1
+            fi
+          fi
           git cat-file -e "$base^{commit}"
           temp="$(mktemp -d)"
           trap 'git worktree remove --force "$temp/base" || true; rm -rf "$temp"' EXIT
@@ -171,6 +181,10 @@ jobs:
           (cd "$temp/base" && CARGO_TARGET_DIR="$temp/base-target" cargo build --locked --offline --release --bin scarp)
           CARGO_TARGET_DIR="$temp/head-target" cargo build --locked --offline --release --bin scarp
           python3 scripts/ci_performance.py "$temp/base-target/release/scarp" "$temp/head-target/release/scarp"
+          {
+            printf '### Verified compiler comparison\n\n'
+            printf 'Baseline: %s\n\nCandidate: %s\n' "$base" "$(git rev-parse HEAD)"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   reproducibility:
     name: Reproducible Builds

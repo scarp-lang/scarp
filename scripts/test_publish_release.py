@@ -219,11 +219,37 @@ class PublicationGates(unittest.TestCase):
                      status="completed", conclusion="success")
                 for index, path in enumerate(publisher.WORKFLOWS, 1)]
 
-    def test_both_exact_main_workflows_are_required(self):
+    def test_all_exact_main_workflows_are_required(self):
         runs = self.runs()
         self.assertEqual(set(publisher.selected_runs(runs, COMMIT)), set(publisher.WORKFLOWS))
-        self.assertIsNone(publisher.selected_runs(runs[:1], COMMIT))
+        self.assertIn(".github/workflows/compiler-quality.yml", publisher.WORKFLOWS)
+        for omitted in publisher.WORKFLOWS:
+            with self.subTest(omitted=omitted):
+                retained = [run for run in runs if run["path"] != omitted]
+                self.assertIsNone(publisher.selected_runs(retained, COMMIT))
         self.assertIsNone(publisher.selected_runs([], COMMIT))
+
+    def test_quality_run_and_performance_job_must_match_the_final_push(self):
+        path = ".github/workflows/compiler-quality.yml"
+        other = [run for run in self.runs() if run["path"] != path]
+        quality = next(run for run in self.runs() if run["path"] == path)
+        for replacement in (
+            dict(head_sha="b" * 40),
+            dict(head_branch="candidate"),
+            dict(event="workflow_dispatch"),
+            dict(status="in_progress", conclusion=None),
+            dict(conclusion="failure"),
+            dict(conclusion="skipped"),
+        ):
+            with self.subTest(replacement=replacement):
+                self.assertIsNone(publisher.selected_runs([*other, {**quality, **replacement}], COMMIT))
+        required = publisher.WORKFLOWS[path]
+        self.assertIn("Performance Regression", required)
+        jobs = [dict(name=name, status="completed", conclusion="success") for name in required]
+        publisher.validate_jobs(path, jobs)
+        jobs = [job for job in jobs if job["name"] != "Performance Regression"]
+        with self.assertRaisesRegex(ValueError, "unexpected job matrix"):
+            publisher.validate_jobs(path, jobs)
 
     def test_wrong_sha_branch_or_event_cannot_supply_release_evidence(self):
         for field, value in (("head_sha", "b" * 40), ("head_branch", "feature"), ("event", "pull_request")):
@@ -274,7 +300,7 @@ class PublicationGates(unittest.TestCase):
             with self.assertRaises(ValueError):
                 publisher.validate_jobs(package, [*packages, job])
 
-    def test_every_required_native_and_rust_job_must_succeed(self):
+    def test_every_required_release_job_must_succeed(self):
         for path, names in publisher.WORKFLOWS.items():
             jobs = [dict(name=name, status="completed", conclusion="success") for name in names]
             publisher.validate_jobs(path, jobs)

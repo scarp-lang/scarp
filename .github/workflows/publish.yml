@@ -2,7 +2,7 @@ name: Publish requested prerelease
 
 on:
   workflow_run:
-    workflows: [Rust checks, Release packages]
+    workflows: [Rust checks, Release packages, Compiler quality]
     types: [completed]
     branches: [main]
   workflow_dispatch:
