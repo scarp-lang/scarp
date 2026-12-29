@@ -490,3 +490,31 @@ fn a_wide_nested_literal_is_a_witness_for_an_unresolved_generic() {
         "0\n",
     );
 }
+
+#[test]
+fn map_siblings_contextualize_named_calls_and_conditional_results() {
+    let declarations = r#"
+        pure funcra key<K: MapKey>(choices: list<K>, tag: boolean = false) -> K {
+            return choices[0];
+        }
+        pure funcra forward<T>(items: list<T>, tag: boolean = true) -> list<T> {
+            return items;
+        }
+    "#;
+    let key = "key(choices: if true { blank() } else { blank() })";
+    let value = "forward(items: if false { blank() } else { blank() })";
+    let good = format!("bind values = [map: {key}: [list: 7], 2: {value}];");
+    scarp::compile(&source(declarations, &good)).expect("both map channels supply context");
+    rejects(
+        declarations,
+        &format!("bind values = [map: {key}: [list: 7]];"),
+        Kind::GenericArguments,
+        "cannot infer type parameter T",
+    );
+    rejects(
+        declarations,
+        &format!("bind values = [map: 2: {value}];"),
+        Kind::GenericArguments,
+        "cannot infer type parameter T",
+    );
+}
