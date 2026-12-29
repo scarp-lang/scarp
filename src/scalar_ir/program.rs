@@ -29,6 +29,83 @@ const MAX_LITERAL_BYTES: usize = 65536;
 const MAX_EXPRESSION_NODES: usize = 16384;
 const MAX_UEFI_LITERAL_CHARACTERS: usize = 1024;
 
+fn text_match_profile(profile: NativeProfile) -> bool {
+    matches!(
+        profile,
+        NativeProfile::Scalar | NativeProfile::Linux | NativeProfile::Windows
+    )
+}
+
+fn unsupported_text_match(span: Span) -> Diagnostic {
+    Diagnostic::new(
+        DiagnosticKind::NativeUnsupported,
+        span,
+        "native text match requires string literals or lazy conditionals with literal results",
+    )
+    .with_help("use the interpreter for dynamically produced or stored strings")
+}
+
+type LoweredTextMatch = (
+    crate::resolver::ResolvedExpression,
+    Vec<(i64, usize)>,
+    Vec<u32>,
+);
+
+fn lower_text_match(
+    value: &crate::resolver::ResolvedExpression,
+    cases: &[(MatchLiteral, usize)],
+    literal_bytes: &mut usize,
+    span: Span,
+) -> Result<LoweredTextMatch, Diagnostic> {
+    use crate::ast::ExpressionKind;
+    // Match-local IDs use exact string identity and never cross the native ABI.
+    let mut keys = std::collections::BTreeMap::<&str, i64>::new();
+    let mut token = |text, at| {
+        *literal_bytes = literal_bytes
+            .checked_add(str::len(text))
+            .filter(|total| *total <= MAX_LITERAL_BYTES)
+            .ok_or_else(|| invalid(at).with_help("native literals exceed the 65536-byte limit"))?;
+        let next = keys.len() as i64;
+        Ok::<_, Diagnostic>(*keys.entry(text).or_insert(next))
+    };
+    let mut lowered = value.clone();
+    let is_text = |i| value.types.get(i) == Some(&ValueType::String.id());
+    for (index, node) in value.syntax.nodes().iter().enumerate() {
+        if let ExpressionKind::Binary { left, right, .. } = &node.kind {
+            if is_text(*left) || is_text(*right) {
+                return Err(unsupported_text_match(node.span));
+            }
+        }
+        if !is_text(index) {
+            continue;
+        }
+        match &node.kind {
+            ExpressionKind::String(text) => {
+                lowered.syntax.nodes[index].kind =
+                    ExpressionKind::Integer(token(text.as_str(), node.span)?);
+            }
+            ExpressionKind::Group { expression } if is_text(*expression) => {}
+            ExpressionKind::Conditional {
+                branches,
+                otherwise,
+            } if is_text(*otherwise) && branches.iter().all(|arm| is_text(arm.result)) => {}
+            _ => return Err(unsupported_text_match(node.span)),
+        }
+        lowered.types[index] = ValueType::Integer.id();
+    }
+    let mut dispatch = Vec::with_capacity(cases.len());
+    let mut costs = Vec::with_capacity(cases.len());
+    for (literal, target) in cases {
+        let MatchLiteral::Text(text) = literal else {
+            return Err(unsupported_text_match(span));
+        };
+        dispatch.push((token(text.as_str(), span)?, *target));
+        costs.push(1 + (text.len() as u32).div_ceil(64));
+    }
+    lowered.kind = ValueType::Integer.into();
+    Ok((lowered, dispatch, costs))
+}
+
 fn uefi_literal(text: &str, span: Span) -> Result<(), Diagnostic> {
     if text.chars().take(MAX_UEFI_LITERAL_CHARACTERS + 1).count() > MAX_UEFI_LITERAL_CHARACTERS
         || text.chars().any(|ch| {
@@ -95,6 +172,7 @@ pub(in crate::scalar_ir) enum ProgramOp {
     Dispatch {
         subject: ScalarExpressionIr,
         cases: Vec<(i64, usize)>,
+        text_costs: Option<Vec<u32>>,
         otherwise: usize,
     },
     Jump {
@@ -279,7 +357,8 @@ impl ScalarProgramIr {
                     if *target <= len && (bounded || *target > pc) => {}
                 ResolvedStatement::Match { value, .. } if value.kind == ValueType::Boolean => {}
                 ResolvedStatement::MatchLiteral { value, .. }
-                    if value.kind == ValueType::Integer => {}
+                    if value.kind == ValueType::Integer
+                        || (value.kind == ValueType::String && text_match_profile(profile)) => {}
                 ResolvedStatement::LoopControl { target, .. } if bounded && *target <= len => {}
                 ResolvedStatement::RepeatInit { .. } | ResolvedStatement::RepeatNext { .. }
                     if bounded => {}
@@ -300,6 +379,9 @@ impl ScalarProgramIr {
         let mut slots = Vec::new();
         let mut ranges = Vec::new();
         for &kind in &function.slot_types {
+            if kind == ValueType::String.id() && text_match_profile(profile) {
+                return Err(unsupported_text_match(signature.span));
+            }
             let start = slots.len();
             if let Some(kind) = aggregates::scalar(kind)
                 .filter(|kind| bounded || IntegerWidth::fixed(*kind).is_none())
@@ -426,6 +508,7 @@ impl ScalarProgramIr {
                     ProgramOp::Dispatch {
                         subject: lower_expression(value)?,
                         cases: vec![(0, when_false.instruction)],
+                        text_costs: None,
                         otherwise: when_true.instruction,
                     }
                 }
@@ -444,6 +527,21 @@ impl ScalarProgramIr {
                     ProgramOp::Dispatch {
                         subject: lower_expression(value)?,
                         cases: lowered,
+                        text_costs: None,
+                        otherwise: *otherwise,
+                    }
+                }
+                ResolvedStatement::MatchLiteral {
+                    value,
+                    cases,
+                    otherwise,
+                } if value.kind == ValueType::String && text_match_profile(profile) => {
+                    let (subject, cases, costs) =
+                        lower_text_match(value, cases, &mut literal_bytes, statement.span)?;
+                    ProgramOp::Dispatch {
+                        subject: ScalarExpressionIr::lower(&subject, &slots, call_targets, frame)?,
+                        cases,
+                        text_costs: Some(costs),
                         otherwise: *otherwise,
                     }
                 }
@@ -791,6 +889,7 @@ impl ScalarProgramIr {
                     subject,
                     cases,
                     otherwise,
+                    text_costs,
                 } => {
                     self.check_expression(subject, None, span, call_arities)?;
                     let valid_subject = match subject.registers[subject.root] {
@@ -800,6 +899,11 @@ impl ScalarProgramIr {
                     };
                     if subject.result_width != 1
                         || !valid_subject
+                        || text_costs.as_ref().is_some_and(|costs| {
+                            subject.registers[subject.root] != ValueType::Integer
+                                || costs.len() != cases.len()
+                                || costs.iter().any(|&cost| cost == 0 || cost > 1025)
+                        })
                         || *otherwise > len
                         || *otherwise <= pc
                         || cases

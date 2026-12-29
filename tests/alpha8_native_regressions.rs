@@ -597,3 +597,103 @@ fn valid_ir_text_limit_reports_the_responsible_source_on_both_targets() {
 fn supported_text_below_the_limit_still_executes() {
     executes(&repeated_updates(40), 40, 2);
 }
+
+#[test]
+fn native_text_match_runs_as_host_executable() {
+    executes(
+        r#"pure funcra main() -> integer {
+            match on (if true { "a\u{0}\u{e9}" } elif 1 / 0 == 0 { "bad" } else { "" }) {
+                case "a" { return 1; }
+                case "a\u{0}e\u{301}" { return 2; }
+                case "a\u{0}\u{e9}" {
+                    match on "" { case "" { return 17; } case _ { return 3; } }
+                }
+                case _ { return 4; }
+            }
+        }"#,
+        17,
+        1,
+    );
+    executes(
+        r#"pure funcra main() -> integer {
+            match on "no" { case "yes" { return 1; } case _ { return 23; } }
+        }"#,
+        23,
+        1,
+    );
+}
+
+#[test]
+fn native_text_match_rejects_dynamic_subject() {
+    both_reject(
+        r#"pure funcra main() -> integer {
+            bind subject = "yes";
+            match on subject { case "yes" { return 1; } case _ { return 0; } }
+        }"#,
+        DiagnosticKind::NativeUnsupported,
+        "requires string literals",
+    );
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[test]
+fn native_text_match_pe_weighted_immediate_boundary() {
+    const WORK_LIMIT_EXIT: i32 = 128 + scarp::native_object::CHECKED_KERNEL_WORK_LIMIT as i32;
+    let scratch = Scratch::new();
+    let run = |name: &str, source: &str, work: u32| {
+        let pe = emit_pe32plus_windows_executable(source, work, STACK).unwrap();
+        let path = scratch.path.join(format!("{name}-{work}.exe"));
+        write_pe32plus_windows_executable_new(&path, &pe.image).unwrap();
+        let output = std::process::Command::new(path).output().unwrap();
+        assert!(
+            output.stdout.is_empty() && output.stderr.is_empty(),
+            "{output:?}"
+        );
+        output.status.code().unwrap()
+    };
+
+    // Calibrate common statement/subject/return overhead with an empty
+    // attempted case (cost 1); branch bodies are intentionally identical.
+    let baseline = r#"pure funcra main() -> integer {
+        match on "" { case "" { return 17; } case _ { return 17; } }
+    }"#;
+    let base = (1..=16)
+        .find(|&work| {
+            let status = run("base", baseline, work);
+            assert!(
+                matches!(status, 17 | WORK_LIMIT_EXIT),
+                "work={work}, status={status}"
+            );
+            status == 17
+        })
+        .expect("small baseline has a working budget");
+    assert!(base > 1);
+
+    for (repetitions, cost) in [(4032, 127), (4033, 128)] {
+        let text = "\u{e9}".repeat(repetitions);
+        assert_eq!(1 + (text.len() as u32).div_ceil(64), cost);
+        let miss = format!(
+            "pure funcra main() -> integer {{ match on \"\" {{
+                case \"{text}\" {{ return 17; }} case _ {{ return 17; }}
+            }} }}"
+        );
+        let threshold = base + cost - 1;
+        assert_eq!(
+            run(&format!("miss-{cost}"), &miss, threshold - 1),
+            WORK_LIMIT_EXIT
+        );
+        assert_eq!(run(&format!("miss-{cost}"), &miss, threshold), 17);
+
+        let lazy = format!(
+            "pure funcra main() -> integer {{ match on \"\" {{
+                case \"\" {{ return 17; }} case \"{text}\" {{ return 1 / 0; }}
+                case _ {{ return 19; }}
+            }} }}"
+        );
+        assert_eq!(
+            run(&format!("lazy-{cost}"), &lazy, base - 1),
+            WORK_LIMIT_EXIT
+        );
+        assert_eq!(run(&format!("lazy-{cost}"), &lazy, base), 17);
+    }
+}

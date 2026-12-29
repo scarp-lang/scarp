@@ -446,13 +446,22 @@ impl Code {
     }
 
     fn charge_work(&mut self, span: Span) -> Result<(), Diagnostic> {
+        self.charge_work_count(1, span)
+    }
+
+    fn charge_work_count(&mut self, work: u32, span: Span) -> Result<(), Diagnostic> {
         if !self.metered {
             return Ok(());
         }
         let id = self.record_failure_span(span)?;
-        // Unsigned subtraction borrows exactly when the old allowance was zero.
+        // Unsigned subtraction borrows exactly when the old allowance is smaller than the charge.
         // The failure branch preserves CF and returns before the wrapped value is used.
-        self.push(&[0x41, 0x83, 0xea, 0x01])?; // sub r10d, 1
+        if work <= 127 {
+            self.push(&[0x41, 0x83, 0xea, work as u8])?;
+        } else {
+            self.push(&[0x41, 0x81, 0xea])?;
+            self.push(&work.to_le_bytes())?;
+        }
         self.branch_to_failure(Condition::Below, CHECKED_KERNEL_WORK_LIMIT, id)
     }
 
@@ -1145,15 +1154,17 @@ fn append_function(
                 subject,
                 cases,
                 otherwise,
+                text_costs,
             } => {
                 // The subject has already been evaluated once into RAX. Keep
                 // it intact across the comparisons, including full-i64 keys.
                 let charge_comparisons = subject.registers[subject.root] == ValueType::Integer;
-                for &(key, target) in cases {
+                for (index, &(key, target)) in cases.iter().enumerate() {
                     // Integer literal matching pays per attempted comparison,
                     // in authored order, even when all of them miss.
                     if charge_comparisons {
-                        code.charge_work(step.span)?;
+                        let cost = text_costs.as_ref().map_or(1, |costs| costs[index]);
+                        code.charge_work_count(cost, step.span)?;
                     }
                     match i32::try_from(key) {
                         Ok(0) => code.push(&[0x48, 0x85, 0xc0])?, // test rax, rax
