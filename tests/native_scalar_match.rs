@@ -153,10 +153,28 @@ fn nested_dispatch_inside_repeat_preserves_loop_edges_and_short_circuiting() {
 }
 
 #[test]
-fn non_scalar_match_stays_an_explicit_native_error() {
+fn literal_text_match_agrees_with_interpreter() {
+    agrees(
+        r#"
+        pure funcra main() -> integer {
+            match on (if true { "café" } else { "" }) {
+                case "café" { return 1; }
+                case "" { return 2; }
+                case "café" { return 17; }
+                case _ { return 3; }
+            }
+        }
+    "#,
+        17,
+    );
+}
+
+#[test]
+fn stored_text_match_stays_an_explicit_native_error() {
     let text = r#"
         pure funcra main() -> integer {
-            match on "a" {
+            bind subject = "a";
+            match on subject {
                 case "a" { return 1; }
                 case _ { return 0; }
             }
@@ -164,7 +182,7 @@ fn non_scalar_match_stays_an_explicit_native_error() {
     "#;
     scarp::compile(text).expect("language permits text matching");
     let Err(error) = emit(text, 50_000, 8_192) else {
-        panic!("native compilation unexpectedly accepted text match");
+        panic!("native compilation unexpectedly accepted stored text match");
     };
     assert_eq!(
         error.kind,
