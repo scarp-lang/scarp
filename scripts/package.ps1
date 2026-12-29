@@ -50,7 +50,7 @@ try {
     }
     # Current packages retain the extracted-package checks introduced in alpha.14.
     # Alpha.4 through alpha.10 retain the full alpha.3 smoke scope without changing package identity.
-    $coverageVersion = if ($version -cin @('0.0.8-alpha.4', '0.0.8-alpha.5', '0.0.8-alpha.6', '0.0.8-alpha.7', '0.0.8-alpha.8', '0.0.8-alpha.9', '0.0.8-alpha.10', '0.0.9-alpha.1', '0.0.9-alpha.2')) { '0.0.8-alpha.3' } else { $version }
+    $coverageVersion = if ($version -cin @('0.0.8-alpha.4', '0.0.8-alpha.5', '0.0.8-alpha.6', '0.0.8-alpha.7', '0.0.8-alpha.8', '0.0.8-alpha.9', '0.0.8-alpha.10', '0.0.9-alpha.1', '0.0.9-alpha.2', '0.0.9-alpha.3')) { '0.0.8-alpha.3' } else { $version }
     $contractVersion = if ($coverageVersion -in @('0.0.6-alpha.15', '0.0.6-alpha.16', '0.0.6-alpha.17', '0.0.6-alpha.18', '0.0.6-alpha.19', '0.0.6-alpha.20', '0.0.7-alpha.1', '0.0.7-alpha.2', '0.0.7-alpha.3', '0.0.7-alpha.4', '0.0.7-alpha.5', '0.0.7-alpha.6', '0.0.8-alpha.1', '0.0.8-alpha.2', '0.0.8-alpha.3')) { '0.0.6-alpha.14' } else { $version }
     $compiler = & rustc --version
     if ($LASTEXITCODE -ne 0) { throw 'Could not read compiler version' }
@@ -277,7 +277,7 @@ try {
             throw 'Packaged standalone executable returned an unexpected result'
         }
     }
-    if ($version -cin @('0.0.8-alpha.8', '0.0.8-alpha.9', '0.0.8-alpha.10', '0.0.9-alpha.1', '0.0.9-alpha.2')) {
+    if ($version -cin @('0.0.8-alpha.8', '0.0.8-alpha.9', '0.0.8-alpha.10', '0.0.9-alpha.1', '0.0.9-alpha.2', '0.0.9-alpha.3')) {
         # Exercise alpha.8 reachability, conditional/loop branches and calls
         # from the extracted package on every compiler host. Execute only on
         # the matching x86-64 OS; cross-target checks verify the image envelope.
@@ -286,6 +286,28 @@ try {
             @{ Target = 'linux-x86_64'; File = 'reachability-elf'; Run = ($IsLinux -and $Target -eq 'x86_64-unknown-linux-gnu') },
             @{ Target = 'windows-x86_64'; File = 'reachability-pe.exe'; Run = ($IsWindows -and $Target -eq 'x86_64-pc-windows-msvc') }
         )
+        # Candidate-only smoke checks the exact artifact compiler, not a debug build.
+        # Non-x64 hosts emit both envelopes but do not execute a cross-target image.
+        $nativeLiteralPath = $null
+        if ($version -ceq '0.0.9-alpha.3') {
+            $nativeLiteralPath = Join-Path $stagingRoot 'native-literal-match.srp'
+            $nativeLiteralProgram = @"
+pure funcra main() -> integer {
+    match on (if true { "café" } elif 1 / 0 == 0 { "bad" } else { "" }) {
+        case "" { return 91; }
+        case "café" { return 92; }
+        case "café" {
+            match on "" {
+                case "" { return 0; }
+                case _ { return 93; }
+            }
+        }
+        case _ { return 94; }
+    }
+}
+"@
+            [IO.File]::WriteAllText($nativeLiteralPath, $nativeLiteralProgram, [Text.UTF8Encoding]::new($false))
+        }
         foreach ($nativeCase in $nativeHostCases) {
             $nativePath = Join-Path $stagingRoot $nativeCase.File
             $nativeBuild = Invoke-ScarpProcess -Executable $executable -Arguments @(
@@ -312,6 +334,40 @@ try {
                     throw 'Packaged alpha.8 host reachability output is not x86-64 PE32+'
                 }
             }
+            if ($null -ne $nativeLiteralPath) {
+                $nativeLiteralOutput = Join-Path $stagingRoot ('literal-' + $nativeCase.File)
+                $literalBuild = Invoke-ScarpProcess -Executable $executable -Arguments @(
+                    'native-exe', $nativeCase.Target, '1000', '4096', $nativeLiteralPath, '-o', $nativeLiteralOutput
+                )
+                if ($literalBuild.ExitCode -ne 0 -or $literalBuild.Stdout.Length -ne 0 -or
+                    $literalBuild.Stderr.Length -ne 0 -or -not (Test-Path -LiteralPath $nativeLiteralOutput -PathType Leaf)) {
+                    throw "Packaged native string match emission failed ($($nativeCase.Target))"
+                }
+                $literalImage = [IO.File]::ReadAllBytes($nativeLiteralOutput)
+                if ($nativeCase.Target -ceq 'linux-x86_64') {
+                    if ($literalImage.Length -lt 176 -or
+                        [BitConverter]::ToString($literalImage, 0, 7) -cne '7F-45-4C-46-02-01-01' -or
+                        [BitConverter]::ToString($literalImage, 16, 4) -cne '02-00-3E-00') {
+                        throw 'Packaged native string matching output is not x86-64 ELF64'
+                    }
+                } else {
+                    if ($literalImage.Length -lt 64 -or [BitConverter]::ToString($literalImage, 0, 2) -cne '4D-5A') {
+                        throw 'Packaged native string matching output is not a PE image'
+                    }
+                    $literalHeader = [BitConverter]::ToInt32($literalImage, 0x3c)
+                    if ($literalHeader -lt 64 -or $literalHeader -gt $literalImage.Length - 26 -or
+                        [BitConverter]::ToString($literalImage, $literalHeader, 6) -cne '50-45-00-00-64-86' -or
+                        [BitConverter]::ToString($literalImage, $literalHeader + 24, 2) -cne '0B-02') {
+                        throw 'Packaged native string matching output is not x86-64 PE32+'
+                    }
+                }
+                if ($nativeCase.Run) {
+                    $literalRun = Invoke-ScarpProcess -Executable $nativeLiteralOutput -Arguments @()
+                    if ($literalRun.ExitCode -ne 0 -or $literalRun.Stdout.Length -ne 0 -or $literalRun.Stderr.Length -ne 0) {
+                        throw "Packaged native string match returned an unexpected result ($($nativeCase.Target))"
+                    }
+                }
+            }
             if ($nativeCase.Run) {
                 $nativeRun = Invoke-ScarpProcess -Executable $nativePath -Arguments @()
                 if ($nativeRun.ExitCode -ne 22 -or $nativeRun.Stdout.Length -ne 0 -or $nativeRun.Stderr.Length -ne 0) {
@@ -320,7 +376,7 @@ try {
             }
         }
     }
-    if ($version -cin @('0.0.8-alpha.9', '0.0.8-alpha.10', '0.0.9-alpha.1', '0.0.9-alpha.2')) {
+    if ($version -cin @('0.0.8-alpha.9', '0.0.8-alpha.10', '0.0.9-alpha.1', '0.0.9-alpha.2', '0.0.9-alpha.3')) {
         # Use the bundled fixture by relative path so archived local-file
         # coordinates can be checked without assuming the extraction path.
         $diagnosticDirectory = Join-Path $extractedPackage 'examples/diagnostics'
@@ -357,7 +413,7 @@ try {
         $abi = [Text.Encoding]::UTF8.GetString($entry.Stdout) | ConvertFrom-Json -ErrorAction Stop
         $objectBytes = [IO.File]::ReadAllBytes($nativeObject)
         $boundedStackValid = $abi.peak_stack_bytes -eq 304
-        if ($version -cin @('0.0.8-alpha.6', '0.0.8-alpha.7', '0.0.8-alpha.8', '0.0.8-alpha.9', '0.0.8-alpha.10', '0.0.9-alpha.1', '0.0.9-alpha.2')) {
+        if ($version -cin @('0.0.8-alpha.6', '0.0.8-alpha.7', '0.0.8-alpha.8', '0.0.8-alpha.9', '0.0.8-alpha.10', '0.0.9-alpha.1', '0.0.9-alpha.2', '0.0.9-alpha.3')) {
             # Allocator changes can shrink the fixture before a version bump.
             # Keep the original budget and validate the ABI and frame together.
             $peak = $abi.peak_stack_bytes
@@ -375,7 +431,7 @@ try {
         if ($abi.schema_version -ne 1 -or $abi.symbol -cne 'scarp_bounded_integer_entry' -or
             -not $boundedStackValid -or $abi.max_active_frames -ne 3 -or
             $objectBytes.Length -lt 64 -or [BitConverter]::ToString($objectBytes, 0, 7) -cne '7F-45-4C-46-02-01-01' -or
-            ($version -cin @('0.0.8-alpha.6', '0.0.8-alpha.7', '0.0.8-alpha.8', '0.0.8-alpha.9', '0.0.8-alpha.10', '0.0.9-alpha.1', '0.0.9-alpha.2') -and [BitConverter]::ToString($objectBytes, 16, 4) -cne '01-00-3E-00')) {
+            ($version -cin @('0.0.8-alpha.6', '0.0.8-alpha.7', '0.0.8-alpha.8', '0.0.8-alpha.9', '0.0.8-alpha.10', '0.0.9-alpha.1', '0.0.9-alpha.2', '0.0.9-alpha.3') -and [BitConverter]::ToString($objectBytes, 16, 4) -cne '01-00-3E-00')) {
             throw 'Packaged native object ABI or ELF64 header differs'
         }
     }

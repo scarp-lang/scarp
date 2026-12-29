@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.0.9-alpha.3 - candidate under validation
+
+- Match exact literal strings, including empty strings and Unicode, in
+  standalone Windows and Linux x86-64 executables. Dynamic strings remain
+  interpreter-only.
+- Shorten native comparisons for nonzero signed-byte integer match keys.
+- Supply contextual hints for unresolved generic calls from compatible list,
+  array and map siblings without overriding explicit types.
+- Preserve JSON diagnostic output when an unknown flag precedes the format
+  flag and report the original option error.
+- Require the full compiler-quality workflow in addition to Rust checks and
+  native packages on the exact release commit.
+- Pin the alpha.3 CI performance comparison to the published alpha.2 source,
+  even when later changes land before a publication authorization.
+
 ## 0.0.9-alpha.2 - candidate under validation
 
 - Lower integer and Boolean matching in native x86-64 functions and C11
