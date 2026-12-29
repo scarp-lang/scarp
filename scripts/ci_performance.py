@@ -1,6 +1,8 @@
 """Same-runner, paired compiler performance and correctness gate (Linux)."""
 
 import argparse
+import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 import statistics
@@ -144,7 +146,7 @@ def exercise(binary, workload, source, root):
             executable.unlink(missing_ok=True)
 
 
-def paired_samples(binaries, workload, source, root, trial=exercise):
+def paired_samples(binaries, workload, source, root, trial=exercise, *, observations=None):
     samples = [[], []]
     for binary in binaries:
         trial(binary, workload, source, root)
@@ -152,34 +154,100 @@ def paired_samples(binaries, workload, source, root, trial=exercise):
         # Alternate order to reduce thermal and host-load bias.
         for index in (0, 1) if sample % 2 == 0 else (1, 0):
             samples[index].append(trial(binaries[index], workload, source, root))
-    return tuple(tuple(statistics.median(column) for column in zip(*rows)) for rows in samples)
+    medians = tuple(tuple(statistics.median(column) for column in zip(*rows)) for rows in samples)
+    if observations is not None:
+        def describe(index):
+            elapsed, rss = medians[index]
+            return {
+                "wall_seconds_median": elapsed,
+                "peak_rss_kib_median": rss,
+                "trials": [
+                    {"wall_seconds": wall, "peak_rss_kib": peak}
+                    for wall, peak in samples[index]
+                ],
+            }
+
+        observations.update({
+            "name": workload.name,
+            "trial_order": ["baseline-first" if i % 2 == 0 else "candidate-first"
+                            for i in range(len(samples[0]))],
+            "baseline": describe(0),
+            "candidate": describe(1),
+        })
+    return medians
 
 
 def regression(before, after, ratio, floor):
     return after > before * ratio and after - before > floor
 
 
+def git_commit(value):
+    if re.fullmatch(r"[0-9a-f]{40}", value) is None:
+        raise argparse.ArgumentTypeError("expected a full lowercase Git commit SHA")
+    return value
+
+
+def write_report(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
+                                         dir=path.parent, prefix=path.name + ".",
+                                         suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(data, stream, indent=2, allow_nan=False)
+            stream.write("\n")
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
+    parser.add_argument("--report", type=Path, help="write paired trial evidence as JSON")
+    parser.add_argument("--baseline-commit", type=git_commit)
+    parser.add_argument("--candidate-commit", type=git_commit)
     args = parser.parse_args()
+    if (args.baseline_commit is None) != (args.candidate_commit is None):
+        parser.error("supply both commit IDs or neither")
+    if args.report is not None and args.report.exists():
+        parser.error("refuse to overwrite an existing benchmark report")
     binaries = [args.baseline.resolve(), args.candidate.resolve()]
+    limits = {"ratio": 1.5, "wall_seconds_floor": 0.020, "peak_rss_kib_floor": 8192}
     failures = []
+    evidence = []
     with tempfile.TemporaryDirectory(prefix="scarp-perf-") as temp:
         root = Path(temp)
         for workload in workloads():
             source = root / (workload.name + ".srp")
             source.write_text(workload.source, encoding="utf-8")
-            before, after = paired_samples(binaries, workload, source, root)
+            observations = {}
+            before, after = paired_samples(
+                binaries, workload, source, root,
+                observations=observations if args.report is not None else None,
+            )
+            if args.report is not None:
+                evidence.append(observations)
             print(f"{workload.name}: base={before[0]:.6f}s/{before[1]} KiB "
                   f"head={after[0]:.6f}s/{after[1]} KiB")
             # Conservative gates on shared runners: 50% plus an absolute
             # 20ms / 8MiB change. Not a microbenchmark speed claim.
-            if regression(before[0], after[0], 1.5, 0.020):
+            if regression(before[0], after[0], limits["ratio"], limits["wall_seconds_floor"]):
                 failures.append(f"{workload.name}: elapsed time regression")
-            if regression(before[1], after[1], 1.5, 8192):
+            if regression(before[1], after[1], limits["ratio"], limits["peak_rss_kib_floor"]):
                 failures.append(f"{workload.name}: peak RSS regression")
+    if args.report is not None:
+        write_report(args.report, {
+            "schema_version": 1,
+            "baseline_commit": args.baseline_commit,
+            "candidate_commit": args.candidate_commit,
+            "thresholds": limits,
+            "workloads": evidence,
+            "failures": failures,
+        })
     if failures:
         raise SystemExit("\n".join(failures))
 
