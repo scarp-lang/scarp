@@ -307,3 +307,148 @@ fn source_signatures_and_training_example_execute() {
     scarp::run(source, &mut out).unwrap();
     assert_eq!(String::from_utf8(out).unwrap(), expected);
 }
+
+#[test]
+fn confident_softmax_keeps_both_tail_gradients() {
+    // Independent two-class Jacobian: p0*p1*(g0-g1), with opposite sign
+    // for the other output. Computing p0 as 1.0 is harmless in this oracle,
+    // but subtracting the rounded weighted mean from g0 is not.
+    for gap in [40.0_f64, 100.0, 700.0, 740.0] {
+        let tail = (-gap).exp();
+        let result = elements(&call(
+            Builtin::SoftmaxBackward,
+            &[v(&[gap, 0.0]), v(&[1.0, 0.0])],
+        ));
+        assert!(result[0] > 0.0, "vanishing dominant gradient at {gap}");
+        assert_eq!(result, [tail, -tail]);
+        let permuted = elements(&call(
+            Builtin::SoftmaxBackward,
+            &[v(&[0.0, gap]), v(&[0.0, 1.0])],
+        ));
+        assert_eq!(permuted, [-tail, tail]);
+        let translated = elements(&call(
+            Builtin::SoftmaxBackward,
+            &[v(&[gap, 0.0]), v(&[10.0, 9.0])],
+        ));
+        assert_eq!(translated, result);
+    }
+}
+
+#[test]
+fn softmax_backward_preserves_adjacent_upstream_values() {
+    let anchor = 2.0_f64.powi(900);
+    let next = f64::from_bits(anchor.to_bits() + 1);
+    let delta = next - anchor;
+    for gap in [0.0_f64, 1.0, 20.0, 40.0] {
+        let tail = (-gap).exp();
+        let p = 1.0 / (1.0 + tail);
+        let q = tail / (1.0 + tail);
+        let expected = p * q * delta;
+        let result = elements(&call(
+            Builtin::SoftmaxBackward,
+            &[v(&[gap, 0.0]), v(&[next, anchor])],
+        ));
+        for (actual, expected) in result.into_iter().zip([expected, -expected]) {
+            assert!((actual / expected - 1.0).abs() <= 4e-15);
+        }
+    }
+}
+
+#[test]
+fn softmax_backward_extreme_center_uses_absolute_fallback() {
+    // The chosen anchor is MAX and its weighted centered difference is
+    // -1.5*MAX (unrepresentable), but the VJP is finite in every position.
+    let result = elements(&call(
+        Builtin::SoftmaxBackward,
+        &[
+            v(&[0.0; 4]),
+            v(&[f64::MAX, -f64::MAX, -f64::MAX, -f64::MAX]),
+        ],
+    ));
+    for (actual, expected) in result.into_iter().zip([0.375, -0.125, -0.125, -0.125]) {
+        assert!((actual / f64::MAX - expected).abs() <= 4e-15);
+    }
+}
+
+#[test]
+fn source_softmax_backward_keeps_the_dominant_tail() {
+    // Verify compilation, checking and the ordinary source execution entry
+    // point; a host-only kernel test would not detect dispatch regressions.
+    let source = "print(softmax_backward([40.0,0.0],[1.0,0.0]));";
+    scarp::compile(source).unwrap();
+    scarp::check(source).unwrap();
+    let mut output = Vec::new();
+    scarp::run(source, &mut output).unwrap();
+    let printed = String::from_utf8(output).unwrap();
+    let values: Vec<f64> = printed
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .map(|s| s.trim().parse().unwrap())
+        .collect();
+    assert_eq!(values.len(), 2);
+    assert!(values[0] > 0.0);
+    assert_eq!(values[0], -values[1]);
+}
+
+#[test]
+fn softmax_backward_retains_small_values_when_huge_gradients_cancel() {
+    // Uniform softmax, exact mean = 1/4. Shifting every gradient by MAX
+    // rounds the two small gradients to the same value; the absolute
+    // coordinate frame is essential for these components.
+    let result = elements(&call(
+        Builtin::SoftmaxBackward,
+        &[v(&[0.0; 4]), v(&[f64::MAX, 0.0, 1.0, -f64::MAX])],
+    ));
+    assert_eq!(result, [f64::MAX * 0.25, -0.0625, 0.1875, -f64::MAX * 0.25]);
+}
+
+#[test]
+fn softmax_backward_multi_class_matches_independent_pairwise_jacobian() {
+    // Direct O(n^2) oracle evaluates sum_{j!=i} p_i*p_j*(g_i-g_j).
+    // It does not construct either of the two weighted centers.
+    for n in 2..=12 {
+        for pivot in 0..n {
+            let logits: Vec<f64> = (0..n)
+                .map(|i| {
+                    if i == pivot {
+                        45.0
+                    } else {
+                        -((i * 7 % 13) as f64)
+                    }
+                })
+                .collect();
+            let gradients: Vec<f64> = (0..n).map(|i| 1e12 + ((i * 17 % 19) as f64)).collect();
+            let weights: Vec<f64> = logits.iter().map(|x| (x - 45.0).exp()).collect();
+            let total: f64 = weights.iter().sum();
+            let result = elements(&call(
+                Builtin::SoftmaxBackward,
+                &[v(&logits), v(&gradients)],
+            ));
+            for i in 0..n {
+                let expected: f64 = (0..n)
+                    .filter(|&j| j != i)
+                    .map(|j| {
+                        (weights[i] / total) * (weights[j] / total) * (gradients[i] - gradients[j])
+                    })
+                    .sum();
+                // Compare relative to the sum of absolute pairwise terms,
+                // not to 1 or to the large translated upstream gradient.
+                let contribution_scale: f64 = (0..n)
+                    .filter(|&j| j != i)
+                    .map(|j| {
+                        (weights[i] / total)
+                            * (weights[j] / total)
+                            * (gradients[i] - gradients[j]).abs()
+                    })
+                    .sum();
+                assert!(
+                    (result[i] - expected).abs() <= 1e-14 * contribution_scale,
+                    "n={n}, pivot={pivot}, i={i}: {} != {expected}",
+                    result[i]
+                );
+            }
+        }
+    }
+}

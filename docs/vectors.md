@@ -383,7 +383,12 @@ logit vector, not the activated output. The second is the upstream gradient.
 Smooth derivatives are computed from the input rather than subtracting a
 rounded saturated activation from one; tails remain visible when representable.
 Derivatives are rounded to binary64 before multiplication by the upstream
-value. Softmax uses maximum-shifted exponentials, compensated weighted sums,
+value. Softmax uses maximum-shifted exponentials and compensated weighted
+sums in both absolute coordinates and centered on the upstream gradient of
+a maximal logit. Each output prefers the finite frame with smaller
+subtraction operands.
+This retains tiny corrections to dominant gradients without discarding
+small upstream values when large ones cancel. The absolute frame uses
 a scaled fallback for overflowing sums, and a weighted-difference fallback
 when the unweighted difference overflows. Constant upstream gradients produce
 exact positive zeros. Softmax rejects empty input; other functions accept two
