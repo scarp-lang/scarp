@@ -501,7 +501,7 @@ fn module_constant_calls_and_native_backends_remain_explicitly_rejected() {
             .insert("main.srp", r#"import "lib.srp" as lib; print(lib.value);"#)
             .unwrap();
         loader
-            .insert("lib.srp", &format!("pub bind value={expression};"))
+            .insert("lib.srp", format!("pub bind value={expression};"))
             .unwrap();
         assert_eq!(
             modules::compile_with_loader("main.srp", &loader, ModuleLimits::default())
