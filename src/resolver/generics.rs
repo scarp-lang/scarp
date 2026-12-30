@@ -727,7 +727,7 @@ fn seed_sibling_expectations(
             supplemental = Some(kind);
         }
     }
-    let witness = ordinary.or_else(|| {
+    let witness = ordinary.or({
         if supplemental_conflict {
             None
         } else {
