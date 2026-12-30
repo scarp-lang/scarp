@@ -559,7 +559,7 @@ pub(super) fn call_expectations(
         return Ok(calls);
     }
     let mut pending = Vec::new();
-    let mut witnesses = vec![None; syntax.nodes().len()];
+    let mut witnesses = WitnessCache::new(syntax.nodes().len());
     for (index, node) in syntax.nodes().iter().enumerate() {
         match &node.kind {
             ExpressionKind::Record { name, fields, .. } => {
@@ -633,7 +633,13 @@ pub(super) fn call_expectations(
                 );
             }
             ExpressionKind::UserCall { .. } => {
-                pending.extend(parameter_expectations(syntax, index, None, resolver));
+                pending.extend(parameter_expectations(
+                    syntax,
+                    index,
+                    None,
+                    resolver,
+                    &mut witnesses,
+                ));
             }
             _ => {}
         }
@@ -645,7 +651,13 @@ pub(super) fn call_expectations(
         let node = &syntax.nodes()[index].kind;
         if matches!(node, ExpressionKind::UserCall { .. }) {
             calls.entry(index).or_insert_with(|| {
-                pending.extend(parameter_expectations(syntax, index, Some(&kind), resolver));
+                pending.extend(parameter_expectations(
+                    syntax,
+                    index,
+                    Some(&kind),
+                    resolver,
+                    &mut witnesses,
+                ));
                 kind
             });
         } else {
@@ -657,31 +669,71 @@ pub(super) fn call_expectations(
     Ok(calls)
 }
 
+/// Context-free witness cache shared by the argument and sibling passes.
+struct WitnessCache {
+    types: Vec<Option<Option<SourceType>>>,
+    // True only for witnesses available before projected/explicit-result
+    // inference, including aggregate witnesses composed entirely of those
+    // ordinary components. Do not let new hints erase an established one.
+    ordinary: Vec<bool>,
+}
+
+impl WitnessCache {
+    fn new(nodes: usize) -> Self {
+        Self {
+            types: vec![None; nodes],
+            ordinary: vec![false; nodes],
+        }
+    }
+}
+
 /// Agreement among independently known siblings can guide unresolved calls.
-/// Do not guess across conflicts or replace the outer type expectation, which
-/// is enqueued later and consumed first. Map keys and values use separate calls.
+/// Ordinary witnesses retain their established diagnostic precedence:
+/// conflicting supplemental hints must not hide a concrete type mismatch.
+/// If no ordinary witness exists, use supplemental witnesses only if they
+/// agree. In all cases the ordinary bottom-up pass still checks every value.
 fn seed_sibling_expectations(
     syntax: &Expression,
     indexes: impl Iterator<Item = usize> + Clone,
     resolver: &mut Resolver<'_>,
-    witnesses: &mut [Option<Option<SourceType>>],
+    witnesses: &mut WitnessCache,
     pending: &mut Vec<(usize, SourceType)>,
 ) {
     if indexes.clone().nth(1).is_none() {
         return;
     }
-    let mut witness = None;
+    let mut ordinary = None;
+    let mut supplemental = None;
+    let mut supplemental_conflict = false;
     for index in indexes.clone() {
         let Some(kind) = sibling_type_witness(syntax, index, resolver, witnesses)
             .filter(|kind| !kind.has_parameter())
+            .cloned()
         else {
             continue;
         };
-        if witness.as_ref().is_some_and(|previous| previous != kind) {
-            return;
+        if witnesses.ordinary[index] {
+            if ordinary.as_ref().is_some_and(|previous| previous != &kind) {
+                return;
+            }
+            ordinary = Some(kind);
+        } else {
+            if supplemental
+                .as_ref()
+                .is_some_and(|previous| previous != &kind)
+            {
+                supplemental_conflict = true;
+            }
+            supplemental = Some(kind);
         }
-        witness = Some(kind.clone());
     }
+    let witness = ordinary.or({
+        if supplemental_conflict {
+            None
+        } else {
+            supplemental
+        }
+    });
     if let Some(kind) = witness {
         pending.extend(indexes.map(|index| (index, kind.clone())));
     }
@@ -746,6 +798,7 @@ fn parameter_expectations(
     index: usize,
     expected: Option<&SourceType>,
     resolver: &mut Resolver<'_>,
+    witnesses: &mut WitnessCache,
 ) -> Vec<(usize, SourceType)> {
     let ExpressionKind::UserCall {
         name,
@@ -785,6 +838,7 @@ fn parameter_expectations(
             type_arguments.is_some(),
             expected,
             resolver,
+            witnesses,
         )
         .into_iter()
         .collect();
@@ -824,7 +878,7 @@ fn parameter_expectations(
             // context-independent argument can fill only a remaining hole.
             inference.apply_context(expected, *function_span)?;
             if !inference.explicit {
-                infer_syntax_witnesses(syntax, &pending, resolver, &mut inference)?;
+                infer_syntax_witnesses(syntax, &pending, resolver, witnesses, &mut inference)?;
             }
             inference.contextual_bindings(None, *function_span)
         })
@@ -870,7 +924,8 @@ fn lookup_fallback_expectation(
     args: &[crate::ast::CallArgument],
     explicit: bool,
     expected: Option<&SourceType>,
-    resolver: &Resolver<'_>,
+    resolver: &mut Resolver<'_>,
+    witnesses: &mut WitnessCache,
 ) -> Option<(usize, SourceType)> {
     let [receiver, key, fallback] = args else {
         return None;
@@ -888,42 +943,12 @@ fn lookup_fallback_expectation(
         return None;
     }
 
-    let value_kind = match declared_receiver_type(syntax, receiver.expression, resolver) {
+    let value_kind = match sibling_type_witness(syntax, receiver.expression, resolver, witnesses) {
         Some(receiver) if is_array => receiver.as_array()?.element(),
         Some(receiver) => receiver.as_map()?.value(),
         None => expected?,
     };
     Some((fallback.expression, value_kind.clone()))
-}
-
-/// Read the type of a binding or a statically declared field chain without
-/// evaluating any expression or resolving a speculative generic call.
-fn declared_receiver_type<'a>(
-    syntax: &Expression,
-    mut index: usize,
-    resolver: &'a Resolver<'_>,
-) -> Option<&'a SourceType> {
-    let mut fields = Vec::new();
-    let mut kind = loop {
-        match &syntax.nodes()[index].kind {
-            ExpressionKind::Group { expression } => index = *expression,
-            ExpressionKind::Field { receiver, name, .. } => {
-                fields.push(name);
-                index = *receiver;
-            }
-            ExpressionKind::Name(name) => break &lookup(&resolver.scopes, name)?.kind,
-            _ => return None,
-        }
-    };
-    for name in fields.into_iter().rev() {
-        kind = &kind
-            .as_record()?
-            .fields()
-            .iter()
-            .find(|(field, _)| field == name)?
-            .1;
-    }
-    Some(kind)
 }
 
 /// Read structural evidence without evaluating calls. Cache both success and
@@ -933,24 +958,26 @@ fn sibling_type_witness<'a>(
     syntax: &Expression,
     index: usize,
     resolver: &mut Resolver<'_>,
-    witnesses: &'a mut [Option<Option<SourceType>>],
+    witnesses: &'a mut WitnessCache,
 ) -> Option<&'a SourceType> {
     enum Work {
         Visit(usize),
         Finish(usize),
     }
-    let cached = |witnesses: &'a [Option<Option<SourceType>>], index: usize| {
-        witnesses[index].as_ref().and_then(Option::as_ref)
+    let cached = |witnesses: &'a WitnessCache, index: usize| {
+        witnesses.types[index].as_ref().and_then(Option::as_ref)
     };
     let mut work = vec![Work::Visit(index)];
     while let Some(item) = work.pop() {
         match item {
-            Work::Visit(index) if witnesses[index].is_some() => {}
+            Work::Visit(index) if witnesses.types[index].is_some() => {}
             Work::Visit(index) => {
                 let node = &syntax.nodes()[index].kind;
                 work.push(Work::Finish(index));
                 match node {
                     ExpressionKind::Group { expression } => work.push(Work::Visit(*expression)),
+                    ExpressionKind::Field { receiver, .. } => work.push(Work::Visit(*receiver)),
+                    ExpressionKind::Index { vector, .. } => work.push(Work::Visit(*vector)),
                     ExpressionKind::Tuple { elements }
                     | ExpressionKind::Array { elements, .. }
                     | ExpressionKind::List { elements, .. } => {
@@ -966,7 +993,7 @@ fn sibling_type_witness<'a>(
                 }
             }
             Work::Finish(index) => {
-                let get = |child: usize| witnesses[child].as_ref().and_then(Option::as_ref);
+                let get = |child: usize| witnesses.types[child].as_ref().and_then(Option::as_ref);
                 let homogeneous = |elements: &[usize]| {
                     let (&first, rest) = elements.split_first()?;
                     let first = get(first)?;
@@ -976,6 +1003,23 @@ fn sibling_type_witness<'a>(
                 };
                 let kind = match &syntax.nodes()[index].kind {
                     ExpressionKind::Group { expression } => get(*expression).cloned(),
+                    ExpressionKind::Field { receiver, name, .. } => {
+                        get(*receiver).and_then(|kind| {
+                            kind.as_record()?
+                                .fields()
+                                .iter()
+                                .find(|(field, _)| field == name)
+                                .map(|(_, kind)| kind.clone())
+                        })
+                    }
+                    ExpressionKind::Index {
+                        vector,
+                        index,
+                        operator_span,
+                        source_literal,
+                    } => get(*vector).and_then(|kind| {
+                        index_witness(syntax, *index, kind, *operator_span, *source_literal)
+                    }),
                     ExpressionKind::Tuple { elements } => elements
                         .iter()
                         .map(|&child| get(child).cloned())
@@ -1003,11 +1047,82 @@ fn sibling_type_witness<'a>(
                     }
                     _ => direct_syntax_witness(syntax, index, resolver),
                 };
-                witnesses[index] = Some(kind);
+                let ordinary = kind.is_some()
+                    && match &syntax.nodes()[index].kind {
+                        ExpressionKind::Group { expression } => witnesses.ordinary[*expression],
+                        ExpressionKind::Tuple { elements }
+                        | ExpressionKind::Array { elements, .. }
+                        | ExpressionKind::List { elements, .. } => {
+                            elements.iter().all(|&child| witnesses.ordinary[child])
+                        }
+                        ExpressionKind::Map { entries, .. } => {
+                            entries.iter().all(|&(key, value)| {
+                                witnesses.ordinary[key] && witnesses.ordinary[value]
+                            })
+                        }
+                        ExpressionKind::Field { .. }
+                        | ExpressionKind::Index { .. }
+                        | ExpressionKind::Integers { .. }
+                        | ExpressionKind::Vector { .. }
+                        | ExpressionKind::Tensor { .. }
+                        | ExpressionKind::UserCall {
+                            type_arguments: Some(_),
+                            ..
+                        } => false,
+                        _ => true,
+                    };
+                witnesses.ordinary[index] = ordinary;
+                witnesses.types[index] = Some(kind);
             }
         }
     }
     cached(witnesses, index)
+}
+
+/// A statically known indexed receiver exposes its selected element type even
+/// when the index itself needs ordinary type checking. Tuple indices are
+/// different: the source must name an in-range literal to establish a field.
+fn index_witness(
+    syntax: &Expression,
+    mut index: usize,
+    receiver: &SourceType,
+    span: Span,
+    source_literal: bool,
+) -> Option<SourceType> {
+    if let Some(array) = receiver.as_array() {
+        return Some(array.element().clone());
+    }
+    if let Some(list) = receiver.as_list() {
+        return Some(list.element().clone());
+    }
+    if let Some(elements) = receiver.tuple_elements() {
+        if !source_literal {
+            return None;
+        }
+        while let ExpressionKind::Group { expression } = syntax.nodes()[index].kind {
+            index = expression;
+        }
+        return match syntax.nodes()[index].kind {
+            ExpressionKind::Integer(n) => usize::try_from(n)
+                .ok()
+                .and_then(|n| elements.get(n))
+                .cloned(),
+            _ => None,
+        };
+    }
+    if let Some(tensor) = receiver.as_tensor() {
+        let (_, inner) = tensor.dimensions().split_first()?;
+        return if inner.is_empty() {
+            Some(ValueType::Float.into())
+        } else {
+            crate::numeric::source_tensor::source_shape(inner, span).ok()
+        };
+    }
+    match receiver.as_primitive() {
+        Some(ValueType::Integers) => Some(ValueType::Integer.into()),
+        Some(ValueType::Vector) => Some(ValueType::Float.into()),
+        _ => None,
+    }
 }
 
 fn direct_syntax_witness(
@@ -1022,6 +1137,9 @@ fn direct_syntax_witness(
         ExpressionKind::Decimal(_) => Some(ValueType::Decimal.into()),
         ExpressionKind::Boolean(_) => Some(ValueType::Boolean.into()),
         ExpressionKind::String(_) => Some(ValueType::String.into()),
+        ExpressionKind::Integers { .. } => Some(ValueType::Integers.into()),
+        ExpressionKind::Vector { .. } => Some(ValueType::Vector.into()),
+        ExpressionKind::Tensor { kind, .. } => resolver.annotation(kind, node.span).ok(),
         ExpressionKind::Name(name) => lookup(&resolver.scopes, name).map(|b| b.kind.clone()),
         // The explicit annotations on empty literals are independent
         // witnesses even though there is no element node to inspect.
@@ -1055,14 +1173,45 @@ fn direct_syntax_witness(
         ExpressionKind::Variant(constructor) => resolver.variant_constructor_type(constructor).ok(),
         ExpressionKind::UserCall {
             name,
-            type_arguments: None,
+            type_arguments,
+            function_span,
             ..
-        } => resolver
-            .names
-            .get(name)
-            .map(|&id| &resolver.functions[id])
-            .filter(|function| function.type_parameters.is_empty())
-            .map(|function| function.result.clone()),
+        } => {
+            let function = &resolver.functions[*resolver.names.get(name)?];
+            match type_arguments {
+                None if function.type_parameters.is_empty() => Some(function.result.clone()),
+                Some(explicit)
+                    if !explicit.is_empty() && explicit.len() == function.type_parameters.len() =>
+                {
+                    // Explicit type annotations and the declared result are a
+                    // complete witness without inspecting argument expressions,
+                    // resolving a function body or instantiating a specialization.
+                    let bindings = explicit
+                        .iter()
+                        .zip(&function.type_parameters)
+                        .map(|(annotation, parameter)| {
+                            let kind = resolve_type(
+                                resolver.layouts,
+                                &annotation.kind,
+                                resolver.type_bindings,
+                                resolver.registry,
+                                annotation.span,
+                            )
+                            .ok()?;
+                            checked_binding(parameter, kind, annotation.span).ok()
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    substitute(
+                        &function.result,
+                        &bindings,
+                        resolver.registry,
+                        *function_span,
+                    )
+                    .ok()
+                }
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -1075,6 +1224,7 @@ fn infer_syntax_witnesses(
     syntax: &Expression,
     arguments: &[(usize, &SourceType, Span)],
     resolver: &mut Resolver<'_>,
+    witnesses: &mut WitnessCache,
     inference: &mut Inference<'_>,
 ) -> Result<(), Diagnostic> {
     let mut pending = arguments.to_vec();
@@ -1085,11 +1235,25 @@ fn infer_syntax_witnesses(
             continue;
         }
         let node = &syntax.nodes()[index];
-        let actual = direct_syntax_witness(syntax, index, resolver);
+        // Preserve the previous left-to-right structural projection order.
+        // Fully formed argument containers are walked child by child rather
+        // than selecting a later witness over earlier contextual evidence.
+        let actual = match &node.kind {
+            ExpressionKind::Group { .. }
+            | ExpressionKind::Conditional { .. }
+            | ExpressionKind::Tuple { .. } => None,
+            ExpressionKind::List { elements, .. } | ExpressionKind::Array { elements, .. }
+                if !elements.is_empty() =>
+            {
+                None
+            }
+            ExpressionKind::Map { entries, .. } if !entries.is_empty() => None,
+            _ => sibling_type_witness(syntax, index, resolver, witnesses),
+        };
         if let Some(actual) = actual {
             // A later context-free witness cannot replace an earlier hint.
             // Inference of actual arguments still diagnoses all conflicts.
-            inference.unify(template, &actual, node.span, true)?;
+            inference.unify(template, actual, node.span, true)?;
         } else {
             project_context(&node.kind, template, |child, kind| {
                 pending.push((child, kind, span));

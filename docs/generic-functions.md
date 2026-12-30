@@ -63,6 +63,39 @@ record Names { values: list<string> }
 bind initial = new Names { values: empty() };
 ```
 
+After explicit type arguments determine a call's declared return type, that
+type can guide an unresolved sibling. A statically known record field or
+collection element can supply the same kind of evidence. An ordinary concrete
+sibling (such as a literal or a named binding) still supplies its established
+context even when an explicit result or projection conflicts with it. The
+conflicting expression is still rejected by the usual type check. If no
+ordinary concrete type is known, explicit-result and projection hints must
+agree before they can guide an unresolved sibling. Tuple projection
+requires a nonnegative integer literal in range, exactly as in an ordinary
+tuple expression. These hints determine types only: arguments, indices,
+constructors, constraints and purity are checked normally; no value is
+evaluated to find a type.
+
+```scarp
+pure funcra size<T>(items: list<T>, example: T) -> integer {
+    return list_len(items);
+}
+
+record Sample { value: boolean }
+bind sample = new Sample { value: true };
+bind values = [array: "red", "blue"];
+
+print(size(empty(), identity::<integer>(7)));
+print(size(empty(), sample->value));
+print(size(empty(), values[0]));
+```
+
+The same evidence can guide checked collection fallbacks. For example,
+`array_get_or(identity::<array<option<integer>, 0>>([array: <option<integer>>]),
+0, missing())` can determine the type of `missing()` if it returns
+`option<T>`. Unknown result types are still not guessed by executing or
+speculatively specializing the receiver.
+
 Use an explicit type argument for a call such as `print(empty());`, where
 neither a value argument nor an expected result determines `T`. Supply either
 all type arguments or none. Scarp resolves input expressions from the inside
