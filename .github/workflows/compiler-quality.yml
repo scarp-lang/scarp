@@ -162,9 +162,16 @@ jobs:
           if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
             base="$(git rev-parse HEAD^)"
           fi
-          # Compare alpha.3 with the last published compiler even when the
-          # release-request commit lands after earlier alpha.3 integrations.
-          if grep -Fqx 'version = "0.0.9-alpha.3"' Cargo.toml; then
+          # Compare the candidate with its last published compiler even when
+          # version preparation lands after the feature integrations.
+          if grep -Fqx 'version = "0.0.9-alpha.4"' Cargo.toml; then
+            base=a9805382fdbbf4cf1da4c5208cf09024e87be456
+            published="$(git rev-parse 'refs/tags/v0.0.9-alpha.3^{commit}')"
+            if [[ "$published" != "$base" ]]; then
+              printf 'Published alpha.3 tag does not resolve to the approved baseline.\n' >&2
+              exit 1
+            fi
+          elif grep -Fqx 'version = "0.0.9-alpha.3"' Cargo.toml; then
             base=45233a9e7dac6742465377edbeba40a69a81ed59
             published="$(git rev-parse 'refs/tags/v0.0.9-alpha.2^{commit}')"
             if [[ "$published" != "$base" ]]; then
