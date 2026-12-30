@@ -57,7 +57,14 @@ and `ResolvedProgram::builtin_type_id_for_arity` to inspect them. The existing
 `parameter_types` returns the required prefix for these two variadic builtins.
 
 The functions are pure and work in typed function bodies and defaults.
-The experimental C11 and ELF64 paths reject these calls. Rust hosts use
+The seven `bits_*` operations on ordinary `integer` values are also
+supported in bounded x86-64 native functions and executable entry
+points (ELF64 and PE32+). These use baseline instructions, with no
+optional CPU feature requirement. Rotation counts are checked before
+hardware masking, and a failure identifies the count expression.
+Both call dispatch and the bit operation consume native work allowance.
+The unbounded scalar object and C11 paths, and native calls to the
+other utility functions listed here, remain unsupported. Rust hosts use
 `numeric::Builtin` with the typed evaluation API. Exhaustive Rust matches
 over `Builtin` must handle the new variants.
 

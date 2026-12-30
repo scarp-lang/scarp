@@ -800,7 +800,7 @@ fn expression(
                 op,
             } if code.metered => {
                 let width =
-                    IntegerWidth::fixed(expr.registers[left]).ok_or_else(|| invalid(step.span))?;
+                    IntegerWidth::of(expr.registers[left]).ok_or_else(|| invalid(step.span))?;
                 code.load_temporary(home(left)?, 0)?;
                 if let Some(right) = right {
                     code.load_temporary(home(right)?, 1)?;
