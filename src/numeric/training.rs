@@ -46,6 +46,18 @@ fn derivative(function: Builtin, x: f64) -> f64 {
     }
 }
 
+// Weight before subtraction only if the ordinary difference overflows.
+// This preserves adjacent finite differences and avoids rounding each weighted
+// operand separately in the usual case.
+fn weighted_difference(weight: f64, left: f64, right: f64) -> f64 {
+    let difference = left - right;
+    if difference.is_finite() {
+        weight * difference
+    } else {
+        weight * left - weight * right
+    }
+}
+
 fn softmax_backward(
     logits: &NumericVector,
     gradient: &NumericVector,
@@ -56,7 +68,7 @@ fn softmax_backward(
         return Err(domain(span, "softmax_backward requires nonempty logits"));
     }
     let count = logits.len();
-    // Maximum, weight sum, constant check, gradient maximum, weighted
+    // Maximum/anchor, weight sum, constant check, weighted
     // reduction, optional scaled retry and final pass are all prepaid.
     budget.charge(12 * count as u64, span)?;
     let mut output = buffer(count, budget, span)?;
@@ -67,23 +79,33 @@ fn softmax_backward(
         return vector(output, span);
     }
 
-    let maximum = logits
-        .as_slice()
-        .iter()
-        .map(|v| v.get())
-        .fold(f64::NEG_INFINITY, f64::max);
+    // Anchor at the upstream gradient of the first maximal logit. This
+    // component has a large probability and its centered deviation is zero.
+    // Unlike an absolute mean, a centered mean can retain tiny corrections
+    // even when the corresponding absolute upstream value is enormous.
+    let pairs = || logits.as_slice().iter().zip(gradient.as_slice());
+    let mut maximum = f64::NEG_INFINITY;
+    let mut anchor = first;
+    for (x, g) in pairs() {
+        if x.get() > maximum {
+            maximum = x.get();
+            anchor = g.get();
+        }
+    }
     let weight = |value: f64| (value - maximum).exp();
     let total = compensated(logits.as_slice().iter().map(|v| Ok(weight(v.get()))), span)?;
     let probability = |value: f64| weight(value) / total;
-    let pairs = || logits.as_slice().iter().zip(gradient.as_slice());
-    let center = match compensated(
+
+    // Retain both coordinate frames. Centering on a dominant large upstream
+    // value is essential near confident saturation, but can discard small
+    // gradients of other components when the large gradients cancel out.
+    // The absolute frame implements the original overflow-safe weighted mean.
+    let absolute = match compensated(
         pairs().map(|(x, g)| Ok(probability(x.get()) * g.get())),
         span,
     ) {
         Ok(value) => value,
         Err(_) => {
-            // Weighted sums are mathematically within the gradient range.
-            // Scale when intermediate accumulation would overflow.
             let scale = gradient
                 .as_slice()
                 .iter()
@@ -96,15 +118,33 @@ fn softmax_backward(
             normalized.clamp(-1.0, 1.0) * scale
         }
     };
+
+    // Every non-anchor component has probability <= 1/2, so even an
+    // overflowing difference of two finite gradients has a finite weighted
+    // value. The anchor's contribution is exactly zero. If the *sum* of
+    // those weighted differences exceeds range, use the absolute frame.
+    let centered = compensated(
+        pairs().map(|(x, g)| Ok(weighted_difference(probability(x.get()), g.get(), anchor))),
+        span,
+    )
+    .ok();
+
     for (x, g) in pairs() {
         let p = probability(x.get());
-        let difference = g.get() - center;
-        // A finite weighted difference can exist even when the unweighted
-        // difference overflows; scale each term before subtracting then.
-        let value = if difference.is_finite() {
-            p * difference
-        } else {
-            p * g.get() - p * center
+        let upstream = g.get();
+        let deviation = upstream - anchor;
+        // Both forms are mathematically identical:
+        // p*(g - mean(g)) = p*((g-anchor) - mean(g-anchor)).
+        // Prefer the form with smaller operands to reduce cancellation.
+        // A large or overflowing anchored deviation must not displace a
+        // small absolute upstream value or its finite absolute center.
+        let value = match centered {
+            Some(center)
+                if deviation.abs().max(center.abs()) < upstream.abs().max(absolute.abs()) =>
+            {
+                weighted_difference(p, deviation, center)
+            }
+            _ => weighted_difference(p, upstream, absolute),
         };
         output.push(finite_number(value, span)?);
     }
