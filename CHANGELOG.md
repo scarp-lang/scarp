@@ -2,9 +2,21 @@
 
 ## 0.0.9-alpha.4 - source candidate under preparation
 
+- Add Unicode-aware directional trimming and exact prefix/suffix removal
+  to the interpreter and typed text API ([#552](https://github.com/scarp-lang/scarp/pull/552)).
+- Accelerate large bounded BigInt roots without changing their exact floor
+  or resource contract ([#553](https://github.com/scarp-lang/scarp/pull/553)).
+- Preserve small softmax backward gradients near confident saturation and
+  under cancellation ([#554](https://github.com/scarp-lang/scarp/pull/554)).
+- Lower seven ordinary integer bit intrinsics into bounded native
+  x86-64 functions ([#555](https://github.com/scarp-lang/scarp/pull/555)).
+- Infer generic contexts from specialized calls and statically typed
+  projections ([#556](https://github.com/scarp-lang/scarp/pull/556)).
+- Improve collection, tensor and expression delimiter diagnostics
+  ([#557](https://github.com/scarp-lang/scarp/pull/557)).
 - Prepare the package version and retain inherited archive and compiler
   quality checks against published alpha.3.
-- Merge the reviewed feature pull requests before this preparation change.
+- Merge the listed feature pull requests before this preparation change.
   Record actual integrated changes and exact-commit validation separately.
 - This source preparation neither authorizes nor establishes publication.
 
