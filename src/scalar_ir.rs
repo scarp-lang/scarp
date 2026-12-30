@@ -18,6 +18,25 @@ use crate::{
     value::{fixed_integer::intrinsics::Intrinsic as FixedIntrinsic, ValueType},
 };
 use integer_width::IntegerWidth;
+
+// Only these builtins have the same width, signed bit-pattern semantics and
+// single-operation work charge as the private fixed-width bit instructions.
+fn integer_bits(call: &ResolvedCall) -> Option<FixedIntrinsic> {
+    use crate::{numeric::Builtin, value::fixed_integer::intrinsics::Bits};
+    let ResolvedCall::Builtin(builtin) = call else {
+        return None;
+    };
+    Some(FixedIntrinsic::Bits(match builtin {
+        Builtin::BitsCountOnes => Bits::Ones,
+        Builtin::BitsLeadingZeros => Bits::LeadingZeros,
+        Builtin::BitsTrailingZeros => Bits::TrailingZeros,
+        Builtin::BitsReverse => Bits::Reverse,
+        Builtin::BitsSwapBytes => Bits::SwapBytes,
+        Builtin::BitsRotateLeft => Bits::RotateLeft,
+        Builtin::BitsRotateRight => Bits::RotateRight,
+        _ => return None,
+    }))
+}
 use std::{borrow::Cow, ops::Range};
 
 const MAX_IR_REGISTERS: usize = 1024;
@@ -490,10 +509,13 @@ impl ScalarExpressionIr {
                         ExpressionKind::UserCall { arguments, .. }
                             if call_targets.is_some()
                                 || (frame.is_some()
-                                    && matches!(
+                                    && (matches!(
                                         expression.calls[index],
                                         Some(ResolvedCall::FixedIntrinsic(_))
-                                    )) =>
+                                    ) || expression.calls[index]
+                                        .as_ref()
+                                        .and_then(integer_bits)
+                                        .is_some())) =>
                         {
                             tasks.push(Task::FinishCall(index));
                             for argument in arguments.iter().rev() {
@@ -513,7 +535,14 @@ impl ScalarExpressionIr {
                     let ExpressionKind::UserCall { arguments, .. } = &node.kind else {
                         return Err(invalid(node.span));
                     };
-                    if let Some(ResolvedCall::FixedIntrinsic(op)) = expression.calls[index] {
+                    let fixed = match expression.calls[index] {
+                        Some(ResolvedCall::FixedIntrinsic(op)) => Some(op),
+                        _ => None,
+                    };
+                    let integer = frame
+                        .and_then(|_| expression.calls[index].as_ref())
+                        .and_then(integer_bits);
+                    if let Some(op) = fixed.or(integer) {
                         let destinations = ranges[index].clone();
                         if arguments.len() != op.arity()
                             || destinations.len() != 1 + usize::from(op.reports_overflow())
@@ -521,14 +550,27 @@ impl ScalarExpressionIr {
                             return Err(invalid(node.span));
                         }
                         ir.emit(node.span, Operation::Work)?;
+                        if integer.is_some() {
+                            // The interpreter charges one additional step
+                            // inside the ordinary integer bit kernel.
+                            ir.emit(node.span, Operation::Work)?;
+                        }
                         // Match the interpreter's work charge for both
                         // tuple elements even though native lanes are inline.
                         if op.reports_overflow() {
                             ir.emit(node.span, Operation::Work)?;
                             ir.emit(node.span, Operation::Work)?;
                         }
+                        // Ordinary integer rotations diagnose the count
+                        // expression, while fixed-width calls retain their
+                        // existing call-span contract.
+                        let operation_span = if integer.is_some() && op.takes_count() {
+                            nodes[arguments[1].expression].span
+                        } else {
+                            node.span
+                        };
                         ir.emit(
-                            node.span,
+                            operation_span,
                             Operation::FixedIntrinsic {
                                 dst: destinations.start,
                                 overflow: op.reports_overflow().then_some(destinations.start + 1),
@@ -883,7 +925,9 @@ impl ScalarExpressionIr {
                     op,
                 } => {
                     let kind = *types.get(*left).ok_or_else(|| invalid(span))?;
-                    if IntegerWidth::fixed(kind).is_none()
+                    let supported = IntegerWidth::fixed(kind).is_some()
+                        || (kind == ValueType::Integer && op.is_bit_operation());
+                    if !supported
                         || op.arity() != 1 + usize::from(right.is_some())
                         || op.reports_overflow() != overflow.is_some()
                     {
