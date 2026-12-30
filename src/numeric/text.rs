@@ -48,14 +48,39 @@ pub(super) fn evaluate(
 
     let text = args[0].as_str().expect("checked string argument");
     let result = match function {
-        Builtin::TextTrim => {
+        Builtin::TextTrim | Builtin::TextTrimStart | Builtin::TextTrimEnd => {
             budget.charge(u64::try_from(text.len()).unwrap_or(u64::MAX).max(1), span)?;
-            let trimmed = text.trim();
+            let trimmed = match function {
+                Builtin::TextTrim => text.trim(),
+                Builtin::TextTrimStart => text.trim_start(),
+                Builtin::TextTrimEnd => text.trim_end(),
+                _ => unreachable!(),
+            };
             if trimmed.len() == text.len() {
                 return Ok(args[0].clone());
             }
             let mut result = reserve(trimmed.len(), budget, span)?;
             result.push_str(trimmed);
+            result
+        }
+        Builtin::TextRemovePrefix | Builtin::TextRemoveSuffix => {
+            let affix = args[1].as_str().expect("checked string argument");
+            // Exact UTF-8 affix comparison; no normalization or repeated removal.
+            budget.charge(u64::try_from(affix.len()).unwrap_or(u64::MAX).max(1), span)?;
+            let remainder = if function == Builtin::TextRemovePrefix {
+                text.strip_prefix(affix)
+            } else {
+                text.strip_suffix(affix)
+            };
+            let Some(remainder) = remainder else {
+                return Ok(args[0].clone());
+            };
+            if remainder.len() == text.len() {
+                // Empty affixes are valid identity operations.
+                return Ok(args[0].clone());
+            }
+            let mut result = reserve(remainder.len(), budget, span)?;
+            result.push_str(remainder);
             result
         }
         Builtin::TextReplace => {

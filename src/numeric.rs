@@ -143,6 +143,10 @@ pub enum Builtin {
     TextToInteger,
     TextToFloat,
     TextTrim,
+    TextTrimStart,
+    TextTrimEnd,
+    TextRemovePrefix,
+    TextRemoveSuffix,
     TextReplace,
     TextLower,
     TextUpper,
@@ -294,6 +298,10 @@ impl Builtin {
             "text_to_integer" => Self::TextToInteger,
             "text_to_float" => Self::TextToFloat,
             "text_trim" => Self::TextTrim,
+            "text_trim_start" => Self::TextTrimStart,
+            "text_trim_end" => Self::TextTrimEnd,
+            "text_remove_prefix" => Self::TextRemovePrefix,
+            "text_remove_suffix" => Self::TextRemoveSuffix,
             "text_replace" => Self::TextReplace,
             "text_lower" => Self::TextLower,
             "text_upper" => Self::TextUpper,
@@ -497,10 +505,13 @@ impl Builtin {
             Self::TextToInteger
             | Self::TextToFloat
             | Self::TextTrim
+            | Self::TextTrimStart
+            | Self::TextTrimEnd
             | Self::TextLower
             | Self::TextUpper
             | Self::TextReverse => &[String],
             Self::TextReplace => &[String, String, String],
+            Self::TextRemovePrefix | Self::TextRemoveSuffix => &[String, String],
             Self::Variance
             | Self::StdDev
             | Self::Sigmoid
@@ -650,7 +661,11 @@ impl Builtin {
             Self::IntegerToText
             | Self::FloatToText
             | Self::TextTrim
+            | Self::TextTrimStart
+            | Self::TextTrimEnd
             | Self::TextReplace
+            | Self::TextRemovePrefix
+            | Self::TextRemoveSuffix
             | Self::TextLower
             | Self::TextUpper
             | Self::TextReverse
@@ -1208,6 +1223,10 @@ pub(crate) fn evaluate_with_spans(
             | Builtin::TextSlice
             | Builtin::TextRepeat
             | Builtin::TextTrim
+            | Builtin::TextTrimStart
+            | Builtin::TextTrimEnd
+            | Builtin::TextRemovePrefix
+            | Builtin::TextRemoveSuffix
             | Builtin::TextReplace
             | Builtin::TextLower
             | Builtin::TextUpper
@@ -1649,6 +1668,10 @@ pub(crate) fn evaluate_with_spans(
         | Builtin::TextToInteger
         | Builtin::TextToFloat
         | Builtin::TextTrim
+        | Builtin::TextTrimStart
+        | Builtin::TextTrimEnd
+        | Builtin::TextRemovePrefix
+        | Builtin::TextRemoveSuffix
         | Builtin::TextReplace
         | Builtin::Variance
         | Builtin::StdDev
