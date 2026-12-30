@@ -142,6 +142,109 @@ fn large_cube_root_under_tight_work_and_digit_quotas() {
     );
 }
 
+/// Independent grade-school decimal multiplication, deliberately not Scarp
+/// BigInt. Digits are stored little-endian so carries are easy to audit.
+fn decimal_product(left: &[u8], right: &[u8]) -> Vec<u8> {
+    let mut accum = vec![0_u32; left.len() + right.len()];
+    for (i, &a) in left.iter().enumerate() {
+        for (j, &b) in right.iter().enumerate() {
+            accum[i + j] += u32::from(a) * u32::from(b);
+        }
+    }
+    for i in 0..accum.len() - 1 {
+        let carry = accum[i] / 10;
+        accum[i] %= 10;
+        accum[i + 1] += carry;
+    }
+    while accum.len() > 1 && accum.last() == Some(&0) {
+        accum.pop();
+    }
+    accum.into_iter().map(|digit| digit as u8).collect()
+}
+
+fn decimal_text(digits: &[u8]) -> String {
+    digits
+        .iter()
+        .rev()
+        .map(|digit| char::from(b'0' + digit))
+        .collect()
+}
+
+fn decimal_predecessor(mut digits: Vec<u8>) -> Vec<u8> {
+    for digit in &mut digits {
+        if *digit > 0 {
+            *digit -= 1;
+            break;
+        }
+        *digit = 9;
+    }
+    while digits.len() > 1 && digits.last() == Some(&0) {
+        digits.pop();
+    }
+    digits
+}
+
+fn decimal_successor(mut digits: Vec<u8>) -> Vec<u8> {
+    for digit in &mut digits {
+        if *digit < 9 {
+            *digit += 1;
+            return digits;
+        }
+        *digit = 0;
+    }
+    digits.push(1);
+    digits
+}
+
+#[test]
+fn newton_roots_bracket_large_perfect_powers_at_limb_boundaries() {
+    // These inputs extend beyond u128 and cross Scarp's nine-decimal-digit
+    // limb boundaries. The expected floor follows from r^k ± 1, not from
+    // Scarp's multiplication, exponentiation, or root implementation.
+    for degree in 3..=8 {
+        for digits in [10, 18, 28] {
+            let mut varied: Vec<u8> = (0..digits).map(|i| ((i * 7 + 3) % 10) as u8).collect();
+            *varied.last_mut().unwrap() = 8;
+            let mut boundary = vec![0; digits];
+            *boundary.last_mut().unwrap() = 1;
+            for root in [vec![9; digits], varied, boundary] {
+                let mut power = vec![1];
+                for _ in 0..degree {
+                    power = decimal_product(&power, &root);
+                }
+                let previous = decimal_predecessor(power.clone());
+                let next = decimal_successor(power.clone());
+                for (n, expected) in [
+                    (previous, decimal_predecessor(root.clone())),
+                    (power, root.clone()),
+                    (next, root.clone()),
+                ] {
+                    let source = format!(
+                        "print(bigint_root(bigint(\"{}\"),{degree}));",
+                        decimal_text(&n)
+                    );
+                    let options = ExecutionOptions {
+                        max_bigint_digits: n.len(),
+                        limits: ExecutionLimits {
+                            max_steps: 2_000_000,
+                            ..ExecutionLimits::default()
+                        },
+                        ..ExecutionOptions::default()
+                    };
+                    let mut output = Vec::new();
+                    scarp::run_with_options(&source, &mut output, options).unwrap();
+                    assert_eq!(
+                        output,
+                        format!("{}\n", decimal_text(&expected)).into_bytes(),
+                        "degree={degree}, input={}",
+                        decimal_text(&n)
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn deterministic_primality_covers_signed_values_and_unsigned_64_bit_boundary() {
     assert_eq!(
