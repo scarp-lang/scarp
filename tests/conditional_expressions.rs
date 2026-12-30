@@ -425,13 +425,26 @@ fn valid_conditional_result_and_non_closing_diagnostics_retain_their_behavior() 
     assert!(scarp::parse(valid).is_ok());
     let missing_call_closer = "bind value = if true { 7 } else { f(9 };";
     let diagnostic = scarp::parse(missing_call_closer).unwrap_err();
-    assert!(diagnostic.message.contains("after a call argument"));
-    assert!(diagnostic
-        .help
-        .as_deref()
-        .unwrap()
-        .contains("close the call with ')'"));
-    assert!(diagnostic.related.is_empty());
+    assert!(diagnostic.message.contains("')' to close the call"));
+    assert_eq!(
+        diagnostic.help.as_deref(),
+        Some("check that the closing delimiter matches the corresponding opening delimiter")
+    );
+    let wrong_closer = missing_call_closer.rfind('}').unwrap();
+    assert_eq!(
+        diagnostic.span,
+        scarp::diagnostics::Span::new(wrong_closer, wrong_closer + 1)
+    );
+    let call_open = missing_call_closer.rfind('(').unwrap();
+    assert_eq!(diagnostic.related.len(), 1);
+    assert_eq!(
+        diagnostic.related[0].span,
+        scarp::diagnostics::Span::new(call_open, call_open + 1)
+    );
+    assert_eq!(
+        diagnostic.related[0].message,
+        "this opens the call arguments"
+    );
     let no_value = "bind value = if true { 7 } else { print(9); };";
     let diagnostic = scarp::parse(no_value).unwrap_err();
     assert!(diagnostic
