@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.9-alpha.4 - source candidate under preparation
+
+- Prepare the package version and retain inherited archive and compiler
+  quality checks against published alpha.3.
+- Merge the reviewed feature pull requests before this preparation change.
+  Record actual integrated changes and exact-commit validation separately.
+- This source preparation neither authorizes nor establishes publication.
+
 ## 0.0.9-alpha.3 - candidate under validation
 
 - Match exact literal strings, including empty strings and Unicode, in
