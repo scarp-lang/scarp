@@ -345,3 +345,40 @@ fn structurally_identical_imports_do_not_become_interchangeable_witnesses() {
     assert_eq!(error.diagnostic.kind, Kind::GenericArguments);
     assert!(error.diagnostic.message.contains("conflicting types for T"));
 }
+
+#[test]
+fn nested_explicit_conflict_preserves_ordinary_tuple_diagnostic() {
+    rejects(
+        r#"bind values = [list: (blank(), true), (blank::<boolean>(), true), ([list: 7], true)];"#,
+        Kind::TypeMismatch,
+        "list<boolean>",
+    );
+}
+
+#[test]
+fn projected_conflict_does_not_hide_an_ordinary_collection_witness() {
+    rejects(
+        r#"bind row = entry();
+           bind values = [list: blank(), (row->flags)[1], [list: "ordinary"]];"#,
+        Kind::TypeMismatch,
+        "list<integer>",
+    );
+}
+
+#[test]
+fn conflicting_ordinary_witnesses_are_not_resolved_by_an_explicit_hint() {
+    rejects(
+        r#"bind values = [list: blank(), [list: 7], [list: true], blank::<integer>()];"#,
+        Kind::GenericArguments,
+        "cannot infer type parameter T",
+    );
+}
+
+#[test]
+fn conflicting_supplemental_witnesses_do_not_guess_an_unresolved_type() {
+    rejects(
+        r#"bind values = [list: blank(), blank::<boolean>(), blank::<integer>()];"#,
+        Kind::GenericArguments,
+        "cannot infer type parameter T",
+    );
+}

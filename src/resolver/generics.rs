@@ -559,7 +559,7 @@ pub(super) fn call_expectations(
         return Ok(calls);
     }
     let mut pending = Vec::new();
-    let mut witnesses = vec![None; syntax.nodes().len()];
+    let mut witnesses = WitnessCache::new(syntax.nodes().len());
     for (index, node) in syntax.nodes().iter().enumerate() {
         match &node.kind {
             ExpressionKind::Record { name, fields, .. } => {
@@ -669,31 +669,71 @@ pub(super) fn call_expectations(
     Ok(calls)
 }
 
+/// Context-free witness cache shared by the argument and sibling passes.
+struct WitnessCache {
+    types: Vec<Option<Option<SourceType>>>,
+    // True only for witnesses available before projected/explicit-result
+    // inference, including aggregate witnesses composed entirely of those
+    // ordinary components. Do not let new hints erase an established one.
+    ordinary: Vec<bool>,
+}
+
+impl WitnessCache {
+    fn new(nodes: usize) -> Self {
+        Self {
+            types: vec![None; nodes],
+            ordinary: vec![false; nodes],
+        }
+    }
+}
+
 /// Agreement among independently known siblings can guide unresolved calls.
-/// Do not guess across conflicts or replace the outer type expectation, which
-/// is enqueued later and consumed first. Map keys and values use separate calls.
+/// Ordinary witnesses retain their established diagnostic precedence:
+/// conflicting supplemental hints must not hide a concrete type mismatch.
+/// If no ordinary witness exists, use supplemental witnesses only if they
+/// agree. In all cases the ordinary bottom-up pass still checks every value.
 fn seed_sibling_expectations(
     syntax: &Expression,
     indexes: impl Iterator<Item = usize> + Clone,
     resolver: &mut Resolver<'_>,
-    witnesses: &mut [Option<Option<SourceType>>],
+    witnesses: &mut WitnessCache,
     pending: &mut Vec<(usize, SourceType)>,
 ) {
     if indexes.clone().nth(1).is_none() {
         return;
     }
-    let mut witness = None;
+    let mut ordinary = None;
+    let mut supplemental = None;
+    let mut supplemental_conflict = false;
     for index in indexes.clone() {
         let Some(kind) = sibling_type_witness(syntax, index, resolver, witnesses)
             .filter(|kind| !kind.has_parameter())
+            .cloned()
         else {
             continue;
         };
-        if witness.as_ref().is_some_and(|previous| previous != kind) {
-            return;
+        if witnesses.ordinary[index] {
+            if ordinary.as_ref().is_some_and(|previous| previous != &kind) {
+                return;
+            }
+            ordinary = Some(kind);
+        } else {
+            if supplemental
+                .as_ref()
+                .is_some_and(|previous| previous != &kind)
+            {
+                supplemental_conflict = true;
+            }
+            supplemental = Some(kind);
         }
-        witness = Some(kind.clone());
     }
+    let witness = ordinary.or_else(|| {
+        if supplemental_conflict {
+            None
+        } else {
+            supplemental
+        }
+    });
     if let Some(kind) = witness {
         pending.extend(indexes.map(|index| (index, kind.clone())));
     }
@@ -758,7 +798,7 @@ fn parameter_expectations(
     index: usize,
     expected: Option<&SourceType>,
     resolver: &mut Resolver<'_>,
-    witnesses: &mut [Option<Option<SourceType>>],
+    witnesses: &mut WitnessCache,
 ) -> Vec<(usize, SourceType)> {
     let ExpressionKind::UserCall {
         name,
@@ -885,7 +925,7 @@ fn lookup_fallback_expectation(
     explicit: bool,
     expected: Option<&SourceType>,
     resolver: &mut Resolver<'_>,
-    witnesses: &mut [Option<Option<SourceType>>],
+    witnesses: &mut WitnessCache,
 ) -> Option<(usize, SourceType)> {
     let [receiver, key, fallback] = args else {
         return None;
@@ -918,19 +958,19 @@ fn sibling_type_witness<'a>(
     syntax: &Expression,
     index: usize,
     resolver: &mut Resolver<'_>,
-    witnesses: &'a mut [Option<Option<SourceType>>],
+    witnesses: &'a mut WitnessCache,
 ) -> Option<&'a SourceType> {
     enum Work {
         Visit(usize),
         Finish(usize),
     }
-    let cached = |witnesses: &'a [Option<Option<SourceType>>], index: usize| {
-        witnesses[index].as_ref().and_then(Option::as_ref)
+    let cached = |witnesses: &'a WitnessCache, index: usize| {
+        witnesses.types[index].as_ref().and_then(Option::as_ref)
     };
     let mut work = vec![Work::Visit(index)];
     while let Some(item) = work.pop() {
         match item {
-            Work::Visit(index) if witnesses[index].is_some() => {}
+            Work::Visit(index) if witnesses.types[index].is_some() => {}
             Work::Visit(index) => {
                 let node = &syntax.nodes()[index].kind;
                 work.push(Work::Finish(index));
@@ -953,7 +993,7 @@ fn sibling_type_witness<'a>(
                 }
             }
             Work::Finish(index) => {
-                let get = |child: usize| witnesses[child].as_ref().and_then(Option::as_ref);
+                let get = |child: usize| witnesses.types[child].as_ref().and_then(Option::as_ref);
                 let homogeneous = |elements: &[usize]| {
                     let (&first, rest) = elements.split_first()?;
                     let first = get(first)?;
@@ -1007,7 +1047,32 @@ fn sibling_type_witness<'a>(
                     }
                     _ => direct_syntax_witness(syntax, index, resolver),
                 };
-                witnesses[index] = Some(kind);
+                let ordinary = kind.is_some()
+                    && match &syntax.nodes()[index].kind {
+                        ExpressionKind::Group { expression } => witnesses.ordinary[*expression],
+                        ExpressionKind::Tuple { elements }
+                        | ExpressionKind::Array { elements, .. }
+                        | ExpressionKind::List { elements, .. } => {
+                            elements.iter().all(|&child| witnesses.ordinary[child])
+                        }
+                        ExpressionKind::Map { entries, .. } => {
+                            entries.iter().all(|&(key, value)| {
+                                witnesses.ordinary[key] && witnesses.ordinary[value]
+                            })
+                        }
+                        ExpressionKind::Field { .. }
+                        | ExpressionKind::Index { .. }
+                        | ExpressionKind::Integers { .. }
+                        | ExpressionKind::Vector { .. }
+                        | ExpressionKind::Tensor { .. }
+                        | ExpressionKind::UserCall {
+                            type_arguments: Some(_),
+                            ..
+                        } => false,
+                        _ => true,
+                    };
+                witnesses.ordinary[index] = ordinary;
+                witnesses.types[index] = Some(kind);
             }
         }
     }
@@ -1159,7 +1224,7 @@ fn infer_syntax_witnesses(
     syntax: &Expression,
     arguments: &[(usize, &SourceType, Span)],
     resolver: &mut Resolver<'_>,
-    witnesses: &mut [Option<Option<SourceType>>],
+    witnesses: &mut WitnessCache,
     inference: &mut Inference<'_>,
 ) -> Result<(), Diagnostic> {
     let mut pending = arguments.to_vec();

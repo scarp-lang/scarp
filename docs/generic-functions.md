@@ -65,7 +65,12 @@ bind initial = new Names { values: empty() };
 
 After explicit type arguments determine a call's declared return type, that
 type can guide an unresolved sibling. A statically known record field or
-collection element can supply the same kind of evidence. Tuple projection
+collection element can supply the same kind of evidence. An ordinary concrete
+sibling (such as a literal or a named binding) still supplies its established
+context even when an explicit result or projection conflicts with it. The
+conflicting expression is still rejected by the usual type check. If no
+ordinary concrete type is known, explicit-result and projection hints must
+agree before they can guide an unresolved sibling. Tuple projection
 requires a nonnegative integer literal in range, exactly as in an ordinary
 tuple expression. These hints determine types only: arguments, indices,
 constructors, constraints and purity are checked normally; no value is
