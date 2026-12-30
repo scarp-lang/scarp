@@ -55,6 +55,8 @@ pub(crate) fn result_annotation(source: &str, name: Span) -> Option<Span> {
 const GENERIC_SYNTAX_HELP: &str = r#"use print("text"); or print(1 + 2);"#;
 
 const CLOSE_STATEMENT_BLOCK_HELP: &str = "close the statement block with '}'";
+const MISMATCHED_DELIMITER_HELP: &str =
+    "check that the closing delimiter matches the corresponding opening delimiter";
 
 // Keep recursive success paths' Result values small. Public diagnostics retain
 // their original representation; only failures allocate this internal box.
@@ -274,9 +276,7 @@ impl<'a> Parser<'a> {
             ));
         }
         if mismatched_closer {
-            return Err(error.with_help(
-                "check that the closing delimiter matches the corresponding opening delimiter",
-            ));
+            return Err(error.with_help(MISMATCHED_DELIMITER_HELP));
         }
         let help = match kind {
             TokenKind::Semicolon => Some("insert ';' at the end of the statement"),
@@ -1884,6 +1884,7 @@ impl<'a> Parser<'a> {
         while !self.at(&TokenKind::RightParen) {
             self.require_delimited_continuation(
                 opening,
+                &TokenKind::RightParen,
                 "the function parameter list",
                 "')' to close the parameter list",
             )?;
@@ -1902,6 +1903,12 @@ impl<'a> Parser<'a> {
                 kind,
                 default,
             });
+            self.expect_list_separator(
+                opening,
+                &TokenKind::RightParen,
+                "the function parameter list",
+                "',' or ')' after an item",
+            )?;
             if !self.at(&TokenKind::Comma) {
                 break;
             }
@@ -1975,9 +1982,21 @@ impl<'a> Parser<'a> {
             .start;
         self.advance();
         let opening = self.punctuation(TokenKind::LeftParen, "'(' after assert")?;
+        self.require_delimited_continuation(
+            opening,
+            &TokenKind::RightParen,
+            "the assertion arguments",
+            "')' to close assert",
+        )?;
         let condition = self.expression()?;
         let message = if self.at(&TokenKind::Comma) {
             self.advance();
+            self.require_delimited_continuation(
+                opening,
+                &TokenKind::RightParen,
+                "the assertion arguments",
+                "')' to close assert",
+            )?;
             let text = match self.current() {
                 Some(Token {
                     kind: TokenKind::String(text),
@@ -2037,6 +2056,7 @@ impl<'a> Parser<'a> {
             loop {
                 self.require_delimited_continuation(
                     opening,
+                    &TokenKind::RightParen,
                     "the output arguments",
                     "')' to close the output arguments",
                 )?;
@@ -2080,6 +2100,12 @@ impl<'a> Parser<'a> {
                     }
                     arguments.push(argument);
                 }
+                self.expect_list_separator(
+                    opening,
+                    &TokenKind::RightParen,
+                    "the output arguments",
+                    "',' or ')' after an item",
+                )?;
                 if !matches!(
                     self.current().map(|token| &token.kind),
                     Some(TokenKind::Comma)
@@ -2378,20 +2404,61 @@ impl<'a> Parser<'a> {
     }
 
     // Public parse accepts token streams with or without an explicit EOF.
-    // Recognize either representation before trying to parse another item
-    // in a delimited list. Non-EOF errors stay with the item parser.
+    // At a list boundary, EOF and a wrong closer belong to this delimiter.
+    // A matching closer and non-delimiter item errors remain the caller's
+    // responsibility (for example, a tensor axis with too few cells).
     fn require_delimited_continuation(
         &self,
         opening: Span,
+        closing: &TokenKind,
         context: &'static str,
         expected: &'static str,
     ) -> Result<(), ParseError> {
-        if self
-            .current()
-            .map_or(true, |token| token.kind == TokenKind::Eof)
+        match self.current().map(|token| &token.kind) {
+            None | Some(TokenKind::Eof) => Err(Self::with_delimiter_context(
+                self.expected(expected),
+                opening,
+                context,
+            )),
+            Some(
+                kind @ (TokenKind::RightParen | TokenKind::RightBracket | TokenKind::RightBrace),
+            ) if kind != closing => Err(Self::with_delimiter_context(
+                self.expected(expected).with_help(MISMATCHED_DELIMITER_HELP),
+                opening,
+                context,
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    // Only identify a missing comma when the next token actually starts an
+    // expression. Other token errors retain the existing closer diagnostic.
+    fn expect_list_separator(
+        &self,
+        opening: Span,
+        closing: &TokenKind,
+        context: &'static str,
+        expected: &'static str,
+    ) -> Result<(), ParseError> {
+        if !self.at(&TokenKind::Comma)
+            && !self.at(closing)
+            && matches!(
+                self.current().map(|token| &token.kind),
+                Some(
+                    TokenKind::Integer(_)
+                        | TokenKind::Float(_)
+                        | TokenKind::Decimal(_)
+                        | TokenKind::String(_)
+                        | TokenKind::Identifier(_)
+                        | TokenKind::LeftParen
+                        | TokenKind::LeftBracket
+                        | TokenKind::BitNot
+                )
+            )
         {
             return Err(Self::with_delimiter_context(
-                self.expected(expected),
+                self.expected(expected)
+                    .with_help(format!("separate items in {context} with ','")),
                 opening,
                 context,
             ));
@@ -2413,6 +2480,12 @@ impl<'a> Parser<'a> {
             let opening = self.current().unwrap().span;
             self.expression_depth(depth, opening)?;
             self.advance();
+            self.require_delimited_continuation(
+                opening,
+                &TokenKind::RightBracket,
+                "the index",
+                "']' to close the index",
+            )?;
             let index = self.logical_or(nodes, depth + 1)?;
             let end = self
                 .close_delimiter(TokenKind::RightBracket, "']'", opening, "the index")?
@@ -2505,6 +2578,7 @@ impl<'a> Parser<'a> {
         while !self.at(&TokenKind::RightBracket) {
             self.require_delimited_continuation(
                 opening,
+                &TokenKind::RightBracket,
                 "the vector literal",
                 "']' to close the vector literal",
             )?;
@@ -2517,6 +2591,12 @@ impl<'a> Parser<'a> {
                 ));
             }
             elements.push(element);
+            self.expect_list_separator(
+                opening,
+                &TokenKind::RightBracket,
+                "the vector literal",
+                "',' or ']' after an item",
+            )?;
             if !self.at(&TokenKind::Comma) {
                 break;
             }
@@ -2574,8 +2654,14 @@ impl<'a> Parser<'a> {
         let tensor = kind.as_tensor().expect("validated tensor type");
         let mut elements = Vec::new();
         if tensor.cell_count() == 0 {
-            self.punctuation(TokenKind::LeftBracket, "'[' for empty tensor payload")?;
-            self.punctuation(TokenKind::RightBracket, "']' for empty tensor payload")?;
+            let opening =
+                self.punctuation(TokenKind::LeftBracket, "'[' for empty tensor payload")?;
+            self.close_delimiter(
+                TokenKind::RightBracket,
+                "']' for empty tensor payload",
+                opening,
+                "the empty tensor payload",
+            )?;
         } else {
             self.tensor_cells(nodes, depth, tensor.dimensions(), &mut elements)?;
         }
@@ -2597,8 +2683,27 @@ impl<'a> Parser<'a> {
         let opening = self.punctuation(TokenKind::LeftBracket, "'[' opening a tensor axis")?;
         self.expression_depth(depth, opening)?;
         for i in 0..extent {
+            self.require_delimited_continuation(
+                opening,
+                &TokenKind::RightBracket,
+                "the tensor axis",
+                "']' to close the tensor axis",
+            )?;
             if i != 0 && !self.at(&TokenKind::RightBracket) {
-                self.punctuation(TokenKind::Comma, "',' between tensor cells or rows")?;
+                self.punctuation(TokenKind::Comma, "',' between tensor cells or rows")
+                    .map_err(|error| {
+                        Self::with_delimiter_context(
+                            error.with_help("separate tensor cells or rows with ','"),
+                            opening,
+                            "the tensor axis",
+                        )
+                    })?;
+                self.require_delimited_continuation(
+                    opening,
+                    &TokenKind::RightBracket,
+                    "the tensor axis",
+                    "']' to close the tensor axis",
+                )?;
             }
             if self.at(&TokenKind::RightBracket) {
                 return Err(ParseError::new(
@@ -2612,13 +2717,25 @@ impl<'a> Parser<'a> {
         if self.at(&TokenKind::Comma) {
             self.advance();
         }
+        self.require_delimited_continuation(
+            opening,
+            &TokenKind::RightBracket,
+            "the tensor axis",
+            "']' to close the tensor axis",
+        )?;
         if !self.at(&TokenKind::RightBracket) {
             let span = self.current().map_or(opening, |token| token.span);
-            return Err(ParseError::new(
+            let mut error = ParseError::new(
                 DiagnosticKind::TensorShape,
                 span,
                 format!("tensor axis requires exactly {extent} entries"),
-            ));
+            )
+            .with_help("match the number of cells or rows to the declared tensor extent");
+            error.0.related.push(crate::diagnostics::RelatedDiagnostic {
+                span: opening,
+                message: "this opens the tensor axis".into(),
+            });
+            return Err(error);
         }
         self.advance();
         Ok(())
@@ -2632,10 +2749,10 @@ impl<'a> Parser<'a> {
     ) -> Result<usize, ParseError> {
         let mut elements = Vec::new();
         let empty_element_type = if self.at(&TokenKind::Less) {
-            self.advance();
+            let type_opening = self.punctuation(TokenKind::Less, "'<'")?;
             let mut remaining = MAX_SOURCE_TYPE_NODES - 1;
             let element = self.source_type(TypeSite::CompositeMember, 1, &mut remaining, true)?;
-            self.type_close()?;
+            self.close_type_context(type_opening, "the empty array element type")?;
             Some(element)
         } else {
             if self.at(&TokenKind::RightBracket) {
@@ -2646,6 +2763,7 @@ impl<'a> Parser<'a> {
             loop {
                 self.require_delimited_continuation(
                     opening,
+                    &TokenKind::RightBracket,
                     "the array literal",
                     "an array element or '<type>', then ']'",
                 )?;
@@ -2657,6 +2775,12 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 elements.push(self.logical_or(nodes, depth + 1)?);
+                self.expect_list_separator(
+                    opening,
+                    &TokenKind::RightBracket,
+                    "the array literal",
+                    "',' or ']' after an item",
+                )?;
                 if !self.at(&TokenKind::Comma) {
                     break;
                 }
@@ -2693,10 +2817,10 @@ impl<'a> Parser<'a> {
     ) -> Result<usize, ParseError> {
         let mut elements = Vec::new();
         let empty_element_type = if self.at(&TokenKind::Less) {
-            self.advance();
+            let type_opening = self.punctuation(TokenKind::Less, "'<'")?;
             let mut remaining = MAX_SOURCE_TYPE_NODES - 1;
             let element = self.source_type(TypeSite::CompositeMember, 1, &mut remaining, false)?;
-            self.type_close()?;
+            self.close_type_context(type_opening, "the empty list element type")?;
             Some(element)
         } else {
             if self.at(&TokenKind::RightBracket) {
@@ -2707,6 +2831,7 @@ impl<'a> Parser<'a> {
             loop {
                 self.require_delimited_continuation(
                     opening,
+                    &TokenKind::RightBracket,
                     "the list literal",
                     "a list element or '<type>', then ']'",
                 )?;
@@ -2718,6 +2843,12 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 elements.push(self.logical_or(nodes, depth + 1)?);
+                self.expect_list_separator(
+                    opening,
+                    &TokenKind::RightBracket,
+                    "the list literal",
+                    "',' or ']' after an item",
+                )?;
                 if !self.at(&TokenKind::Comma) {
                     break;
                 }
@@ -2754,12 +2885,12 @@ impl<'a> Parser<'a> {
     ) -> Result<usize, ParseError> {
         let mut entries = Vec::new();
         let empty_types = if self.at(&TokenKind::Less) {
-            self.advance();
+            let type_opening = self.punctuation(TokenKind::Less, "'<'")?;
             let mut remaining = MAX_SOURCE_TYPE_NODES - 1;
             let key = self.source_type(TypeSite::CompositeMember, 1, &mut remaining, false)?;
             self.punctuation(TokenKind::Comma, "',' between map key and value types")?;
             let value = self.source_type(TypeSite::CompositeMember, 1, &mut remaining, false)?;
-            self.type_close()?;
+            self.close_type_context(type_opening, "the empty map types")?;
             Some((key, value))
         } else {
             if self.at(&TokenKind::RightBracket) {
@@ -2770,6 +2901,7 @@ impl<'a> Parser<'a> {
             loop {
                 self.require_delimited_continuation(
                     opening,
+                    &TokenKind::RightBracket,
                     "the map literal",
                     "a map entry or '<key, value>', then ']'",
                 )?;
@@ -2784,6 +2916,12 @@ impl<'a> Parser<'a> {
                 self.punctuation(TokenKind::Colon, "':' separating map key and value")?;
                 let value = self.logical_or(nodes, depth + 1)?;
                 entries.push((key, value));
+                self.expect_list_separator(
+                    opening,
+                    &TokenKind::RightBracket,
+                    "the map literal",
+                    "',' or ']' after an item",
+                )?;
                 if !self.at(&TokenKind::Comma) {
                     break;
                 }
@@ -2873,6 +3011,7 @@ impl<'a> Parser<'a> {
         while !self.at(&TokenKind::RightParen) {
             self.require_delimited_continuation(
                 opening,
+                &TokenKind::RightParen,
                 "the call arguments",
                 "')' to close the call",
             )?;
@@ -2899,12 +3038,16 @@ impl<'a> Parser<'a> {
             if !self.at(&TokenKind::Comma) {
                 self.require_delimited_continuation(
                     opening,
+                    &TokenKind::RightParen,
                     "the call arguments",
                     "')' to close the call",
                 )?;
-                return Err(self
-                    .expected("',' or ')' after a call argument")
-                    .with_help("separate call arguments with ',' and close the call with ')'"));
+                return Err(Self::with_delimiter_context(
+                    self.expected("',' or ')' after a call argument")
+                        .with_help("separate call arguments with ',' and close the call with ')'"),
+                    opening,
+                    "the call arguments",
+                ));
             }
             self.advance();
         }
@@ -3210,6 +3353,12 @@ impl<'a> Parser<'a> {
         let opening = self.current().unwrap().span;
         self.expression_depth(depth, opening)?;
         self.advance();
+        self.require_delimited_continuation(
+            opening,
+            &TokenKind::RightParen,
+            "the expression group",
+            "')' to close the expression group",
+        )?;
         let first = self.logical_or(nodes, depth + 1)?;
         if !self.at(&TokenKind::Comma) {
             let end = self
@@ -3245,6 +3394,7 @@ impl<'a> Parser<'a> {
             }
             self.require_delimited_continuation(
                 opening,
+                &TokenKind::RightParen,
                 "the tuple literal",
                 "')' to close the tuple literal",
             )?;
@@ -3256,6 +3406,12 @@ impl<'a> Parser<'a> {
                 ));
             }
             elements.push(self.logical_or(nodes, depth + 1)?);
+            self.expect_list_separator(
+                opening,
+                &TokenKind::RightParen,
+                "the tuple literal",
+                "',' or ')' after a tuple element",
+            )?;
         }
         let end = self
             .close_delimiter(
