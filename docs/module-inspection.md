@@ -1,13 +1,47 @@
 # Inspect source modules
 
-This is an **unreleased development feature toward 0.0.5-alpha.2**. Published
-0.0.5-alpha.1 has imports but no `modules` command or these new inspection APIs.
-The package version intentionally remains 0.0.5-alpha.1 during this phase; build
-the current development checkout and identify its commit when sharing results.
-No alpha.2 release or complete alpha.2 roadmap is implied.
+## Plan edits to several modules
 
-Unreleased `--json` output and `write_inspection_json` expose the same immutable
-metadata with a versioned schema and local byte spans; see [JSON tooling](module-json.md).
+Use a single inspection to calculate the combined effect of a change set.
+The query checks the program without executing its top-level statements.
+List the source IDs first, then pass the changed IDs together:
+
+```sh
+scarp inspect modules examples/module_inspection.srp
+scarp inspect modules --affected=1,0 --json examples/module_inspection.srp
+```
+
+In this example source 0 imports source 1. Both are edits, so each has
+distance zero and a null next hop. They cannot rebuild in parallel: the
+waves are `[[1],[0]]`. More generally, each affected importer waits until
+**all** its affected dependencies are ready. Unaffected dependencies
+are assumed to be available. The command does not run a build or persist
+a cache. Source IDs belong to a single graph; list them again after
+changing the import graph.
+
+Use one `--affected` flag with up to 128 comma-separated unsigned decimal
+IDs, without spaces. A separate argument (`--affected 1,0`) also works.
+Duplicate IDs count toward the input limit but appear once in the result.
+A malformed list, unknown ID, repeated flag or combination with `--why`
+is a usage error (exit 2). No partial report is written.
+
+For one distinct ID the existing JSON schema stays at version 1. Multiple
+distinct IDs select version 2 of `scarp.module-impact`: `sources` is the
+sorted list of changed IDs in place of the single `source` field. In both
+versions, `affected` is ordered by minimum import distance then source ID.
+For an unchanged importer, `next_hop` is the lowest direct dependency ID
+one step closer to a change. Following it reaches one nearest changed file,
+not necessarily every edit that affects the importer. The independent
+`rebuild_waves` array is sorted by ID within each wave.
+
+Rust hosts can use `ModuleProgram::plan_module_impact(&[1, 0])` and the
+returned plan's `changed`, `affected`, `witnesses`, `rebuild_waves`,
+`write_text` and `write_json` methods. The plan borrows the checked snapshot.
+The library returns `None` for an empty slice or any unknown ID.
+
+## Inventory and inspection
+
+The inspection API exposes immutable metadata with versioned JSON and file-local byte spans; see [JSON tooling](module-json.md).
 
 ```sh
 cargo build --locked --offline

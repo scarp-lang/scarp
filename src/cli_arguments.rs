@@ -222,9 +222,41 @@ pub(crate) struct Invocation<'a> {
     pub interactive: bool,
     pub json: bool,
     pub why: Option<usize>,
-    pub affected: Option<usize>,
+    pub affected: Option<Vec<usize>>,
     pub json_diagnostics: bool,
     pub color: ColorPolicy,
+}
+
+fn affected_ids(value: &str) -> Result<Vec<usize>, String> {
+    let limit = scarp::modules::ModuleLimits::default().max_files;
+    let mut ids = Vec::new();
+    for (i, field) in value.split(',').enumerate() {
+        if i >= limit {
+            return Err(format!("--affected accepts at most {limit} source IDs"));
+        }
+        if field.is_empty() || !field.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(if value.contains(',') {
+                format!(
+                    "--affected requires a decimal source ID at position {}",
+                    i + 1
+                )
+            } else {
+                "--affected requires a decimal source ID".into()
+            });
+        }
+        let id = field.parse::<usize>().map_err(|_| {
+            if value.contains(',') {
+                format!(
+                    "--affected source ID at position {} exceeds the supported range",
+                    i + 1
+                )
+            } else {
+                "--affected source ID exceeds the supported range".into()
+            }
+        })?;
+        ids.push(id);
+    }
+    Ok(ids)
 }
 
 pub(crate) fn invocation(
@@ -325,13 +357,7 @@ pub(crate) fn invocation(
                     2,
                 ),
             };
-            if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err("--affected requires a decimal source ID".into());
-            }
-            affected = Some(
-                id.parse()
-                    .map_err(|_| "--affected source ID exceeds the supported range")?,
-            );
+            affected = Some(affected_ids(id)?);
             cursor += advance;
             continue;
         }
