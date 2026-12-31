@@ -41,12 +41,13 @@ fn plan(homes: &[TemporaryHome]) -> Result<Dispatch, Diagnostic> {
             .and_then(|delta| base.checked_add(delta))
             == Some(offset);
         table &= u16::try_from(offset).is_ok();
-        // Compact RSP MOV plus CMP/CMOVE for every lane except the first.
+        // Compact RSP MOV for lane zero; later lanes use CMP followed by
+        // CMOVE directly from the stack (one extra opcode byte).
         linear_bytes += match offset {
             0 => 4,
             1..=127 => 5,
             _ => 8,
-        } + if lane == 0 { 0 } else { 8 };
+        } + if lane == 0 { 0 } else { 5 };
     }
     if affine {
         Ok(Dispatch::Affine { base, stride })
@@ -112,14 +113,43 @@ impl Code {
             Dispatch::Linear => {
                 self.load_temporary(homes[0], 0)?;
                 for (position, &home) in homes.iter().enumerate().skip(1) {
-                    self.load_temporary(home, 2)?;
-                    self.push(&[0x48, 0x83, 0xf9, position as u8])?;
-                    self.push(&[0x48, 0x0f, 0x44, 0xc2])?;
+                    if self.compact_function {
+                        self.push(&[0x48, 0x83, 0xf9, position as u8])?; // cmp rcx, position
+                        self.cmove_lane(home)?;
+                    } else {
+                        self.load_temporary(home, 2)?;
+                        self.push(&[0x48, 0x83, 0xf9, position as u8])?;
+                        self.push(&[0x48, 0x0f, 0x44, 0xc2])?;
+                    }
                 }
                 Ok(())
             }
         }
     }
+    /// CMOVE from a verified lane's home. x86-64 reads a memory operand
+    /// regardless of the condition: this is safe because all aggregate
+    /// lanes are initialized stack homes and the bounds check precedes
+    /// selection. The instruction preserves both RCX and comparison flags.
+    fn cmove_lane(&mut self, home: TemporaryHome) -> Result<(), Diagnostic> {
+        let register = match home {
+            TemporaryHome::Stack(slot) => {
+                let offset = i32::from_le_bytes(slot_offset(slot)?);
+                if offset == 0 {
+                    return self.push(&[0x48, 0x0f, 0x44, 0x04, 0x24]);
+                }
+                if let Ok(short) = i8::try_from(offset) {
+                    return self.push(&[0x48, 0x0f, 0x44, 0x44, 0x24, short as u8]);
+                }
+                self.push(&[0x48, 0x0f, 0x44, 0x84, 0x24])?;
+                return self.push(&offset.to_le_bytes());
+            }
+            TemporaryHome::R8 => 8,
+            TemporaryHome::R9 => 9,
+            TemporaryHome::R11 => 11,
+        };
+        self.push(&[0x49, 0x0f, 0x44, 0xc0 | (register & 7)])
+    }
+
     // MOV RAX, [RSP + index*8 + signed displacement] with a mandatory SIB
     // byte. The only callers supply RCX or RDX (never the no-index code).
     fn indexed_stack_load(&mut self, base: i32, index: u8) -> Result<(), Diagnostic> {
@@ -185,8 +215,46 @@ mod tests {
         assert!(code.data.starts_with(&[0x4c, 0x89, 0xc8])); // mov rax, r9
         assert!(code
             .data
-            .windows(3)
-            .any(|bytes| bytes == [0x4c, 0x89, 0xc2])); // mov rdx, r8
+            .windows(4)
+            .any(|bytes| bytes == [0x49, 0x0f, 0x44, 0xc0])); // cmove rax, r8
+    }
+
+    #[test]
+    fn compact_conditional_loads_encode_full_width_and_all_displacements() {
+        for (home, expected) in [
+            (R8, &[0x49, 0x0f, 0x44, 0xc0][..]),
+            (R9, &[0x49, 0x0f, 0x44, 0xc1][..]),
+            (R11, &[0x49, 0x0f, 0x44, 0xc3][..]),
+            (Stack(0), &[0x48, 0x0f, 0x44, 0x04, 0x24][..]),
+            (Stack(15), &[0x48, 0x0f, 0x44, 0x44, 0x24, 120][..]),
+            (Stack(16), &[0x48, 0x0f, 0x44, 0x84, 0x24, 128, 0, 0, 0][..]),
+        ] {
+            let mut code = Code::new(1, true).unwrap();
+            code.cmove_lane(home).unwrap();
+            assert_eq!(code.data, expected, "{home:?}");
+        }
+    }
+
+    #[test]
+    fn mixed_register_fallback_is_shorter_and_keeps_rcx_unchanged() {
+        let homes = [Stack(0), R11, R8, Stack(16), R9];
+        let mut compact = Code::new(1, true).unwrap();
+        let mut legacy = Code::new(1, false).unwrap();
+        compact.load_indexed_lane(&homes).unwrap();
+        legacy.load_indexed_lane(&homes).unwrap();
+        assert_eq!(compact.data.len(), 4 + 4 * 4 + 3 * 4 + 9);
+        assert!(compact.data.len() < legacy.data.len());
+
+        // Every compare names RCX; conditional moves name RAX as their
+        // destination and retain RCX for the following lane.
+        let expected = [1, 2, 3, 4];
+        let comparisons: Vec<u8> = compact
+            .data
+            .windows(4)
+            .filter(|bytes| bytes[..3] == [0x48, 0x83, 0xf9])
+            .map(|bytes| bytes[3])
+            .collect();
+        assert_eq!(comparisons, expected);
     }
 
     #[test]
