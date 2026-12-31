@@ -141,7 +141,7 @@ class ReleaseDocConsistencyTests(unittest.TestCase):
                 "prerelease=true", "SHA256SUMS",
             ),
             f"docs/releases/v{version}-publication.md": (
-                f"# Scarp v{version} - prerelease",
+                f"# Scarp v{version} — prerelease\n",
                 "## Compatibility and limits",
             ),
             "docs/releases/v0.0.6-alpha.12-validation.md": (
