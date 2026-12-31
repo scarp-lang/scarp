@@ -157,8 +157,10 @@ An explicit project directory resolves scarp.project or legacy Scarp.project.
 --why=ID (or --why ID) explains a shortest import route to the inventory source ID.
 Ties use declaration order. With --why, --json emits scarp.import-route v1.
 --affected=ID lists the changed module and its transitive importers by shortest distance.
-The impact report also lists dependency-first rebuild waves. With --affected, --json
-emits scarp.module-impact v1. The query flags cannot be combined.
+For one batch use --affected=ID,ID (up to 128 IDs, no spaces). IDs are local to
+this checked graph. Repeated IDs count once. Rebuild waves are dependency-first.
+With --affected, --json emits scarp.module-impact v1 for a single unique ID
+and v2 with sorted sources for multiple IDs. The query flags cannot be combined.
 Without a query flag, --json emits module metadata; --diagnostic-format=json
 selects JSON stderr only for actual errors.
 ";
@@ -1070,10 +1072,21 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
             }
         };
         return if command == "modules" {
-            if let Some(source) = affected {
-                let Some(files) = program.module_impact(source) else {
+            if let Some(sources) = affected {
+                if let Some(source) = sources
+                    .iter()
+                    .find(|&&id| id >= program.sources().files().len())
+                {
                     return file_usage_error(
                         &format!("no module with source ID {source}; run inspect modules to list source IDs"),
+                        INSPECT_MODULES_HELP,
+                        errors,
+                        json_diagnostics,
+                    );
+                }
+                let Some(plan) = program.plan_module_impact(&sources) else {
+                    return file_usage_error(
+                        "cannot plan impact on this module graph",
                         INSPECT_MODULES_HELP,
                         errors,
                         json_diagnostics,
@@ -1081,9 +1094,9 @@ fn dispatch(mut args: Vec<OsString>, output: &mut impl Write, errors: &mut impl 
                 };
                 return write_formatted_output(
                     if json {
-                        program.write_module_impact_json(source, &files, output)
+                        plan.write_json(output)
                     } else {
-                        program.write_module_impact_text(source, &files, output)
+                        plan.write_text(output)
                     },
                     errors,
                     json_diagnostics,

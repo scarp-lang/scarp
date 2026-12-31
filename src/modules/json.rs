@@ -52,6 +52,27 @@ impl super::inspection::ImportRoute<'_> {
     }
 }
 
+impl ModuleImpactPlan<'_> {
+    /// Stream the multi-edit schema. A single unique change uses the original
+    /// v1 schema byte for byte; v2 replaces source with a sorted sources list.
+    pub fn write_json(&self, out: &mut impl io::Write) -> io::Result<()> {
+        if self.changed_count == 1 {
+            self.program.write_impact_header(self.files[0].0, out)?;
+        } else {
+            out.write_all(b"{\"schema_version\":2,\"kind\":\"scarp.module-impact\",\"sources\":[")?;
+            for (i, id) in self.changed().enumerate() {
+                if i != 0 {
+                    out.write_all(b",")?;
+                }
+                write!(out, "{id}")?;
+            }
+            out.write_all(b"],\"affected\":[")?;
+        }
+        self.program
+            .write_impact_json_body(&self.files, &self.report, out)
+    }
+}
+
 impl ModuleProgram {
     /// Write schema v1 impact data without reading or exposing source text.
     pub fn write_module_impact_json(
@@ -61,8 +82,22 @@ impl ModuleProgram {
         out: &mut impl io::Write,
     ) -> io::Result<()> {
         let report = self.validated_impact_report(source, files)?;
-        write!(out, "{{\"schema_version\":1,\"kind\":\"scarp.module-impact\",\"source\":{source},\"affected\":[")?;
-        for (index, (&(id, distance), next_hop)) in files.iter().zip(report.next_hops).enumerate() {
+        self.write_impact_header(source, out)?;
+        self.write_impact_json_body(files, &report, out)
+    }
+
+    fn write_impact_header(&self, source: SourceId, out: &mut impl io::Write) -> io::Result<()> {
+        write!(out, "{{\"schema_version\":1,\"kind\":\"scarp.module-impact\",\"source\":{source},\"affected\":[")
+    }
+
+    fn write_impact_json_body(
+        &self,
+        files: &[(SourceId, usize)],
+        report: &inspection::ImpactReport,
+        out: &mut impl io::Write,
+    ) -> io::Result<()> {
+        for (index, (&(id, distance), &next_hop)) in files.iter().zip(&report.next_hops).enumerate()
+        {
             if index != 0 {
                 out.write_all(b",")?;
             }

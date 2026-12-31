@@ -9,6 +9,57 @@ use std::{
     ops::Range,
 };
 
+/// A multi-source rebuild plan bound to the checked program it describes.
+///
+/// Source IDs are local to this compilation. Recompute the plan after reloading
+/// a graph; this query does not discover added imports, read files or run code.
+pub struct ModuleImpactPlan<'a> {
+    pub(super) program: &'a ModuleProgram,
+    pub(super) files: Vec<(SourceId, usize)>,
+    pub(super) changed_count: usize,
+    pub(super) report: ImpactReport,
+}
+
+impl ModuleImpactPlan<'_> {
+    /// Unique changed source IDs, in discovery order.
+    pub fn changed(&self) -> impl ExactSizeIterator<Item = SourceId> + '_ {
+        self.files[..self.changed_count].iter().map(|&(id, _)| id)
+    }
+
+    /// Affected modules ordered by shortest distance to any edit, then ID.
+    pub fn affected(&self) -> &[(SourceId, usize)] {
+        &self.files
+    }
+
+    /// A deterministic shortest-route witness per affected file. Follow the
+    /// direct dependency at each step until a changed module (None) is reached.
+    pub fn witnesses(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (SourceId, usize, Option<SourceId>)> + '_ {
+        self.files
+            .iter()
+            .zip(&self.report.next_hops)
+            .map(|(&(id, distance), &hop)| (id, distance, hop))
+    }
+
+    /// Dependency-first waves over the union, not a union of individual waves.
+    /// Even an edited module may have to wait for another edited dependency.
+    pub fn rebuild_waves(&self) -> &[Vec<SourceId>] {
+        &self.report.waves
+    }
+
+    /// Display one plan without re-traversing the graph.
+    pub fn write_text(&self, out: &mut impl io::Write) -> io::Result<()> {
+        write!(out, "module impact for")?;
+        for id in self.changed() {
+            write!(out, " [{id}]")?;
+        }
+        writeln!(out, ": {} affected", self.files.len())?;
+        self.program
+            .write_impact_body(&self.files, &self.report, out)
+    }
+}
+
 pub(super) struct ImpactReport {
     pub waves: Vec<Vec<SourceId>>,
     pub next_hops: Vec<Option<SourceId>>,
@@ -200,10 +251,38 @@ impl ModuleProgram {
     /// source ID. The analysis is conservative: source changes that do not
     /// alter exported behavior can still appear in this list.
     pub fn module_impact(&self, source: SourceId) -> Option<Vec<(SourceId, usize)>> {
-        self.modules.get(source)?;
+        self.impact_distances(&[source])
+    }
+
+    /// Plan a batch of edits in a single reverse traversal. The input may
+    /// contain repeated IDs in any order. Empty or unknown IDs yield None;
+    /// no partial plan is returned. Changed modules have distance zero even
+    /// when another changed module is among their dependencies.
+    pub fn plan_module_impact(&self, changed: &[SourceId]) -> Option<ModuleImpactPlan<'_>> {
+        let files = self.impact_distances(changed)?;
+        let changed_count = files.partition_point(|&(_, distance)| distance == 0);
+        let report = self.impact_report(&files).ok()?;
+        Some(ModuleImpactPlan {
+            program: self,
+            files,
+            changed_count,
+            report,
+        })
+    }
+
+    fn impact_distances(&self, changed: &[SourceId]) -> Option<Vec<(SourceId, usize)>> {
+        if changed.is_empty() {
+            return None;
+        }
         let mut distances = vec![None; self.modules.len()];
-        distances[source] = Some(0);
-        let mut work = VecDeque::from([source]);
+        let mut work = VecDeque::new();
+        for &source in changed {
+            let slot = distances.get_mut(source)?;
+            if slot.is_none() {
+                *slot = Some(0);
+                work.push_back(source);
+            }
+        }
         while let Some(id) = work.pop_front() {
             let next_distance = distances[id].unwrap() + 1;
             for &importer in &self.inspection.reverse[id] {
@@ -283,6 +362,10 @@ impl ModuleProgram {
                 "module impact does not match this source",
             ));
         }
+        self.impact_report(files)
+    }
+
+    fn impact_report(&self, files: &[(SourceId, usize)]) -> io::Result<ImpactReport> {
         let waves = self
             .waves_for_impact(files)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cyclic impact graph"))?;
@@ -325,7 +408,16 @@ impl ModuleProgram {
             "module impact for [{source}]: {} affected",
             files.len()
         )?;
-        for (&(id, distance), next_hop) in files.iter().zip(report.next_hops) {
+        self.write_impact_body(files, &report, out)
+    }
+
+    fn write_impact_body(
+        &self,
+        files: &[(SourceId, usize)],
+        report: &ImpactReport,
+        out: &mut impl io::Write,
+    ) -> io::Result<()> {
+        for (&(id, distance), &next_hop) in files.iter().zip(&report.next_hops) {
             let file = self.sources.files.get(id).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "invalid impact source ID")
             })?;
