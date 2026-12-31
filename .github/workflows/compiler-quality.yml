@@ -164,7 +164,14 @@ jobs:
           fi
           # Compare the candidate with its last published compiler even when
           # version preparation lands after the feature integrations.
-          if grep -Fqx 'version = "0.0.9-alpha.4"' Cargo.toml; then
+          if grep -Fqx 'version = "0.0.9-alpha.5"' Cargo.toml; then
+            base=1f75be38ec98106a3efe7a333bfd699b22e57acd
+            published="$(git rev-parse 'refs/tags/v0.0.9-alpha.4^{commit}')"
+            if [[ "$published" != "$base" ]]; then
+              printf 'Published alpha.4 tag does not resolve to the approved baseline.\n' >&2
+              exit 1
+            fi
+          elif grep -Fqx 'version = "0.0.9-alpha.4"' Cargo.toml; then
             base=a9805382fdbbf4cf1da4c5208cf09024e87be456
             published="$(git rev-parse 'refs/tags/v0.0.9-alpha.3^{commit}')"
             if [[ "$published" != "$base" ]]; then
