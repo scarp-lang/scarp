@@ -6,6 +6,9 @@
 
 use super::*;
 
+pub(in crate::numeric) mod dyadic;
+use dyadic::ProductSum;
+
 fn invalid_quantile(span: Span) -> Diagnostic {
     domain(
         span,
@@ -14,38 +17,31 @@ fn invalid_quantile(span: Span) -> Diagnostic {
     .with_help("pass a finite fraction in [0.0, 1.0]")
 }
 
-// Avoid overflow in the difference for opposite-signed finite endpoints.
-// For like signs the difference itself is finite, avoiding overflow in the
-// weighted sum. Exact endpoints retain their original signed-zero bits.
+// Evaluate the convex interpolation as one exact dyadic sum.  In particular,
+// neither splitting the weighted terms nor rounding the endpoint difference
+// is safe for narrow subnormal results.  Endpoints and identical values
+// retain their original signed-zero bits.
 fn interpolate(lower: f64, upper: f64, fraction: f64) -> f64 {
     if fraction == 0.0 || lower.to_bits() == upper.to_bits() {
         lower
     } else if fraction == 1.0 {
         upper
     } else if fraction == 0.5 {
-        // Add before halving to preserve the half-unit tie at subnormal
-        // magnitudes. In that range the sum is exact; at normal magnitudes
-        // halving a finite sum commutes with nearest-even rounding.
-        let sum = lower + upper;
-        if sum.is_finite() {
-            sum * 0.5
+        // A finite sum can be halved exactly except at the subnormal
+        // boundary, where the sum itself was exact. If the sum overflows,
+        // both operands are large enough to halve exactly before adding.
+        let midpoint_sum = lower + upper;
+        if midpoint_sum.is_finite() {
+            midpoint_sum * 0.5
         } else {
-            // An overflowing sum requires large like-signed operands;
-            // both halves are exact and their sum is a finite midpoint.
             lower * 0.5 + upper * 0.5
         }
-    } else if lower.is_sign_negative() == upper.is_sign_negative() {
-        // Interpolate from the nearer endpoint: in the upper half, forming
-        // lower + delta * fraction would cancel nearly all significant bits.
-        // Fusing the scale and addition also avoids rounding the step first.
-        let width = upper - lower;
-        if fraction < 0.5 {
-            width.mul_add(fraction, lower)
-        } else {
-            (-width).mul_add(1.0 - fraction, upper)
-        }
     } else {
-        lower * (1.0 - fraction) + upper * fraction
+        let mut sum = ProductSum::new();
+        sum.add(lower, 1.0, false, false);
+        sum.add(upper, fraction, false, false);
+        sum.add(lower, fraction, false, true);
+        sum.finish()
     }
 }
 
