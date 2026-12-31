@@ -4,6 +4,7 @@
 mod executable;
 mod fixed_intrinsics;
 mod fixed_width;
+mod index_bounds;
 mod indexed;
 mod layout;
 mod relax;
@@ -736,9 +737,14 @@ fn expression(
         .steps
         .iter()
         .any(|step| matches!(step.kind, Operation::Branch { .. } | Operation::Jump { .. }));
+    let index_checks = if code.metered && control_flow {
+        index_bounds::plan(expr)
+    } else {
+        Vec::new()
+    };
     let enclosing_span = code.emission_span;
     let mut previous_index = None;
-    for step in &expr.steps {
+    for (pc, step) in expr.steps.iter().enumerate() {
         code.emission_span = step.span;
         if control_flow {
             offsets.push(code.data.len());
@@ -867,6 +873,8 @@ fn expression(
             } if code.metered => {
                 if !can_reuse_index {
                     code.load_temporary(home(index)?, 1)?;
+                }
+                if !can_reuse_index && !index_checks.get(pc).copied().unwrap_or(false) {
                     // Unsigned comparison also rejects negative signed indices.
                     code.push(&[0x48, 0x83, 0xf9, elements.len() as u8])?; // cmp rcx, len
                     let span_id = code.record_failure_span(step.span)?;
