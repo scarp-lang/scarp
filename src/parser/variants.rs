@@ -27,10 +27,18 @@ impl Parser<'_> {
         let start = self.current().unwrap().span.start;
         self.advance();
         let (name, name_span) = self.identifier()?;
-        self.punctuation(TokenKind::LeftBrace, "'{' after the variant name")?;
+        let cases_open = self.punctuation(TokenKind::LeftBrace, "'{' after the variant name")?;
         let mut cases = Vec::new();
         while !self.at(&TokenKind::RightBrace) {
-            let (tag, span) = self.identifier()?;
+            self.require_delimited_continuation(
+                cases_open,
+                &TokenKind::RightBrace,
+                "the variant declaration",
+                "a variant case or '}'",
+            )?;
+            let (tag, span) = self.identifier().map_err(|error| {
+                error.with_syntax_context(|| "a variant case starts with its case name")
+            })?;
             if cases.len() >= MAX_VARIANT_CASES {
                 return Err(ParseError::new(
                     DiagnosticKind::VariantDefinition,
@@ -39,7 +47,21 @@ impl Parser<'_> {
                 ));
             }
             let payload = if self.at(&TokenKind::LeftParen) {
-                self.advance();
+                let payload_open = self.punctuation(TokenKind::LeftParen, "'('")?;
+                self.require_delimited_continuation(
+                    payload_open,
+                    &TokenKind::RightParen,
+                    "the variant payload type",
+                    "a payload type",
+                )?;
+                if self.at(&TokenKind::RightParen) {
+                    return Err(Self::with_delimiter_context(
+                        self.expected("a payload type")
+                            .with_help("omit parentheses when declaring a case without a payload"),
+                        payload_open,
+                        "the variant payload type",
+                    ));
+                }
                 let start = self
                     .current()
                     .ok_or_else(|| self.expected("the variant payload type"))?
@@ -47,7 +69,12 @@ impl Parser<'_> {
                     .start;
                 let kind = self.value_type(TypeSite::VariantPayload)?;
                 let span = Span::new(start, self.type_end);
-                self.punctuation(TokenKind::RightParen, "')' after the payload type")?;
+                self.close_delimiter(
+                    TokenKind::RightParen,
+                    "')' after the payload type",
+                    payload_open,
+                    "the variant payload type",
+                )?;
                 Some(TypeAnnotation { kind, span })
             } else {
                 None
@@ -58,11 +85,29 @@ impl Parser<'_> {
                 payload,
             });
             if !self.at(&TokenKind::Comma) {
+                if matches!(
+                    self.current().map(|token| &token.kind),
+                    Some(TokenKind::Identifier(_))
+                ) {
+                    return Err(Self::with_delimiter_context(
+                        self.expected("',' between variant cases")
+                            .with_help("separate variant cases with ','"),
+                        cases_open,
+                        "the variant declaration",
+                    ));
+                }
                 break;
             }
             self.advance();
         }
-        let end = self.punctuation(TokenKind::RightBrace, "'}'")?.end;
+        let end = self
+            .close_delimiter(
+                TokenKind::RightBrace,
+                "'}'",
+                cases_open,
+                "the variant declaration",
+            )?
+            .end;
         if cases.is_empty() {
             return Err(ParseError::new(
                 DiagnosticKind::VariantDefinition,
@@ -92,28 +137,11 @@ impl Parser<'_> {
                 .get(after_name)
                 .is_some_and(|t| t.kind == TokenKind::Less)
         {
-            // Recognize a fully closed, potentially nested type argument
-            // group without confusing the case separator with type syntax.
-            let mut nesting = 0usize;
-            let mut closed = false;
-            for (index, token) in self.tokens.iter().enumerate().skip(after_name).take(4096) {
-                match token.kind {
-                    TokenKind::Less => nesting += 1,
-                    TokenKind::Greater if nesting > 0 => nesting -= 1,
-                    TokenKind::ShiftRight if nesting >= 2 => nesting -= 2,
-                    TokenKind::UnsignedRight if nesting >= 3 => nesting -= 3,
-                    _ if nesting == 0 => return false,
-                    _ => {}
-                }
-                if nesting == 0 {
-                    after_name = index + 1;
-                    closed = true;
-                    break;
-                }
-            }
-            if !closed {
-                return false;
-            }
+            // Once 'new option<' or 'new result<' is encountered, the
+            // constructor grammar is unambiguous. Parsing the type here
+            // (including malformed or over-deep types) retains its precise
+            // diagnostics rather than falling through to an identifier.
+            return true;
         } else if self
             .tokens
             .get(after_name)
@@ -122,12 +150,8 @@ impl Parser<'_> {
             after_name += 2;
         }
         self.tokens
-            .get(after_name..after_name + 2)
-            .is_some_and(|tokens| {
-                tokens[0].kind == TokenKind::Colon
-                    && tokens[1].kind == TokenKind::Colon
-                    && tokens[0].span.end == tokens[1].span.start
-            })
+            .get(after_name)
+            .is_some_and(|token| token.kind == TokenKind::Colon)
     }
 
     #[inline(never)]
@@ -159,17 +183,47 @@ impl Parser<'_> {
             let (name, span) = self.qualified_identifier()?;
             (name, span, None)
         };
-        self.punctuation(TokenKind::Colon, "'::' before the variant case")?;
-        self.punctuation(TokenKind::Colon, "'::' before the variant case")?;
+        let first_colon = self.punctuation(TokenKind::Colon, "'::' before the variant case")?;
+        let second_colon = self
+            .punctuation(TokenKind::Colon, "'::' before the variant case")
+            .map_err(|error| error.with_help("write two adjacent colons before the case name"))?;
+        if first_colon.end != second_colon.start {
+            return Err(ParseError::new(
+                DiagnosticKind::UnexpectedToken,
+                Span::new(first_colon.start, second_colon.end),
+                "variant case separator '::' must not contain whitespace or comments",
+            )
+            .with_help("write the two colons with nothing between them"));
+        }
         let (tag, tag_span) = self.identifier()?;
-        self.punctuation(TokenKind::LeftParen, "'(' after the variant case")?;
+        let payload_open = self.punctuation(TokenKind::LeftParen, "'(' after the variant case")?;
+        self.require_delimited_continuation(
+            payload_open,
+            &TokenKind::RightParen,
+            "the variant constructor payload",
+            "a payload expression or ')'",
+        )?;
         let payload = if self.at(&TokenKind::RightParen) {
             None
         } else {
             Some(self.logical_or(nodes, depth + 1)?)
         };
+        if self.at(&TokenKind::Comma) {
+            return Err(Self::with_delimiter_context(
+                self.expected("')' after the payload").with_help(
+                    "a case has at most one payload; use a tuple expression for multiple values",
+                ),
+                payload_open,
+                "the variant constructor payload",
+            ));
+        }
         let end = self
-            .punctuation(TokenKind::RightParen, "')' after the payload")?
+            .close_delimiter(
+                TokenKind::RightParen,
+                "')' after the payload",
+                payload_open,
+                "the variant constructor payload",
+            )?
             .end;
         Ok(push(
             nodes,
@@ -203,7 +257,7 @@ impl Parser<'_> {
         self.advance();
         self.advance();
         let subject = self.expression()?;
-        self.punctuation(TokenKind::LeftBrace, "'{' before the match cases")?;
+        let match_open = self.punctuation(TokenKind::LeftBrace, "'{' before the match cases")?;
         let mut arms = Vec::new();
         while self.keyword("case") {
             let arm_start = self.current().unwrap().span.start;
@@ -275,9 +329,42 @@ impl Parser<'_> {
                 ));
             }
             let payload = if self.at(&TokenKind::LeftParen) {
-                self.advance();
-                let pattern = self.binding_pattern()?;
-                self.punctuation(TokenKind::RightParen, "')' after the payload pattern")?;
+                let payload_open = self.punctuation(TokenKind::LeftParen, "'('")?;
+                self.require_delimited_continuation(
+                    payload_open,
+                    &TokenKind::RightParen,
+                    "the match payload pattern",
+                    "a payload pattern",
+                )?;
+                if self.at(&TokenKind::RightParen) {
+                    return Err(Self::with_delimiter_context(
+                        self.expected("a payload pattern").with_help(
+                            "use '_' to ignore a payload, or omit parentheses for a payloadless case",
+                        ),
+                        payload_open,
+                        "the match payload pattern",
+                    ));
+                }
+                let pattern = self.binding_pattern().map_err(|error| {
+                    error.with_syntax_context(|| {
+                        "bind the payload with a name, '_', or a nested pattern"
+                    })
+                })?;
+                if self.at(&TokenKind::Comma) {
+                    return Err(Self::with_delimiter_context(
+                        self.expected("')' after the payload pattern").with_help(
+                            "bind the single payload with a nested tuple pattern such as case Ready((x, y))",
+                        ),
+                        payload_open,
+                        "the match payload pattern",
+                    ));
+                }
+                self.close_delimiter(
+                    TokenKind::RightParen,
+                    "')' after the payload pattern",
+                    payload_open,
+                    "the match payload pattern",
+                )?;
                 Some(pattern)
             } else {
                 None
@@ -293,7 +380,12 @@ impl Parser<'_> {
             });
         }
         let end = self
-            .punctuation(TokenKind::RightBrace, "'case' or '}' in match")?
+            .close_delimiter(
+                TokenKind::RightBrace,
+                "'case' or '}' in match",
+                match_open,
+                "the match cases",
+            )?
             .end;
         if arms.is_empty() {
             return Err(ParseError::new(
