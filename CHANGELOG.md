@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.0.9-alpha.5 - prerelease candidate, 2026-12-31
+
+- Plan a batch of changed modules with stable shortest-hop witnesses and
+  dependency-first rebuild waves ([#559](https://github.com/scarp-lang/scarp/pull/559)).
+- Infer generic types from complementary aggregate positions and repeated
+  bare parameters ([#560](https://github.com/scarp-lang/scarp/pull/560)).
+- Correct rounding of interpolated quantiles and sampled areas at the
+  limits of binary64 ([#561](https://github.com/scarp-lang/scarp/pull/561)).
+- Improve nested variant and pattern diagnostics, including malformed
+  constructors and separators ([#562](https://github.com/scarp-lang/scarp/pull/562)).
+- Reuse proved native bounds across expression branches, compact indexed
+  lane selection and check nested calls against the interpreter
+  ([#563](https://github.com/scarp-lang/scarp/pull/563)).
+
+See [source notes](docs/releases/v0.0.9-alpha.5.md) for examples and limits.
+
 ## 0.0.9-alpha.4 - source candidate under preparation
 
 - Add Unicode-aware directional trimming and exact prefix/suffix removal

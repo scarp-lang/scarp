@@ -231,19 +231,19 @@ class ReleaseAssets(unittest.TestCase):
         return files
 
     def test_current_native_releases_require_exact_git_source(self):
-        for version in ("0.0.8-alpha.6", "0.0.8-alpha.7", "0.0.8-alpha.8", "0.0.8-alpha.9", "0.0.8-alpha.10", "0.0.9-alpha.1", "0.0.9-alpha.2", "0.0.9-alpha.3", "0.0.9-alpha.4"):
+        for version in ("0.0.8-alpha.6", "0.0.8-alpha.7", "0.0.8-alpha.8", "0.0.8-alpha.9", "0.0.8-alpha.10", "0.0.9-alpha.1", "0.0.9-alpha.2", "0.0.9-alpha.3", "0.0.9-alpha.4", "0.0.9-alpha.5"):
             with self.subTest(version=version):
                 self.assertEqual(verifier.package_coverage_version(version), "0.0.8-alpha.3")
                 with self.assertRaisesRegex(ValueError, "requires the exact Git source directory"):
                     verifier.verify(self.directory, version, COMMIT)
 
     def test_core_release_fixture_uses_archive_member_paths(self):
-        for version in ("0.0.8-alpha.6", "0.0.8-alpha.7", "0.0.8-alpha.8", "0.0.8-alpha.9", "0.0.8-alpha.10", "0.0.9-alpha.1", "0.0.9-alpha.2", "0.0.9-alpha.3", "0.0.9-alpha.4"):
+        for version in ("0.0.8-alpha.6", "0.0.8-alpha.7", "0.0.8-alpha.8", "0.0.8-alpha.9", "0.0.8-alpha.10", "0.0.9-alpha.1", "0.0.9-alpha.2", "0.0.9-alpha.3", "0.0.9-alpha.4", "0.0.9-alpha.5"):
             with self.subTest(version=version):
                 files = self.core_release_files(version)
                 self.assertIn("examples/bindings.srp", files)
                 self.assertIn(f"docs/releases/v{version}-publication.md", files)
-                if version in {"0.0.8-alpha.8", "0.0.8-alpha.9", "0.0.8-alpha.10", "0.0.9-alpha.1", "0.0.9-alpha.2", "0.0.9-alpha.3", "0.0.9-alpha.4"}:
+                if version in {"0.0.8-alpha.8", "0.0.8-alpha.9", "0.0.8-alpha.10", "0.0.9-alpha.1", "0.0.9-alpha.2", "0.0.9-alpha.3", "0.0.9-alpha.4", "0.0.9-alpha.5"}:
                     self.assertIn(f"docs/releases/v{version}.md", files)
                     self.assertIn("docs/native-linux-executable.md", files)
                     self.assertIn("examples/native_host_reachable.srp", files)
@@ -291,7 +291,7 @@ class ReleaseAssets(unittest.TestCase):
                     verifier.verify(self.directory, version, commit, source)
 
     def test_alpha9_and_alpha10_require_native_and_diagnostic_members_even_with_valid_checksums(self):
-        for version in ("0.0.8-alpha.9", "0.0.8-alpha.10", "0.0.9-alpha.1", "0.0.9-alpha.2", "0.0.9-alpha.3", "0.0.9-alpha.4"):
+        for version in ("0.0.8-alpha.9", "0.0.8-alpha.10", "0.0.9-alpha.1", "0.0.9-alpha.2", "0.0.9-alpha.3", "0.0.9-alpha.4", "0.0.9-alpha.5"):
             full = self.core_release_files(version)
             full.update({name: b"fixture" for name in (
                 "LICENSE", "README.md", "CHANGELOG.md", "CONTRIBUTING.md",
