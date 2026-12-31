@@ -3,27 +3,42 @@
 //! Both kernels operate on the *visible* coordinate/value slices, never on the
 //! backing allocation. They use no global state and have no side effects.
 
+use super::order_statistics::dyadic::ProductSum;
 use super::*;
 
 // Use the same checked interval arithmetic for the total and prefix
 // integrals so their last values have consistent rounding and diagnostics.
 fn interval_area(x: &[FiniteFloat], y: &[FiniteFloat], span: Span) -> Result<f64, Diagnostic> {
-    let width = x[1].get() - x[0].get();
+    let width = finite_number(x[1].get() - x[0].get(), span)?.get();
     let first = y[0].get();
     let second = y[1].get();
-    // Apply the power-of-two factor to the width when that halving is
-    // exact. Halving a tiny ordinate sum first can round twice and change
-    // a subnormal area. If the width is too small to halve exactly, halve
-    // the sum instead: if both factors are tiny, the area rounds to zero.
-    // Split the sum of large same-sign ordinates before it can overflow.
-    let sum = first + second;
-    let area = if !sum.is_finite() {
-        width * (first * 0.5 + second * 0.5)
-    } else if width >= 2.0 * f64::MIN_POSITIVE {
-        (width * 0.5) * sum
+    // FastTwoSum's residual is exact when the larger-magnitude operand is
+    // first and the sum is finite. Keep the ordinary hardware product when
+    // both the ordinate sum and a factor-of-two scaling are exact.
+    let (larger, smaller) = if first.abs() >= second.abs() {
+        (first, second)
     } else {
-        width * (sum * 0.5)
+        (second, first)
     };
+    let rounded_sum = larger + smaller;
+    if rounded_sum.is_finite() && smaller - (rounded_sum - larger) == 0.0 {
+        let half_width = width * 0.5;
+        if half_width * 2.0 == width {
+            return finite_number(half_width * rounded_sum, span).map(FiniteFloat::get);
+        }
+        let half_sum = rounded_sum * 0.5;
+        if half_sum * 2.0 == rounded_sum {
+            return finite_number(width * half_sum, span).map(FiniteFloat::get);
+        }
+    }
+
+    // Use the already checked binary64 interval width.  Round the two
+    // half-products only after their exact sum, avoiding a rounded ordinate
+    // sum followed by a second rounding in the area.
+    let mut sum = ProductSum::new();
+    sum.add(width, first, true, false);
+    sum.add(width, second, true, false);
+    let area = sum.finish();
     finite_number(area, span).map(FiniteFloat::get)
 }
 

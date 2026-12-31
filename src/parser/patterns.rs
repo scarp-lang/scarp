@@ -29,6 +29,14 @@ impl GroupKind {
         }
     }
 
+    fn context(self) -> &'static str {
+        match self {
+            Self::Tuple => "the tuple destructuring pattern",
+            Self::Array => "the array destructuring pattern",
+            Self::Record => "the record destructuring pattern",
+        }
+    }
+
     fn limit(self) -> (usize, DiagnosticKind) {
         match self {
             Self::Tuple => (MAX_TUPLE_ARITY, DiagnosticKind::TupleLimit),
@@ -135,19 +143,34 @@ impl Parser<'_> {
                         | TokenKind::Equal,
                     ..
                 }) => {
-                    return Err(self.expected(close_label).with_help(format!(
-                        "close the destructuring pattern with {close_label}"
-                    )));
+                    let help = if matches!(
+                        self.current().map(|token| &token.kind),
+                        Some(
+                            TokenKind::RightParen | TokenKind::RightBracket | TokenKind::RightBrace
+                        )
+                    ) {
+                        MISMATCHED_DELIMITER_HELP.to_owned()
+                    } else {
+                        format!("close the destructuring pattern with {close_label}")
+                    };
+                    return Err(Self::with_delimiter_context(
+                        self.expected(close_label).with_help(help),
+                        nodes[group.node].span,
+                        group.kind.context(),
+                    ));
                 }
                 Some(token) => token,
             };
             if !group.expect_member {
                 if token.kind != TokenKind::Comma {
-                    return Err(self
-                        .expected("',' between destructuring pattern members")
-                        .with_help(
-                            "separate consecutive destructuring pattern members with a comma",
-                        ));
+                    return Err(Self::with_delimiter_context(
+                        self.expected("',' between destructuring pattern members")
+                            .with_help(
+                                "separate consecutive destructuring pattern members with a comma",
+                            ),
+                        nodes[group.node].span,
+                        group.kind.context(),
+                    ));
                 }
                 self.advance();
                 group.expect_member = true;
@@ -180,8 +203,31 @@ impl Parser<'_> {
             group.expect_member = false;
             if let PatternKind::Record(fields) = &mut nodes[group.node].kind {
                 let (name, span) = self.identifier()?;
-                self.punctuation(TokenKind::Colon, "':' after the record field name")?;
+                self.punctuation(TokenKind::Colon, "':' after the record field name")
+                    .map_err(|error| {
+                        error.with_syntax_context(|| {
+                            "use 'field: binding' to select and bind a record field"
+                        })
+                    })?;
                 fields.push(PatternField { name, span });
+                // A field name is not a complete member. Catch wrong closers
+                // and EOF immediately after the colon, before asking for an
+                // identifier; retain only this group's opener.
+                self.require_delimited_continuation(
+                    nodes[group.node].span,
+                    &TokenKind::RightBrace,
+                    "the record destructuring pattern",
+                    "a binding pattern after ':'",
+                )?;
+                if self.at(&TokenKind::RightBrace) || self.at(&TokenKind::Comma) {
+                    return Err(Self::with_delimiter_context(
+                        self.expected("a binding pattern after ':'").with_help(
+                            "supply a binding name, '_', or a nested pattern for the field",
+                        ),
+                        nodes[group.node].span,
+                        "the record destructuring pattern",
+                    ));
+                }
             }
             if let Some(kind) = self.pattern_group_kind() {
                 if groups.len() == MAX_COMPOSITE_DEPTH {

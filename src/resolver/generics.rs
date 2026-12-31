@@ -633,6 +633,13 @@ pub(super) fn call_expectations(
                 );
             }
             ExpressionKind::UserCall { .. } => {
+                seed_repeated_parameter_siblings(
+                    syntax,
+                    index,
+                    resolver,
+                    &mut witnesses,
+                    &mut pending,
+                );
                 pending.extend(parameter_expectations(
                     syntax,
                     index,
@@ -702,10 +709,53 @@ fn seed_sibling_expectations(
     if indexes.clone().nth(1).is_none() {
         return;
     }
+
+    // Keep the previously fast path allocation-free when a complete
+    // ordinary or supplemental witness is available.
+    let mut groups = Vec::new();
+    match complete_sibling_witness(syntax, indexes.clone(), resolver, witnesses) {
+        SiblingWitness::Known(kind) => {
+            pending.extend(indexes.map(|index| (index, kind.clone())));
+            return;
+        }
+        SiblingWitness::Conflict => return,
+        SiblingWitness::Partial => {
+            project_partial_siblings(syntax, indexes.collect(), &mut groups);
+        }
+    }
+
+    // An aggregate may have no complete witness even when its individual
+    // members collectively establish the required type. Walk aligned
+    // groups rather than inventing a partial SourceType with holes: such
+    // a value could accidentally be interned or used during specialization.
+    // The AST's bounded depth and disjoint child groups bound this walk.
+    while let Some(indexes) = groups.pop() {
+        match complete_sibling_witness(syntax, indexes.iter().copied(), resolver, witnesses) {
+            SiblingWitness::Known(kind) => {
+                pending.extend(indexes.into_iter().map(|index| (index, kind.clone())));
+            }
+            SiblingWitness::Conflict => {}
+            SiblingWitness::Partial => project_partial_siblings(syntax, indexes, &mut groups),
+        }
+    }
+}
+
+enum SiblingWitness {
+    Known(SourceType),
+    Conflict,
+    Partial,
+}
+
+fn complete_sibling_witness(
+    syntax: &Expression,
+    indexes: impl Iterator<Item = usize>,
+    resolver: &mut Resolver<'_>,
+    witnesses: &mut WitnessCache,
+) -> SiblingWitness {
     let mut ordinary = None;
     let mut supplemental = None;
     let mut supplemental_conflict = false;
-    for index in indexes.clone() {
+    for index in indexes {
         let Some(kind) = sibling_type_witness(syntax, index, resolver, witnesses)
             .filter(|kind| !kind.has_parameter())
             .cloned()
@@ -714,7 +764,7 @@ fn seed_sibling_expectations(
         };
         if witnesses.ordinary[index] {
             if ordinary.as_ref().is_some_and(|previous| previous != &kind) {
-                return;
+                return SiblingWitness::Conflict;
             }
             ordinary = Some(kind);
         } else {
@@ -727,15 +777,203 @@ fn seed_sibling_expectations(
             supplemental = Some(kind);
         }
     }
-    let witness = ordinary.or({
-        if supplemental_conflict {
-            None
-        } else {
-            supplemental
+    // Do not descend through contradictory complete witnesses. That
+    // would choose a component in one type even though the enclosing
+    // types disagree, masking an established diagnostic.
+    if let Some(kind) = ordinary {
+        SiblingWitness::Known(kind)
+    } else if supplemental_conflict {
+        SiblingWitness::Conflict
+    } else if let Some(kind) = supplemental {
+        SiblingWitness::Known(kind)
+    } else {
+        SiblingWitness::Partial
+    }
+}
+
+/// Decompose only syntactically compatible shapes when no complete
+/// sibling witness was available. Tuple positions are independent;
+/// collections constrain their homogeneous element/key/value groups.
+/// Grouping and conditional branch wrappers impose no extra type
+/// boundary and can be exposed without inspecting conditions or invoking
+/// the expression resolver. Do not match through opaque calls or different
+/// aggregate constructors: every emitted hint must have an exact structural
+/// justification even before ordinary validation.
+fn project_partial_siblings(
+    syntax: &Expression,
+    indexes: Vec<usize>,
+    groups: &mut Vec<Vec<usize>>,
+) {
+    let mut exposed = Vec::new();
+    let mut work = indexes.iter().rev().copied().collect::<Vec<_>>();
+    while let Some(index) = work.pop() {
+        match &syntax.nodes()[index].kind {
+            ExpressionKind::Group { expression } => work.push(*expression),
+            ExpressionKind::Conditional {
+                branches,
+                otherwise,
+            } => {
+                work.push(*otherwise);
+                work.extend(branches.iter().rev().map(|branch| branch.result));
+            }
+            _ => exposed.push(index),
         }
-    });
-    if let Some(kind) = witness {
-        pending.extend(indexes.map(|index| (index, kind.clone())));
+    }
+    if exposed != indexes {
+        // A newly exposed branch may itself have a complete witness.
+        // Re-enter the ordinary precedence logic once before projecting
+        // positions, so diagnostics remain consistent with unwrapped code.
+        groups.push(exposed);
+        return;
+    }
+
+    let Some(&first) = indexes.first() else {
+        return;
+    };
+    if indexes.len() < 2 {
+        return;
+    }
+
+    match &syntax.nodes()[first].kind {
+        ExpressionKind::Tuple { elements } => {
+            let arity = elements.len();
+            // Check every shape before reserving arity × sibling count
+            // slots. A wide tuple followed by an incompatible operand
+            // must not inflate temporary allocation.
+            if indexes.iter().any(|&index| {
+                !matches!(
+                    &syntax.nodes()[index].kind,
+                    ExpressionKind::Tuple { elements } if elements.len() == arity
+                )
+            }) {
+                return;
+            }
+            let mut members = vec![Vec::with_capacity(indexes.len()); arity];
+            for index in indexes {
+                let ExpressionKind::Tuple { elements } = &syntax.nodes()[index].kind else {
+                    return;
+                };
+                if elements.len() != arity {
+                    return;
+                }
+                for (group, &element) in members.iter_mut().zip(elements) {
+                    group.push(element);
+                }
+            }
+            // Process independent tuple positions left-to-right.
+            groups.extend(members.into_iter().rev());
+        }
+        ExpressionKind::List { .. } => {
+            let mut members = Vec::new();
+            for index in indexes {
+                let ExpressionKind::List { elements, .. } = &syntax.nodes()[index].kind else {
+                    return;
+                };
+                // Typed empty literals already supply complete witnesses.
+                // If annotation resolution failed, leave that to validation
+                // instead of treating the invalid empty list as evidence.
+                if elements.is_empty() {
+                    return;
+                }
+                members.extend(elements.iter().copied());
+            }
+            groups.push(members);
+        }
+        ExpressionKind::Array { elements, .. } => {
+            let length = elements.len();
+            let mut members = Vec::new();
+            for index in indexes {
+                let ExpressionKind::Array { elements, .. } = &syntax.nodes()[index].kind else {
+                    return;
+                };
+                // An array of a different length is an incompatible type.
+                if elements.len() != length || elements.is_empty() {
+                    return;
+                }
+                members.extend(elements.iter().copied());
+            }
+            groups.push(members);
+        }
+        ExpressionKind::Map { .. } => {
+            let mut keys = Vec::new();
+            let mut values = Vec::new();
+            for index in indexes {
+                let ExpressionKind::Map { entries, .. } = &syntax.nodes()[index].kind else {
+                    return;
+                };
+                if entries.is_empty() {
+                    return;
+                }
+                for &(key, value) in entries {
+                    keys.push(key);
+                    values.push(value);
+                }
+            }
+            groups.push(values);
+            groups.push(keys);
+        }
+        _ => {}
+    }
+}
+
+/// Bare repeated callee type parameters impose equality but provide no
+/// structural shape to project into their arguments. Complementary literal
+/// arguments can still guide each other, just as members of one collection
+/// can. Limit this pass to groups without any complete evidence: established
+/// argument/result-context inference remains authoritative when it exists.
+/// Named arguments are associated with the declared parameter before grouping;
+/// the normal binding pass remains responsible for missing or duplicate names.
+fn seed_repeated_parameter_siblings(
+    syntax: &Expression,
+    index: usize,
+    resolver: &mut Resolver<'_>,
+    witnesses: &mut WitnessCache,
+    pending: &mut Vec<(usize, SourceType)>,
+) {
+    let ExpressionKind::UserCall {
+        name,
+        arguments,
+        type_arguments: None,
+        ..
+    } = &syntax.nodes()[index].kind
+    else {
+        return;
+    };
+    let Some(function) = resolver.names.get(name).map(|&id| &resolver.functions[id]) else {
+        return;
+    };
+    if function.type_parameters.is_empty() {
+        return;
+    }
+    let mut groups = vec![Vec::new(); function.type_parameters.len()];
+    for (index, argument) in arguments.iter().enumerate() {
+        let parameter = match &argument.label {
+            Some((label, _)) => function.parameters.iter().find(|p| &p.name == label),
+            None => function.parameters.get(index),
+        };
+        let Some(SourceType::Parameter(kind)) = parameter.map(|p| &p.kind) else {
+            continue;
+        };
+        groups[kind.index].push(argument.expression);
+    }
+    for group in groups {
+        if group.len() < 2 {
+            continue;
+        }
+        match complete_sibling_witness(syntax, group.iter().copied(), resolver, witnesses) {
+            SiblingWitness::Partial => {
+                // No whole argument can guide another yet. Structural
+                // decomposition still has to find concrete leaf witnesses.
+                seed_sibling_expectations(
+                    syntax,
+                    group.iter().copied(),
+                    resolver,
+                    witnesses,
+                    pending,
+                );
+            }
+            SiblingWitness::Known(_) | SiblingWitness::Conflict => {}
+        }
     }
 }
 
