@@ -2,6 +2,7 @@
 
 use super::{
     tensor::{self, TensorBinary, TensorLoss, TensorMathUnary, TensorUnary},
+    tensor::{norm_clip::ClipNorm, reduction_ext::TensorReduction},
     Builtin,
 };
 use crate::{
@@ -32,6 +33,21 @@ pub(crate) enum TensorCall {
     Sum,
     SumAxis,
     SumAxisBackward,
+    Reduction(TensorReduction),
+    ReductionBackward(TensorReduction),
+    Norm(ClipNorm),
+    Clip(ClipNorm),
+    ClipAxis(ClipNorm),
+    TakeAxis,
+    TakeAxisBackward,
+    Diagonal,
+    DiagonalBackward,
+    Trace,
+    TraceBackward,
+    DifferenceAxis,
+    DifferenceAxisBackward,
+    MovingMeanAxis,
+    MovingMeanAxisBackward,
     MeanAxis,
     MeanAxisBackward,
     VarianceAxis,
@@ -113,7 +129,40 @@ impl TensorCall {
                 Self::Loss(operation)
             });
         }
+        let reduction = match operation {
+            "tensor_max_axis" => Some(TensorReduction::Maximum),
+            "tensor_min_axis" => Some(TensorReduction::Minimum),
+            "tensor_l1_norm_axis" => Some(TensorReduction::L1Norm),
+            "tensor_l2_norm_axis" => Some(TensorReduction::L2Norm),
+            _ => None,
+        };
+        if let Some(reduction) = reduction {
+            return Some(if backward {
+                Self::ReductionBackward(reduction)
+            } else {
+                Self::Reduction(reduction)
+            });
+        }
         Some(match (operation, backward) {
+            ("tensor_l1_norm", false) => Self::Norm(ClipNorm::L1),
+            ("tensor_l2_norm", false) => Self::Norm(ClipNorm::L2),
+            ("tensor_inf_norm", false) => Self::Norm(ClipNorm::Infinity),
+            ("tensor_clip_l1_norm", false) => Self::Clip(ClipNorm::L1),
+            ("tensor_clip_l2_norm", false) => Self::Clip(ClipNorm::L2),
+            ("tensor_clip_inf_norm", false) => Self::Clip(ClipNorm::Infinity),
+            ("tensor_clip_l1_norm_axis", false) => Self::ClipAxis(ClipNorm::L1),
+            ("tensor_clip_l2_norm_axis", false) => Self::ClipAxis(ClipNorm::L2),
+            ("tensor_clip_inf_norm_axis", false) => Self::ClipAxis(ClipNorm::Infinity),
+            ("tensor_take_axis", false) => Self::TakeAxis,
+            ("tensor_take_axis", true) => Self::TakeAxisBackward,
+            ("tensor_diagonal", false) => Self::Diagonal,
+            ("tensor_diagonal", true) => Self::DiagonalBackward,
+            ("tensor_trace", false) => Self::Trace,
+            ("tensor_trace", true) => Self::TraceBackward,
+            ("tensor_diff_axis", false) => Self::DifferenceAxis,
+            ("tensor_diff_axis", true) => Self::DifferenceAxisBackward,
+            ("tensor_moving_mean_axis", false) => Self::MovingMeanAxis,
+            ("tensor_moving_mean_axis", true) => Self::MovingMeanAxisBackward,
             ("tensor_add", true) => Self::BinaryBackward(TensorBinary::Add),
             ("tensor_sub", true) => Self::BinaryBackward(TensorBinary::Subtract),
             ("tensor_mul", true) => Self::BinaryBackward(TensorBinary::Multiply),
@@ -198,6 +247,17 @@ impl TensorCall {
         span: Span,
     ) -> Result<SourceType, Diagnostic> {
         let exact = match self {
+            Self::TakeAxis => 2..=2 + crate::value::MAX_VECTOR_LENGTH,
+            Self::TakeAxisBackward => 3..=3 + crate::value::MAX_VECTOR_LENGTH,
+            Self::Diagonal | Self::Trace => 2..=2,
+            Self::DiagonalBackward | Self::TraceBackward => 3..=3,
+            Self::Norm(_) => 1..=1,
+            Self::Clip(_) | Self::Reduction(_) | Self::DifferenceAxis => 2..=2,
+            Self::ClipAxis(_)
+            | Self::ReductionBackward(_)
+            | Self::DifferenceAxisBackward
+            | Self::MovingMeanAxis => 3..=3,
+            Self::MovingMeanAxisBackward => 4..=4,
             Self::PadAxis | Self::PadAxisBackward => 5..=5,
             Self::RepeatAxis | Self::RollAxis => 3..=3,
             Self::RepeatAxisBackward | Self::RollAxisBackward => 4..=4,
@@ -304,7 +364,140 @@ impl TensorCall {
                 same_shape(shape, operand(1)?, span)?;
                 Ok(types[arguments[0].expression].clone())
             }
-            Self::Sum => Ok(ValueType::Float.into()),
+            Self::Sum | Self::Norm(_) => Ok(ValueType::Float.into()),
+            Self::Clip(_) | Self::ClipAxis(_) => {
+                let maximum = if matches!(self, Self::ClipAxis(_)) {
+                    let axis = static_axis(syntax, arguments[1].expression)?;
+                    if axis >= shape.len() {
+                        return Err(shape_error(
+                            span,
+                            "tensor norm clipping axis is outside the input rank",
+                        ));
+                    }
+                    2
+                } else {
+                    1
+                };
+                crate::resolver::require_type(
+                    &types[arguments[maximum].expression],
+                    ValueType::Float,
+                    syntax.nodes()[arguments[maximum].expression].span,
+                )?;
+                Ok(types[arguments[0].expression].clone())
+            }
+            Self::TakeAxis | Self::TakeAxisBackward => {
+                let axis = static_axis(syntax, arguments[1].expression)?;
+                if axis >= shape.len() {
+                    return Err(shape_error(
+                        span,
+                        "tensor take axis is outside the input rank",
+                    ));
+                }
+                let backwards = matches!(self, Self::TakeAxisBackward);
+                let end = arguments.len() - usize::from(backwards);
+                for arg in &arguments[2..end] {
+                    let index = static_axis(syntax, arg.expression)?;
+                    if index >= shape[axis] {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::VectorIndex,
+                            syntax.nodes()[arg.expression].span,
+                            format!(
+                                "tensor take index {index} is outside axis length {}",
+                                shape[axis]
+                            ),
+                        ));
+                    }
+                }
+                let mut target = [0; MAX_TENSOR_RANK];
+                target[..shape.len()].copy_from_slice(shape);
+                target[axis] = end - 2;
+                let target = &target[..shape.len()];
+                let result = source_shape(target, span)?;
+                if backwards {
+                    same_shape(target, operand(end)?, span)?;
+                    Ok(types[arguments[0].expression].clone())
+                } else {
+                    Ok(result)
+                }
+            }
+            Self::Diagonal | Self::DiagonalBackward | Self::Trace | Self::TraceBackward => {
+                let offset = static_integer(syntax, arguments[1].expression)?;
+                let (_, _, length) = tensor::layout::diagonal_geometry(shape, offset)
+                    .map_err(|error| shape_error(span, error.message))?;
+                let mut target = [0; MAX_TENSOR_RANK];
+                let batch_rank = shape.len() - 2;
+                target[..batch_rank].copy_from_slice(&shape[..batch_rank]);
+                let rank = if matches!(self, Self::Diagonal | Self::DiagonalBackward) {
+                    target[batch_rank] = length;
+                    batch_rank + 1
+                } else {
+                    batch_rank
+                };
+                let target = &target[..rank];
+                let result = source_shape(target, span)?;
+                if matches!(self, Self::DiagonalBackward | Self::TraceBackward) {
+                    same_shape(target, operand(2)?, span)?;
+                    Ok(types[arguments[0].expression].clone())
+                } else {
+                    Ok(result)
+                }
+            }
+            Self::Reduction(_) | Self::ReductionBackward(_) => {
+                let axis = static_axis(syntax, arguments[1].expression)?;
+                let target = reduced_shape(shape, axis, span)?;
+                let target = &target[..shape.len() - 1];
+                if shape[axis] == 0 && !target.contains(&0) {
+                    return Err(shape_error(
+                        span,
+                        "tensor reduction requires a nonempty axis",
+                    ));
+                }
+                let result = source_shape(target, span)?;
+                if matches!(self, Self::ReductionBackward(_)) {
+                    same_shape(target, operand(2)?, span)?;
+                    Ok(types[arguments[0].expression].clone())
+                } else {
+                    Ok(result)
+                }
+            }
+            Self::DifferenceAxis
+            | Self::DifferenceAxisBackward
+            | Self::MovingMeanAxis
+            | Self::MovingMeanAxisBackward => {
+                let axis = static_axis(syntax, arguments[1].expression)?;
+                let mut target = [0; MAX_TENSOR_RANK];
+                let (rank, upstream_index) = match self {
+                    Self::DifferenceAxis | Self::DifferenceAxisBackward => (
+                        tensor::differences::difference_shape(shape, axis, &mut target)
+                            .map_err(|error| shape_error(span, error.message))?,
+                        2,
+                    ),
+                    _ => {
+                        let window = static_axis(syntax, arguments[2].expression)?;
+                        (
+                            tensor::differences::moving_mean_shape(
+                                shape,
+                                axis,
+                                window,
+                                &mut target,
+                            )
+                            .map_err(|error| shape_error(span, error.message))?,
+                            3,
+                        )
+                    }
+                };
+                let target = &target[..rank];
+                let result = source_shape(target, span)?;
+                if matches!(
+                    self,
+                    Self::DifferenceAxisBackward | Self::MovingMeanAxisBackward
+                ) {
+                    same_shape(target, operand(upstream_index)?, span)?;
+                    Ok(types[arguments[0].expression].clone())
+                } else {
+                    Ok(result)
+                }
+            }
             Self::Item if shape.is_empty() => Ok(ValueType::Float.into()),
             Self::Item => Err(shape_error(span, "tensor_item requires a rank-zero tensor")),
             Self::Transpose => {
@@ -757,7 +950,117 @@ impl TensorCall {
         let axis_arg = |index: usize| {
             usize::try_from(args[index].as_integer().expect("typed axis")).expect("checked axis")
         };
+        let float_arg = |index: usize| match &args[index] {
+            Value::Float(value) => value.get(),
+            _ => unreachable!("typed float argument"),
+        };
         let result = match self {
+            Self::TakeAxis | Self::TakeAxisBackward => {
+                let backwards = matches!(self, Self::TakeAxisBackward);
+                let end = args.len() - usize::from(backwards);
+                let length = end - 2;
+                budget.charge(length as u64, span)?;
+                budget.charge_vector_allocation(length * std::mem::size_of::<usize>(), span)?;
+                let mut indices = Vec::new();
+                indices.try_reserve_exact(length).map_err(|_| {
+                    Diagnostic::new(
+                        DiagnosticKind::ExecutionLimit,
+                        span,
+                        "tensor take index allocation failed",
+                    )
+                })?;
+                indices.extend((2..end).map(axis_arg));
+                if backwards {
+                    tensor::layout::take_axis_backward_with_budget(
+                        input.shape(),
+                        axis_arg(1),
+                        &indices,
+                        tensor_arg(end),
+                        budget,
+                    )?
+                } else {
+                    tensor::layout::take_axis_with_budget(input, axis_arg(1), &indices, budget)?
+                }
+            }
+            Self::Diagonal => tensor::layout::diagonal_with_budget(
+                input,
+                args[1].as_integer().expect("typed offset"),
+                budget,
+            )?,
+            Self::DiagonalBackward => tensor::layout::diagonal_backward_with_budget(
+                input.shape(),
+                args[1].as_integer().expect("typed offset"),
+                tensor_arg(2),
+                budget,
+            )?,
+            Self::Trace => tensor::layout::trace_with_budget(
+                input,
+                args[1].as_integer().expect("typed offset"),
+                budget,
+            )?,
+            Self::TraceBackward => tensor::layout::trace_backward_with_budget(
+                input.shape(),
+                args[1].as_integer().expect("typed offset"),
+                tensor_arg(2),
+                budget,
+            )?,
+            Self::Norm(kind) => {
+                return Ok(Value::Float(crate::value::finite_number(
+                    tensor::norm_clip::norm_with_budget(input, kind, budget)?,
+                    span,
+                )?))
+            }
+            Self::Clip(kind) => {
+                tensor::norm_clip::clip_norm_with_budget(input, kind, float_arg(1), budget)?
+            }
+            Self::ClipAxis(kind) => tensor::norm_clip::clip_norm_axis_with_budget(
+                input,
+                axis_arg(1),
+                kind,
+                float_arg(2),
+                budget,
+            )?,
+            Self::Reduction(op) => tensor::reduction_ext::reduce_axis_with_budget(
+                op,
+                input,
+                axis_arg(1),
+                false,
+                budget,
+            )?,
+            Self::ReductionBackward(op) => tensor::reduction_ext::reduce_axis_backward_with_budget(
+                op,
+                input,
+                axis_arg(1),
+                false,
+                tensor_arg(2),
+                budget,
+            )?,
+            Self::DifferenceAxis => {
+                tensor::differences::difference_axis_with_budget(input, axis_arg(1), budget)?
+            }
+            Self::DifferenceAxisBackward => {
+                tensor::differences::difference_axis_backward_with_budget(
+                    input,
+                    axis_arg(1),
+                    tensor_arg(2),
+                    budget,
+                )?
+            }
+            Self::MovingMeanAxis => tensor::differences::moving_mean_axis_with_budget(
+                input,
+                axis_arg(1),
+                axis_arg(2),
+                budget,
+            )?,
+            Self::MovingMeanAxisBackward => {
+                tensor::differences::moving_mean_axis_backward_with_budget(
+                    input,
+                    axis_arg(1),
+                    axis_arg(2),
+                    tensor_arg(3),
+                    budget,
+                )?
+            }
             Self::Binary(op) => tensor::binary_with_budget(op, input, tensor_arg(1), budget)?,
             Self::Matmul => tensor::matmul_with_budget(input, tensor_arg(1), budget)?,
             Self::Unary(op) => tensor::unary_with_budget(op, input, budget)?,

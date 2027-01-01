@@ -58,6 +58,7 @@ impl TapeWorkspace {
 #[derive(Debug)]
 pub(crate) struct TensorGraph {
     nodes: Box<[Node]>,
+    take_indices: Box<[Box<[usize]>]>,
     output: usize,
     seed_expression: Option<usize>,
     parameter_count: usize,
@@ -86,6 +87,12 @@ enum Operation {
     Transpose(usize),
     Concatenate(usize, usize, usize),
     SumAxis(usize, usize),
+    Reduction(tensor::reduction_ext::TensorReduction, usize, usize),
+    DifferenceAxis(usize, usize),
+    MovingMeanAxis(usize, usize, usize),
+    TakeAxis(usize, usize, usize),
+    Diagonal(usize, i64),
+    Trace(usize, i64),
     MeanAxis(usize, usize),
     VarianceAxis(usize, usize),
     RmsAxis(usize, usize),
@@ -122,6 +129,12 @@ impl Operation {
             Self::Transpose(a) => Self::Transpose(index(a)),
             Self::Concatenate(a, b, axis) => Self::Concatenate(index(a), index(b), axis),
             Self::SumAxis(a, axis) => Self::SumAxis(index(a), axis),
+            Self::Reduction(op, a, axis) => Self::Reduction(op, index(a), axis),
+            Self::DifferenceAxis(a, axis) => Self::DifferenceAxis(index(a), axis),
+            Self::MovingMeanAxis(a, axis, window) => Self::MovingMeanAxis(index(a), axis, window),
+            Self::TakeAxis(a, axis, list) => Self::TakeAxis(index(a), axis, list),
+            Self::Diagonal(a, offset) => Self::Diagonal(index(a), offset),
+            Self::Trace(a, offset) => Self::Trace(index(a), offset),
             Self::MeanAxis(a, axis) => Self::MeanAxis(index(a), axis),
             Self::VarianceAxis(a, axis) => Self::VarianceAxis(index(a), axis),
             Self::RmsAxis(a, axis) => Self::RmsAxis(index(a), axis),
@@ -238,6 +251,7 @@ impl TensorGraph {
         let mut pending = vec![root];
         let mut checked = BTreeSet::new();
         let mut operations = BTreeMap::new();
+        let mut take_indices: Vec<Box<[usize]>> = Vec::new();
         while let Some(index) = pending.pop() {
             if !checked.insert(index) {
                 continue;
@@ -285,6 +299,43 @@ impl TensorGraph {
                         TensorCall::SumAxis => Operation::SumAxis(
                             first,
                             source_tensor::static_axis(syntax, arguments[1].expression)?,
+                        ),
+                        TensorCall::Reduction(op) => Operation::Reduction(
+                            op,
+                            first,
+                            source_tensor::static_axis(syntax, arguments[1].expression)?,
+                        ),
+                        TensorCall::DifferenceAxis => Operation::DifferenceAxis(
+                            first,
+                            source_tensor::static_axis(syntax, arguments[1].expression)?,
+                        ),
+                        TensorCall::MovingMeanAxis => Operation::MovingMeanAxis(
+                            first,
+                            source_tensor::static_axis(syntax, arguments[1].expression)?,
+                            source_tensor::static_axis(syntax, arguments[2].expression)?,
+                        ),
+                        TensorCall::TakeAxis => {
+                            let list = arguments[2..]
+                                .iter()
+                                .map(|argument| {
+                                    source_tensor::static_axis(syntax, argument.expression)
+                                })
+                                .collect::<Result<Vec<_>, _>>()?;
+                            let index = take_indices.len();
+                            take_indices.push(list.into_boxed_slice());
+                            Operation::TakeAxis(
+                                first,
+                                source_tensor::static_axis(syntax, arguments[1].expression)?,
+                                index,
+                            )
+                        }
+                        TensorCall::Diagonal => Operation::Diagonal(
+                            first,
+                            source_tensor::static_integer(syntax, arguments[1].expression)?,
+                        ),
+                        TensorCall::Trace => Operation::Trace(
+                            first,
+                            source_tensor::static_integer(syntax, arguments[1].expression)?,
                         ),
                         TensorCall::MeanAxis => Operation::MeanAxis(
                             first,
@@ -455,6 +506,7 @@ impl TensorGraph {
         }
         let graph = Self {
             nodes: nodes.into(),
+            take_indices: take_indices.into(),
             output: indices[&root],
             seed_expression,
             parameter_count,
@@ -531,6 +583,20 @@ impl TensorGraph {
                 Operation::SumAxis(a, axis) => {
                     tensor::sum_axis_with_budget(input(a), axis, false, budget)
                 }
+                Operation::Reduction(op, a, axis) => tensor::reduction_ext::reduce_axis_with_budget(
+                    op, input(a), axis, false, budget,
+                ),
+                Operation::DifferenceAxis(a, axis) => tensor::differences::difference_axis_with_budget(
+                    input(a), axis, budget,
+                ),
+                Operation::MovingMeanAxis(a, axis, window) => tensor::differences::moving_mean_axis_with_budget(
+                    input(a), axis, window, budget,
+                ),
+                Operation::TakeAxis(a, axis, list) => tensor::layout::take_axis_with_budget(
+                    input(a), axis, &self.take_indices[list], budget,
+                ),
+                Operation::Diagonal(a, offset) => tensor::layout::diagonal_with_budget(input(a), offset, budget),
+                Operation::Trace(a, offset) => tensor::layout::trace_with_budget(input(a), offset, budget),
                 Operation::MeanAxis(a, axis) => {
                     tensor::mean_axis_with_budget(input(a), axis, false, budget)
                 }
@@ -784,6 +850,12 @@ impl TensorGraph {
             | Operation::Broadcast(a)
             | Operation::Transpose(a)
             | Operation::SumAxis(a, _)
+            | Operation::Reduction(_, a, _)
+            | Operation::DifferenceAxis(a, _)
+            | Operation::MovingMeanAxis(a, _, _)
+            | Operation::TakeAxis(a, _, _)
+            | Operation::Diagonal(a, _)
+            | Operation::Trace(a, _)
             | Operation::MeanAxis(a, _)
             | Operation::VarianceAxis(a, _)
             | Operation::RmsAxis(a, _)
@@ -821,6 +893,56 @@ impl TensorGraph {
                         input(a).shape(),
                         axis,
                         false,
+                        upstream,
+                        budget,
+                    )?,
+                    Operation::Reduction(op, _, axis) => {
+                        tensor::reduction_ext::reduce_axis_backward_with_budget(
+                            op,
+                            input(a),
+                            axis,
+                            false,
+                            upstream,
+                            budget,
+                        )?
+                    }
+                    Operation::DifferenceAxis(_, axis) => {
+                        tensor::differences::difference_axis_backward_with_budget(
+                            input(a),
+                            axis,
+                            upstream,
+                            budget,
+                        )?
+                    }
+                    Operation::MovingMeanAxis(_, axis, window) => {
+                        tensor::differences::moving_mean_axis_backward_with_budget(
+                            input(a),
+                            axis,
+                            window,
+                            upstream,
+                            budget,
+                        )?
+                    }
+                    Operation::TakeAxis(_, axis, list) => {
+                        tensor::layout::take_axis_backward_with_budget(
+                            input(a).shape(),
+                            axis,
+                            &self.take_indices[list],
+                            upstream,
+                            budget,
+                        )?
+                    }
+                    Operation::Diagonal(_, offset) => {
+                        tensor::layout::diagonal_backward_with_budget(
+                            input(a).shape(),
+                            offset,
+                            upstream,
+                            budget,
+                        )?
+                    }
+                    Operation::Trace(_, offset) => tensor::layout::trace_backward_with_budget(
+                        input(a).shape(),
+                        offset,
                         upstream,
                         budget,
                     )?,
