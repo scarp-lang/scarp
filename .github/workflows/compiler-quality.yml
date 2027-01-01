@@ -164,7 +164,14 @@ jobs:
           fi
           # Compare the candidate with its last published compiler even when
           # version preparation lands after the feature integrations.
-          if grep -Fqx 'version = "0.0.9-alpha.5"' Cargo.toml; then
+          if grep -Fqx 'version = "0.0.10-alpha.1"' Cargo.toml; then
+            base=d97396e0ee833c536c281c497fa658aea97cd9ae
+            published="$(git rev-parse 'refs/tags/v0.0.9-alpha.5^{commit}')"
+            if [[ "$published" != "$base" ]]; then
+              printf 'Published alpha.5 tag does not resolve to the approved baseline.\n' >&2
+              exit 1
+            fi
+          elif grep -Fqx 'version = "0.0.9-alpha.5"' Cargo.toml; then
             base=1f75be38ec98106a3efe7a333bfd699b22e57acd
             published="$(git rev-parse 'refs/tags/v0.0.9-alpha.4^{commit}')"
             if [[ "$published" != "$base" ]]; then
@@ -194,11 +201,18 @@ jobs:
           rustc -Vv
           (cd "$temp/base" && CARGO_TARGET_DIR="$temp/base-target" cargo build --locked --offline --release --bin scarp)
           CARGO_TARGET_DIR="$temp/head-target" cargo build --locked --offline --release --bin scarp
-          python3 scripts/ci_performance.py "$temp/base-target/release/scarp" "$temp/head-target/release/scarp"
+          python3 -B -m unittest discover -s scripts -p test_ci_performance.py
+          result=0
+          python3 scripts/ci_performance.py "$temp/base-target/release/scarp" "$temp/head-target/release/scarp" \
+            --report "$temp/paired-report.json" || result=$?
+          if [[ -f "$temp/paired-report.json" ]]; then
+            cat "$temp/paired-report.json"
+          fi
           {
-            printf '### Verified compiler comparison\n\n'
+            printf '### Paired compiler comparison\n\n'
             printf 'Baseline: %s\n\nCandidate: %s\n' "$base" "$(git rev-parse HEAD)"
           } >> "$GITHUB_STEP_SUMMARY"
+          exit "$result"
 
   reproducibility:
     name: Reproducible Builds
