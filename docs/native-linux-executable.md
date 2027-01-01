@@ -46,3 +46,32 @@ query CPUID on Linux ELF64 and Windows PE32+ x86-64 executable targets with
 This does not expose privileged kernel operations. Runtime process
 statuses omit source spans. The relocatable object API retains its checked
 status-and-span result for hosts that need that information.
+
+
+### Checked ordinary integer math helpers
+
+Both standalone host formats use the same scalar lowering for the ordinary
+signed-64-bit helpers `integer_abs`, `integer_sign`, `integer_gcd` (alias
+`integer_hcf`) and `integer_lcm`. They also work in the bounded native
+integer-function and entry-object subsets. The legacy unbounded scalar
+object subset is unchanged.
+
+* Absolute value rejects the unrepresentable result for the minimum signed
+  integer. Sign succeeds even for that input.
+* GCD uses nonpositive signed magnitudes internally, so an intermediate
+  magnitude of 2^63 is not an overflow. Only the final positive GCD must fit.
+* LCM divides by the GCD before multiplying, checks each nonzero prefix and
+  rejects unrepresentable results. The result of a variadic LCM with any zero
+  operand is zero, after normal source-order operand evaluation.
+* Invocation and extra-operand work charges are preserved. Each Euclidean
+  remainder costs one native work unit, even when a divisor of magnitude one
+  permits skipping the CPU remainder instruction. Binary zero LCM retains its
+  remainder charges; variadic zero LCM skips them.
+
+Euclid's algorithm is bounded over the signed-integer magnitude range and is
+lowered into a forward-only conditional IR chain so that the existing scalar
+verifier still checks all control-flow edges and definite assignment. This
+initial native implementation spends machine-code space on the finite chain;
+large variadic or repeated reductions can reach the existing IR/text limits
+and are rejected rather than silently truncated. This representation adds no
+runtime dependency and does not alter the checked status ABI.
