@@ -44,6 +44,15 @@ fn main() {
     let prints = "println(1 + 2 * 3);".repeat(4096);
     let chain = format!("println({}1);", "1 + ".repeat(4095));
     for (name, source, expected) in [
+        ("array_temporary_edits",
+         "var check = 0; repeat 32 as i { bind a = array_reverse(array_set(array_fill(0, 128), i, i)); check += a[127-i]; } print(check);".to_string(),
+         "496\n".to_string()),
+        ("shared_list_edits",
+         "bind data = [list: 5, 4, 3, 2, 1]; var check = 0; repeat 256 as i { bind v = list_reverse(list_push(list_remove(data, 2), i)); check += v[0]; } print(check, data[2]);".to_string(),
+         "32640 3\n".to_string()),
+        ("temporary_map_edits",
+         "var check = 0; repeat 256 as i { bind m = map_remove(map_set([map: 1: 1, 4: 4], 2, i), 1); check += map_get_or(m, 2, -1); } print(check);".to_string(),
+         "32640\n".to_string()),
         ("assignments", assignments, "4096\n".to_string()),
         ("branches", branches, "2048\n".to_string()),
         ("prints", prints, "7\n".repeat(4096)),
