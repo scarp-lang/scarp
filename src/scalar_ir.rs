@@ -5,6 +5,7 @@
 
 mod aggregates;
 mod elf64;
+mod integer_reductions;
 mod integer_width;
 mod optimize;
 mod program;
@@ -18,6 +19,7 @@ use crate::{
     types::TypeRegistry,
     value::{fixed_integer::intrinsics::Intrinsic as FixedIntrinsic, ValueType},
 };
+use integer_reductions::integer_reduction;
 use integer_width::IntegerWidth;
 
 // Only these builtins have the same width, signed bit-pattern semantics and
@@ -38,8 +40,24 @@ fn integer_bits(call: &ResolvedCall) -> Option<FixedIntrinsic> {
         _ => return None,
     }))
 }
-use register_set::RegisterSet;
-use std::{collections::BTreeMap, ops::Range};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntegerUnary {
+    Abs,
+    Sign,
+}
+
+/// Ordinary signed integer operations that require neither platform
+/// capabilities nor the fixed-width intrinsic ABI.
+fn integer_unary(call: &ResolvedCall) -> Option<IntegerUnary> {
+    use crate::numeric::Builtin;
+    match call {
+        ResolvedCall::Builtin(Builtin::IntegerAbs) => Some(IntegerUnary::Abs),
+        ResolvedCall::Builtin(Builtin::IntegerSign) => Some(IntegerUnary::Sign),
+        _ => None,
+    }
+}
+
+use std::{borrow::Cow, ops::Range};
 
 const MAX_IR_REGISTERS: usize = 1024;
 const MAX_IR_STEPS: usize = 8192;
@@ -314,6 +332,115 @@ impl ScalarExpressionIr {
         Ok(index)
     }
 
+    /// Allocate scratch storage inside the existing verified register budget.
+    fn scratch_register(&mut self, kind: ValueType, span: Span) -> Result<usize, Diagnostic> {
+        if self.registers.len() >= MAX_IR_REGISTERS {
+            return Err(invalid(span));
+        }
+        let register = self.registers.len();
+        self.registers.push(kind);
+        Ok(register)
+    }
+
+    /// Lower signed abs/sign using the checked scalar IR, preserving both
+    /// interpreter work charges and the operand span of abs overflow.
+    /// The internal comparison and control-flow events are implementation
+    /// details, not extra source-level work.
+    fn lower_integer_unary(
+        &mut self,
+        op: IntegerUnary,
+        dst: usize,
+        src: usize,
+        call_span: Span,
+        operand_span: Span,
+    ) -> Result<(), Diagnostic> {
+        register_type(&self.registers, src, ValueType::Integer, operand_span)?;
+        register_type(&self.registers, dst, ValueType::Integer, call_span)?;
+        let zero = self.scratch_register(ValueType::Integer, call_span)?;
+        let condition = self.scratch_register(ValueType::Boolean, call_span)?;
+
+        // The call invocation and the ordinary integer kernel each charge
+        // one unit. Visiting the call and the operand is charged separately.
+        self.emit(call_span, Operation::Work)?;
+        self.emit(call_span, Operation::Work)?;
+        self.emit(
+            call_span,
+            Operation::Integer {
+                dst: zero,
+                value: 0,
+            },
+        )?;
+        self.emit(
+            call_span,
+            Operation::Binary {
+                dst: condition,
+                left: src,
+                right: zero,
+                op: BinaryOperator::Less,
+            },
+        )?;
+        match op {
+            IntegerUnary::Abs => {
+                // Initialize the nonnegative result before branching, so the
+                // result has a definite value along both paths.
+                self.emit(call_span, Operation::Move { dst, src })?;
+                let done = self.emit(
+                    call_span,
+                    Operation::Branch {
+                        condition,
+                        when_true: false,
+                        target: usize::MAX,
+                    },
+                )?;
+                // Checked negate rejects i64::MIN; never negate a nonnegative
+                // operand, and attach the same operand span as integer_abs.
+                self.emit(
+                    operand_span,
+                    Operation::Unary {
+                        dst,
+                        src,
+                        op: Unary::Negate,
+                    },
+                )?;
+                self.patch_target(done, self.steps.len(), call_span)?;
+            }
+            IntegerUnary::Sign => {
+                self.emit(call_span, Operation::Integer { dst, value: -1 })?;
+                let negative = self.emit(
+                    call_span,
+                    Operation::Branch {
+                        condition,
+                        when_true: true,
+                        target: usize::MAX,
+                    },
+                )?;
+                self.emit(
+                    call_span,
+                    Operation::Binary {
+                        dst: condition,
+                        left: src,
+                        right: zero,
+                        op: BinaryOperator::Greater,
+                    },
+                )?;
+                self.emit(call_span, Operation::Integer { dst, value: 0 })?;
+                let is_zero = self.emit(
+                    call_span,
+                    Operation::Branch {
+                        condition,
+                        when_true: false,
+                        target: usize::MAX,
+                    },
+                )?;
+                self.emit(call_span, Operation::Integer { dst, value: 1 })?;
+                let done = self.steps.len();
+                self.patch_target(negative, done, call_span)?;
+                self.patch_target(is_zero, done, call_span)?;
+            }
+        }
+        Ok(())
+    }
+
     fn lower(
         expression: &ResolvedExpression,
         slots: &[ValueType],
@@ -524,7 +651,15 @@ impl ScalarExpressionIr {
                                     ) || expression.calls[index]
                                         .as_ref()
                                         .and_then(integer_bits)
-                                        .is_some())) =>
+                                        .is_some()
+                                        || expression.calls[index]
+                                            .as_ref()
+                                            .and_then(integer_unary)
+                                            .is_some()
+                                        || expression.calls[index]
+                                            .as_ref()
+                                            .and_then(integer_reduction)
+                                            .is_some())) =>
                         {
                             tasks.push(Task::FinishCall(index));
                             for argument in arguments.iter().rev() {
@@ -544,6 +679,46 @@ impl ScalarExpressionIr {
                     let ExpressionKind::UserCall { arguments, .. } = &node.kind else {
                         return Err(invalid(node.span));
                     };
+                    if let Some(op) = frame
+                        .and_then(|_| expression.calls[index].as_ref())
+                        .and_then(integer_unary)
+                    {
+                        let [argument] = arguments.as_slice() else {
+                            return Err(invalid(node.span));
+                        };
+                        let operand = ranges[argument.expression].clone();
+                        let destination = ranges[index].clone();
+                        if operand.len() != 1 || destination.len() != 1 {
+                            return Err(invalid(node.span));
+                        }
+                        ir.lower_integer_unary(
+                            op,
+                            destination.start,
+                            operand.start,
+                            node.span,
+                            nodes[argument.expression].span,
+                        )?;
+                        continue;
+                    }
+                    if let Some(op) = frame
+                        .and_then(|_| expression.calls[index].as_ref())
+                        .and_then(integer_reduction)
+                    {
+                        let mut inputs = Vec::with_capacity(arguments.len());
+                        for argument in arguments {
+                            let range = ranges[argument.expression].clone();
+                            if range.len() != 1 {
+                                return Err(invalid(node.span));
+                            }
+                            inputs.push(range.start);
+                        }
+                        let destination = ranges[index].clone();
+                        if destination.len() != 1 {
+                            return Err(invalid(node.span));
+                        }
+                        ir.lower_integer_reduction(op, destination.start, &inputs, node.span)?;
+                        continue;
+                    }
                     let fixed = match expression.calls[index] {
                         Some(ResolvedCall::FixedIntrinsic(op)) => Some(op),
                         _ => None,

@@ -29,16 +29,18 @@ fn bounded_native_bit_calls_are_target_independent_and_keep_count_spans() {
     let windows = emit_pe32plus_windows_executable(source, 100, 4096).unwrap();
     assert!(linux.image.starts_with(b"\x7fELF"));
     assert!(windows.image.starts_with(b"MZ"));
-    for source in [
+    let unsupported = "pure funcra main() -> integer { return text_len(\"abc\"); }";
+    assert_eq!(
+        emit_elf64_bounded_integer_function(unsupported, 100)
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::NativeUnsupported
+    );
+    for supported in [
         "pure funcra main() -> integer { return integer_abs(-1); }",
         "pure funcra main() -> integer { return integer_gcd(2, 3); }",
     ] {
-        assert_eq!(
-            emit_elf64_bounded_integer_function(source, 100)
-                .unwrap_err()
-                .kind,
-            DiagnosticKind::NativeUnsupported
-        );
+        assert!(emit_elf64_bounded_integer_function(supported, 100).is_ok());
     }
 }
 
