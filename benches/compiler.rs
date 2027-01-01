@@ -3,6 +3,7 @@ use scarp::{
     modules::{
         self,
         cache::{
+            incremental::{IncrementalCompileOptions, IncrementalCompiler, IncrementalTransition},
             CacheLimits, CacheStatus, CachedCompileOptions, CompilationCache, ConstantCache,
             ConstantCacheLimits, EditorCacheLimits, EditorCompilationCache, EditorCompileLimits,
             SyntaxCache, SyntaxCacheLimits, TokenCache, TokenCacheLimits,
@@ -131,6 +132,99 @@ fn measure_editor_revision_refresh(loader: &MemorySourceLoader, bytes: usize, it
         assert_eq!(result.status, CacheStatus::Hit);
         black_box(result);
     });
+}
+
+/// Compare the actual integrated session path against an uncached compile on
+/// a deterministic 17-file graph with a single edited leaf. All work includes
+/// ordinary graph discovery and semantic validation. Output equality is
+/// checked before the timed samples; status and transition assertions guard
+/// the intended cache behavior inside each sample.
+fn measure_incremental_session(iterations: u32) {
+    let mut original = MemorySourceLoader::new();
+    let mut entry = String::new();
+    let mut bytes = 0;
+    for i in 0..16 {
+        entry.push_str(&format!("import \"m{i}.srp\" as m{i}; "));
+        let mut text = String::new();
+        for j in 0..16 {
+            text.push_str(&format!("bind c{j} = {i}+{j}; "));
+        }
+        text.push_str("pub bind value=c15;");
+        bytes += text.len();
+        original.set_document(format!("m{i}.srp"), text, 1).unwrap();
+    }
+    entry.push_str("print(m0.value,m15.value);");
+    bytes += entry.len();
+    original.set_document("main.srp", entry, 1).unwrap();
+    let mut edited = original.clone();
+    let mut replacement = String::new();
+    for j in 0..16 {
+        replacement.push_str(&format!("bind c{j} = 0+{j}; "));
+    }
+    replacement.push_str("pub bind value=c15+1;");
+    edited.set_document("m0.srp", replacement, 2).unwrap();
+    let output = |program: &modules::ModuleProgram| {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        program
+            .execute(&mut stdout, &mut stderr, ExecutionOptions::default())
+            .unwrap();
+        assert!(stderr.is_empty());
+        stdout
+    };
+    let options = IncrementalCompileOptions::default();
+    let cold = modules::compile_with_loader("main.srp", &edited, ModuleLimits::default()).unwrap();
+    assert_eq!(output(&cold), b"16 30\n");
+    let mut session = IncrementalCompiler::default();
+    session.compile("main.srp", &original, options).unwrap();
+    let warm = session.compile("main.srp", &edited, options).unwrap();
+    assert_eq!(output(&warm.program), output(&cold));
+    assert!(matches!(
+        warm.transition,
+        IncrementalTransition::Compared { .. }
+    ));
+    measure(
+        "incremental_session_cold_leaf_edit",
+        bytes,
+        iterations,
+        || {
+            black_box(
+                modules::compile_with_loader("main.srp", &edited, ModuleLimits::default()).unwrap(),
+            );
+        },
+    );
+    measure(
+        "incremental_session_exact_graph_hit",
+        bytes,
+        iterations,
+        || {
+            let result = session.compile("main.srp", &edited, options).unwrap();
+            assert_eq!(result.status, CacheStatus::Hit);
+            black_box(result);
+        },
+    );
+    // Keep a one-entry semantic cache for the alternating edit workload, so
+    // it cannot collapse into two whole-graph hits after the first iteration.
+    let mut limits = session.limits();
+    limits.semantic.max_entries = 1;
+    let mut session = IncrementalCompiler::new(limits);
+    session.compile("main.srp", &original, options).unwrap();
+    measure(
+        "incremental_session_alternating_leaf_edit",
+        bytes,
+        iterations,
+        || {
+            let next = session.compile("main.srp", &edited, options).unwrap();
+            assert_ne!(next.status, CacheStatus::Hit);
+            assert!(matches!(
+                next.transition,
+                IncrementalTransition::Compared { .. }
+            ));
+            let next = session.compile("main.srp", &original, options).unwrap();
+            assert_ne!(next.status, CacheStatus::Hit);
+            black_box(next);
+        },
+    );
 }
 
 fn main() {
@@ -336,6 +430,7 @@ fn main() {
         },
     );
     measure_editor_revision_refresh(&loader, input_bytes, iterations);
+    measure_incremental_session(iterations);
     measure("inspection_json_4files", size, iterations, || {
         json.clear();
         program.write_inspection_json(black_box(&mut json)).unwrap();
