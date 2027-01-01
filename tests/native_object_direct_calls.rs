@@ -231,7 +231,7 @@ fn direct_objects_reject_cycles_unknown_entries_and_unsupported_signatures() {
             "private scalar IR",
         ),
         (
-            "pure funcra f(n: integer) -> integer { return integer_abs(n); }",
+            "pure funcra f(n: integer) -> integer { return list_len([list: n]); }",
             "f",
             "private scalar IR",
         ),

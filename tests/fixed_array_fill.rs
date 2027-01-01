@@ -168,9 +168,9 @@ fn fill_seed_context_never_guesses_or_overrides_a_type() {
             "true",
         ),
         (
-            "bind a: array<list<integer>, 2> = array_fill(blank::<integer>(), (2));",
+            "bind a: array<list<integer>, 2> = array_fill(blank::<integer>(), 1 + 1);",
             Kind::ArrayLimit,
-            "(2)",
+            "1 + 1",
         ),
     ] {
         let source = format!("{prelude}\n{expression}");

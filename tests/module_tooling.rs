@@ -589,7 +589,7 @@ fn indexed_module_excerpts_match_single_source_rendering_at_unicode_and_eof_offs
     let file = &map.files()[2];
     let base = file.range().start;
     for local in [
-        Span::new(start + 4, start + 7),
+        Span::new(start + 3, start + 7),
         Span::new(source.len(), source.len()),
     ] {
         let global = Span::new(base + local.start, base + local.end);
@@ -598,6 +598,7 @@ fn indexed_module_excerpts_match_single_source_rendering_at_unicode_and_eof_offs
         assert_eq!(map.render(&mapped), plain.render("long.srp", &source));
     }
     for invalid in [
+        Span::new(base + start + 4, base + start + 7),
         Span::new(base + start + 7, base + start + 3),
         Span::new(base + source.len() + 60, base + source.len() + 500),
     ] {
