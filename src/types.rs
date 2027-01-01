@@ -697,9 +697,102 @@ impl TypeRegistryBuilder {
         self.components = components;
         Ok(id)
     }
+    /// Keep successful speculative type construction, but discard every
+    /// newly interned type on an unsuccessful attempt. Registry entries
+    /// are append-only: older entries cannot refer to speculative entries.
+    /// The closure must not expose handles elsewhere on failure.
+    pub(crate) fn speculate<T>(
+        &mut self,
+        attempt: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Option<T> {
+        let length = self.storage.entries.len();
+        let components = self.components;
+        let result = attempt(self);
+        if result.is_none() {
+            while self.storage.entries.len() > length {
+                if let Some(entry) = self.storage.entries.pop() {
+                    self.index.remove(&entry.kind);
+                }
+            }
+            self.components = components;
+        }
+        result
+    }
+
     pub fn finish(self) -> TypeRegistry {
         TypeRegistry {
             storage: Arc::new(self.storage),
         }
+    }
+}
+
+#[cfg(test)]
+mod speculative_registry_tests {
+    use super::*;
+
+    #[test]
+    fn failed_speculation_restores_types_and_component_budget() {
+        let mut registry = TypeRegistryBuilder::new(TypeLimits::default()).unwrap();
+        let element = PrimitiveType::ALL[0].id();
+        let kind = TypeKind::Sequence {
+            element,
+            length: Some(7),
+        };
+        let original = registry.len();
+        let components = registry.component_count();
+        let failed: Option<()> = registry.speculate(|registry| {
+            let inner = registry.intern(kind.clone()).unwrap();
+            registry
+                .intern(TypeKind::Sequence {
+                    element: inner,
+                    length: Some(3),
+                })
+                .unwrap();
+            None
+        });
+        assert!(failed.is_none());
+        assert_eq!(registry.len(), original);
+        assert_eq!(registry.component_count(), components);
+        let real = registry.intern(kind.clone()).unwrap();
+        assert_eq!(registry.intern(kind).unwrap(), real);
+        assert_eq!(registry.len(), original + 1);
+        assert_eq!(
+            registry.finish().get(real),
+            Some(&TypeKind::Sequence {
+                element,
+                length: Some(7)
+            })
+        );
+    }
+
+    #[test]
+    fn successful_speculation_retains_handle_and_existing_entries() {
+        let mut registry = TypeRegistryBuilder::new(TypeLimits::default()).unwrap();
+        let element = PrimitiveType::ALL[0].id();
+        let existing = registry
+            .intern(TypeKind::Sequence {
+                element,
+                length: Some(1),
+            })
+            .unwrap();
+        let new = registry
+            .speculate(|registry| {
+                registry
+                    .intern(TypeKind::Sequence {
+                        element: existing,
+                        length: None,
+                    })
+                    .ok()
+            })
+            .unwrap();
+        let finished = registry.finish();
+        assert!(finished.get(existing).is_some());
+        assert_eq!(
+            finished.get(new),
+            Some(&TypeKind::Sequence {
+                element: existing,
+                length: None
+            })
+        );
     }
 }
