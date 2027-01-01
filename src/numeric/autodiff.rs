@@ -27,6 +27,15 @@ pub enum Unary {
     Relu,
     Sigmoid,
     Tanh,
+    Abs,
+    Sqrt,
+    Log1p,
+    Expm1,
+    Softplus,
+    Softsign,
+    Sin,
+    Cos,
+    StopGradient,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +134,28 @@ pub(crate) fn unary_value(op: Unary, x: f64) -> Result<FiniteFloat, Diagnostic> 
         }
         Unary::Sigmoid => sigmoid(x),
         Unary::Tanh => x.tanh(),
+        Unary::Abs => x.abs(),
+        Unary::Sqrt => {
+            if x < 0.0 {
+                return Err(domain(span(), "graph sqrt requires a nonnegative input"));
+            }
+            x.sqrt()
+        }
+        Unary::Log1p => {
+            if x <= -1.0 {
+                return Err(domain(
+                    span(),
+                    "graph log1p requires an input greater than -1",
+                ));
+            }
+            x.ln_1p()
+        }
+        Unary::Expm1 => x.exp_m1(),
+        Unary::Softplus => x.max(0.0) + (-x.abs()).exp().ln_1p(),
+        Unary::Softsign => x / (1.0 + x.abs()),
+        Unary::Sin => x.sin(),
+        Unary::Cos => x.cos(),
+        Unary::StopGradient => x,
     };
     checked(y)
 }
@@ -144,11 +175,22 @@ fn binary_value(op: Binary, a: f64, b: f64) -> Result<FiniteFloat, Diagnostic> {
     checked(value)
 }
 
+// A local derivative may underflow before multiplication by a large
+// cotangent. Use the ordinary product for normal values, and evaluate in
+// logarithmic coordinates only if the exponential itself lost precision.
+fn scaled_exp_product(scale: f64, exponent: f64) -> f64 {
+    let factor = exponent.exp();
+    if factor < f64::MIN_POSITIVE && scale.abs() > 1.0 {
+        (scale.abs().ln() + exponent).exp().copysign(scale)
+    } else {
+        scale * factor
+    }
+}
 fn unary_vjp(op: Unary, x: f64, y: f64, g: f64) -> Result<FiniteFloat, Diagnostic> {
     let value = match op {
         Unary::Negate => -g,
         Unary::Square => checked(g * x)?.get() * 2.0,
-        Unary::Exp => g * y,
+        Unary::Exp => scaled_exp_product(g, x),
         Unary::Log => g / x,
         Unary::Relu => {
             if x > 0.0 {
@@ -160,13 +202,53 @@ fn unary_vjp(op: Unary, x: f64, y: f64, g: f64) -> Result<FiniteFloat, Diagnosti
         Unary::Sigmoid => {
             let e = (-x.abs()).exp();
             let d = 1.0 + e;
-            g * (e / (d * d))
+            if e < f64::MIN_POSITIVE && g.abs() > 1.0 {
+                scaled_exp_product(g, -x.abs() - 2.0 * e.ln_1p())
+            } else {
+                g * (e / (d * d))
+            }
         }
         Unary::Tanh => {
             let exponent = -2.0 * x.abs();
             let d = 1.0 + exponent.exp();
-            g * ((exponent + 2.0 * std::f64::consts::LN_2).exp() / (d * d))
+            let numerator = exponent + 2.0 * std::f64::consts::LN_2;
+            if numerator.exp() < f64::MIN_POSITIVE && g.abs() > 1.0 {
+                scaled_exp_product(g, numerator - 2.0 * exponent.exp().ln_1p())
+            } else {
+                g * (numerator.exp() / (d * d))
+            }
         }
+        Unary::Abs => {
+            if x > 0.0 {
+                g
+            } else if x < 0.0 {
+                -g
+            } else {
+                0.0
+            }
+        }
+        Unary::Sqrt => {
+            if x == 0.0 {
+                return Err(domain(span(), "graph sqrt derivative is undefined at zero"));
+            }
+            g / (2.0 * y)
+        }
+        Unary::Log1p => g / (1.0 + x),
+        Unary::Expm1 => scaled_exp_product(g, x),
+        Unary::Softplus => {
+            if x < 0.0 {
+                scaled_exp_product(g, x - x.exp().ln_1p())
+            } else {
+                g * sigmoid(x)
+            }
+        }
+        Unary::Softsign => {
+            let d = 1.0 + x.abs();
+            (g / d) / d
+        }
+        Unary::Sin => g * x.cos(),
+        Unary::Cos => -g * x.sin(),
+        Unary::StopGradient => 0.0,
     };
     checked(value)
 }
@@ -365,10 +447,22 @@ impl Graph {
                     add_gradient(&mut gradients, x, contribution)?;
                 }
                 Node::Binary(op, a, b) => {
-                    let (da, db) = binary_vjp(op, values[a].get(), values[b].get(), y, g)?;
-                    // A repeated edge contributes twice, not once.
-                    add_gradient(&mut gradients, a, da)?;
-                    add_gradient(&mut gradients, b, db)?;
+                    if a == b {
+                        // Treat repeated edges as a single local derivative.
+                        // In particular, x/x and x-x have exactly zero
+                        // derivative; evaluating two infinite cotangents
+                        // merely to cancel them is mathematically spurious.
+                        let value = match op {
+                            Binary::Subtract | Binary::Divide => 0.0,
+                            Binary::Add => g * 2.0,
+                            Binary::Multiply => checked(g * values[a].get())?.get() * 2.0,
+                        };
+                        add_gradient(&mut gradients, a, checked(value)?)?;
+                    } else {
+                        let (da, db) = binary_vjp(op, values[a].get(), values[b].get(), y, g)?;
+                        add_gradient(&mut gradients, a, da)?;
+                        add_gradient(&mut gradients, b, db)?;
+                    }
                 }
                 Node::Input(_) | Node::Constant(_) => {}
             }

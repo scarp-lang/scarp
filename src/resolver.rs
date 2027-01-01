@@ -411,6 +411,7 @@ pub(crate) fn is_builtin_name(name: &str) -> bool {
         || crate::value::fixed_integer::named_cast(name).is_some()
         || crate::value::fixed_integer::intrinsics::Intrinsic::named(name).is_some()
         || name == source_autodiff::VALUE_GRAD
+        || name == source_autodiff::VALUE_GRAD_MANY
         || crate::numeric::tensor_graph::GradientCall::named(name).is_some()
         || crate::numeric::source_optimizer::TensorOptimizer::named(name).is_some()
         || source_autodiff::named_unary(name).is_some()
@@ -1762,9 +1763,12 @@ fn resolve_numeric_call(
         )));
     }
     let scalar = ValueType::Float;
-    if name == source_autodiff::VALUE_GRAD {
-        let graph = ScalarGraph::compile(syntax, arguments, types, slots, calls, span)?;
-        let pair = SourceType::tuple(vec![scalar.into(), scalar.into()]).expect("float pair type");
+    if name == source_autodiff::VALUE_GRAD || name == source_autodiff::VALUE_GRAD_MANY {
+        let many = name == source_autodiff::VALUE_GRAD_MANY;
+        let graph = ScalarGraph::compile(syntax, arguments, types, slots, calls, span, many)?;
+        let gradient = if many { ValueType::Vector } else { scalar };
+        let pair =
+            SourceType::tuple(vec![scalar.into(), gradient.into()]).expect("gradient pair type");
         return Ok(Some((
             pair,
             ResolvedCall::ScalarGraph(std::sync::Arc::new(graph)),

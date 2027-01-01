@@ -13,6 +13,8 @@ use crate::{
 };
 
 pub(crate) const VALUE_GRAD: &str = "value_grad";
+pub(crate) const VALUE_GRAD_MANY: &str = "value_grad_many";
+const MAX_PARAMETERS: usize = 64;
 const MAX_SOURCE_GRAPH_NODES: usize = 4096;
 
 pub(crate) fn named_unary(name: &str) -> Option<Unary> {
@@ -23,6 +25,15 @@ pub(crate) fn named_unary(name: &str) -> Option<Unary> {
         "scalar_relu" => Unary::Relu,
         "scalar_sigmoid" => Unary::Sigmoid,
         "scalar_tanh" => Unary::Tanh,
+        "scalar_abs" => Unary::Abs,
+        "scalar_sqrt" => Unary::Sqrt,
+        "scalar_log1p" => Unary::Log1p,
+        "scalar_expm1" => Unary::Expm1,
+        "scalar_softplus" => Unary::Softplus,
+        "scalar_softsign" => Unary::Softsign,
+        "scalar_sin" => Unary::Sin,
+        "scalar_cos" => Unary::Cos,
+        "scalar_stop_gradient" => Unary::StopGradient,
         _ => return None,
     })
 }
@@ -54,7 +65,8 @@ enum Operation {
 pub(crate) struct ScalarGraph {
     graph: Graph,
     output: NodeId,
-    parameter: NodeId,
+    parameters: Box<[NodeId]>,
+    many: bool,
     input_slots: Box<[usize]>,
 }
 
@@ -66,12 +78,22 @@ impl ScalarGraph {
         slots: &[Option<usize>],
         calls: &[Option<ResolvedCall>],
         span: Span,
+        many: bool,
     ) -> Result<Self, Diagnostic> {
-        if arguments.len() != 2 || arguments.iter().any(|arg| arg.label.is_some()) {
+        let arity_ok = if many {
+            (2..=MAX_PARAMETERS + 1).contains(&arguments.len())
+        } else {
+            arguments.len() == 2
+        };
+        if !arity_ok || arguments.iter().any(|arg| arg.label.is_some()) {
             return Err(Diagnostic::new(
                 DiagnosticKind::CallArguments,
                 span,
-                "value_grad requires a float binding and a float expression",
+                if many {
+                    "value_grad_many requires 1 to 64 named float bindings followed by a float expression"
+                } else {
+                    "value_grad requires a float binding and a float expression"
+                },
             ));
         }
         for argument in arguments {
@@ -84,14 +106,21 @@ impl ScalarGraph {
                 ));
             }
         }
-        let parameter_index = arguments[0].expression;
-        let parameter_slot = slots[parameter_index].ok_or_else(|| {
-            diagnostic(
-                syntax.nodes()[parameter_index].span,
-                "value_grad needs a named float binding as its first argument",
-            )
-        })?;
-        let root = arguments[1].expression;
+        let (expression, parameter_arguments) = arguments.split_last().expect("checked arguments");
+        let mut parameter_slots = Vec::with_capacity(parameter_arguments.len());
+        let mut distinct = BTreeSet::new();
+        for argument in parameter_arguments {
+            let index = argument.expression;
+            let at = syntax.nodes()[index].span;
+            let slot = slots[index].ok_or_else(|| {
+                diagnostic(at, "gradient parameters must be named float bindings")
+            })?;
+            if !distinct.insert(slot) {
+                return Err(diagnostic(at, "gradient parameter is repeated"));
+            }
+            parameter_slots.push(slot);
+        }
+        let root = expression.expression;
         let mut pending = vec![root];
         let mut checked = BTreeSet::new();
         let mut operations = BTreeMap::new();
@@ -148,10 +177,16 @@ impl ScalarGraph {
             operations.insert(index, operation);
         }
 
-        let mut graph = Graph::new(operations.len() + 1)?;
-        let parameter = graph.input()?;
-        let mut slot_nodes = BTreeMap::from([(parameter_slot, parameter.clone())]);
-        let mut bindings = vec![parameter_slot];
+        let mut graph = Graph::new(operations.len() + parameter_slots.len())?;
+        let mut parameters = Vec::with_capacity(parameter_slots.len());
+        let mut slot_nodes = BTreeMap::new();
+        let mut bindings = Vec::new();
+        for slot in parameter_slots {
+            let parameter = graph.input()?;
+            bindings.push(slot);
+            slot_nodes.insert(slot, parameter.clone());
+            parameters.push(parameter);
+        }
         let mut lowered = BTreeMap::<usize, NodeId>::new();
         for (index, operation) in operations {
             let node = match operation {
@@ -177,7 +212,8 @@ impl ScalarGraph {
         Ok(Self {
             graph,
             output: lowered.remove(&root).expect("lowered output"),
-            parameter,
+            parameters: parameters.into(),
+            many,
             input_slots: bindings.into(),
         })
     }
@@ -200,10 +236,27 @@ impl ScalarGraph {
                 error
             })?;
         let output = Value::Float(finite_number(result.output(), span)?);
-        let gradient = Value::Float(finite_number(
-            result.gradient(&self.parameter).expect("graph parameter"),
-            span,
-        )?);
+        let gradient = if self.many {
+            // One reverse tape supplies every requested binding, in source order.
+            // Charge the distinct output vector as well as the numerical tape.
+            let mut values = super::buffer(self.parameters.len(), budget, span)?;
+            for parameter in self.parameters.iter() {
+                values.push(finite_number(
+                    result.gradient(parameter).expect("graph parameter"),
+                    span,
+                )?);
+            }
+            Value::Vector(
+                crate::value::NumericVector::from_finite(values).expect("bounded gradient vector"),
+            )
+        } else {
+            Value::Float(finite_number(
+                result
+                    .gradient(&self.parameters[0])
+                    .expect("graph parameter"),
+                span,
+            )?)
+        };
         crate::evaluator::make_tuple([output, gradient], budget, span)
     }
 }

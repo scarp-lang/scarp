@@ -1,10 +1,12 @@
 //! Experimental immutable, budgeted optimizers for hosts and source calls.
 //! Optimizer updates never change their input weights or moment buffers.
 
+mod adamax;
 mod extended;
 pub mod regularization;
 pub mod schedule;
 
+pub use adamax::{AdamaxState, AdamaxUpdate};
 pub use extended::{
     clip_value, AdagradConfig, AdagradState, AdagradUpdate, LionConfig, LionState, LionUpdate,
     MomentumConfig, MomentumState, MomentumUpdate, RmsPropConfig, RmsPropState, RmsPropUpdate,
