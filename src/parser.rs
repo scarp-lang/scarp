@@ -37,6 +37,35 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Diagnostic> {
     Parser::new(tokens).program().map_err(|error| *error.0)
 }
 
+/// Maximum number of diagnostics collected by an opt-in syntax scan.
+pub const MAX_SYNTAX_DIAGNOSTICS: usize = 32;
+
+/// A syntax-only scan for editor and tooling clients. Unlike the ordinary
+/// parser, the scan can continue after independent errors. It never executes,
+/// resolves names, or returns a partially recovered AST.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyntaxDiagnostics {
+    pub diagnostics: Vec<Diagnostic>,
+    /// True when the full lexical or syntax scan reached the end. False
+    /// means diagnostic collection stopped at the limit; more may remain.
+    pub complete: bool,
+}
+
+/// Collect lexical diagnostics, or (when lexing succeeds) syntax diagnostics.
+/// A malformed lexical token is not fed to the parser. Syntax recovery skips
+/// a failed top-level statement, including its nested body if present, and
+/// resumes at the next plausible statement boundary. This avoids cascading
+/// errors from broken scopes while preserving independent later errors.
+pub fn diagnose(source: &str) -> SyntaxDiagnostics {
+    match crate::lexer::lex_for_diagnostics(source, MAX_SYNTAX_DIAGNOSTICS) {
+        Ok(tokens) => Parser::new(&tokens).diagnose_program(),
+        Err((diagnostics, complete)) => SyntaxDiagnostics {
+            diagnostics,
+            complete,
+        },
+    }
+}
+
 /// Recover a result annotation on demand, without adding source bookkeeping
 /// to the public AST or to the syntax cache.
 pub(crate) fn result_annotation(source: &str, name: Span) -> Option<Span> {
@@ -91,6 +120,88 @@ impl ParseError {
             self
         }
     }
+}
+
+/// Recognize strong statement starts only; do not treat arbitrary
+/// identifiers as restart points inside malformed expressions.
+fn recovery_statement_start(tokens: &[Token], index: usize) -> bool {
+    let Some(Token {
+        kind: TokenKind::Identifier(name),
+        ..
+    }) = tokens.get(index)
+    else {
+        return false;
+    };
+    match name.as_str() {
+        "bind" | "var" | "funcra" | "pure" | "import" | "pub" | "record" | "variant" => true,
+        "print" | "println" | "write" | "eprint" | "ewrite" | "assert" => tokens
+            .get(index + 1)
+            .is_some_and(|token| token.kind == TokenKind::LeftParen),
+        "if" | "while" | "repeat" | "match" | "let" | "return" | "break" | "continue" => true,
+        _ => tokens.get(index + 1).is_some_and(|token| {
+            assignment_operator(&token.kind).is_some() || token.kind == TokenKind::LeftParen
+        }),
+    }
+}
+
+/// Locate the next independent statement after a syntax error. Braces
+/// protect nested statements from being diagnosed as top-level code;
+/// semicolons at file scope also recover missing ')' or ']' closers.
+/// The scan starts at the failed statement (not the error) to recover
+/// delimiter depth and never returns a cursor before the failed item.
+fn recovery_boundary(
+    tokens: &[Token],
+    start: usize,
+    cursor: usize,
+    missing_semicolon: bool,
+) -> usize {
+    let mut braces = 0usize;
+    let mut parens = 0usize;
+    let mut brackets = 0usize;
+    let mut index = start;
+    while let Some(token) = tokens.get(index) {
+        if token.kind == TokenKind::Eof {
+            return tokens.len();
+        }
+        if index > start
+            && index >= cursor
+            && braces == 0
+            && parens == 0
+            && brackets == 0
+            && (missing_semicolon || index == cursor)
+            && recovery_statement_start(tokens, index)
+        {
+            return index;
+        }
+        match &token.kind {
+            TokenKind::LeftBrace => braces += 1,
+            TokenKind::RightBrace => {
+                braces = braces.saturating_sub(1);
+                if index >= cursor && braces == 0 {
+                    let continuation = tokens.get(index + 1).is_some_and(|next| {
+                        matches!(&next.kind, TokenKind::Identifier(name)
+                            if name == "else" || name == "elif")
+                    });
+                    if !continuation {
+                        let trailing_semicolon = tokens
+                            .get(index + 1)
+                            .is_some_and(|next| next.kind == TokenKind::Semicolon);
+                        return index + 1 + usize::from(trailing_semicolon);
+                    }
+                }
+            }
+            TokenKind::LeftParen => parens += 1,
+            TokenKind::RightParen => parens = parens.saturating_sub(1),
+            TokenKind::LeftBracket => brackets += 1,
+            TokenKind::RightBracket => brackets = brackets.saturating_sub(1),
+            TokenKind::Semicolon if index >= cursor && braces == 0 => {
+                return index + 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    tokens.len()
 }
 
 struct Parser<'a> {
@@ -282,7 +393,7 @@ impl<'a> Parser<'a> {
                 let end = self.tokens.last().map_or(0, |token| token.span.end);
                 ("<eof>".to_string(), Span::new(end, end))
             },
-            |token| (token.kind.to_string(), token.span),
+            |token| (token.kind.diagnostic_preview(), token.span),
         );
         ParseError::new(
             DiagnosticKind::UnexpectedToken,
@@ -393,13 +504,99 @@ impl<'a> Parser<'a> {
                 _ if self.container_start() => {
                     statements.push(self.container_statement(depth, in_block)?)
                 }
-                _ => self.leaf_statements(in_block, &mut statements)?,
+                _ => self.leaf_statements(in_block, &mut statements, false)?,
             }
         }
         if in_block && self.current().is_none() {
             return Err(self.expected("'}'").with_help(CLOSE_STATEMENT_BLOCK_HELP));
         }
         Ok(statements)
+    }
+
+    /// Parse exactly one statement or declaration, including its entire
+    /// nested body. Use the exact existing declaration and statement parsers during recovery.
+    fn diagnostic_statement_into(
+        &mut self,
+        depth: usize,
+        in_block: bool,
+        statements: &mut Vec<Statement>,
+    ) -> Result<bool, ParseError> {
+        let Some(token) = self.current() else {
+            return Ok(false);
+        };
+        if self.keyword_then_identifier("variant") {
+            self.variant_into(statements, in_block)?;
+        } else if self.match_start() {
+            self.match_into(statements, depth)?;
+        } else if self.keyword_then_identifier("record") {
+            self.record_into(statements, in_block)?;
+        } else if self.module_start() {
+            self.module_into(statements, in_block)?;
+        } else {
+            match &token.kind {
+                TokenKind::Eof => {
+                    if in_block {
+                        return Err(self.expected("'}'").with_help(CLOSE_STATEMENT_BLOCK_HELP));
+                    }
+                    if self.cursor + 1 != self.tokens.len() {
+                        return Err(self.expected("the end of the token stream"));
+                    }
+                    return Ok(false);
+                }
+                TokenKind::RightBrace if in_block => return Ok(false),
+                _ if self.container_start() => {
+                    statements.push(self.container_statement(depth, in_block)?);
+                }
+                _ => self.leaf_statements(in_block, statements, true)?,
+            }
+        }
+        Ok(true)
+    }
+
+    fn diagnose_program(mut self) -> SyntaxDiagnostics {
+        let mut diagnostics = Vec::new();
+        let mut statements = Vec::new();
+        loop {
+            let start = self.cursor;
+            match self.diagnostic_statement_into(0, false, &mut statements) {
+                Ok(false) => {
+                    return SyntaxDiagnostics {
+                        diagnostics,
+                        complete: true,
+                    }
+                }
+                Ok(true) => {
+                    // Syntax diagnostics do not need to keep the recovered AST.
+                    statements.clear();
+                }
+                Err(error) => {
+                    let missing_semicolon = error.0.message.starts_with("expected ';'");
+                    diagnostics.push(*error.0);
+                    self.cursor =
+                        recovery_boundary(self.tokens, start, self.cursor, missing_semicolon);
+                    // Type-close fragments and generic scope can have been
+                    // left behind by a failure inside a declaration.
+                    self.pending.clear();
+                    self.type_end = 0;
+                    self.type_parameters.clear();
+                    // Keep concrete variants from earlier valid statements:
+                    // the global 4096-type limit still applies. Only discard
+                    // entries first generated inside the failed statement.
+                    let failed_start = self.tokens.get(start).map_or(0, |token| token.span.start);
+                    self.builtin_variants
+                        .retain(|_, variant| variant.span.start < failed_start);
+                    statements.clear();
+                    if diagnostics.len() == MAX_SYNTAX_DIAGNOSTICS {
+                        let complete = self.cursor >= self.tokens.len()
+                            || (self.cursor + 1 == self.tokens.len() && self.at(&TokenKind::Eof));
+                        return SyntaxDiagnostics {
+                            diagnostics,
+                            complete,
+                        };
+                    }
+                }
+            }
+        }
     }
 
     fn container_start(&self) -> bool {
@@ -930,8 +1127,13 @@ impl<'a> Parser<'a> {
         &mut self,
         in_block: bool,
         statements: &mut Vec<Statement>,
+        single_leaf: bool,
     ) -> Result<(), ParseError> {
+        let initial_len = statements.len();
         while let Some(token) = self.current() {
+            if single_leaf && statements.len() != initial_len {
+                break;
+            }
             if self.container_start()
                 || self.module_start()
                 || self.match_start()
