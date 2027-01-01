@@ -5,7 +5,7 @@
 //! loader access occurs here; only callers can establish whether a file changed.
 
 use super::{ModuleProgram, SourceId, SourceMap};
-use std::{cmp::Ordering, error::Error, fmt, sync::Arc};
+use std::{cmp::Ordering, collections::BTreeSet, error::Error, fmt, sync::Arc};
 
 /// Independent limits for retained invalidation metadata and preflight edits.
 /// The edge limit counts import declarations, not distinct target files.
@@ -36,6 +36,7 @@ pub enum InvalidationError {
     EditLimit,
     DuplicateIdentity,
     InvalidGraph,
+    RevisionCount,
     Allocation,
 }
 impl fmt::Display for InvalidationError {
@@ -47,6 +48,9 @@ impl fmt::Display for InvalidationError {
             Self::EditLimit => f.write_str("invalidation changed file limit exceeded"),
             Self::DuplicateIdentity => f.write_str("duplicate loader identity in module graph"),
             Self::InvalidGraph => f.write_str("invalid compiler module graph metadata"),
+            Self::RevisionCount => {
+                f.write_str("revision vector length does not match its source graph")
+            }
             Self::Allocation => f.write_str("could not reserve invalidation metadata"),
         }
     }
@@ -74,9 +78,23 @@ pub struct TransitionImpact {
     /// Newly reachable files in new-graph discovery order.
     pub added_new: Vec<SourceId>,
     /// Same-identity files with changed text, label, qualifier or import target.
+    /// Paired with modified_new in old discovery order for compatibility.
     pub modified_old: Vec<SourceId>,
     pub modified_new: Vec<SourceId>,
     /// Changed roots and all their transitive importers in each graph.
+    pub affected_old: Vec<SourceId>,
+    pub affected_new: Vec<SourceId>,
+}
+
+/// Exact source transition plus document revision changes across matching identities.
+///
+/// Revision-only roots matter to an editor even when their text is identical.
+/// SourceIds in each vector belong to that vector's own graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevisionTransition {
+    pub source: TransitionImpact,
+    pub revision_modified_old: Vec<SourceId>,
+    pub revision_modified_new: Vec<SourceId>,
     pub affected_old: Vec<SourceId>,
     pub affected_new: Vec<SourceId>,
 }
@@ -319,6 +337,109 @@ impl InvalidationSnapshot {
             affected_old,
             affected_new,
         }
+    }
+
+    /// Compare validated source graphs and optional loader revisions. Absence
+    /// of a revision is distinct from a loaded revision of zero.
+    ///
+    /// The vectors must be in their own snapshots' discovery order. The
+    /// returned closure is the union of source and revision roots, not a cache
+    /// hit authorization. No loaded bytes or revision history are inferred.
+    pub fn compare_with_revisions(
+        &self,
+        next: &Self,
+        old_revisions: &[Option<u64>],
+        new_revisions: &[Option<u64>],
+    ) -> Result<RevisionTransition, InvalidationError> {
+        if old_revisions.len() != self.file_count() || new_revisions.len() != next.file_count() {
+            return Err(InvalidationError::RevisionCount);
+        }
+        let source = self.compare(next);
+        let (old_to_new, _) = self.align_identities(next);
+        let mut revision_modified_old = Vec::new();
+        let mut revision_modified_new = Vec::new();
+        for (old, new) in old_to_new.into_iter().enumerate() {
+            if let Some(new) = new {
+                if old_revisions[old] != new_revisions[new] {
+                    revision_modified_old.push(old);
+                    revision_modified_new.push(new);
+                }
+            }
+        }
+        revision_modified_new.sort_unstable();
+        let affected_old = self.closure(source.affected_old.iter().chain(&revision_modified_old));
+        let affected_new = next.closure(source.affected_new.iter().chain(&revision_modified_new));
+        Ok(RevisionTransition {
+            source,
+            revision_modified_old,
+            revision_modified_new,
+            affected_old,
+            affected_new,
+        })
+    }
+
+    /// Order a selected subset of old-graph source IDs for a dependency-first
+    /// rebuild. Dependencies outside the selection are not included. Duplicate
+    /// import declarations and duplicate selected IDs do not duplicate output.
+    /// Among independent ready sources the smallest discovery ID goes first.
+    ///
+    /// This is a scheduling aid for this validated graph, not a substitute for
+    /// discovering the new graph after edits. Invalid IDs and over-budget
+    /// input are rejected without exposing a partial order.
+    pub fn dependency_order(
+        &self,
+        selected: &[SourceId],
+    ) -> Result<Vec<SourceId>, InvalidationError> {
+        if selected.len() > self.limits.max_files {
+            return Err(InvalidationError::FileLimit);
+        }
+        let mut included = vec![false; self.file_count()];
+        for &id in selected {
+            *included
+                .get_mut(id)
+                .ok_or(InvalidationError::InvalidGraph)? = true;
+        }
+        let mut remaining = vec![0usize; self.file_count()];
+        let mut ready = BTreeSet::new();
+        let mut count = 0usize;
+        for (id, &is_selected) in included.iter().enumerate() {
+            if !is_selected {
+                continue;
+            }
+            count += 1;
+            // The forward list preserves import declarations, whereas the
+            // reverse list is deduplicated. Count each target once to match it.
+            let dependencies: BTreeSet<_> = self.forward[id]
+                .iter()
+                .copied()
+                .filter(|&target| included[target])
+                .collect();
+            remaining[id] = dependencies.len();
+            if remaining[id] == 0 {
+                ready.insert(id);
+            }
+        }
+        let mut ordered = Vec::new();
+        ordered
+            .try_reserve_exact(count)
+            .map_err(|_| InvalidationError::Allocation)?;
+        while let Some(id) = ready.pop_first() {
+            ordered.push(id);
+            for &importer in &self.reverse[id] {
+                if included[importer] {
+                    remaining[importer] = remaining[importer]
+                        .checked_sub(1)
+                        .ok_or(InvalidationError::InvalidGraph)?;
+                    if remaining[importer] == 0 {
+                        ready.insert(importer);
+                    }
+                }
+            }
+        }
+        if ordered.len() != count {
+            return Err(InvalidationError::InvalidGraph);
+        }
+        Ok(ordered)
     }
 
     /// Merge the sorted indexes by canonical identity. Comparing import

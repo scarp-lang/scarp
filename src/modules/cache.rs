@@ -13,8 +13,8 @@
 use super::invalidation::{EditImpact, InvalidationError, InvalidationSnapshot};
 use super::{
     load, load_with_frontend_caches, load_with_syntax_cache, load_with_token_cache,
-    resolve_with_compiler_limits, ConstantLimits, ModuleDiagnostic, ModuleGraph, ModuleLimits,
-    ModuleProgram, SourceId, SourceLoader,
+    resolve_with_compiler_limits, resolve_with_constant_cache, ConstantLimits, ModuleDiagnostic,
+    ModuleGraph, ModuleLimits, ModuleProgram, SourceId, SourceLoader,
 };
 use crate::types::TypeLimits;
 use std::{collections::VecDeque, error::Error, fmt, sync::Arc};
@@ -22,6 +22,7 @@ use std::{collections::VecDeque, error::Error, fmt, sync::Arc};
 mod constant_validation;
 mod constants;
 mod editor;
+pub mod incremental;
 mod syntax;
 mod tokens;
 pub use constant_validation::ConstantValidationStats;
@@ -156,6 +157,7 @@ pub struct CachedProgram {
 struct Entry {
     program: Arc<ModuleProgram>,
     revisions: Vec<u64>,
+    loaded_revisions: Vec<Option<u64>>,
     modules: ModuleLimits,
     constants: ConstantLimits,
     types: TypeLimits,
@@ -174,6 +176,11 @@ impl Entry {
             || self.constants != constants
             || self.types != types
             || self.revisions != revisions
+            || !self
+                .loaded_revisions
+                .iter()
+                .copied()
+                .eq(graph.modules.iter().map(|module| module.revision))
         {
             return false;
         }
@@ -554,6 +561,32 @@ impl CompilationCache {
         )
     }
 
+    /// Combine all four independently bounded compilation cache tiers.
+    ///
+    /// Even on a semantic hit, the loader validates the graph and exact source
+    /// inputs. On a semantic miss, constant-cache reuse uses the ordinary
+    /// linker validation path; it never skips current compiler work budgets.
+    pub fn compile_with_all_caches(
+        &mut self,
+        entry: &str,
+        loader: &dyn SourceLoader,
+        options: CachedCompileOptions<'_>,
+        tokens: &mut TokenCache,
+        syntax: &mut SyntaxCache,
+        constants: &mut ConstantCache,
+    ) -> Result<CachedProgram, CachedCompileError> {
+        let graph =
+            load_with_frontend_caches(entry, loader, options.module_limits, tokens, syntax)?;
+        self.compile_graph_with_constants(
+            graph,
+            options.module_limits,
+            options.constant_limits,
+            options.type_limits,
+            options.revisions,
+            Some(constants),
+        )
+    }
+
     fn compile_graph(
         &mut self,
         graph: ModuleGraph,
@@ -561,6 +594,25 @@ impl CompilationCache {
         constant_limits: ConstantLimits,
         type_limits: TypeLimits,
         revisions: &[u64],
+    ) -> Result<CachedProgram, CachedCompileError> {
+        self.compile_graph_with_constants(
+            graph,
+            module_limits,
+            constant_limits,
+            type_limits,
+            revisions,
+            None,
+        )
+    }
+
+    fn compile_graph_with_constants(
+        &mut self,
+        graph: ModuleGraph,
+        module_limits: ModuleLimits,
+        constant_limits: ConstantLimits,
+        type_limits: TypeLimits,
+        revisions: &[u64],
+        constants: Option<&mut ConstantCache>,
     ) -> Result<CachedProgram, CachedCompileError> {
         if revisions.len() != graph.file_count() {
             return Err(CachedCompileError::RevisionCount {
@@ -598,14 +650,25 @@ impl CompilationCache {
         let source_bytes = graph.sources.text.len();
         // Normal compiler semantics run on ALL misses and bypasses. This call
         // can fail: do not overwrite any previous entry on errors.
-        let compiled = Arc::new(resolve_with_compiler_limits(
-            graph,
-            constant_limits,
-            type_limits,
-        )?);
+        // Retain loader revision presence as well as the caller's numeric
+        // revisions: None and Some(0) are different provenance.
+        let mut loaded_revisions = Vec::new();
+        let revision_storage = loaded_revisions
+            .try_reserve_exact(graph.file_count())
+            .is_ok();
+        if revision_storage {
+            loaded_revisions.extend(graph.modules.iter().map(|module| module.revision));
+        }
+        let compiled = Arc::new(match constants {
+            Some(cache) => resolve_with_constant_cache(graph, constant_limits, type_limits, cache)?,
+            None => resolve_with_compiler_limits(graph, constant_limits, type_limits)?,
+        });
         self.misses = self.misses.saturating_add(1);
 
-        if self.limits.max_entries == 0 || source_bytes > self.limits.max_retained_source_bytes {
+        if !revision_storage
+            || self.limits.max_entries == 0
+            || source_bytes > self.limits.max_retained_source_bytes
+        {
             self.bypasses = self.bypasses.saturating_add(1);
             return Ok(CachedProgram {
                 program: compiled,
@@ -644,6 +707,7 @@ impl CompilationCache {
         self.entries.push_back(Entry {
             program: compiled.clone(),
             revisions: retained_versions,
+            loaded_revisions,
             modules: module_limits,
             constants: constant_limits,
             types: type_limits,
