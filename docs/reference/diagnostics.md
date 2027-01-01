@@ -30,6 +30,44 @@ E0050 applies to the unreleased, opt-in symbol navigation index. Existing code
 assignments are preserved. `scarp explain E####` prints general repairs without
 loading source; see [developer tooling](../module-json.md).
 
+## Opt-in syntax diagnostics for Rust tools
+
+The ordinary `parse`, `compile`, and execution APIs still reject a source
+file at its first diagnostic. Rust editor and inspection clients that need
+several independent syntax errors can use the bounded
+`scarp::parser::diagnose` API:
+
+```rust
+let report = scarp::parser::diagnose("bind x = ; var y = ;");
+assert_eq!(report.diagnostics.len(), 2);
+assert!(report.complete);
+for diagnostic in report.diagnostics {
+    println!("{}: {}", diagnostic.kind.code(), diagnostic.message);
+}
+```
+
+The scan reports at most `scarp::parser::MAX_SYNTAX_DIAGNOSTICS` (32)
+diagnostics in source order. The `complete` flag is false when scanning
+stops at the limit before reaching the end. Each diagnostic has the same
+half-open UTF-8 spans and related locations as the usual compiler output.
+
+If lexing reports any error, the scan collects lexical errors only rather
+than parsing an incomplete token stream. It recovers at safe lexical
+boundaries, including the end of a malformed string. If lexing succeeds,
+syntax recovery skips failed top-level statements (including their nested
+bodies) and resumes at the next plausible boundary. An unmatched block
+may consume the remaining source; fix the outer error and scan again.
+This is deliberately conservative recovery, not a guarantee of identifying
+every nested error in a broken statement.
+
+The report does not contain a partial AST, does not resolve imports or
+names, and does not evaluate a program. A syntax-clean report is not
+proof that compilation or execution will succeed. Use the existing compile
+or check APIs for semantic validation.
+
+Unexpected-token messages show a bounded preview of a long token while
+retaining its complete source span.
+
 ## Codes and first repairs
 
 | Code | Cause | First repair to try |
