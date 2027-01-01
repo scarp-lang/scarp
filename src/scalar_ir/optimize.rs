@@ -748,10 +748,10 @@ mod tests {
         let mut registers = vec![ValueType::Integer; MAX_IR_REGISTERS];
         registers[1] = ValueType::Boolean;
         let branch_count = MAX_BRANCH_FACT_VISITS / registers.len() + 1;
-        let target = 2 + branch_count * 2;
+        let target = 3 + branch_count * 2;
         let mut ir = ScalarExpressionIr {
             registers,
-            slots: Vec::new(),
+            slots: vec![ValueType::Boolean],
             root: 0,
             result_width: 1,
             steps: Vec::new(),
@@ -761,9 +761,14 @@ mod tests {
             span: Span::default(),
         };
         ir.steps.push(step(Operation::Integer { dst: 0, value: 7 }));
-        ir.steps.push(step(Operation::Boolean {
-            dst: 1,
-            value: false,
+        // Read a Boolean slot so the optimizer must retain both branch edges.
+        ir.steps.push(step(Operation::Load { dst: 1, slot: 0 }));
+        // Supply a rewrite independent of branch resolution.
+        ir.steps.push(step(Operation::Binary {
+            dst: 0,
+            left: 0,
+            right: 0,
+            op: BinaryOperator::Add,
         }));
         for _ in 0..branch_count {
             ir.steps.push(step(Operation::Branch {
@@ -775,8 +780,8 @@ mod tests {
         }
         ir.verify().unwrap();
 
-        // All branches target the same snapshot. Without a cumulative work
-        // limit, the known-false branches are rewritten into unconditional jumps.
+        // All unknown branches target the same snapshot. The fact-visit cap
+        // must fall back even though a separate constant fold is possible.
         let without_cap = ir
             .optimize_with_branch_limits(None, MAX_PENDING_CONSTANT_BYTES, usize::MAX)
             .unwrap();
