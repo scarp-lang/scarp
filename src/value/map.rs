@@ -100,6 +100,14 @@ impl MapValue {
         }))
     }
 
+    /// Transfer an unaliased buffer to the evaluator. On failure return the
+    /// original snapshot intact, including all cached accounting metadata.
+    pub(crate) fn into_buffer(self) -> Result<Vec<(Value, Value)>, Self> {
+        Arc::try_unwrap(self.0)
+            .map(|storage| storage.entries)
+            .map_err(Self)
+    }
+
     pub(crate) fn allocation_bytes(
         key: &SourceType,
         value: &SourceType,
