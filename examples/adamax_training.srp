@@ -1,0 +1,15 @@
+// Adamax automatic gradients and a decaying learning rate.
+// The original tensor and every optimizer checkpoint are immutable values.
+var weights: tensor<float, 2> = [0.0, 0.0];
+bind target: tensor<float, 2> = [3.0, -2.0];
+var state = tensor_adamax_init(weights, 0.5, 0.75, 0.001);
+bind initial = tensor_sum(tensor_square(weights - target));
+repeat 40 as step {
+    bind result = tensor_value_grad(weights, tensor_sum(tensor_square(weights - target)));
+    bind rate = lr_step_decay(0.2, 0.5, 15, step);
+    bind next = tensor_adamax(weights, result[1], state, rate);
+    weights = next[0];
+    state = next[1];
+}
+bind final_loss = tensor_sum(tensor_square(weights - target));
+if final_loss < initial * 0.01 { print(1); } else { print(0); }
