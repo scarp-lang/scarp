@@ -1121,7 +1121,7 @@ fn parameter_expectations(
         if let Some(builtin) = Builtin::from_name(name) {
             return primitive_builtin_expectations(name, builtin, arguments);
         }
-        let mut hints: Vec<_> = lookup_fallback_expectation(
+        let mut hints: Vec<_> = collection_expectations(
             syntax,
             name,
             arguments,
@@ -1134,7 +1134,7 @@ fn parameter_expectations(
         .collect();
         if hints.is_empty() {
             if let Some(kind) = expected {
-                hints.extend(collection_expectations(name, arguments, kind));
+                hints.extend(collection_result_expectations(name, arguments, kind));
             }
         }
         return hints;
@@ -1816,7 +1816,7 @@ fn primitive_builtin_expectations(
 // These intrinsic results uniquely determine the associated input collection
 // and/or element types. Shape and legality of the call are still checked in
 // collection resolution; this pre-pass does not admit or execute arguments.
-fn collection_expectations(
+fn collection_result_expectations(
     name: &str,
     arguments: &[crate::ast::CallArgument],
     expected: &SourceType,
