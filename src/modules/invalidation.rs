@@ -506,7 +506,10 @@ impl InvalidationSnapshot {
             count += 1;
             // The forward list preserves import declarations, whereas the
             // reverse list is deduplicated. Count each target once to match it.
-            let dependencies: BTreeSet<_> = self.forward[id]
+            let dependencies: BTreeSet<_> = self
+                .metadata
+                .forward
+                .get(id)
                 .iter()
                 .copied()
                 .filter(|&target| included[target])
@@ -522,7 +525,7 @@ impl InvalidationSnapshot {
             .map_err(|_| InvalidationError::Allocation)?;
         while let Some(id) = ready.pop_first() {
             ordered.push(id);
-            for &importer in &self.reverse[id] {
+            for &importer in self.metadata.reverse.get(id) {
                 if included[importer] {
                     remaining[importer] = remaining[importer]
                         .checked_sub(1)

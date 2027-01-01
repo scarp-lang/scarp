@@ -19,8 +19,8 @@ HISTORICAL_ALPHA2 = "0.0.6-alpha.2"
 HISTORICAL_ALPHA1 = "0.0.6-alpha.1"
 HISTORICAL_ALPHA4 = "0.0.5-alpha.4"
 HISTORICAL_ALPHA5 = "0.0.5-alpha.5"
-PACKAGE_VERSION = "0.0.9-alpha.5"
-PREVIOUS_PACKAGE_VERSION = "0.0.9-alpha.4"
+PACKAGE_VERSION = "0.0.9-alpha.6"
+PREVIOUS_PACKAGE_VERSION = "0.0.9-alpha.5"
 RETIRED_REQUEST_VERSION = "0.0.8-alpha.6"
 # Known exact retired control request; an arbitrary wrong-version request is
 # still rejected. Normalize only platform line endings on the local checkout.
@@ -443,7 +443,9 @@ class ReleaseDocConsistencyTests(unittest.TestCase):
             (ROOT / "Cargo.lock").read_text(encoding="utf-8"),
         )
         request_path = ROOT / ".github/release-request.json"
-        self.assertFalse(request_path.exists(), f"alpha.{version.rsplit(chr(46), 1)[1]} uses only manual authorization")
+        if request_path.exists():
+            request = json.loads(request_path.read_text(encoding="utf-8"))
+            validate_release_request_document(request, version)
 
     def test_candidate_preserves_immutable_previous_publication_notes(self):
         for version, digest in IMMUTABLE_PUBLICATION_NOTES.items():
