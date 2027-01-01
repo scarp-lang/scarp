@@ -29,13 +29,13 @@ use crate::{
     native_object::{
         CheckedElf64Kernel, FlatEntry, FreestandingCallLayout, FreestandingEntry, LinuxExecutable,
         UefiApplication, UefiKernel, UefiKernelError, CHECKED_KERNEL_ARRAY_INDEX,
-        CHECKED_KERNEL_CALL_DEPTH, CHECKED_KERNEL_DIVISION_BY_ZERO,
-        CHECKED_KERNEL_INTEGER_OVERFLOW, CHECKED_KERNEL_INVALID_SHIFT, CHECKED_KERNEL_REPEAT_COUNT,
-        CHECKED_KERNEL_WORK_LIMIT,
+        CHECKED_KERNEL_ASSERTION_FAILURE, CHECKED_KERNEL_CALL_DEPTH,
+        CHECKED_KERNEL_DIVISION_BY_ZERO, CHECKED_KERNEL_INTEGER_OVERFLOW,
+        CHECKED_KERNEL_INVALID_SHIFT, CHECKED_KERNEL_REPEAT_COUNT, CHECKED_KERNEL_WORK_LIMIT,
     },
     native_platform::{NativeIntrinsic, NativeProfile, NativeStatement, NativeValueOp},
 };
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range};
 
 // Bound both the public signature and the number of caller-stack loads.
 pub(super) const MAX_INTEGER_ARGUMENTS: usize = 16;
@@ -699,7 +699,14 @@ fn text(program: &ScalarProgramIr, checked_arithmetic: bool) -> Result<Code, Dia
     };
     for (slot, expr) in program.integer_stores() {
         code.emission_span = expr.steps.first().map_or(Span::default(), |step| step.span);
-        expression(&mut code, expr, &slots, checked_arithmetic, None, None)?;
+        expression(
+            &mut code,
+            expr,
+            &slots,
+            checked_arithmetic,
+            None,
+            ExpressionOutput::Register,
+        )?;
         code.store_rax(slot)?;
     }
 
@@ -710,19 +717,38 @@ fn text(program: &ScalarProgramIr, checked_arithmetic: bool) -> Result<Code, Dia
     Ok(code)
 }
 
+enum ExpressionOutput<'a> {
+    Register,
+    Local {
+        first: usize,
+        debit: Option<(u8, Span)>,
+    },
+    Pattern {
+        stores: &'a [(usize, Range<usize>)],
+        work: u8,
+        span: Span,
+    },
+}
+
 fn expression(
     code: &mut Code,
     expr: &ScalarExpressionIr,
     slots: &StackSlots,
     checked: bool,
     layout: Option<&TemporaryLayout>,
-    destination: Option<usize>,
+    destination: ExpressionOutput<'_>,
 ) -> Result<(), Diagnostic> {
     let mut offsets = Vec::new();
     let mut branches = Vec::new();
     // Binding-only kernels keep their original byte-for-byte layout. Only
     // the function backends opt in to verified temporary slot reuse.
     let control_flow = layout.is_some();
+    let needs_labels = layout.is_some_and(TemporaryLayout::has_branches);
+    if needs_labels {
+        offsets
+            .try_reserve_exact(expr.steps.len() + 1)
+            .map_err(|_| failure())?;
+    }
     let home = |index| {
         let home = match layout {
             Some(layout) => layout.home(index)?,
@@ -746,7 +772,7 @@ fn expression(
     let mut previous_index = None;
     for (pc, step) in expr.steps.iter().enumerate() {
         code.emission_span = step.span;
-        if control_flow {
+        if needs_labels {
             offsets.push(code.data.len());
         }
         let can_reuse_index = if let Operation::Index {
@@ -768,12 +794,8 @@ fn expression(
             Operation::Integer { dst, value } => {
                 code.integer_temporary(home(dst)?, value)?;
             }
-            Operation::Boolean { dst, value } if control_flow && code.compact_function => {
-                code.integer_temporary(home(dst)?, u8::from(value).into())?;
-            }
             Operation::Boolean { dst, value } if control_flow => {
-                code.push(&[0xb8, u8::from(value), 0, 0, 0])?; // mov eax, imm32
-                code.store_temporary(home(dst)?)?;
+                code.integer_temporary(home(dst)?, i64::from(value))?;
             }
             Operation::Load { dst, slot } => {
                 if layout.and_then(|layout| layout.borrowed_local(dst)) == Some(slot) {
@@ -902,7 +924,7 @@ fn expression(
                 condition,
                 when_true,
                 target,
-            } if control_flow => {
+            } if needs_labels => {
                 code.test_temporary_zero(home(condition)?)?;
                 let condition = if when_true {
                     Condition::NotEqual
@@ -911,7 +933,7 @@ fn expression(
                 };
                 branches.push((code.near_branch(condition)?, target));
             }
-            Operation::Jump { target } if control_flow => {
+            Operation::Jump { target } if needs_labels => {
                 branches.push((code.jump()?, target));
             }
             // The host timestamp has zero operands. Keep its lowering in
@@ -985,19 +1007,39 @@ fn expression(
             _ => return Err(invalid(step.span)),
         }
     }
-    if control_flow {
+    if needs_labels {
         offsets.push(code.data.len());
         resolve_branches(&mut code.data, &offsets, branches)?;
     }
     code.emission_span = enclosing_span;
-    if let Some(destination) = destination {
-        for (offset, register) in expr.results().enumerate() {
+    let publish = |code: &mut Code, destination, source: Range<usize>| -> Result<(), Diagnostic> {
+        for (offset, register) in source.enumerate() {
             code.load_temporary(home(register)?, 0)?;
             code.store_rax(slots.local(destination + offset)?)?;
         }
         Ok(())
-    } else {
-        code.load_temporary(home(expr.root)?, 0)
+    };
+    match destination {
+        ExpressionOutput::Register => code.load_temporary(home(expr.root)?, 0),
+        ExpressionOutput::Local { first, debit } => {
+            if let Some((units, span)) = debit {
+                code.charge_work_count(u32::from(units), span)?;
+            }
+            publish(code, first, expr.results())
+        }
+        ExpressionOutput::Pattern { stores, work, span } => {
+            // Evaluate and check all payloads before charging for the pattern
+            // or publishing any of its local bindings.
+            code.charge_work_count(u32::from(work), span)?;
+            for (destination, source) in stores {
+                publish(
+                    code,
+                    *destination,
+                    expr.root + source.start..expr.root + source.end,
+                )?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1124,14 +1166,34 @@ fn append_function(
             code.charge_work(step.span)?;
         }
         if let Some((value, layout)) = planned {
-            let destination = match step.kind {
-                ProgramOp::Store { slot, .. } => Some(slot),
-                _ => None,
+            let destination = match &step.kind {
+                ProgramOp::Store { slot, .. } => ExpressionOutput::Local {
+                    first: *slot,
+                    debit: None,
+                },
+                ProgramOp::TupleSet {
+                    slot,
+                    member,
+                    index_span,
+                    work,
+                    ..
+                } => ExpressionOutput::Local {
+                    first: *slot + member.start,
+                    debit: Some((*work, *index_span)),
+                },
+                ProgramOp::Destructure { stores, work, .. } => ExpressionOutput::Pattern {
+                    stores,
+                    work: *work,
+                    span: step.span,
+                },
+                _ => ExpressionOutput::Register,
             };
             expression(code, value, slots, true, Some(layout), destination)?;
         }
         match &step.kind {
-            ProgramOp::Store { .. } => {}
+            ProgramOp::Store { .. }
+            | ProgramOp::Destructure { .. }
+            | ProgramOp::TupleSet { .. } => {}
             ProgramOp::Update {
                 slot,
                 operator,
@@ -1192,6 +1254,15 @@ fn append_function(
                 }
                 branches.push((code.jump()?, *otherwise));
             }
+            ProgramOp::Assert { .. } if code.metered && code.profile == NativeProfile::Scalar => {
+                code.push(&[0x48, 0x85, 0xc0])?; // test rax, rax
+                let span_id = code.record_failure_span(step.span)?;
+                code.branch_to_failure(
+                    Condition::Equal,
+                    CHECKED_KERNEL_ASSERTION_FAILURE,
+                    span_id,
+                )?;
+            }
             ProgramOp::Jump { target } => branches.push((code.jump()?, *target)),
             ProgramOp::RepeatInit {
                 count_slot,
@@ -1239,7 +1310,13 @@ fn append_function(
                     NativeStatement::Breakpoint => code.push(&[0xcc])?,        // int3
                 }
             }
-            ProgramOp::Evaluate { .. } if code.profile.native_addresses() => {}
+            ProgramOp::Evaluate { .. }
+                if code.profile.native_addresses()
+                    || (code.profile == NativeProfile::Scalar && code.metered) =>
+            {
+                // Expression emission has executed the checked call. Its
+                // value is intentionally not stored into a caller slot.
+            }
             _ => return Err(invalid(step.span)),
         }
     }
@@ -1406,7 +1483,7 @@ pub(super) fn emit_linux_executable(
         ));
     }
     Ok(LinuxExecutable {
-        image: executable::image(&lowered.code.data)?,
+        image: executable::image(lowered.code.data)?,
         max_active_frames: lowered.stack.frames,
         peak_stack_bytes: lowered.stack.bytes,
     })
@@ -1932,6 +2009,48 @@ mod encoding_tests {
         let mut code = Code::new(1, false).unwrap();
         code.load_rax(0).unwrap();
         assert_eq!(code.data, [0x48, 0x8b, 0x84, 0x24, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn literal_definitions_choose_width_correct_direct_or_fallback_stores() {
+        let cases: &[(TemporaryHome, i64, &[u8])] = &[
+            (
+                TemporaryHome::Stack(0),
+                -1,
+                &[0x48, 0xc7, 0x04, 0x24, 255, 255, 255, 255],
+            ),
+            (
+                TemporaryHome::Stack(16),
+                1,
+                &[0x48, 0xc7, 0x84, 0x24, 128, 0, 0, 0, 1, 0, 0, 0],
+            ),
+            // In memory, C7 must not sign-extend this positive value.
+            (
+                TemporaryHome::Stack(0),
+                2147483648,
+                &[0xb8, 0, 0, 0, 128, 0x48, 0x89, 0x04, 0x24],
+            ),
+            (
+                TemporaryHome::R11,
+                4294967295,
+                &[0x41, 0xbb, 255, 255, 255, 255],
+            ),
+            (
+                TemporaryHome::R11,
+                -2147483648,
+                &[0x49, 0xc7, 0xc3, 0, 0, 0, 128],
+            ),
+            (
+                TemporaryHome::R11,
+                4294967296,
+                &[0x49, 0xbb, 0, 0, 0, 0, 1, 0, 0, 0],
+            ),
+        ];
+        for &(home, value, expected) in cases {
+            let mut code = Code::new(1, true).unwrap();
+            code.integer_temporary(home, value).unwrap();
+            assert_eq!(code.data, expected, "{home:?}={value}");
+        }
     }
 
     #[test]

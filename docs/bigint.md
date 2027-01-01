@@ -74,6 +74,8 @@ runtime binding, not a folded library constant.
 | `bigint_gcd(a, b)` / `bigint_lcm(a, b)` | Nonnegative results for signed inputs. `gcd(0,0)` and `lcm(0,x)` yield zero. |
 | `bigint_sqrt(x)` | Largest integer whose square is at most `x`. Requires a nonnegative input. |
 | `bigint_bit_length(x)` | Bit width of the magnitude, with zero returning `0`. |
+| `bigint_popcount(x)` | Number of set bits in the absolute magnitude. Returns an integer; zero returns `0`. |
+| `bigint_trailing_zero_bits(x)` | Exponent of 2 dividing a nonzero magnitude, as an integer. Zero is outside the domain; this is not the decimal trailing-zero count. |
 | `bigint_to_text(x)` | Canonical signed decimal text. |
 | `bigint_from_radix(text, base)` / `bigint_to_radix(x, base)` | Exact signed conversion for integer bases 2 through 36. Input accepts ASCII digits and letters in either case. Output uses lowercase. |
 | `bigint_and(a,b)`, `bigint_or(a,b)`, `bigint_xor(a,b)`, `bigint_not(x)` | Signed infinite two’s-complement semantics. |

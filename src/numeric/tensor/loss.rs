@@ -4,7 +4,10 @@
 //! scalar. Source programs can choose the reduction they need, and the tensor
 //! graph can differentiate through the same kernels.
 
-use super::{broadcast_shape, finish, TensorLimits, MAX_TENSOR_RANK};
+use super::{
+    broadcast_shape, finish, pairwise::squared_distance_contribution, variance::exponent_product,
+    TensorLimits, MAX_TENSOR_RANK,
+};
 use crate::{
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     limits::Budget,
@@ -137,12 +140,31 @@ fn local_gradients(
     span: Span,
 ) -> Result<(f64, f64), Diagnostic> {
     validate_target(operation, target, span)?;
-    let difference = finite_number(prediction - target, span)?.get();
     if upstream == 0.0 {
         return Ok((0.0, 0.0));
     }
+    if operation == TensorLoss::BinaryCrossEntropyWithLogits {
+        return Ok((
+            finite_number(weighted_logit_slope(prediction, target, upstream), span)?.get(),
+            finite_number(upstream * -prediction, span)?.get(),
+        ));
+    }
+    // A finite weighted gradient does not require the unweighted
+    // difference (or, for squared error, twice that difference) to fit.
+    let difference = prediction - target;
     let derivative = match operation {
-        TensorLoss::SquaredError => 2.0 * difference,
+        TensorLoss::SquaredError => {
+            let slope = 2.0 * difference;
+            if !slope.is_finite() {
+                let gradient = finite_number(
+                    squared_distance_contribution(prediction, target, upstream),
+                    span,
+                )?
+                .get();
+                return Ok((gradient, -gradient));
+            }
+            slope
+        }
         TensorLoss::AbsoluteError => {
             if difference > 0.0 {
                 1.0
@@ -154,31 +176,45 @@ fn local_gradients(
         }
         TensorLoss::Huber => difference.clamp(-1.0, 1.0),
         TensorLoss::LogCosh => difference.tanh(),
-        TensorLoss::BinaryCrossEntropyWithLogits => {
-            if prediction.abs() <= 1.0 {
-                // sigmoid(x) = 1/2 + tanh(x/2)/2. Center before
-                // adding, retaining tiny gradients for soft target 1/2.
-                (0.5 - target) + 0.5 * (0.5 * prediction).tanh()
-            } else {
-                let tail = (-prediction.abs()).exp();
-                let tail = tail / (1.0 + tail);
-                if prediction > 0.0 {
-                    // Subtracting target from a rounded sigmoid would
-                    // drop a representable tail on confident positives.
-                    (1.0 - target) - tail
-                } else {
-                    tail - target
-                }
-            }
-        }
+        TensorLoss::BinaryCrossEntropyWithLogits => unreachable!("logit gradients handled above"),
     };
     let prediction_gradient = finite_number(upstream * derivative, span)?.get();
-    let target_derivative = match operation {
-        TensorLoss::BinaryCrossEntropyWithLogits => -prediction,
-        _ => -derivative,
+    Ok((prediction_gradient, -prediction_gradient))
+}
+
+fn weighted_logit_slope(prediction: f64, target: f64, upstream: f64) -> f64 {
+    let magnitude = prediction.abs();
+    if magnitude <= 1.0 {
+        // Center sigmoid(x) before subtracting a soft target of 1/2.
+        if target == 0.5 && prediction != 0.0 && magnitude < 4.0 * f64::MIN_POSITIVE {
+            // x/4 is the leading term; the O(x^3) correction here is
+            // far below a binary64 ULP even after maximal weighting.
+            return exponent_product([upstream, prediction, 0.25]);
+        }
+        return upstream * ((0.5 - target) + 0.5 * (0.5 * prediction).tanh());
+    }
+
+    let tail = (-magnitude).exp();
+    let positive = prediction > 0.0;
+    if !tail.is_normal() && ((positive && target == 1.0) || (!positive && target == 0.0)) {
+        // For these exact labels, the derivative is just the signed tail;
+        // the denominator rounds to one. Split exp(-|x|) into four
+        // factors before weighting to rescue subnormal or vanished tails.
+        let factor = (-0.25 * magnitude).exp();
+        let weight = if positive { -upstream } else { upstream };
+        return if factor == 0.0 {
+            weight * 0.0
+        } else {
+            exponent_product([weight, factor, factor, factor, factor])
+        };
+    }
+    let tail = tail / (1.0 + tail);
+    let slope = if positive {
+        (1.0 - target) - tail
+    } else {
+        tail - target
     };
-    let target_gradient = finite_number(upstream * target_derivative, span)?.get();
-    Ok((prediction_gradient, target_gradient))
+    upstream * slope
 }
 
 pub fn loss_binary(
@@ -679,5 +715,83 @@ mod precision_tests {
             relative(gradient, x * 0.5, 2e-15);
             assert_eq!(dy, -2.0 * x);
         }
+    }
+
+    #[test]
+    fn weighted_loss_gradients_can_be_finite_when_raw_difference_is_not() {
+        let large = f64::from_bits(2046_u64 << 52);
+        let g = 2.0_f64.powi(-1000);
+        let span = Span::default();
+        for sign in [-1.0, 1.0] {
+            let p = sign * large;
+            let target = -p;
+            let expected = sign * 2.0_f64.powi(25);
+            assert_eq!(
+                local_gradients(TensorLoss::SquaredError, p, target, g, span).unwrap(),
+                (expected, -expected)
+            );
+            assert_eq!(
+                local_gradients(TensorLoss::SquaredError, p, 0.0, g, span).unwrap(),
+                (expected * 0.5, -expected * 0.5)
+            );
+            for loss in [
+                TensorLoss::AbsoluteError,
+                TensorLoss::Huber,
+                TensorLoss::LogCosh,
+            ] {
+                assert_eq!(
+                    local_gradients(loss, p, target, g, span).unwrap(),
+                    (sign * g, -sign * g)
+                );
+                assert!(forward_cell(loss, p, target, span).is_err());
+            }
+            assert!(local_gradients(TensorLoss::SquaredError, p, target, 1.0, span).is_err());
+            assert_eq!(
+                local_gradients(TensorLoss::SquaredError, p, target, 0.0, span).unwrap(),
+                (0.0, 0.0)
+            );
+        }
+    }
+
+    #[test]
+    fn bce_weights_subnormal_sigmoid_slopes_before_rounding() {
+        let op = TensorLoss::BinaryCrossEntropyWithLogits;
+        let span = Span::default();
+        let upstream = 2.0_f64.powi(1000);
+        // Decimal(150 digits) rounded once to binary64 from
+        // 2^1000 * exp(-x) / (1 + exp(-x)).
+        for (x, expected) in [
+            (709.0, 0x3e81_7fca_bbc0_4671_u64),
+            (710.0, 0x3e69_c017_e945_9e18),
+            (740.0, 0x3bb5_31fc_8b1a_3c7b),
+            (745.0, 0x3b42_47ae_63a7_25b9),
+            (746.0, 0x3b2a_e63b_e970_9cf2),
+            (800.0, 0x364c_b83c_5252_2378),
+            (1100.0, 0x1b40_65e8_9690_ca1f),
+            (1400.0, 0x0032_b9c3_3b18_b060),
+            (1450.0, 0),
+        ] {
+            for (logit, target, slope_sign) in [(x, 1.0, -1.0), (-x, 0.0, 1.0)] {
+                let (dp, dy) = local_gradients(op, logit, target, upstream, span).unwrap();
+                assert!(
+                    dp.abs().to_bits().abs_diff(expected) <= 7,
+                    "at {logit}: got {dp:e}, expected magnitude {:e}",
+                    f64::from_bits(expected)
+                );
+                if expected != 0 {
+                    assert_eq!(dp.signum(), slope_sign);
+                }
+                assert_eq!(dy, -(upstream * logit));
+            }
+        }
+        for bits in [1, 2, 5, (1_u64 << 51) - 1, 1_u64 << 52] {
+            for sign in [-1.0, 1.0] {
+                let x = sign * f64::from_bits(bits);
+                let (dp, dy) = local_gradients(op, x, 0.5, upstream, span).unwrap();
+                assert_eq!(dp, (upstream * x) * 0.25);
+                assert_eq!(dy, -upstream * x);
+            }
+        }
+        assert!(local_gradients(op, f64::MAX, 2.0, 0.0, span).is_err());
     }
 }

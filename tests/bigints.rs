@@ -309,10 +309,14 @@ fn input_result_and_cumulative_scratch_limits_are_independent() {
 #[test]
 fn remainder_reserves_only_the_limb_storage_it_uses() {
     let dividend = -999_999_999_999_999_999_999_999_999_999_999_999_i128;
-    for (divisor, allowance) in [(7, 20), (17, 24), (1_000_000_003, 48)] {
-        // Four input limbs plus one or two divisor limbs. For a one-limb
-        // divisor only a nonzero remainder needs storage. General division
-        // retains two three-limb scratch buffers and no quotient buffer.
+    for (divisor, allowance) in [
+        (7, 20),
+        (17, 24),
+        (1_000_000_003, 28),
+        (100_000_000_000_000_000_003, 60),
+    ] {
+        // Four dividend limbs. Word divisors allocate only a nonzero
+        // remainder; a wider divisor retains two four-limb scratch buffers.
         let source = format!(
             "var a=bigint(\"{dividend}\"); bind original=a; a %= bigint(\"{divisor}\"); print(a,original);"
         );
@@ -345,7 +349,7 @@ fn remainder_reserves_only_the_limb_storage_it_uses() {
 #[test]
 fn remainder_still_prepays_general_division_work() {
     let source = r#"print("pending"); eprint("pending");
-print(bigint("999999999999999999999999999999999999") % bigint("1000000003"));"#;
+print(bigint("999999999999999999999999999999999999") % bigint("100000000000000000003"));"#;
     let failure = fail(
         source,
         ExecutionOptions {

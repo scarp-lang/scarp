@@ -7,11 +7,15 @@
 use crate::{
     diagnostics::{Diagnostic, Span},
     limits::Budget,
-    numeric::{buffer, compensated, domain, log_shifted_partition},
+    numeric::{buffer, compensated, domain, log_shifted_partition, CompensatedSum},
     value::{finite_number, FiniteFloat, NumericTensor, MAX_TENSOR_RANK},
 };
 
-use super::{checked_shape, finish, shape_error, variance::VarianceGroup, TensorLimits};
+use super::{
+    checked_shape, finish, shape_error,
+    variance::{weighted_exponential_tail, VarianceGroup, MIN_WEIGHTED_SHIFT},
+    TensorLimits,
+};
 
 #[derive(Clone, Copy, Debug)]
 struct AxisPlan {
@@ -608,8 +612,22 @@ pub(crate) fn logsumexp_axis_backward_with_budget(
         let upstream_value = upstream.cells()[group].get();
         for axis_index in 0..plan.extent {
             let index = plan.input_index(group, axis_index);
-            let probability = shifted_exp(input.cells()[index].get(), maximum) / normalization;
-            output[index] = finite_number(upstream_value * probability, span)?;
+            let shift = input.cells()[index].get() - maximum;
+            let probability = shift.exp() / normalization;
+            let value =
+                if !probability.is_normal() && shift >= MIN_WEIGHTED_SHIFT && upstream_value != 0.0
+                {
+                    // A rounded-to-zero tail can contribute a finite gradient
+                    // when multiplied by a large cotangent. Carry the four
+                    // exponent factors separately until the final rounding.
+                    // Below -1456, even MAX * exp(shift) is below half the
+                    // least subnormal, so no finite cotangent can rescue it.
+                    budget.charge(8, span)?;
+                    weighted_exponential_tail(shift, normalization, upstream_value)
+                } else {
+                    upstream_value * probability
+                };
+            output[index] = finite_number(value, span)?;
         }
     }
     finish(output, input.shape())
@@ -677,11 +695,50 @@ pub(crate) fn softmax_axis_backward_with_budget(
     let mut output = buffer(input.len(), budget, span)?;
     output.resize(input.len(), finite_number(0.0, span)?);
     for group in 0..plan.groups {
-        let dot = dot_group(softmax.cells(), upstream.cells(), plan, group, span)?;
-        for axis_index in 0..plan.extent {
-            let index = plan.input_index(group, axis_index);
-            let value = softmax.cells()[index].get() * (upstream.cells()[index].get() - dot);
-            output[index] = finite_number(value, span)?;
+        let indices = || (0..plan.extent).map(|i| plan.input_index(group, i));
+        let first = upstream.cells()[plan.input_index(group, 0)].get();
+        if indices().all(|i| upstream.cells()[i].get() == first) {
+            continue;
+        }
+        let center = match dot_group(softmax.cells(), upstream.cells(), plan, group, span) {
+            Ok(value) => value,
+            Err(_) => {
+                // A convex average of finite gradients stays in their
+                // range even if rounding causes the partial dot to exceed it.
+                let scale = indices()
+                    .map(|i| upstream.cells()[i].get().abs())
+                    .fold(0.0, f64::max);
+                let terms = indices()
+                    .map(|i| Ok(softmax.cells()[i].get() * (upstream.cells()[i].get() / scale)));
+                compensated(terms, span)?.clamp(-1.0, 1.0) * scale
+            }
+        };
+        let dominant = indices().find(|&i| softmax.cells()[i].get() == 1.0);
+        let mut tail_gradient = CompensatedSum::default();
+        for index in indices() {
+            if dominant == Some(index) {
+                // Restore this coordinate by ordered conservation below.
+                continue;
+            }
+            let probability = softmax.cells()[index].get();
+            let gradient = upstream.cells()[index].get();
+            let difference = gradient - center;
+            let value = if difference.is_finite() {
+                probability * difference
+            } else {
+                probability * gradient - probability * center
+            };
+            let value = finite_number(value, span)?;
+            if dominant.is_some() {
+                tail_gradient.add::<false>(value.get(), span)?;
+            }
+            output[index] = value;
+        }
+        if let Some(index) = dominant {
+            let residual = tail_gradient.finish(span)?;
+            if residual != 0.0 {
+                output[index] = finite_number(-residual, span)?;
+            }
         }
     }
     finish(output, input.shape())
@@ -709,10 +766,11 @@ pub(crate) fn log_softmax_axis_with_budget(
     output.resize(input.len(), finite_number(0.0, span)?);
     for group in 0..plan.groups {
         let (maximum, log_sum) = log_partition_group(input.cells(), plan, group, span)?;
-        let partition = finite_number(maximum + log_sum, span)?.get();
         for axis_index in 0..plan.extent {
             let index = plan.input_index(group, axis_index);
-            output[index] = finite_number(input.cells()[index].get() - partition, span)?;
+            // Adding the maximum back first can erase the whole normalizer
+            // when scores share a very large offset. Stay in shifted scores.
+            output[index] = finite_number((input.cells()[index].get() - maximum) - log_sum, span)?;
         }
     }
     finish(output, input.shape())
@@ -746,15 +804,42 @@ pub(crate) fn log_softmax_axis_backward_with_budget(
     let mut output = buffer(input.len(), budget, span)?;
     output.resize(input.len(), finite_number(0.0, span)?);
     for group in 0..plan.groups {
-        let sum = compensated(
-            (0..plan.extent)
-                .map(|axis_index| Ok(upstream.cells()[plan.input_index(group, axis_index)].get())),
-            span,
-        )?;
-        for axis_index in 0..plan.extent {
-            let index = plan.input_index(group, axis_index);
+        let indices = || (0..plan.extent).map(|i| plan.input_index(group, i));
+        let (sum, scale) = match compensated(indices().map(|i| Ok(upstream.cells()[i].get())), span)
+        {
+            Ok(sum) => (sum, None),
+            Err(_) => {
+                // Both the normalization and the subtraction must take
+                // place before restoring gradient scale. The raw group sum
+                // can be unrepresentable while every resulting cell is finite.
+                charge_work(budget, plan.extent, 6)?;
+                let head = plan.input_index(group, 0);
+                if indices().all(|i| {
+                    input.cells()[i] == input.cells()[head]
+                        && upstream.cells()[i] == upstream.cells()[head]
+                }) {
+                    // Uniform probabilities and constant gradients
+                    // cancel exactly; avoid amplifying probability rounding.
+                    continue;
+                }
+                let scale = indices()
+                    .map(|i| upstream.cells()[i].get().abs())
+                    .fold(0.0, f64::max);
+                let normalized = compensated(
+                    indices().map(|i| Ok(upstream.cells()[i].get() / scale)),
+                    span,
+                )?;
+                (normalized, Some(scale))
+            }
+        };
+        for index in indices() {
             let probability = log_softmax.cells()[index].get().exp();
-            output[index] = finite_number(upstream.cells()[index].get() - probability * sum, span)?;
+            let gradient = upstream.cells()[index].get();
+            let value = match scale {
+                Some(scale) => probability.mul_add(-sum, gradient / scale) * scale,
+                None => gradient - probability * sum,
+            };
+            output[index] = finite_number(value, span)?;
         }
     }
     finish(output, input.shape())

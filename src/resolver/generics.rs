@@ -533,6 +533,28 @@ pub(super) fn operation(
     ))
 }
 
+fn call_needs_inference(node: &crate::ast::ExpressionNode, resolver: &Resolver<'_>) -> bool {
+    let ExpressionKind::UserCall {
+        name,
+        type_arguments: None,
+        ..
+    } = &node.kind
+    else {
+        return false;
+    };
+    resolver
+        .names
+        .get(name)
+        .is_some_and(|&id| !resolver.functions[id].type_parameters.is_empty())
+}
+
+pub(super) fn needs_result_inference(syntax: &Expression, resolver: &Resolver<'_>) -> bool {
+    syntax
+        .nodes()
+        .iter()
+        .any(|node| call_needs_inference(node, resolver))
+}
+
 /// A constructor or callee can supply the result type of a nested generic
 /// call before the ordinary bottom-up pass checks its arguments.
 pub(super) fn call_expectations(
@@ -541,27 +563,45 @@ pub(super) fn call_expectations(
     resolver: &mut Resolver<'_>,
 ) -> Result<BTreeMap<usize, SourceType>, Diagnostic> {
     let mut calls = BTreeMap::new();
-    let needs_inference = syntax.nodes().iter().any(|node| {
-        let ExpressionKind::UserCall {
-            name,
-            type_arguments: None,
-            ..
-        } = &node.kind
-        else {
-            return false;
-        };
-        resolver
-            .names
-            .get(name)
-            .is_some_and(|&id| !resolver.functions[id].type_parameters.is_empty())
-    });
-    if !needs_inference {
+    if !syntax
+        .nodes()
+        .iter()
+        .any(|node| call_needs_inference(node, resolver))
+    {
         return Ok(calls);
     }
     let mut pending = Vec::new();
     let mut witnesses = WitnessCache::new(syntax.nodes().len());
     for (index, node) in syntax.nodes().iter().enumerate() {
         match &node.kind {
+            ExpressionKind::Not { operand, .. } => {
+                pending.push((*operand, ValueType::Boolean.into()));
+            }
+            ExpressionKind::Logical { left, right, .. } => {
+                pending.push((*left, ValueType::Boolean.into()));
+                pending.push((*right, ValueType::Boolean.into()));
+            }
+            // Every supported subscript requires an integer. Tuple access
+            // still separately requires a *source literal*, not just its type.
+            ExpressionKind::Index { index, .. } => {
+                pending.push((*index, ValueType::Integer.into()));
+            }
+            // Unlike lists, fixed arrays, and maps, these literal kinds
+            // supply their element type without a surrounding annotation.
+            ExpressionKind::Vector { elements } | ExpressionKind::Tensor { elements, .. } => {
+                pending.extend(
+                    elements
+                        .iter()
+                        .map(|&element| (element, ValueType::Float.into())),
+                );
+            }
+            ExpressionKind::Integers { elements } => {
+                pending.extend(
+                    elements
+                        .iter()
+                        .map(|&element| (element, ValueType::Integer.into())),
+                );
+            }
             ExpressionKind::Record { name, fields, .. } => {
                 let Some(record) = resolver.layouts.get(name).and_then(SourceType::as_record)
                 else {
@@ -569,7 +609,8 @@ pub(super) fn call_expectations(
                 };
                 for field in fields {
                     let (name, _) = field.label.as_ref().expect("record fields have names");
-                    if let Some((_, kind)) = record.fields().iter().find(|(field, _)| field == name)
+                    if let Some((_, kind)) =
+                        record.field_offset(name).map(|slot| &record.fields()[slot])
                     {
                         pending.push((field.expression, kind.clone()));
                     }
@@ -582,9 +623,8 @@ pub(super) fn call_expectations(
                 let kind = resolver.variant_constructor_type(constructor)?;
                 let variant = kind.as_variant().expect("variant constructor type");
                 if let Some((_, Some(kind))) = variant
-                    .cases()
-                    .iter()
-                    .find(|(case, _)| case == &constructor.tag)
+                    .case_offset(&constructor.tag)
+                    .map(|slot| &variant.cases()[slot])
                 {
                     pending.push((payload, kind.clone()));
                 }
@@ -593,6 +633,11 @@ pub(super) fn call_expectations(
                 branches,
                 otherwise,
             } => {
+                pending.extend(
+                    branches
+                        .iter()
+                        .map(|branch| (branch.condition, ValueType::Boolean.into())),
+                );
                 let results = || {
                     branches
                         .iter()
@@ -946,9 +991,12 @@ fn seed_repeated_parameter_siblings(
         return;
     }
     let mut groups = vec![Vec::new(); function.type_parameters.len()];
+    let parameter_lookup = CallParameterLookup::new(&function.parameters, arguments);
     for (index, argument) in arguments.iter().enumerate() {
         let parameter = match &argument.label {
-            Some((label, _)) => function.parameters.iter().find(|p| &p.name == label),
+            Some((label, _)) => parameter_lookup
+                .named(label)
+                .and_then(|slot| function.parameters.get(slot)),
             None => function.parameters.get(index),
         };
         let Some(SourceType::Parameter(kind)) = parameter.map(|p| &p.kind) else {
@@ -1057,11 +1105,9 @@ fn parameter_expectations(
         {
             if seed.label.is_none()
                 && count.label.is_none()
-                && matches!(
-                    syntax.nodes()[count.expression].kind,
-                    ExpressionKind::Integer(length)
-                        if usize::try_from(length).ok() == Some(array.len())
-                )
+                && integer_literal_under_groups(syntax, count.expression)
+                    .and_then(|length| usize::try_from(length).ok())
+                    == Some(array.len())
             {
                 return vec![(seed.expression, array.element().clone())];
             }
@@ -1069,7 +1115,13 @@ fn parameter_expectations(
         return Vec::new();
     }
     let Some(&id) = resolver.names.get(name) else {
-        return collection_expectations(
+        if type_arguments.is_some() || arguments.iter().any(|arg| arg.label.is_some()) {
+            return Vec::new();
+        }
+        if let Some(builtin) = Builtin::from_name(name) {
+            return primitive_builtin_expectations(name, builtin, arguments);
+        }
+        let mut hints: Vec<_> = lookup_fallback_expectation(
             syntax,
             name,
             arguments,
@@ -1077,13 +1129,24 @@ fn parameter_expectations(
             expected,
             resolver,
             witnesses,
-        );
+        )
+        .into_iter()
+        .collect();
+        if hints.is_empty() {
+            if let Some(kind) = expected {
+                hints.extend(collection_expectations(name, arguments, kind));
+            }
+        }
+        return hints;
     };
     let function = &resolver.functions[id];
     let mut pending = Vec::with_capacity(arguments.len());
+    let parameter_lookup = CallParameterLookup::new(&function.parameters, arguments);
     for (index, argument) in arguments.iter().enumerate() {
         let parameter = match &argument.label {
-            Some((label, _)) => function.parameters.iter().find(|p| &p.name == label),
+            Some((label, _)) => parameter_lookup
+                .named(label)
+                .and_then(|slot| function.parameters.get(slot)),
             None => function.parameters.get(index),
         };
         if let Some(parameter) = parameter {
@@ -1723,4 +1786,102 @@ fn infer_syntax_witnesses(
         }
     }
     Ok(())
+}
+
+// The primitive registry is authoritative only for non-overloaded calls.
+fn primitive_builtin_expectations(
+    name: &str,
+    builtin: Builtin,
+    arguments: &[crate::ast::CallArgument],
+) -> Vec<(usize, SourceType)> {
+    use crate::{numeric::source_tensor::TensorCall, value::fixed_integer::intrinsics};
+
+    if !builtin.accepts_arity(arguments.len())
+        || matches!(builtin, Builtin::ToInteger)
+        || intrinsics::Intrinsic::named(name).is_some()
+        || TensorCall::overloaded(builtin).is_some()
+    {
+        return Vec::new();
+    }
+    arguments
+        .iter()
+        .enumerate()
+        .map(|(index, argument)| {
+            let expected = builtin.parameter_type_at(index).expect("validated arity");
+            (argument.expression, expected.into())
+        })
+        .collect()
+}
+
+// These intrinsic results uniquely determine the associated input collection
+// and/or element types. Shape and legality of the call are still checked in
+// collection resolution; this pre-pass does not admit or execute arguments.
+fn collection_expectations(
+    name: &str,
+    arguments: &[crate::ast::CallArgument],
+    expected: &SourceType,
+) -> Vec<(usize, SourceType)> {
+    let mut projections = Vec::new();
+    let mut project = |index: usize, kind: &SourceType| {
+        projections.push((arguments[index].expression, kind.clone()));
+    };
+    match expected {
+        SourceType::Array(array) => {
+            let Some(op) = ArrayIntrinsic::from_name(name) else {
+                return projections;
+            };
+            if arguments.len() == op.arity() {
+                match op {
+                    ArrayIntrinsic::Fill => {}
+                    ArrayIntrinsic::Reverse | ArrayIntrinsic::Swap => project(0, expected),
+                    ArrayIntrinsic::Set => {
+                        project(0, expected);
+                        project(2, array.element());
+                    }
+                    // A concatenated length does not identify its input lengths.
+                    _ => {}
+                }
+            }
+        }
+        SourceType::List(list) => {
+            let Some(op) = ListIntrinsic::from_name(name) else {
+                return projections;
+            };
+            if arguments.len() == op.arity() {
+                match op {
+                    ListIntrinsic::Remove | ListIntrinsic::Reverse | ListIntrinsic::Swap => {
+                        project(0, expected);
+                    }
+                    ListIntrinsic::Push => {
+                        project(0, expected);
+                        project(1, list.element());
+                    }
+                    ListIntrinsic::Set => {
+                        project(0, expected);
+                        project(2, list.element());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        SourceType::Map(map) => {
+            let Some(op) = MapIntrinsic::from_name(name) else {
+                return projections;
+            };
+            if arguments.len() == op.arity() {
+                match op {
+                    MapIntrinsic::Set | MapIntrinsic::Remove => {
+                        project(0, expected);
+                        project(1, map.key());
+                        if op == MapIntrinsic::Set {
+                            project(2, map.value());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    projections
 }

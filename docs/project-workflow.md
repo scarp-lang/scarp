@@ -38,6 +38,13 @@ project "hello-world" {
 Both commands refuse existing destinations (including empty directories), do
 not install dependencies or execute code, and require an existing parent
 directory. `verify` is static; `exec` and `launch` use the interpreter.
+
+With no path, `scarp exec` uses the current directory's manifest. Without one,
+it tries `src/main.srp`, then `main.srp` only if the preferred path is absent.
+If the preferred path exists but cannot resolve to a regular file, fix it
+or pass an explicit source path. Scarp does not silently run a different
+file. It does not search parent directories.
+
 See [the manifest specification](project-v2.md) for exact grammar, size,
 path containment, and security rules.
 

@@ -11,6 +11,14 @@ fn coverage_error(span: Span, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::MatchCoverage, span, message)
 }
 
+fn forbidden_arm_payload(arm: &MatchArm, message: &str) -> Option<Diagnostic> {
+    let pattern = arm.payload.as_ref()?;
+    let Some(root) = pattern.nodes().first() else {
+        return Some(case_error(arm.tag_span, message));
+    };
+    Some(case_error(root.span, message).with_related(arm.tag_span, "case written here"))
+}
+
 // Built-in variants carry the span of an application or synthesized result,
 // not the span of a declaration. Report the subject which chose the cases
 // instead of calling that implementation detail a source declaration.
@@ -36,18 +44,13 @@ pub(super) fn constructor(
     syntax: &Expression,
 ) -> Result<(SourceType, NodeMetadata), Diagnostic> {
     let variant = kind.as_variant().expect("variant lookup");
-    let (tag, (_, expected)) = variant
-        .cases()
-        .iter()
-        .enumerate()
-        .find(|(_, (case, _))| case == &constructor.tag)
-        .ok_or_else(|| {
-            case_error(
-                constructor.tag_span,
-                format!("{} has no case {:?}", variant.name(), constructor.tag),
-            )
-        })?;
-    match (expected, constructor.payload) {
+    let tag = variant.case_offset(&constructor.tag).ok_or_else(|| {
+        case_error(
+            constructor.tag_span,
+            format!("{} has no case {:?}", variant.name(), constructor.tag),
+        )
+    })?;
+    match (&variant.cases()[tag].1, constructor.payload) {
         (Some(expected), Some(payload)) => {
             require_type(&types[payload], expected, syntax.nodes()[payload].span)?
         }
@@ -102,7 +105,10 @@ impl Resolver<'_> {
         let layout = subject.kind.as_variant().ok_or_else(|| {
             case_error(
                 subject_span,
-                format!("match needs a variant value, found {}", subject.kind),
+                format!(
+                    "match needs a variant, boolean, integer, or string subject; found {}",
+                    subject.kind
+                ),
             )
         })?;
         let cases = layout.cases();
@@ -126,11 +132,10 @@ impl Resolver<'_> {
                 );
             }
             if arm.tag == "_" {
-                if arm.payload.is_some() {
-                    return Err(case_error(
-                        arm.tag_span,
-                        "the wildcard cannot bind a payload",
-                    ));
+                if let Some(error) =
+                    forbidden_arm_payload(arm, "the wildcard cannot bind a payload")
+                {
+                    return Err(error);
                 }
                 if covered.iter().all(Option::is_some) {
                     return Err(coverage_error(
@@ -142,35 +147,32 @@ impl Resolver<'_> {
                 tags.push(None);
                 continue;
             }
-            let (tag, (_, payload)) = cases
-                .iter()
-                .enumerate()
-                .find(|(_, (name, _))| name == &arm.tag)
-                .ok_or_else(|| {
-                    with_match_domain(
-                        case_error(
-                            arm.tag_span,
-                            format!("{} has no case {:?}", layout.name(), arm.tag),
-                        ),
-                        layout,
-                        subject_span,
-                    )
-                })?;
+            let tag = layout.case_offset(&arm.tag).ok_or_else(|| {
+                with_match_domain(
+                    case_error(
+                        arm.tag_span,
+                        format!("{} has no case {:?}", layout.name(), arm.tag),
+                    ),
+                    layout,
+                    subject_span,
+                )
+            })?;
             if let Some(first) = covered[tag].replace(arm.tag_span) {
                 return Err(
                     coverage_error(arm.tag_span, format!("duplicate case {:?}", arm.tag))
                         .with_related(first, "the first arm is here"),
                 );
             }
-            if payload.is_some() != arm.payload.is_some() {
-                return Err(case_error(
-                    arm.tag_span,
-                    if payload.is_some() {
-                        "use a payload binding or explicit discard, for example Case(_)"
-                    } else {
-                        "this case has no payload"
-                    },
-                ));
+            let has_payload = cases[tag].1.is_some();
+            if has_payload {
+                if arm.payload.is_none() {
+                    return Err(case_error(
+                        arm.tag_span,
+                        "use a payload binding or explicit discard, for example Case(_)",
+                    ));
+                }
+            } else if let Some(error) = forbidden_arm_payload(arm, "this case has no payload") {
+                return Err(error);
             }
             tags.push(Some(tag));
         }
@@ -235,11 +237,10 @@ impl Resolver<'_> {
                         .with_related(previous, "the wildcard is here"),
                 );
             }
-            if arm.payload.is_some() {
-                return Err(case_error(
-                    arm.tag_span,
-                    "boolean literal patterns cannot bind a payload",
-                ));
+            if let Some(error) =
+                forbidden_arm_payload(arm, "boolean literal patterns cannot bind a payload")
+            {
+                return Err(error);
             }
             let tag = match arm.tag.as_str() {
                 "false" => Some(0),
@@ -328,11 +329,10 @@ impl Resolver<'_> {
                         .with_related(first, "the wildcard is here"),
                 );
             }
-            if arm.payload.is_some() {
-                return Err(case_error(
-                    arm.tag_span,
-                    "scalar literal cases cannot bind a payload",
-                ));
+            if let Some(error) =
+                forbidden_arm_payload(arm, "scalar literal cases cannot bind a payload")
+            {
+                return Err(error);
             }
             if arm.literal.is_none() && arm.tag == "_" {
                 wildcard = Some(arm.tag_span);

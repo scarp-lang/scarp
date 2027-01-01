@@ -160,3 +160,49 @@ fn module_graph_retains_fenced_imports_and_invalidation_diagnostic_ownership() {
     assert!(error.contains("E0002"), "{error}");
     assert!(error.contains("lib.srp:2:1"), "{error}");
 }
+
+#[test]
+fn unfenced_raw_stops_at_exact_first_quote_or_line_terminator() {
+    let prefix = "// 😀 भारत\r\n";
+    let body = "aä中🌍\\text/*comment*/".repeat(500);
+    let literal = format!("r\"{body}\"");
+    let source = format!("{prefix}{literal}; 19");
+    let result = lex(&source).unwrap();
+    assert_eq!(result[0].kind, TokenKind::String(body.clone()));
+    assert_eq!(
+        result[0].span,
+        Span::new(prefix.len(), prefix.len() + literal.len())
+    );
+    assert_eq!(result[1].kind, TokenKind::Semicolon);
+    for ending in ["", "\r", "\n", "\r\n"] {
+        let source = format!("{prefix}r\"{body}{ending}");
+        let diagnostic = lex(&source).unwrap_err();
+        assert_eq!(diagnostic.kind, Kind::UnterminatedString);
+        assert_eq!(
+            diagnostic.span,
+            Span::new(prefix.len(), prefix.len() + 2 + body.len()),
+        );
+    }
+}
+
+#[test]
+fn unfenced_multiline_keeps_near_delimiters_and_exact_utf8_byte_spans() {
+    let prefix = "\u{feff}// 앞\r\n";
+    let body = "पहले\"\r\n🌍\"\"#後\n".repeat(1_000);
+    let literal = format!("\"\"\"{body}\"\"\"");
+    let source = format!("{prefix}{literal}; \n44");
+    let result = lex(&source).unwrap();
+    assert_eq!(result[0].kind, TokenKind::String(body.clone()));
+    assert_eq!(
+        result[0].span,
+        Span::new(prefix.len(), prefix.len() + literal.len())
+    );
+    assert_eq!(result[1].kind, TokenKind::Semicolon);
+    assert_eq!(result[2].kind, TokenKind::Integer("44".into()));
+    for suffix in ["", "\"", "\"\""] {
+        let source = format!("{prefix}\"\"\"{body}{suffix}");
+        let diagnostic = lex(&source).unwrap_err();
+        assert_eq!(diagnostic.kind, Kind::UnterminatedString);
+        assert_eq!(diagnostic.span, Span::new(prefix.len(), source.len()));
+    }
+}

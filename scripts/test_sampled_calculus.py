@@ -4,6 +4,7 @@ Runs only against a built compiler from the checked-out source; it is not an
 oracle for an older published alpha.3 executable.
 """
 import ast
+from fractions import Fraction
 from decimal import Decimal, localcontext
 import json
 import math
@@ -111,6 +112,31 @@ class SampledCalculusTests(unittest.TestCase):
                     math.isfinite(observed) and abs(observed - expected) <= bound,
                     (observed, expected, bound),
                 )
+
+    def test_single_interval_subnormal_rounding_against_exact_rationals(self):
+        tiny = math.ulp(0.0)
+        normal = sys.float_info.min
+        inputs = [
+            ([0.0, width / 256], [sign * value, 0.0])
+            for width in [1, 64, 65, 127, 128, 129, 191, 192, 193, 255]
+            for value in [3 * tiny, 5 * tiny, normal - tiny, normal + tiny]
+            for sign in [-1, 1]
+        ]
+        source = '\n'.join(
+            source_call(name, x, y)
+            for x, y in inputs
+            for name in ['sample_area', 'sample_cumulative_area']
+        )
+        actual = self.run_source(source)
+        self.assertEqual(actual.returncode, 0, actual.stderr.decode())
+        output = actual.stdout.decode().splitlines()
+        self.assertEqual(len(output), 2 * len(inputs))
+        for index, (x, y) in enumerate(inputs):
+            with self.subTest(x=x, y=y):
+                exact = Fraction(x[1]) * Fraction(y[0]) / 2
+                self.assertEqual(float(output[2 * index]), float(exact))
+                prefix = ast.literal_eval(output[2 * index + 1])
+                self.assertEqual(prefix, [0.0, float(exact)])
 
     def test_interval_derivatives_against_independent_decimal(self):
         maximum = sys.float_info.max

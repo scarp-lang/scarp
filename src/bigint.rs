@@ -151,6 +151,16 @@ impl BigInt {
                 "bigint requires an optional sign followed by ASCII decimal digits")
                 .with_help("use bigint(\"-12345678901234567890\"); spaces, separators, radix prefixes and decimal points are not accepted"));
         }
+        Self::from_decimal_digits(number, negative, budget, span)
+    }
+
+    // The caller has validated and prepaid the raw ASCII digit scan.
+    fn from_decimal_digits(
+        number: &str,
+        negative: bool,
+        budget: &mut Budget,
+        span: Span,
+    ) -> Result<Self, Diagnostic> {
         let number = number.trim_start_matches('0');
         let mut limbs = buffer(number.len().div_ceil(9), budget, span)?;
         for chunk in number.as_bytes().rchunks(9) {
@@ -343,6 +353,7 @@ fn multiply(
 // Balanced large products use Karatsuba (three half-size products instead of
 // four). Small or very unbalanced products retain the schoolbook kernel.
 const KARATSUBA_THRESHOLD: usize = 64;
+const SYMMETRIC_SQUARE_THRESHOLD: usize = 8;
 
 fn multiply_limbs(
     left: &[u32],
@@ -355,6 +366,21 @@ fn multiply_limbs(
     if n == 0 || m == 0 {
         budget.charge(capacity as u64 + 1, span)?;
         return Ok(Vec::new());
+    }
+
+    if n.max(m) >= KARATSUBA_THRESHOLD
+        && (2..=3).contains(&n.min(m))
+        && left[0] != 0
+        && right[0] != 0
+    {
+        let (wide, small) = if n >= m { (left, right) } else { (right, left) };
+        budget.charge(small.len() as u64, span)?;
+        let word = small.iter().rev().try_fold(0_u64, |value, &limb| {
+            value.checked_mul(BASE)?.checked_add(u64::from(limb))
+        });
+        if let Some(factor) = word {
+            return multiply_word_columns(wide, factor, capacity, budget, span);
+        }
     }
 
     if n.max(m) >= KARATSUBA_THRESHOLD {
@@ -392,8 +418,12 @@ fn multiply_limbs(
         let z0 = multiply_limbs(a0, b0, budget, span)?;
         let z2 = multiply_limbs(a1, b1, budget, span)?;
         let a_sum = sum_limbs(a0, a1, budget, span)?;
-        let b_sum = sum_limbs(b0, b1, budget, span)?;
-        let mut middle = multiply_limbs(&a_sum, &b_sum, budget, span)?;
+        let mut middle = if std::ptr::eq(left, right) {
+            multiply_limbs(&a_sum, &a_sum, budget, span)?
+        } else {
+            let b_sum = sum_limbs(b0, b1, budget, span)?;
+            multiply_limbs(&a_sum, &b_sum, budget, span)?
+        };
         // (a0+a1)(b0+b1) - a0*b0 - a1*b1 is nonnegative.
         subtract_magnitude(&mut middle, &z0);
         subtract_magnitude(&mut middle, &z2);
@@ -404,6 +434,10 @@ fn multiply_limbs(
         add_shifted(&mut result, &z2, split * 2);
         normalize(&mut result);
         return Ok(result);
+    }
+
+    if n >= SYMMETRIC_SQUARE_THRESHOLD && std::ptr::eq(left, right) {
+        return square_columns(left, capacity, budget, span);
     }
 
     budget.charge(
@@ -426,6 +460,80 @@ fn multiply_limbs(
         result[i + m] = carry as u32;
     }
     normalize(&mut result);
+    Ok(result)
+}
+
+/// A dense machine-word factor spans several decimal limbs but need not
+/// produce multiple schoolbook columns. With carry < factor, a complete
+/// (BASE-1)*factor + carry column fits comfortably in u128 on every host.
+fn multiply_word_columns(
+    wide: &[u32],
+    factor: u64,
+    capacity: usize,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Vec<u32>, Diagnostic> {
+    budget.charge(
+        (wide.len() as u64)
+            .saturating_add(capacity as u64)
+            .saturating_add(1),
+        span,
+    )?;
+    let mut result = buffer(capacity, budget, span)?;
+    let factor = u128::from(factor);
+    let radix = u128::from(BASE);
+    let mut carry = 0;
+    for &limb in wide {
+        let column = u128::from(limb) * factor + carry;
+        result.push((column % radix) as u32);
+        carry = column / radix;
+    }
+    while carry != 0 {
+        result.push((carry % radix) as u32);
+        carry /= radix;
+    }
+    Ok(result)
+}
+
+// A schoolbook-base square contains one product on each diagonal and two
+// identical products for each off-diagonal pair. Accumulate one column at
+// a time: at most 63 products of (BASE - 1)^2 plus carry fit easily in u128.
+fn square_columns(
+    limbs: &[u32],
+    capacity: usize,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Vec<u32>, Diagnostic> {
+    let n = limbs.len();
+    debug_assert!((SYMMETRIC_SQUARE_THRESHOLD..KARATSUBA_THRESHOLD).contains(&n));
+    budget.charge(
+        n as u64 * (n as u64 + 1) / 2 + 2 * capacity as u64 + 1,
+        span,
+    )?;
+    let mut result = buffer(capacity, budget, span)?;
+    let base = u128::from(BASE);
+    let mut carry = 0_u128;
+    for col in 0..capacity - 1 {
+        let start = col.saturating_sub(n - 1);
+        let end = col.div_ceil(2);
+        let mut paired = 0_u128;
+        for index in start..end {
+            paired += u128::from(limbs[index]) * u128::from(limbs[col - index]);
+        }
+        let diagonal = if col % 2 == 0 {
+            let value = u128::from(limbs[col / 2]);
+            value * value
+        } else {
+            0
+        };
+        let total = 2 * paired + diagonal + carry;
+        result.push((total % base) as u32);
+        carry = total / base;
+    }
+    debug_assert!(carry < base);
+    if carry != 0 {
+        result.push(carry as u32);
+    }
     Ok(result)
 }
 
@@ -517,8 +625,8 @@ fn remainder(
 }
 
 /// Long division brackets each base-10^9 quotient digit using a two-limb
-/// divisor prefix. Every mode pays the same work and materializes only its
-/// requested results.
+/// divisor prefix, or streams over the high part when the divisor is a
+/// single shifted limb. Every mode materializes only its requested results.
 fn divide(
     left: &BigInt,
     right: &BigInt,
@@ -534,17 +642,70 @@ fn divide(
                 .with_help("the bigint divisor must be nonzero"),
         );
     }
-    let (n, m) = (left.limbs.len(), right.limbs.len());
-    budget.charge(n.max(m).max(1) as u64, span)?;
-    if magnitude_cmp(&left.limbs, &right.limbs) == Ordering::Less {
+    if right.limbs.as_slice() == [1] {
+        // The quotient is exactly the dividend magnitude; a sign change
+        // can share the immutable limbs and the remainder is zero.
+        budget.charge(1, span)?;
         let quotient = keep_quotient
+            .then(|| {
+                budget.check_bigint_digits(left.decimal_digits(), span)?;
+                Ok::<_, Diagnostic>(if right.negative {
+                    left.negated()
+                } else {
+                    left.clone()
+                })
+            })
+            .transpose()?;
+        let remainder = keep_remainder
             .then(|| finish(Vec::new(), false, budget, span))
             .transpose()?;
-        return Ok((quotient, keep_remainder.then(|| left.clone())));
+        return Ok((quotient, remainder));
+    }
+    let (n, m) = (left.limbs.len(), right.limbs.len());
+    budget.charge(n.max(m).max(1) as u64, span)?;
+    match magnitude_cmp(&left.limbs, &right.limbs) {
+        Ordering::Less => {
+            let quotient = keep_quotient
+                .then(|| finish(Vec::new(), false, budget, span))
+                .transpose()?;
+            return Ok((quotient, keep_remainder.then(|| left.clone())));
+        }
+        Ordering::Equal => {
+            let quotient = keep_quotient
+                .then(|| {
+                    BigInt::from_word_magnitude(1, left.negative != right.negative, budget, span)
+                })
+                .transpose()?;
+            let remainder = keep_remainder
+                .then(|| finish(Vec::new(), false, budget, span))
+                .transpose()?;
+            return Ok((quotient, remainder));
+        }
+        Ordering::Greater => {}
     }
     let count = n - m + 1;
-    let work = if m == 1 {
+    let shift = m - 1;
+    // For D = digit * BASE^shift, the low shift limbs cannot affect the
+    // quotient. Only pay to check the zero suffix when both endpoints
+    // permit the shortcut, keeping dense divisors on the normal path.
+    let shifted_limb = if shift == 0 {
+        true
+    } else if right.limbs[0] == 0 && right.limbs[shift - 1] == 0 {
+        budget.charge(shift as u64, span)?;
+        right.limbs[..shift].iter().all(|&limb| limb == 0)
+    } else {
+        false
+    };
+    if !shifted_limb && m <= 3 {
+        budget.charge(m as u64, span)?;
+        if let Some(divisor) = right.magnitude_u64() {
+            return divide_word(left, right, divisor, outputs, budget, span);
+        }
+    }
+    let work = if shift == 0 {
         n as u64
+    } else if shifted_limb {
+        (n as u64).saturating_mul(2)
     } else {
         // A fixed allowance covers shifting/normalizing the remainder,
         // one trial product, one full comparison, up to two subtractions,
@@ -562,11 +723,11 @@ fn divide(
         None
     };
 
-    let remainder = if m == 1 {
+    let remainder = if shifted_limb {
         let mut remainder = 0_u64;
-        let divisor = u64::from(right.limbs[0]);
-        for i in (0..n).rev() {
-            let current = remainder * BASE + u64::from(left.limbs[i]);
+        let divisor = u64::from(right.limbs[shift]);
+        for i in (0..count).rev() {
+            let current = remainder * BASE + u64::from(left.limbs[shift + i]);
             if let Some(quotient) = &mut quotient {
                 quotient[i] = (current / divisor) as u32;
             }
@@ -577,7 +738,17 @@ fn divide(
             .transpose()?;
         let remainder = keep_remainder
             .then(|| {
-                let mut limbs = buffer(usize::from(remainder != 0), budget, span)?;
+                // Restore R = high_remainder * BASE^shift + low. Omit
+                // unneeded high zero limbs before allocating the result,
+                // so a sparse exact division spends zero bytes on R.
+                let low = &left.limbs[..shift];
+                let used = if remainder == 0 {
+                    low.iter().rposition(|&limb| limb != 0).map_or(0, |i| i + 1)
+                } else {
+                    shift
+                };
+                let mut limbs = buffer(used + usize::from(remainder != 0), budget, span)?;
+                limbs.extend_from_slice(&low[..used]);
                 if remainder != 0 {
                     limbs.push(remainder as u32);
                 }
@@ -628,6 +799,45 @@ fn divide(
         .transpose()?;
     Ok((quotient, remainder))
 }
+/// A dense divisor of up to 64 bits admits u128 columns without a
+/// trial product or vector remainder. This also works on 32-bit hosts.
+fn divide_word(
+    left: &BigInt,
+    right: &BigInt,
+    divisor: u64,
+    outputs: DivisionOutputs,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<(Option<BigInt>, Option<BigInt>), Diagnostic> {
+    let count = left.limbs.len() - right.limbs.len() + 1;
+    budget.charge((left.limbs.len() as u64).saturating_mul(2), span)?;
+    let mut quotient = if matches!(outputs, DivisionOutputs::Remainder) {
+        None
+    } else {
+        let mut limbs = buffer(count, budget, span)?;
+        limbs.resize(count, 0);
+        Some(limbs)
+    };
+    let divisor = u128::from(divisor);
+    let mut remainder = 0_u128;
+    for (index, &limb) in left.limbs.iter().enumerate().rev() {
+        let column = remainder * u128::from(BASE) + u128::from(limb);
+        if let Some(out) = &mut quotient {
+            if index < count {
+                out[index] = (column / divisor) as u32;
+            }
+        }
+        remainder = column % divisor;
+    }
+    let quotient = quotient
+        .map(|limbs| finish(limbs, left.negative != right.negative, budget, span))
+        .transpose()?;
+    let remainder = (!matches!(outputs, DivisionOutputs::Quotient))
+        .then(|| BigInt::from_word_magnitude(remainder as u64, left.negative, budget, span))
+        .transpose()?;
+    Ok((quotient, remainder))
+}
+
 /// Let T = BASE^(m-2), D = a*T + d and R = b*T + r, with 0 <= d,r < T.
 /// D has m limbs and the long-division invariant is 0 <= R < BASE*D.
 /// Then floor(b/(a+1)) <= floor(R/D) <= floor(b/a): the upper
@@ -694,5 +904,79 @@ pub(crate) fn binary(
             ValueType::Integer,
             ValueType::BigInt,
         )),
+    }
+}
+
+#[cfg(test)]
+mod symmetric_square_tests {
+    use super::*;
+
+    #[test]
+    fn aliased_squares_match_general_products_at_all_small_and_split_sizes() {
+        let span = Span::default();
+        for n in (1..=160).chain([255, 256, 257, 431]) {
+            for shape in 0..4 {
+                let mut seed = n as u64 ^ 0xea63ef9ec823ad32;
+                let mut value = (0..n)
+                    .map(|i| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        match shape {
+                            0 => (BASE - 1) as u32,
+                            1 if i < n / 3 => 0,
+                            2 if i % 7 != 0 => 0,
+                            _ => (seed % BASE) as u32,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                value[n - 1] = value[n - 1].max(1);
+                let equal_but_distinct = value.clone();
+                let mut square_budget = Budget::new(100_000_000);
+                let mut general_budget = Budget::new(100_000_000);
+                let square = multiply_limbs(&value, &value, &mut square_budget, span).unwrap();
+                let general =
+                    multiply_limbs(&value, &equal_but_distinct, &mut general_budget, span).unwrap();
+                assert_eq!(square, general, "n={n}, shape={shape}");
+                assert!(square_budget.usage().bigint_bytes <= general_budget.usage().bigint_bytes);
+                if shape == 0 && n >= SYMMETRIC_SQUARE_THRESHOLD {
+                    assert!(square_budget.usage().steps < general_budget.usage().steps);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn square_preflights_metered_work_and_payload() {
+        let span = Span::default();
+        let limbs = [999_999_999; 63];
+        let mut measured = Budget::new(100_000_000);
+        let expected = multiply_limbs(&limbs, &limbs, &mut measured, span).unwrap();
+        let usage = measured.usage();
+        for (steps, bytes, kind) in [
+            (
+                usage.steps - 1,
+                usage.bigint_bytes,
+                DiagnosticKind::ExecutionLimit,
+            ),
+            (
+                usage.steps,
+                usage.bigint_bytes - 1,
+                DiagnosticKind::BigIntLimit,
+            ),
+        ] {
+            let mut budget = Budget::new(steps).with_bigint_limits(10_000, bytes);
+            assert_eq!(
+                multiply_limbs(&limbs, &limbs, &mut budget, span)
+                    .unwrap_err()
+                    .kind,
+                kind
+            );
+        }
+        let mut exact = Budget::new(usage.steps).with_bigint_limits(10_000, usage.bigint_bytes);
+        assert_eq!(
+            multiply_limbs(&limbs, &limbs, &mut exact, span).unwrap(),
+            expected
+        );
     }
 }

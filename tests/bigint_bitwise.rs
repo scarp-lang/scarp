@@ -133,3 +133,210 @@ fn invalid_shifts_types_and_resource_limits_are_explicit() {
         assert!(scarp::compile(&format!("print({expr});")).is_err());
     }
 }
+
+#[test]
+fn limb_sized_right_shifts_match_signed_i128_around_all_edges() {
+    use std::fmt::Write;
+    let mut source = String::new();
+    let mut expected = String::new();
+    let radix = 1_000_000_000_i128;
+    for shift in [0, 1, 8, 9, 29, 30, 31, 32, 33, 34, 35, 36] {
+        for magnitude in [
+            0,
+            1,
+            2,
+            i128::from(i64::MAX),
+            radix - 1,
+            radix,
+            radix.pow(2) - 1,
+            radix.pow(2),
+            radix.pow(3) - 1,
+            radix.pow(3),
+            (radix.pow(3) - 1) * (1_i128 << 34) + 1,
+            (1_i128 << 110) - 1,
+        ] {
+            for signed in [magnitude, -magnitude] {
+                writeln!(source, "print(bigint_shr(bigint(\"{signed}\"),{shift}));").unwrap();
+                writeln!(expected, "{}", signed >> shift).unwrap();
+            }
+        }
+    }
+    assert_eq!(run(&source), expected);
+}
+
+#[test]
+fn limb_right_shift_uses_only_output_allocation_and_checks_work_before_publish() {
+    let magnitude = format!("8589934592{}1", "0".repeat(4499)); // 2^33 * 10^4500 + 1
+    let rounded = format!("-1{}1\n", "0".repeat(4499));
+    let source = format!("print(bigint_shr(bigint(\"-{magnitude}\"),33));");
+    let options = ExecutionOptions {
+        max_bigint_bytes: 4 * (502 + 501),
+        limits: scarp::ExecutionLimits {
+            max_steps: 12_500,
+            ..Default::default()
+        },
+        ..ExecutionOptions::default()
+    };
+    let mut stdout = Vec::new();
+    scarp::run_with_options(&source, &mut stdout, options).unwrap();
+    assert_eq!(String::from_utf8(stdout).unwrap(), rounded);
+    let pending = format!("print(\"pending\"); {source}");
+    fail(
+        &pending,
+        ExecutionOptions {
+            max_bigint_bytes: options.max_bigint_bytes - 4,
+            ..options
+        },
+        Kind::BigIntLimit,
+    );
+    fail(
+        &pending,
+        ExecutionOptions {
+            limits: scarp::ExecutionLimits {
+                max_steps: 5_000,
+                ..options.limits
+            },
+            ..options
+        },
+        Kind::ExecutionLimit,
+    );
+}
+
+#[test]
+fn boolean_identities_match_native_signed_oracle_without_confusing_shared_opposite_signs() {
+    use std::fmt::Write;
+    let mut source = String::new();
+    let mut expected = String::new();
+    for a in [
+        0_i128,
+        1,
+        -1,
+        2,
+        -2,
+        i64::MAX as i128,
+        i64::MIN as i128,
+        (1_i128 << 109) + 17,
+        -((1_i128 << 109) + 17),
+    ] {
+        writeln!(
+            source,
+            "bind a{}=bigint(\"{a}\");",
+            expected.lines().count()
+        )
+        .unwrap();
+        let name = format!("a{}", expected.lines().count());
+        for (operand, b) in [
+            ("bigint(\"0\")".into(), 0),
+            ("bigint(\"-1\")".into(), -1),
+            (name.clone(), a),
+            (format!("-{name}"), -a),
+        ] {
+            writeln!(
+                source,
+                "print(bigint_and({name},{operand}),bigint_or({operand},{name}),bigint_xor({name},{operand}));"
+            ).unwrap();
+            writeln!(expected, "{} {} {}", a & b, a | b, a ^ b).unwrap();
+        }
+    }
+    assert_eq!(run(&source), expected);
+}
+
+#[test]
+fn wide_identity_operations_charge_no_new_magnitude_storage() {
+    let magnitude = "967124853".repeat(1000);
+    let source = format!(
+        "print(\"pending\"); bind a=bigint(\"-{magnitude}\"); bind z=bigint(\"0\"); bind ones=bigint(\"-1\"); print(bigint_and(a,z),bigint_xor(a,a),bigint_or(a,ones)); print(bigint_or(z,a)==a,bigint_and(a,ones)==a,bigint_xor(a,z)==a,bigint_or(a,a)==a);"
+    );
+    let options = ExecutionOptions {
+        max_bigint_bytes: 4 * (1000 + 1),
+        limits: scarp::ExecutionLimits {
+            max_steps: 15_000,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut output = Vec::new();
+    scarp::run_with_options(&source, &mut output, options).unwrap();
+    assert_eq!(output, b"pending\n0 0 -1\ntrue true true true\n");
+    fail(
+        &source,
+        ExecutionOptions {
+            max_bigint_bytes: options.max_bigint_bytes - 4,
+            ..options
+        },
+        Kind::BigIntLimit,
+    );
+    fail(
+        &source,
+        ExecutionOptions {
+            limits: scarp::ExecutionLimits {
+                max_steps: 9_000,
+                ..options.limits
+            },
+            ..options
+        },
+        Kind::ExecutionLimit,
+    );
+}
+
+#[test]
+fn grouped_word_conversion_preserves_internal_zero_words_and_sign_extension() {
+    use std::fmt::Write;
+    let mut source = String::new();
+    let mut expected = String::new();
+    for (index, shift) in [30_u32, 31, 32, 33, 62, 63, 64, 65, 94, 95, 96, 97, 120]
+        .into_iter()
+        .enumerate()
+    {
+        for (variant, (a, b)) in [
+            ((1_i128 << shift) + 3, (1_i128 << (shift - 1)) + 9),
+            (-((1_i128 << shift) + 3), (1_i128 << (shift - 1)) + 9),
+            ((1_i128 << shift) + 3, -((1_i128 << (shift - 1)) + 9)),
+            (-((1_i128 << shift) + 3), -((1_i128 << (shift - 1)) + 9)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let lhs = format!("a{index}{variant}");
+            let rhs = format!("b{index}{variant}");
+            writeln!(source, "bind {lhs}=bigint(\"{a}\"); bind {rhs}=bigint(\"{b}\"); print(bigint_and({lhs},{rhs}),bigint_or({lhs},{rhs}),bigint_xor({lhs},{rhs}));").unwrap();
+            writeln!(expected, "{} {} {}", a & b, a | b, a ^ b).unwrap();
+        }
+    }
+    assert_eq!(run(&source), expected);
+}
+
+#[test]
+fn generic_grouped_boolean_work_remains_prepaid_under_wide_operands() {
+    let digits = "981237645".repeat(1000);
+    let mask = u64::MAX - 1;
+    let source =
+        format!("print(\"pending\"); print(bigint_and(bigint(\"{digits}\"),bigint(\"{mask}\")));");
+    let reference = digits.bytes().fold(0_u64, |r, d| {
+        r.wrapping_mul(10).wrapping_add(u64::from(d - b'0'))
+    }) & mask;
+    let options = ExecutionOptions {
+        limits: scarp::ExecutionLimits {
+            max_steps: 320_000,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut result = Vec::new();
+    scarp::run_with_options(&source, &mut result, options).unwrap();
+    assert_eq!(
+        String::from_utf8(result).unwrap(),
+        format!("pending\n{reference}\n")
+    );
+    fail(
+        &source,
+        ExecutionOptions {
+            limits: scarp::ExecutionLimits {
+                max_steps: 100_000,
+                ..options.limits
+            },
+            ..options
+        },
+        Kind::ExecutionLimit,
+    );
+}

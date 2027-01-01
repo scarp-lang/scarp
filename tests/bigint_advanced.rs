@@ -58,6 +58,46 @@ fn bit_length_is_exact_around_binary_boundaries() {
     }
 }
 
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn wide_bit_length_has_a_bounded_word_scan_and_the_same_scratch_size() {
+    let text = "9".repeat(1_000);
+    let value = numeric::evaluate(Builtin::BigInt, &[Value::from(text.as_str())], 2_000).unwrap();
+    // 9...9 is 10^1000 - 1, lying between 2^3321 and 2^3322.
+    let args = std::slice::from_ref(&value);
+    assert_eq!(
+        numeric::evaluate(Builtin::BigIntBitLength, args, 6_000).unwrap(),
+        Value::Integer(3_322)
+    );
+    assert_eq!(
+        numeric::evaluate(Builtin::BigIntBitLength, args, 5_000)
+            .unwrap_err()
+            .kind,
+        Kind::ExecutionLimit,
+    );
+    // Constructing the input (112 limbs) and measurement each cost 448 bytes.
+    let program = format!("print(bigint_bit_length(bigint(\"{text}\")));");
+    fails_atomically(
+        &program,
+        ExecutionOptions {
+            max_bigint_bytes: 895,
+            ..ExecutionOptions::default()
+        },
+        Kind::BigIntLimit,
+    );
+    let mut out = Vec::new();
+    scarp::run_with_options(
+        &program,
+        &mut out,
+        ExecutionOptions {
+            max_bigint_bytes: 896,
+            ..ExecutionOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(out, b"3322\n");
+}
+
 #[test]
 fn decimal_text_round_trips_exactly_and_interoperates_with_text() {
     assert_eq!(

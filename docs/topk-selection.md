@@ -48,6 +48,12 @@ bytes, charged to `--max-vector-bytes`; `topk_values` additionally
 allocates **8 × count** bytes for the returned numerical vector.
 `topk` reuses its heap buffer as the returned immutable integer collection.
 
+In development builds with the optimized selector, a singleton is found
+by a linear scan; `topk_values(scores, 1)` then allocates only its 8-byte
+result. Partial selections build the first heap bottom-up, and full
+rankings sort their result indices directly instead of building a heap.
+Published builds retain their original resource allowances.
+
 Work is prepaid, independent of actual score values or tie outcomes:
 `(length + count) × (floor(log2(count)) + 1)` steps for positive counts,
 and **zero** for count zero. Work failure reports **E0017**; a cumulative

@@ -170,3 +170,187 @@ fn sqrt_with_a_one_decimal_digit_quota_does_not_need_an_extra_digit() {
     .unwrap();
     assert_eq!(String::from_utf8(stdout).unwrap(), "3\n");
 }
+
+// Independent decimal addition keeps the Fibonacci fixtures separate
+// from the compiler functions and gives gcd(F(k+1), F(k)) = 1.
+fn decimal_sum(left: &[u8], right: &[u8]) -> Vec<u8> {
+    let mut result = Vec::with_capacity(left.len().max(right.len()) + 1);
+    let mut carry = 0;
+    for i in 0..left.len().max(right.len()) {
+        carry += left.get(i).copied().unwrap_or(0) + right.get(i).copied().unwrap_or(0);
+        result.push(carry % 10);
+        carry /= 10;
+    }
+    if carry != 0 {
+        result.push(carry);
+    }
+    result
+}
+
+#[test]
+fn adjacent_fibonacci_gcd_recycles_remainder_storage_under_quota() {
+    let (mut a, mut b) = (vec![1], vec![1]);
+    for _ in 0..2000 {
+        (a, b) = (decimal_sum(&a, &b), a);
+    }
+    let text = |digits: Vec<u8>| {
+        digits
+            .into_iter()
+            .rev()
+            .map(|d| char::from(b'0' + d))
+            .collect::<String>()
+    };
+    let a = text(a);
+    let b = text(b);
+    let source = format!(
+        "print(\"pending\"); bind a=bigint(\"{a}\"); bind b=bigint(\"-{b}\"); print(bigint_gcd(b,a),a==bigint(\"{a}\"),b==bigint(\"-{b}\"));"
+    );
+    let options = ExecutionOptions {
+        max_bigint_bytes: 1400,
+        limits: scarp::ExecutionLimits {
+            max_steps: 125_000,
+            ..Default::default()
+        },
+        ..ExecutionOptions::default()
+    };
+    let mut output = Vec::new();
+    scarp::run_with_options(&source, &mut output, options).unwrap();
+    assert_eq!(String::from_utf8(output).unwrap(), "pending\n1 true true\n");
+    failure(
+        &source,
+        ExecutionOptions {
+            limits: scarp::ExecutionLimits {
+                max_steps: 70_000,
+                ..options.limits
+            },
+            ..options
+        },
+        Kind::ExecutionLimit,
+    );
+}
+
+#[test]
+fn quotient_one_fast_path_matches_independent_gcd_around_boundary() {
+    use std::fmt::Write;
+    let mut source = String::new();
+    let mut expected = String::new();
+    let mut state = 0xF1B_u64;
+    let mut next = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        u128::from(state)
+    };
+    let gcd = |mut a: u128, mut b: u128| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    for i in 0..180 {
+        let b = next() * (10_u128.pow(4 + i % 14)) + next() + 1;
+        let a = match i % 6 {
+            0 => b * 2 - 1,
+            1 => b * 2,
+            2 => b * 2 + 1,
+            3 => b + 1,
+            4 => b + next() % b,
+            _ => b * 3 - 1,
+        };
+        let left = if i & 1 == 0 { "-" } else { "" };
+        let right = if i & 2 == 0 { "-" } else { "" };
+        writeln!(
+            source,
+            "print(bigint_gcd(bigint(\"{left}{a}\"),bigint(\"{right}{b}\")));"
+        )
+        .unwrap();
+        writeln!(expected, "{}", gcd(a, b)).unwrap();
+    }
+    let mut output = Vec::new();
+    scarp::run_with_options(
+        &source,
+        &mut output,
+        ExecutionOptions {
+            limits: scarp::ExecutionLimits {
+                max_steps: 2_000_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(String::from_utf8(output).unwrap(), expected);
+}
+
+#[test]
+fn native_gcd_tail_matches_u128_oracle_across_word_and_sign_boundaries() {
+    use std::fmt::Write;
+    let mut source = String::new();
+    let mut expected = String::new();
+    let mut state = 819027_u128;
+    for n in 0..144 {
+        state = state.wrapping_mul(2075938164234815077).wrapping_add(7);
+        let a = state;
+        let b = match n % 7 {
+            0 => 1,
+            1 => 1_000_000_001,
+            2 => u128::from(u64::MAX) - 1,
+            3 => u128::from(u64::MAX),
+            4 => u128::from(u64::MAX) + 1,
+            5 => u128::from(u64::MAX) + 2,
+            _ => state % (1 << 47) + 1,
+        };
+        let (mut x, mut y) = (a, b);
+        while y != 0 {
+            (x, y) = (y, x % y);
+        }
+        let left = if n & 1 == 1 { "-" } else { "" };
+        let right = if n & 2 == 2 { "-" } else { "" };
+        writeln!(source, "print(bigint_gcd(bigint(\"{left}{a}\"),bigint(\"{right}{b}\")),bigint_gcd(bigint(\"{right}{b}\"),bigint(\"{left}{a}\")));").unwrap();
+        writeln!(expected, "{x} {x}").unwrap();
+    }
+    assert_eq!(run(&source), expected);
+}
+
+#[test]
+fn wide_native_gcd_allocates_only_materialized_result_limbs() {
+    let divisor = "12200160415121876738"; // F(93)
+    let coprime = format!("{divisor}{}7540113804746346429", "0".repeat(8951)); // F(92) residue
+    let divisible = format!("{divisor}{}", "0".repeat(8970));
+    let options = ExecutionOptions {
+        max_bigint_bytes: 4 * (coprime.len().div_ceil(9) + 3),
+        limits: scarp::ExecutionLimits {
+            max_steps: 14_000,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let source = |number: &str| {
+        format!(
+            "print(\"pending\"); print(bigint_gcd(bigint(\"-{number}\"),bigint(\"-{divisor}\")));"
+        )
+    };
+    let mut output = Vec::new();
+    scarp::run_with_options(&source(&divisible), &mut output, options).unwrap();
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        format!("pending\n{divisor}\n")
+    );
+    let mut output = Vec::new();
+    let inclusive = ExecutionOptions {
+        max_bigint_bytes: options.max_bigint_bytes + 4,
+        ..options
+    };
+    scarp::run_with_options(&source(&coprime), &mut output, inclusive).unwrap();
+    assert_eq!(output, b"pending\n1\n");
+    failure(&source(&coprime), options, Kind::BigIntLimit);
+    failure(
+        &source(&coprime),
+        ExecutionOptions {
+            limits: scarp::ExecutionLimits {
+                max_steps: 9_500,
+                ..inclusive.limits
+            },
+            ..inclusive
+        },
+        Kind::ExecutionLimit,
+    );
+}

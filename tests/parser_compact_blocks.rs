@@ -103,3 +103,62 @@ fn unicode_trivia_does_not_shift_the_nested_byte_spans() {
     assert_eq!(span.end, source.len() - 1);
     assert_eq!(output(source), "हिंदी\n".as_bytes());
 }
+
+#[test]
+fn compact_preflight_reuse_preserves_large_bodies_and_each_sibling() {
+    // The sibling immediately after the innermost block makes the compact
+    // check back off repeatedly for shorter suffixes of the opening run.
+    let depth = 24;
+    let body = "print(1);".repeat(128);
+    let source = format!(
+        "{}{body}{} print(8);",
+        "{".repeat(depth),
+        "} print(7);".repeat(depth - 1) + "}",
+    );
+    let mut expected = b"1\n".repeat(128);
+    expected.extend(b"7\n".repeat(depth - 1));
+    expected.extend(b"8\n");
+    assert_eq!(output(&source), expected);
+
+    let program = scarp::parse(&source).unwrap();
+    let mut current = &program.statements[0];
+    for layer in 0..depth {
+        let Statement::Block { statements, span } = current else {
+            panic!("expected brace at layer {layer}");
+        };
+        assert_eq!(span.start, layer);
+        assert_eq!(source.as_bytes()[span.end - 1], b'}');
+        if layer + 1 < depth {
+            assert_eq!(statements.len(), 2);
+            current = &statements[0];
+        } else {
+            assert_eq!(statements.len(), 128);
+        }
+    }
+}
+
+#[test]
+fn missing_innermost_closer_stays_an_eof_diagnostic_across_fallbacks() {
+    for trailing in ["", "{print(2);}", "if true {print(2);}"] {
+        let source = format!("{}print(1);{trailing}", "{".repeat(16));
+        let error = scarp::parse(&source).unwrap_err();
+        assert_eq!(error.kind, DiagnosticKind::UnexpectedToken);
+        assert_eq!(error.span.start, source.len());
+        assert_eq!(error.span.end, source.len());
+    }
+}
+
+#[test]
+fn overdepth_brace_run_selects_first_excess_opening_even_when_unfinished() {
+    // The ordinary block parser enters each unambiguous brace before looking
+    // at the remainder. Finish with either a valid body or a syntax error.
+    let prefix = "if true { ";
+    for tail in ["print(1);", "print(;"] {
+        let source = format!("{prefix}{}{tail}", "{".repeat(MAX_BLOCK_DEPTH + 2),);
+        let error = scarp::parse(&source).unwrap_err();
+        let first_excess = prefix.len() + MAX_BLOCK_DEPTH - 1;
+        assert_eq!(error.kind, DiagnosticKind::BlockNesting);
+        assert_eq!(error.span.start, first_excess);
+        assert_eq!(error.span.end, first_excess + 1);
+    }
+}

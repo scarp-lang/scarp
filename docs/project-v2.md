@@ -16,7 +16,9 @@ scarp run hello
 ```
 
 From inside `hello`, run `scarp verify`, `scarp run`, or `scarp project info`
-with no directory argument. The [calculator example](../examples/projects/calculator/README.md)
+with no directory argument. Options do not require a path: for example,
+`scarp verify --diagnostic-format=json` and `scarp run --max-steps 2000000`
+still select the current directory's manifest. The [calculator example](../examples/projects/calculator/README.md)
 shows a project with source imports, tests, and a per-test input fixture.
 
 The generated directory contains:
@@ -63,8 +65,9 @@ string        = '"', { unicode-character | '\"' | '\\' }, '"' ;
 ```
 
 The lexer ignores Unicode-independent ASCII whitespace and line comments
-beginning with `//` outside strings. Unescaped newlines inside strings are
-illegal. The two supported escape sequences are quote (`\"`) and backslash
+beginning with `//` outside strings. LF, CRLF, and CR terminate line
+comments and each counts as one line break in diagnostics. Unescaped
+newlines inside strings are illegal. The two supported escape sequences are quote (`\"`) and backslash
 (`\\`); no variables, interpolation, environment substitution, expression
 evaluation, or arbitrary user-defined grammar rules are available.
 
@@ -84,7 +87,9 @@ Other fields and duplicate fields are errors, not silently ignored.
   `.srp`; forward slashes only, no empty, `.` or `..` components,
   drive prefixes, backslashes, colon, or control characters.
 - Type: currently the literal `application`.
-- Maximum manifest size: 4096 bytes; UTF-8 required.
+- Maximum manifest size: 4096 bytes; UTF-8 required. A single optional
+  leading UTF-8 byte order mark (BOM) is ignored for both manifest formats
+  and counts towards the raw byte limit.
 
 The resolver canonicalizes the project directory and entry path, rejects
 manifest symlinks, and rejects an entry symlink that resolves outside the
@@ -106,7 +111,7 @@ schema-v1 JSON error envelope when requested with
 | `scarp run` | Execute the project in the current directory |
 | `scarp verify DIRECTORY` | Compile and type-check project without runtime execution |
 | `scarp test [DIRECTORY]` | Execute nonrecursive `tests/*.srp` test programs  |
-| `scarp project info [--json] [DIRECTORY]` | Display read-only, validated project metadata  |
+| `scarp project info [OPTIONS] [DIRECTORY]` | Display read-only, validated project metadata  |
 | `scarp launch DIRECTORY` | Existing explicit project command, now resolves both manifests |
 | `scarp create DIRECTORY` | Development branch: same lowercase v2 scaffold as `init` |
 | `scarp run FILE.srp` | Retained single-file interpreter workflow |

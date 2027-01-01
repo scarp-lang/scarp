@@ -201,12 +201,13 @@ fn forward_cell(operation: TensorMathUnary, x: f64, span: Span) -> Result<Finite
     finite_number(value, span)
 }
 
-fn derivative(
+fn weighted_derivative(
     operation: TensorMathUnary,
     x: f64,
     forward: f64,
+    upstream: f64,
     span: Span,
-) -> Result<f64, Diagnostic> {
+) -> Result<FiniteFloat, Diagnostic> {
     let value = match operation {
         TensorMathUnary::Abs => {
             if x > 0.0 {
@@ -235,17 +236,19 @@ fn derivative(
         TensorMathUnary::Sin => x.cos(),
         TensorMathUnary::Cos => -x.sin(),
         TensorMathUnary::Atan => {
-            if x.abs() > 1.0 {
+            let value = if x.abs() > 1.0 {
+                // Weight before applying both reciprocal factors. The
+                // unweighted slope can round to zero even when the VJP
+                // is finite and nonzero. Each division shrinks magnitude.
                 let inverse = 1.0 / x;
-                let square = inverse * inverse;
-                square / (1.0 + square)
+                ((upstream / x) / x) / (1.0 + inverse * inverse)
             } else {
-                1.0 / (1.0 + x * x)
-            }
+                upstream / (1.0 + x * x)
+            };
+            return finite_number(value, span);
         }
         TensorMathUnary::Asinh => {
-            // hypot avoids x*x overflow for very large finite x.
-            1.0 / x.hypot(1.0)
+            return finite_number(upstream / x.hypot(1.0), span);
         }
         TensorMathUnary::Expm1 => x.exp(),
         TensorMathUnary::Ln1p => {
@@ -267,10 +270,11 @@ fn derivative(
             (1.0 / std::f64::consts::LN_10) / x
         }
         TensorMathUnary::Reciprocal => {
-            if x == 0.0 {
-                return Err(domain(span, "tensor reciprocal requires nonzero input"));
-            }
-            -forward / x
+            // The forward validation already proved x is nonzero and its
+            // reciprocal is representable. The two divisions move the
+            // magnitude in the same direction, avoiding artificial
+            // overflow or underflow from evaluating the slope first.
+            return finite_number((-upstream / x) / x, span);
         }
         TensorMathUnary::Swish => {
             let s = sigmoid(x);
@@ -291,14 +295,12 @@ fn derivative(
             }
         }
         TensorMathUnary::Softsign => {
-            let reciprocal = 1.0 / (1.0 + x.abs());
-            reciprocal * reciprocal
+            let denominator = 1.0 + x.abs();
+            return finite_number((upstream / denominator) / denominator, span);
         }
         TensorMathUnary::Gelu => gelu_derivative(x),
     };
-    // The caller checks the weighted result. Some finite cotangents can
-    // recover a slope that would overflow or underflow on its own.
-    Ok(value)
+    finite_number(upstream * value, span)
 }
 
 /// Apply one additional shape-preserving mathematical operation.
@@ -364,25 +366,7 @@ pub(crate) fn math_unary_backward_with_budget(
                 continue;
             }
         }
-        let local = derivative(operation, x, forward, span)?;
-        let weighted = if local.is_normal() {
-            g * local
-        } else {
-            match operation {
-                // Dividing twice in the same direction keeps the cotangent
-                // in the calculation instead of rounding the square first.
-                TensorMathUnary::Reciprocal => (-g / x) / x,
-                // At such large |x|, the normalized 1/x^2 correction
-                // to atan's denominator is below binary64 precision.
-                TensorMathUnary::Atan => (g / x) / x,
-                TensorMathUnary::Softsign => {
-                    let denominator = 1.0 + x.abs();
-                    (g / denominator) / denominator
-                }
-                _ => g * local,
-            }
-        };
-        output.push(finite_number(weighted, span)?);
+        output.push(weighted_derivative(operation, x, forward, g, span)?);
     }
     finish(output, input.shape())
 }

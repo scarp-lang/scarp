@@ -283,3 +283,47 @@ fn broadcast_and_reduction_satisfy_adjoint_identity() {
     assert_eq!(left, right);
     assert_eq!(left, tensor(&[82.0], &[]));
 }
+
+#[test]
+fn folded_axes_recover_exact_finite_cancellation_and_keep_true_overflow_an_error() {
+    let m = f64::MAX;
+    let minimum = f64::from_bits(1);
+    let input = tensor(&[m, m, -m, -m, 3.0, -m, -m, m, m, -minimum], &[2, 5]);
+    let expected = tensor(&[3.0, -minimum], &[2]);
+    assert_eq!(sum_axis(&input, 1, false, LIMITS).unwrap(), expected);
+    assert_eq!(
+        sum_to_shape(&input, &[2, 1], LIMITS).unwrap(),
+        tensor(&[3.0, -minimum], &[2, 1]),
+    );
+    let impossible = tensor(&[m, m, 1.0], &[3]);
+    assert_eq!(
+        sum_axis(&impossible, 0, false, LIMITS).unwrap_err().kind,
+        Kind::NonFiniteNumber,
+    );
+}
+
+#[test]
+fn sum_replay_uses_bounded_extra_work_and_exact_output_bytes() {
+    let m = f64::MAX;
+    let input = tensor(&[m, m, -m, -m, 1.0], &[5]);
+    let limits = |max_steps, max_vector_bytes| TensorLimits {
+        max_steps,
+        max_vector_bytes,
+    };
+    assert_eq!(
+        sum_axis(&input, 0, false, limits(1544, 8)).unwrap(),
+        tensor(&[1.0], &[])
+    );
+    assert_eq!(
+        sum_axis(&input, 0, false, limits(1543, 8))
+            .unwrap_err()
+            .kind,
+        Kind::ExecutionLimit,
+    );
+    assert_eq!(
+        sum_axis(&input, 0, false, limits(1544, 7))
+            .unwrap_err()
+            .kind,
+        Kind::VectorBudget,
+    );
+}

@@ -417,7 +417,7 @@ impl EditorCompilationCache {
             }
         }
 
-        let source_bytes = graph.sources.text.len();
+        let source_bytes = graph.sources.retained_bytes();
         let indexed = modules::linker::resolve_indexed(
             graph,
             limits.constant_limits,

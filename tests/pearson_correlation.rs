@@ -176,3 +176,80 @@ fn typed_pure_language_call_has_expected_output() {
     scarp::run(source, &mut stdout).unwrap();
     assert_eq!(stdout, b"1.0\n");
 }
+
+// Separate-pass reference: find the scale by inspecting every difference,
+// materialize centered values and calculate each moment independently.
+fn separate_moments(left: &[f64], right: &[f64]) -> f64 {
+    fn sum(values: impl Iterator<Item = f64>) -> f64 {
+        let (mut total, mut correction) = (0.0_f64, 0.0);
+        for value in values {
+            let next = total + value;
+            correction += if total.abs() >= value.abs() {
+                (total - next) + value
+            } else {
+                (value - next) + total
+            };
+            total = next;
+        }
+        total + correction
+    }
+    fn centered(data: &[f64]) -> Vec<f64> {
+        let first = data[0];
+        let factor = if data.iter().any(|&n| (n - first).is_infinite()) {
+            0.5
+        } else {
+            1.0
+        };
+        let shifted: Vec<_> = data.iter().map(|&n| n * factor - first * factor).collect();
+        let scale = shifted.iter().fold(0.0_f64, |m, n| m.max(n.abs()));
+        let points: Vec<_> = shifted.iter().map(|n| n / scale).collect();
+        let mean = sum(points.iter().map(|n| n / data.len() as f64));
+        points.into_iter().map(|n| n - mean).collect()
+    }
+    let x = centered(left);
+    let y = centered(right);
+    let xx = sum(x.iter().map(|n| n * n));
+    let yy = sum(y.iter().map(|n| n * n));
+    let xy = sum(x.iter().zip(y).map(|(a, b)| a * b));
+    (xy / (xx * yy).sqrt()).clamp(-1.0, 1.0)
+}
+
+#[test]
+fn fused_moments_keep_the_separate_pass_rounding_for_extreme_vectors() {
+    let values = [
+        -f64::MAX,
+        f64::MIN,
+        -1.0e308,
+        -1.0,
+        -f64::from_bits(1),
+        -0.0,
+        0.0,
+        f64::from_bits(1),
+        1.0,
+        1.0e308,
+        f64::from_bits(f64::MAX.to_bits() - 1),
+        f64::MAX,
+    ];
+    let mut state = 0x4455_a711_4417_a4aa_u64;
+    let mut next = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((state >> 32) as usize) % values.len()
+    };
+    for len in [2, 3, 7, 16, 31, 65, 257] {
+        for _ in 0..117 {
+            let mut pair = || {
+                let mut data: Vec<_> = (0..len - 1).map(|_| values[next()]).collect();
+                let different = values.iter().copied().find(|&v| v != data[0]).unwrap();
+                data.push(different);
+                data
+            };
+            let left = pair();
+            let right = pair();
+            assert_eq!(
+                pearson(&left, &right).to_bits(),
+                separate_moments(&left, &right).to_bits(),
+                "left={left:?}, right={right:?}"
+            );
+        }
+    }
+}

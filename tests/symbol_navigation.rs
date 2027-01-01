@@ -694,3 +694,125 @@ fn indexed_embedding_retains_custom_constant_and_type_limits() {
     .unwrap_err();
     assert_eq!(error.diagnostic.kind, D::TypeComplexity);
 }
+
+#[test]
+fn per_symbol_reference_queries_match_exact_published_order_across_module_graph() {
+    let p = compile(&[
+        ("main.srp","import \"a.srp\" as a; import \"b.srp\" as b; var target=1; target+=a.f(k: b.value); print(b.f(k: a.value),target);"),
+        ("a.srp","import \"shared.srp\" as s; pub bind value=s.base; pub pure funcra f(k: integer)->integer{ return k+value; }"),
+        ("b.srp","import \"shared.srp\" as s; pub bind value=s.base+1; pub pure funcra f(k: integer)->integer{ return k+value; }"),
+        ("shared.srp","pub bind base=2; bind no_reference=8;"),
+    ]);
+    let index = p.index();
+    for symbol in index.symbols() {
+        let expected = index
+            .references()
+            .iter()
+            .filter(|reference| reference.target == symbol.id)
+            .collect::<Vec<_>>();
+        let located = index.find_references(symbol.id).collect::<Vec<_>>();
+        assert_eq!(located, expected, "{:?} {}", symbol.kind, symbol.name);
+        assert!(located
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| std::ptr::eq(*a, b)));
+    }
+    for kind in [
+        R::Import,
+        R::Namespace,
+        R::ArgumentLabel,
+        R::Call,
+        R::Read,
+        R::ReadWrite,
+    ] {
+        assert!(index.references().iter().any(|r| r.kind == kind));
+    }
+    let small = compile(&[("main.srp", "print(1);")]);
+    let outside = index.symbols().last().unwrap().id;
+    assert!(small.index().symbol(outside).is_none());
+    assert!(small.index().find_references(outside).next().is_none());
+}
+
+#[test]
+fn sparse_reference_path_preserves_zero_buckets_and_work_limits() {
+    let mut text = (0..150)
+        .map(|i| format!("bind unused_{i}=1;"))
+        .collect::<String>();
+    text.push_str("bind used=4; print(used,used);");
+    let p = compile(&[("main.srp", &text)]);
+    let index = p.index();
+    assert!(index.symbols().len() > index.references().len() * 4);
+    let symbol = index
+        .symbols()
+        .iter()
+        .find(|symbol| symbol.name.as_ref() == "used")
+        .unwrap();
+    assert_eq!(index.find_references(symbol.id).count(), 2);
+    assert_eq!(
+        index
+            .find_references(
+                index
+                    .symbols()
+                    .iter()
+                    .find(|symbol| symbol.name.as_ref() == "unused_149")
+                    .unwrap()
+                    .id
+            )
+            .count(),
+        0
+    );
+    let mut loader = MemorySourceLoader::new();
+    loader.insert("main.srp", &text).unwrap();
+    let quota = IndexLimits {
+        max_references: 1,
+        ..IndexLimits::default()
+    };
+    assert_eq!(
+        modules::compile_indexed_with_loader("main.srp", &loader, ModuleLimits::default(), quota)
+            .unwrap_err()
+            .diagnostic
+            .kind,
+        D::SymbolIndexLimit
+    );
+}
+
+#[test]
+fn large_module_positions_agree_with_source_map_and_independent_scalar_rules() {
+    let main = format!(
+        "\u{feff}// {}\r\nimport \"lib.srp\" as a;\n// {}\r\nprint(a.f(value: a.n));\n",
+        "x".repeat(9_113),
+        "😀λé".repeat(1_901)
+    );
+    let lib = format!("// {}\r\n pub bind n=3;\r\n// {}\n pub pure funcra f(value: integer)->integer{{return value+n;}}",
+                      "z".repeat(17_013),"界😀क".repeat(2_005));
+    let compiled = compile(&[("main.srp", &main), ("lib.srp", &lib)]);
+    let index = compiled.index();
+    let locations = index
+        .symbols()
+        .iter()
+        .filter_map(|d| d.location)
+        .chain(index.references().iter().map(|r| r.location));
+    for site in locations {
+        let source = [&main, &lib][site.source];
+        let base = index.sources().files()[site.source].range().start;
+        assert_eq!(
+            (site.start, site.end),
+            (
+                scarp::diagnostics::location(source, site.span.start),
+                scarp::diagnostics::location(source, site.span.end),
+            )
+        );
+        assert_eq!(
+            index.sources().locate_span(scarp::diagnostics::Span::new(
+                site.span.start + base,
+                site.span.end + base
+            )),
+            Some(site)
+        );
+    }
+    let mut bytes = Vec::new();
+    index.write_references_json(&mut bytes).unwrap();
+    assert!(String::from_utf8(bytes)
+        .unwrap()
+        .contains("\"argument_label\""));
+}

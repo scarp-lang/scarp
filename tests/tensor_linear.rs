@@ -83,6 +83,30 @@ fn solve_multiple_rhs_columns_in_one_factorization() {
 }
 
 #[test]
+fn solve_back_substitution_cancels_overflowing_products() {
+    let large = 1.0e308;
+    for sign in [1.0, -1.0] {
+        let a = t(&[large, sign * large, 0.0, 1.0], &[2, 2]);
+        // Each trailing product is +/- 2e308, but subtracting it from
+        // the first RHS entry leaves a finite residual before division.
+        let b = t(&[sign * large, -sign * large, 2.0, -2.0], &[2, 2]);
+        let expected = t(&[-sign, sign, 2.0, -2.0], &[2, 2]);
+        assert_eq!(matrix_solve(&a, &b, LIMITS).unwrap(), expected);
+    }
+}
+
+#[test]
+fn solve_back_substitution_rejects_an_unrepresentable_residual() {
+    let large = 1.0e308;
+    let a = t(&[1.0, large, 0.0, 1.0], &[2, 2]);
+    let b = t(&[-large, 2.0], &[2]);
+    assert_eq!(
+        matrix_solve(&a, &b, LIMITS).unwrap_err().kind,
+        Kind::NonFiniteNumber
+    );
+}
+
+#[test]
 fn singular_matrix_is_rejected() {
     let a = t(&[1.0, 2.0, 2.0, 4.0], &[2, 2]);
     let b = t(&[1.0, 2.0], &[2]);
@@ -144,6 +168,41 @@ fn empty_inverse_preserves_zero_by_zero_shape() {
     assert_eq!(
         matrix_inverse(&t(&[], &[0, 0]), LIMITS).unwrap(),
         t(&[], &[0, 0])
+    );
+}
+
+#[test]
+fn solve_backward_recovers_cancellation_across_rhs_columns() {
+    let large = f64::MAX;
+    let identity = t(&[1.0], &[1, 1]);
+    let rhs = t(&[large, -large, 1.0], &[1, 3]);
+    let upstream = t(&[2.0, 2.0, 1.0], &[1, 3]);
+    let (matrix_gradient, rhs_gradient) =
+        matrix_solve_backward(&identity, &rhs, &upstream, LIMITS).unwrap();
+    assert_eq!(matrix_gradient, t(&[-1.0], &[1, 1]));
+    assert_eq!(rhs_gradient, upstream);
+}
+
+#[test]
+fn solve_backward_recovers_overflow_of_a_partial_sum_only() {
+    let large = f64::MAX;
+    let identity = t(&[1.0], &[1, 1]);
+    let rhs = t(&[large, large, -large], &[1, 3]);
+    let upstream = t(&[1.0, 1.0, 1.0], &[1, 3]);
+    let (matrix_gradient, _) = matrix_solve_backward(&identity, &rhs, &upstream, LIMITS).unwrap();
+    assert_eq!(matrix_gradient, t(&[-large], &[1, 1]));
+}
+
+#[test]
+fn solve_backward_exact_replay_still_rejects_final_overflow() {
+    let identity = t(&[1.0], &[1, 1]);
+    let rhs = t(&[f64::MAX], &[1]);
+    let upstream = t(&[2.0], &[1]);
+    assert_eq!(
+        matrix_solve_backward(&identity, &rhs, &upstream, LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber,
     );
 }
 
@@ -324,5 +383,74 @@ fn resource_limits_cover_scratch_and_final_output() {
         .unwrap_err()
         .kind,
         Kind::VectorBudget
+    );
+}
+
+fn diagonal_matrix(diagonal: &[f64]) -> NumericTensor {
+    let n = diagonal.len();
+    let mut cells = vec![0.0; n * n];
+    for (index, value) in diagonal.iter().enumerate() {
+        cells[index * n + index] = *value;
+    }
+    t(&cells, &[n, n])
+}
+
+#[test]
+fn determinant_retains_finite_output_after_overflowing_or_underflowing_prefixes() {
+    let high = 2.0_f64.powi(800);
+    let low = 2.0_f64.powi(-800);
+    for order in [
+        [high, high, low, low],
+        [low, low, high, high],
+        [high, low, high, low],
+        [low, high, low, high],
+    ] {
+        assert_eq!(
+            matrix_determinant(&diagonal_matrix(&order), LIMITS).unwrap(),
+            1.0
+        );
+        let mut negative = order;
+        negative[0] = -negative[0];
+        assert_eq!(
+            matrix_determinant(&diagonal_matrix(&negative), LIMITS).unwrap(),
+            -1.0
+        );
+    }
+}
+
+#[test]
+fn determinant_rounds_the_final_subnormal_and_preserves_a_genuine_zero() {
+    let minimum = f64::from_bits(1);
+    let a = 2.0_f64.powi(800);
+    let b = 2.0_f64.powi(-800);
+    for (diagonal, expected) in [
+        ([a, a, b, b, minimum, 1.0], minimum),
+        ([a, a, b, b, minimum, 0.5], 0.0),
+        ([a, a, b, b, minimum, 0.75], minimum),
+        ([a, a, b, b, minimum, 1.5], f64::from_bits(2)),
+        ([a, a, b, b, -minimum, 1.5], -f64::from_bits(2)),
+        ([a, a, 0.0, b, b, minimum], 0.0),
+    ] {
+        let actual = matrix_determinant(&diagonal_matrix(&diagonal), LIMITS).unwrap();
+        assert_eq!(actual.to_bits(), expected.to_bits());
+    }
+}
+
+#[test]
+fn determinant_tracks_swap_sign_and_still_rejects_true_final_overflow() {
+    let large = 2.0_f64.powi(800);
+    let small = 2.0_f64.powi(-800);
+    let a = t(
+        &[
+            0.0, large, 0.0, 0.0, large, 0.0, 0.0, 0.0, 0.0, 0.0, small, 0.0, 0.0, 0.0, 0.0, small,
+        ],
+        &[4, 4],
+    );
+    assert_eq!(matrix_determinant(&a, LIMITS).unwrap(), -1.0);
+    assert_eq!(
+        matrix_determinant(&diagonal_matrix(&[1.0, 1.0, f64::MAX, 2.0]), LIMITS)
+            .unwrap_err()
+            .kind,
+        Kind::NonFiniteNumber,
     );
 }
