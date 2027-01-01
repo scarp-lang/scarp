@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.0.10-alpha.1 - prerelease candidate, 2027-01-01
+
+- Advance the compiler to the `0.0.10-alpha.1` development series, superseding
+  the unpublished `0.0.9-alpha.6` candidate while carrying forward paired
+  compiler measurement reporting, runtime buffer reuse, gradient and optimizer
+  scheduling, bounded native integer reductions, syntax diagnostic recovery,
+  contextual generic inference, incremental compiler sessions, and scale-safe
+  tensor operations ([#565](https://github.com/scarp-lang/scarp/pull/565)–[#574](https://github.com/scarp-lang/scarp/pull/574), [#454](https://github.com/scarp-lang/scarp/pull/454)).
+- Remove strict Clippy unused-import failures in `src/scalar_ir.rs` and
+  reconcile post-merge generic inference, module tooling, and native x86-64
+  object regression tests.
+
+See [source notes](docs/releases/v0.0.10-alpha.1.md) for examples and limits.
+
 ## 0.0.9-alpha.6 - prerelease candidate, 2027-01-01
 
 - Extend source training gradients and optimizer scheduling ([#567](https://github.com/scarp-lang/scarp/pull/567)).

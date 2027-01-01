@@ -19,13 +19,14 @@ HISTORICAL_ALPHA2 = "0.0.6-alpha.2"
 HISTORICAL_ALPHA1 = "0.0.6-alpha.1"
 HISTORICAL_ALPHA4 = "0.0.5-alpha.4"
 HISTORICAL_ALPHA5 = "0.0.5-alpha.5"
-PACKAGE_VERSION = "0.0.9-alpha.6"
+PACKAGE_VERSION = "0.0.10-alpha.1"
 PREVIOUS_PACKAGE_VERSION = "0.0.9-alpha.5"
 RETIRED_REQUEST_VERSION = "0.0.8-alpha.6"
 # Known exact retired control request; an arbitrary wrong-version request is
 # still rejected. Normalize only platform line endings on the local checkout.
 PREVIOUS_REQUEST_SHA256 = "7195ea9b20029fc3b53ae3f9a2c11efe53bcf3e8b64d743ac6c4fb2c288aba3d"
 IMMUTABLE_PUBLICATION_NOTES = {
+    "0.0.9-alpha.5": "18bae7e1a2f1bb6e7fb28cb00d49d91499b2b697354eeeb2ae3c60f978487036",
     "0.0.9-alpha.4": "eeef057e1250ad73e3f33bd03886e01fe5c12196437de4435e04992cb62b53d5",
     "0.0.9-alpha.3": "d8b67b0025e1c728f60e5a39357bdbb797ed23b17a48f4e629152d26443c86bd",
     "0.0.9-alpha.2": "2b19d2c23dbe8884944b9210a10692abca7a1912c23e140bb0851fa48db6dd68",
