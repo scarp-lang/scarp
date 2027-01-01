@@ -6,8 +6,8 @@
 
 use super::{
     optimizer::{
-        AdagradConfig, AdagradState, AdamConfig, AdamState, LionConfig, LionState, MomentumConfig,
-        MomentumState, RmsPropConfig, RmsPropState,
+        AdagradConfig, AdagradState, AdamConfig, AdamState, AdamaxState, LionConfig, LionState,
+        MomentumConfig, MomentumState, RmsPropConfig, RmsPropState,
     },
     source_tensor::{self, tensor_shape},
     training,
@@ -27,6 +27,8 @@ pub(crate) enum TensorOptimizer {
     AdamInitial,
     Adam,
     AdamW,
+    AdamaxInitial,
+    Adamax,
     MomentumInitial,
     Momentum,
     AdagradInitial,
@@ -35,6 +37,7 @@ pub(crate) enum TensorOptimizer {
     RmsProp,
     LionInitial,
     Lion,
+    Schedule(SourceSchedule),
 }
 
 impl TensorOptimizer {
@@ -44,6 +47,8 @@ impl TensorOptimizer {
             "tensor_adam_init" => Self::AdamInitial,
             "tensor_adam" => Self::Adam,
             "tensor_adamw" => Self::AdamW,
+            "tensor_adamax_init" => Self::AdamaxInitial,
+            "tensor_adamax" => Self::Adamax,
             "tensor_momentum_init" => Self::MomentumInitial,
             "tensor_momentum" => Self::Momentum,
             "tensor_adagrad_init" => Self::AdagradInitial,
@@ -52,7 +57,7 @@ impl TensorOptimizer {
             "tensor_rmsprop" => Self::RmsProp,
             "tensor_lion_init" => Self::LionInitial,
             "tensor_lion" => Self::Lion,
-            _ => return None,
+            _ => return SourceSchedule::named(name).map(Self::Schedule),
         })
     }
 
@@ -62,6 +67,8 @@ impl TensorOptimizer {
             Self::AdamInitial => "tensor_adam_init",
             Self::Adam => "tensor_adam",
             Self::AdamW => "tensor_adamw",
+            Self::AdamaxInitial => "tensor_adamax_init",
+            Self::Adamax => "tensor_adamax",
             Self::MomentumInitial => "tensor_momentum_init",
             Self::Momentum => "tensor_momentum",
             Self::AdagradInitial => "tensor_adagrad_init",
@@ -70,14 +77,15 @@ impl TensorOptimizer {
             Self::RmsProp => "tensor_rmsprop",
             Self::LionInitial => "tensor_lion_init",
             Self::Lion => "tensor_lion",
+            Self::Schedule(schedule) => schedule.name(),
         }
     }
 
     fn arity(self) -> usize {
         match self {
             Self::Sgd => 3,
-            Self::AdamInitial => 4,
-            Self::Adam => 4,
+            Self::AdamInitial | Self::AdamaxInitial => 4,
+            Self::Adam | Self::Adamax => 4,
             Self::AdamW => 5,
             Self::MomentumInitial => 4,
             Self::Momentum => 4,
@@ -87,6 +95,7 @@ impl TensorOptimizer {
             Self::RmsProp => 4,
             Self::LionInitial => 3,
             Self::Lion => 4,
+            Self::Schedule(schedule) => schedule.types().len(),
         }
     }
 
@@ -107,6 +116,12 @@ impl TensorOptimizer {
         }
         let kind = |position: usize| &types[arguments[position].expression];
         let at = |position: usize| syntax.nodes()[arguments[position].expression].span;
+        if let Self::Schedule(schedule) = self {
+            for (position, expected) in schedule.types().iter().enumerate() {
+                crate::resolver::require_type(kind(position), *expected, at(position))?;
+            }
+            return Ok(ValueType::Float.into());
+        }
         let weights = kind(0);
         tensor_shape(weights, at(0))?;
         match self {
@@ -115,13 +130,13 @@ impl TensorOptimizer {
                 require_float(kind(2), at(2))?;
                 Ok(weights.clone())
             }
-            Self::AdamInitial => {
+            Self::AdamInitial | Self::AdamaxInitial => {
                 require_float(kind(1), at(1))?;
                 require_float(kind(2), at(2))?;
                 require_float(kind(3), at(3))?;
                 Ok(adam_state_type(weights))
             }
-            Self::Adam | Self::AdamW => {
+            Self::Adam | Self::AdamW | Self::Adamax => {
                 crate::resolver::require_type(kind(1), weights, at(1))?;
                 crate::resolver::require_type(kind(2), adam_state_type(weights), at(2))?;
                 require_float(kind(3), at(3))?;
@@ -174,6 +189,7 @@ impl TensorOptimizer {
                 require_float(kind(3), at(3))?;
                 update_type(weights, lion_state_type(weights))
             }
+            Self::Schedule(_) => unreachable!("handled scalar schedule type"),
         }
     }
 
@@ -192,6 +208,9 @@ impl TensorOptimizer {
     }
 
     fn run(self, args: &[Value], budget: &mut Budget, span: Span) -> Result<Value, Diagnostic> {
+        if let Self::Schedule(schedule) = self {
+            return schedule.evaluate(args, budget, span);
+        }
         let weights = args[0].as_tensor().expect("typed optimizer weights");
         let shape = weights.shape();
         let wrap = |vector: NumericVector| {
@@ -233,6 +252,24 @@ impl TensorOptimizer {
                 let update =
                     state.adamw_with_budget(weights.as_vector(), &gradient, rate, decay, budget)?;
                 let state = encode_adam_state(&update.state, wrap, budget, span)?;
+                make_tuple([wrap(update.weights), state], budget, span)
+            }
+            Self::AdamaxInitial => {
+                let config = AdamConfig {
+                    beta1: args[1].require_float(span)?,
+                    beta2: args[2].require_float(span)?,
+                    epsilon: args[3].require_float(span)?,
+                };
+                let state = AdamaxState::new_with_budget(weights.len(), config, budget)?;
+                encode_adamax_state(&state, wrap, budget, span)
+            }
+            Self::Adamax => {
+                let gradient = tensor_vector(&args[1]);
+                let state = decode_adamax_state(&args[2], budget, span)?;
+                let rate = args[3].require_float(span)?;
+                let update =
+                    state.step_with_budget(weights.as_vector(), &gradient, rate, budget)?;
+                let state = encode_adamax_state(&update.state, wrap, budget, span)?;
                 make_tuple([wrap(update.weights), state], budget, span)
             }
             Self::MomentumInitial => {
@@ -303,6 +340,7 @@ impl TensorOptimizer {
                 let state = encode_lion_state(&update.state, wrap, budget, span)?;
                 make_tuple([wrap(update.weights), state], budget, span)
             }
+            Self::Schedule(_) => unreachable!("handled scalar schedule evaluation"),
         }
     }
 }
@@ -413,6 +451,24 @@ fn decode_adam_state(
     )
 }
 
+fn decode_adamax_state(
+    value: &Value,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<AdamaxState, Diagnostic> {
+    let state = tuple_elements(value);
+    AdamaxState::restore_with_budget(
+        AdamConfig {
+            beta1: state[3].require_float(span)?,
+            beta2: state[4].require_float(span)?,
+            epsilon: state[5].require_float(span)?,
+        },
+        checked_source_step(&state[2], span, "Adamax")?,
+        tensor_vector(&state[0]),
+        tensor_vector(&state[1]),
+        budget,
+    )
+}
 fn decode_momentum_state(
     value: &Value,
     budget: &mut Budget,
@@ -501,6 +557,26 @@ fn encode_adam_state(
     )
 }
 
+fn encode_adamax_state(
+    state: &AdamaxState,
+    wrap: impl Fn(NumericVector) -> Value,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Value, Diagnostic> {
+    let config = state.config();
+    make_tuple(
+        [
+            wrap(state.momentum().clone()),
+            wrap(state.infinity_norm().clone()),
+            source_step(state.step_count()),
+            source_float(config.beta1, span)?,
+            source_float(config.beta2, span)?,
+            source_float(config.epsilon, span)?,
+        ],
+        budget,
+        span,
+    )
+}
 fn encode_momentum_state(
     state: &MomentumState,
     wrap: impl Fn(NumericVector) -> Value,
@@ -582,4 +658,135 @@ fn source_float(value: f64, span: Span) -> Result<Value, Diagnostic> {
 
 fn source_step(step: u64) -> Value {
     Value::Integer(i64::try_from(step).expect("source optimizer step was bounded"))
+}
+
+// Schedules are scalar training operations; host implementation already
+// validates parameters and prepays actual work. The explicit step argument
+// also makes training from a saved optimizer checkpoint deterministic.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SourceSchedule {
+    Constant,
+    LinearWarmup,
+    Exponential,
+    InverseTime,
+    StepDecay,
+    Cosine,
+    Polynomial,
+    CosineRestarts,
+    WarmupCosine,
+}
+
+impl SourceSchedule {
+    fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "lr_constant" => Self::Constant,
+            "lr_linear_warmup" => Self::LinearWarmup,
+            "lr_exponential" => Self::Exponential,
+            "lr_inverse_time" => Self::InverseTime,
+            "lr_step_decay" => Self::StepDecay,
+            "lr_cosine" => Self::Cosine,
+            "lr_polynomial" => Self::Polynomial,
+            "lr_cosine_restarts" => Self::CosineRestarts,
+            "lr_warmup_cosine" => Self::WarmupCosine,
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Constant => "lr_constant",
+            Self::LinearWarmup => "lr_linear_warmup",
+            Self::Exponential => "lr_exponential",
+            Self::InverseTime => "lr_inverse_time",
+            Self::StepDecay => "lr_step_decay",
+            Self::Cosine => "lr_cosine",
+            Self::Polynomial => "lr_polynomial",
+            Self::CosineRestarts => "lr_cosine_restarts",
+            Self::WarmupCosine => "lr_warmup_cosine",
+        }
+    }
+
+    fn types(self) -> &'static [ValueType] {
+        use ValueType::{Float as F, Integer as I};
+        match self {
+            Self::Constant => &[F, I],
+            Self::Exponential | Self::InverseTime => &[F, F, I],
+            Self::LinearWarmup | Self::StepDecay | Self::Cosine => &[F, F, I, I],
+            Self::Polynomial => &[F, F, I, F, I],
+            Self::CosineRestarts => &[F, F, I, I, I],
+            Self::WarmupCosine => &[F, F, F, I, I, I],
+        }
+    }
+
+    fn evaluate(
+        self,
+        args: &[Value],
+        budget: &mut Budget,
+        span: Span,
+    ) -> Result<Value, Diagnostic> {
+        use super::optimizer::schedule::LearningRateSchedule as Schedule;
+        let float = |i: usize| args[i].require_float(span);
+        let integer = |i: usize| {
+            u64::try_from(args[i].require_integer(span)?).map_err(|_| {
+                Diagnostic::new(
+                    DiagnosticKind::NumericDomain,
+                    span,
+                    "learning-rate schedule integers must be nonnegative",
+                )
+            })
+        };
+        let step = integer(args.len() - 1)?;
+        let schedule = match self {
+            Self::Constant => Schedule::Constant { rate: float(0)? },
+            Self::LinearWarmup => Schedule::LinearWarmup {
+                start: float(0)?,
+                end: float(1)?,
+                steps: integer(2)?,
+            },
+            Self::Exponential => Schedule::Exponential {
+                initial: float(0)?,
+                gamma: float(1)?,
+            },
+            Self::InverseTime => Schedule::InverseTime {
+                initial: float(0)?,
+                decay: float(1)?,
+            },
+            Self::StepDecay => Schedule::StepDecay {
+                initial: float(0)?,
+                gamma: float(1)?,
+                interval: integer(2)?,
+            },
+            Self::Cosine => Schedule::Cosine {
+                initial: float(0)?,
+                minimum: float(1)?,
+                steps: integer(2)?,
+            },
+            Self::Polynomial => Schedule::Polynomial {
+                initial: float(0)?,
+                end: float(1)?,
+                steps: integer(2)?,
+                power: float(3)?,
+            },
+            Self::CosineRestarts => Schedule::CosineRestarts {
+                initial: float(0)?,
+                minimum: float(1)?,
+                first_period: integer(2)?,
+                multiplier: u32::try_from(integer(3)?).map_err(|_| {
+                    Diagnostic::new(
+                        DiagnosticKind::NumericDomain,
+                        span,
+                        "cosine restart multiplier exceeds unsigned 32-bit range",
+                    )
+                })?,
+            },
+            Self::WarmupCosine => Schedule::WarmupCosine {
+                start: float(0)?,
+                peak: float(1)?,
+                minimum: float(2)?,
+                warmup_steps: integer(3)?,
+                total_steps: integer(4)?,
+            },
+        };
+        source_float(schedule.at_with_budget(step, budget)?, span)
+    }
 }

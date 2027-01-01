@@ -232,7 +232,7 @@ impl LearningRateSchedule {
                 if initial == 0.0 || gamma == 0.0 && step != 0 {
                     return Ok(0.0);
                 }
-                rate(initial * gamma.powf(step as f64))
+                exponential_rate(initial, gamma, step)
             }
             Self::InverseTime { initial, decay } => {
                 if initial == 0.0 {
@@ -240,7 +240,8 @@ impl LearningRateSchedule {
                 }
                 let scaled = decay * step as f64;
                 if scaled.is_infinite() {
-                    return Ok(0.0);
+                    // The product can overflow even though the rate remains representable.
+                    return rate((initial / decay) / (step as f64 + 1.0 / decay));
                 }
                 rate(initial / (1.0 + scaled))
             }
@@ -253,7 +254,7 @@ impl LearningRateSchedule {
                 if initial == 0.0 || gamma == 0.0 && exponent != 0 {
                     return Ok(0.0);
                 }
-                rate(initial * gamma.powf(exponent as f64))
+                exponential_rate(initial, gamma, exponent)
             }
             Self::Cosine {
                 initial,
@@ -300,6 +301,15 @@ impl LearningRateSchedule {
     }
 }
 
+fn exponential_rate(initial: f64, gamma: f64, step: u64) -> Result<f64, Diagnostic> {
+    let factor = gamma.powf(step as f64);
+    // The factor can underflow long before the scaled rate itself does.
+    if factor < f64::MIN_POSITIVE && initial > 1.0 {
+        rate((initial.ln() + (step as f64) * gamma.ln()).exp())
+    } else {
+        rate(initial * factor)
+    }
+}
 fn validate_range(initial: f64, minimum: f64, name: &str) -> Result<(), Diagnostic> {
     nonnegative(
         initial,
