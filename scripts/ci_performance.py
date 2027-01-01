@@ -2,6 +2,9 @@
 
 import argparse
 from dataclasses import dataclass
+import hashlib
+import json
+import math
 from pathlib import Path
 import statistics
 import subprocess
@@ -58,6 +61,21 @@ pure funcra main() -> integer {
     return preamble + declarations + f"    return {expression} - {expected};\n}}\n"
 
 
+def edit_workload():
+    """An aliased list and a chain of temporary map + list edits."""
+    source = """bind base = [list: 8, 2, 4, 6];
+var total = 0;
+repeat 128 as i {
+    bind items = list_reverse(list_push(list_remove(base, 1), i));
+    bind pairs = map_remove(map_set([map: 0: 7, 2: 1], 1, items[0]), 2);
+    total += map_get_or(pairs, 1, -1) + items[2] + base[1];
+}
+print(total);
+"""
+    expected = sum(i + 4 + 2 for i in range(128))
+    return Workload("snapshot-exec", source, "exec", f"{expected}\n".encode())
+
+
 def workloads():
     scalar = scalar_workload()
     collection = collection_workload()
@@ -66,6 +84,7 @@ def workloads():
         Workload("scalar-exec", scalar, "exec", b"130816\n"),
         Workload("collection-check", collection, "check", b""),
         Workload("collection-exec", collection, "exec", b"128\n"),
+        edit_workload(),
         Workload("native-strided-emit", native_workload(), "native-exe", None, True),
     )
 
@@ -159,13 +178,68 @@ def regression(before, after, ratio, floor):
     return after > before * ratio and after - before > floor
 
 
+def binary_id(path):
+    with path.open("rb") as handle:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def comparison(workload, before, after):
+    """Record the exact decision made by the gate, without rounding medians."""
+    if any(not math.isfinite(value) or value <= 0 for value in (*before, *after)):
+        raise ValueError(f"invalid timing or RSS for {workload.name}")
+    metrics = {}
+    for index, (key, floor) in enumerate((("seconds", 0.020), ("rss_kib", 8192))):
+        left, right = before[index], after[index]
+        metrics[key] = {
+            "baseline": left,
+            "candidate": right,
+            "ratio": right / left,
+            "delta": right - left,
+            "regression": regression(left, right, 1.5, floor),
+        }
+    return {
+        "name": workload.name,
+        "command": workload.command,
+        "source_sha256": hashlib.sha256(workload.source.encode("utf-8")).hexdigest(),
+        "metrics": metrics,
+    }
+
+
+def write_report(target, identities, results, failures):
+    # A missing trial or failed correctness check must never look like a pass.
+    names = [item["name"] for item in results]
+    if names != [w.name for w in workloads()]:
+        raise ValueError("incomplete or reordered performance report")
+    payload = {
+        "format": "scarp-paired-performance-v1",
+        "binary_sha256": dict(zip(("baseline", "candidate"), identities)),
+        "statistic": "median",
+        "warmup_pairs": 1,
+        "measured_pairs": 9,
+        "thresholds": {"ratio": 1.5, "seconds": 0.020, "rss_kib": 8192},
+        "workloads": results,
+        "failures": list(failures),
+    }
+    with target.open("x", encoding="utf-8", newline="\n") as stream:
+        json.dump(payload, stream, allow_nan=False, indent=2, sort_keys=True)
+        stream.write("\n")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
+    parser.add_argument("--report", type=Path, help="Write a new JSON report of all paired medians")
     args = parser.parse_args()
+    if args.report is not None and args.report.exists():
+        parser.error("report already exists; choose a new path")
     binaries = [args.baseline.resolve(), args.candidate.resolve()]
     failures = []
+    results = []
+    identities = [binary_id(path) for path in binaries] if args.report else []
     with tempfile.TemporaryDirectory(prefix="scarp-perf-") as temp:
         root = Path(temp)
         for workload in workloads():
@@ -176,10 +250,16 @@ def main():
                   f"head={after[0]:.6f}s/{after[1]} KiB")
             # Conservative gates on shared runners: 50% plus an absolute
             # 20ms / 8MiB change. Not a microbenchmark speed claim.
-            if regression(before[0], after[0], 1.5, 0.020):
+            result = comparison(workload, before, after)
+            results.append(result)
+            if result["metrics"]["seconds"]["regression"]:
                 failures.append(f"{workload.name}: elapsed time regression")
-            if regression(before[1], after[1], 1.5, 8192):
+            if result["metrics"]["rss_kib"]["regression"]:
                 failures.append(f"{workload.name}: peak RSS regression")
+    if args.report:
+        if identities != [binary_id(path) for path in binaries]:
+            raise RuntimeError("compiler binary changed during measurement")
+        write_report(args.report, identities, results, failures)
     if failures:
         raise SystemExit("\n".join(failures))
 
