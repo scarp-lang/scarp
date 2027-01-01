@@ -222,7 +222,7 @@ pub(crate) fn clip_norm_axis_with_budget(
             "tensor norm clipping axis is outside the input rank",
         ));
     }
-    if input.len() == 0 {
+    if input.is_empty() {
         return Ok(input.clone());
     }
     let extent = input.shape()[axis];

@@ -89,7 +89,7 @@ pub(crate) fn difference_axis_backward_with_budget(
             "tensor difference backward requires the exact forward output shape",
         ));
     }
-    if input.len() == 0 {
+    if input.is_empty() {
         return finish(Vec::new(), input.shape());
     }
     charge(budget, input.len(), 4)?;
@@ -257,7 +257,7 @@ pub(crate) fn moving_mean_axis_backward_with_budget(
             "tensor moving mean backward requires the exact forward output shape",
         ));
     }
-    if input.len() == 0 {
+    if input.is_empty() {
         return finish(Vec::new(), input.shape());
     }
     let output_extent = destination[axis];
