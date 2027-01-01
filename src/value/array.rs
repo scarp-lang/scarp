@@ -82,6 +82,14 @@ impl ArrayValue {
         }))
     }
 
+    /// Transfer an unaliased buffer to the evaluator. On failure return the
+    /// original snapshot intact, including all cached accounting metadata.
+    pub(crate) fn into_buffer(self) -> Result<Vec<Value>, Self> {
+        Arc::try_unwrap(self.0)
+            .map(|storage| storage.elements)
+            .map_err(Self)
+    }
+
     pub(crate) fn allocation_bytes(element: &SourceType, length: usize) -> Option<usize> {
         element
             .node_count()

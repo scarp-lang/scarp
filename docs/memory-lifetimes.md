@@ -44,6 +44,35 @@ retain their own references to shared backing storage. Retiring a source slot
 does not change those values. Shared storage is released when its final holder
 is dropped. A small window can retain a much larger original buffer.
 
+## Temporary collection snapshots
+
+Fixed-array set, swap and reverse; dynamic-list push, set, remove, reverse
+and swap; and ordered-map set and remove preserve value semantics. The
+interpreter may transfer a temporary's backing buffer into the next
+snapshot when it owns the last strong reference. For example, the inner
+result of `list_reverse(list_push(xs, x))` can supply its buffer to the
+reverse. This does not make the list stored in `xs` mutable.
+
+All arguments are evaluated before an edit. Bounds, result size, work
+charges and the cumulative allocation quota are checked before reusing
+storage. The quota measures logical snapshot construction, **not** the
+number of allocator calls. A chain of unaliased updates can still hit
+the allocation limit. Removing an absent map key remains a no-op.
+
+When an alias is live, the interpreter builds a separate result, cloning
+only the retained entries for replacements and removals. When a buffer
+is transferred, repeated removals compact it once capacity exceeds twice
+the new length. Empty results release the element allocation. Every
+result recomputes recursive work, capture and UTF-8 accounting, including
+for nested values. These operations still require linear time in the
+collection length; no general last-use or constant-time update is implied.
+
+Run `cargo test --test collection_snapshot_reuse` for observable alias
+and resource-limit checks, and `cargo test --lib evaluator::snapshot`
+for ownership and copying invariants. The runtime benchmark contains
+array-temporary, shared-list and ordered-map edit workloads with separate
+compile, validation and execution measurements.
+
 ## Last-use retirement
 
 The resolver computes which heap-backed bindings can still be read at each

@@ -1,5 +1,8 @@
 //! Primitive evaluation with checked integers and finite binary64 arithmetic.
 
+mod snapshot;
+use snapshot::Edit;
+
 use crate::{
     ast::{BinaryOperator, Expression, ExpressionKind, LogicalOperator},
     diagnostics::{Diagnostic, DiagnosticKind, Span},
@@ -933,20 +936,16 @@ impl Workspace {
                                     })
                             };
                             let first = check_index(1)?;
-                            if operation == ArrayIntrinsic::Swap {
-                                let second = check_index(2)?;
-                                snapshot_array(array, budget, span, |items| {
-                                    items.swap(first, second);
-                                })?
+                            let edit = if operation == ArrayIntrinsic::Swap {
+                                Edit::Swap(first, check_index(2)?)
                             } else {
-                                snapshot_array(array, budget, span, |items| {
-                                    items[first] = values[start + 2].clone();
-                                })?
-                            }
+                                Edit::Replace(first, take_argument(&mut values[start + 2]))
+                            };
+                            snapshot_array(&mut values[start], budget, span, edit)?
                         }
-                        ArrayIntrinsic::Reverse => snapshot_array(array, budget, span, |items| {
-                            items.reverse();
-                        })?,
+                        ArrayIntrinsic::Reverse => {
+                            snapshot_array(&mut values[start], budget, span, Edit::Reverse)?
+                        }
                     };
                     values.truncate(start);
                     values.push(result);
@@ -1044,46 +1043,42 @@ impl Workspace {
                                 )
                             })?;
                         budget.charge_list_allocation(bytes, span)?;
-                        let mut items = Vec::new();
-                        items.try_reserve_exact(length).map_err(|_| {
+                        let kind = list.kind().clone();
+                        let edit = match operation {
+                            ListIntrinsic::Push => {
+                                Edit::Insert(length - 1, take_argument(&mut values[start + 1]))
+                            }
+                            ListIntrinsic::Set => Edit::Replace(
+                                index.expect("checked list index"),
+                                take_argument(&mut values[start + 2]),
+                            ),
+                            ListIntrinsic::Remove => {
+                                Edit::Remove(index.expect("checked list index"))
+                            }
+                            ListIntrinsic::Reverse => Edit::Reverse,
+                            ListIntrinsic::Swap => Edit::Swap(
+                                index.expect("checked first list index"),
+                                second_index.expect("checked second list index"),
+                            ),
+                            ListIntrinsic::Len | ListIntrinsic::Get => unreachable!("list query"),
+                        };
+                        let Value::List(input) = take_argument(&mut values[start]) else {
+                            unreachable!("checked list argument")
+                        };
+                        let items = snapshot::apply(
+                            input,
+                            ListValue::into_buffer,
+                            ListValue::elements,
+                            edit,
+                        )
+                        .map_err(|_| {
                             Diagnostic::new(
                                 DiagnosticKind::ListAllocation,
                                 span,
                                 "could not reserve new immutable list storage",
                             )
                         })?;
-                        let elements = list.elements();
-                        match operation {
-                            ListIntrinsic::Push => {
-                                items.extend_from_slice(elements);
-                                items.push(values[start + 1].clone());
-                            }
-                            ListIntrinsic::Set => {
-                                items.extend_from_slice(elements);
-                                items[index.expect("checked list index")] =
-                                    values[start + 2].clone();
-                            }
-                            ListIntrinsic::Remove => {
-                                let index = index.expect("checked list index");
-                                items.extend_from_slice(&elements[..index]);
-                                items.extend_from_slice(&elements[index + 1..]);
-                            }
-                            ListIntrinsic::Reverse => {
-                                items.extend_from_slice(elements);
-                                items.reverse();
-                            }
-                            ListIntrinsic::Swap => {
-                                items.extend_from_slice(elements);
-                                items.swap(
-                                    index.expect("checked first list index"),
-                                    second_index.expect("checked second list index"),
-                                );
-                            }
-                            ListIntrinsic::Len | ListIntrinsic::Get => {
-                                unreachable!("query needs no list snapshot allocation")
-                            }
-                        }
-                        Value::List(ListValue::from_checked(list.kind().clone(), items))
+                        Value::List(ListValue::from_checked(kind, items))
                     };
                     values.truncate(start);
                     values.push(result);
@@ -1230,34 +1225,36 @@ impl Workspace {
                                 )
                             })?;
                             budget.charge_map_allocation(bytes, span)?;
-                            let mut entries = Vec::new();
-                            entries.try_reserve_exact(next_len).map_err(|_| {
+                            let kind = map.kind().clone();
+                            let edit = if operation == MapIntrinsic::Remove {
+                                Edit::Remove(found.expect("validated map removal index"))
+                            } else {
+                                let pair = (
+                                    take_argument(&mut values[start + 1]),
+                                    take_argument(&mut values[start + 2]),
+                                );
+                                match found {
+                                    Some(i) => Edit::Replace(i, pair),
+                                    None => Edit::Insert(insertion, pair),
+                                }
+                            };
+                            let Value::Map(input) = take_argument(&mut values[start]) else {
+                                unreachable!("checked map argument")
+                            };
+                            let entries = snapshot::apply(
+                                input,
+                                MapValue::into_buffer,
+                                MapValue::entries,
+                                edit,
+                            )
+                            .map_err(|_| {
                                 Diagnostic::new(
                                     DiagnosticKind::MapAllocation,
                                     span,
                                     "could not reserve new immutable map storage",
                                 )
                             })?;
-                            match operation {
-                                MapIntrinsic::Remove => {
-                                    let index = found.expect("validated map removal index");
-                                    let previous = map.entries();
-                                    entries.extend_from_slice(&previous[..index]);
-                                    entries.extend_from_slice(&previous[index + 1..]);
-                                }
-                                MapIntrinsic::Set => {
-                                    entries.extend_from_slice(map.entries());
-                                    let new_pair =
-                                        (values[start + 1].clone(), values[start + 2].clone());
-                                    if let Some(index) = found {
-                                        entries[index] = new_pair;
-                                    } else {
-                                        entries.insert(insertion, new_pair);
-                                    }
-                                }
-                                _ => unreachable!("map update operation"),
-                            }
-                            Value::Map(MapValue::from_checked(map.kind().clone(), entries))
+                            Value::Map(MapValue::from_checked(kind, entries))
                         }
                     };
                     values.truncate(start);
@@ -1664,29 +1661,36 @@ fn reserve_array_elements(
     Ok(elements)
 }
 
-fn snapshot_array(
-    array: &ArrayValue,
-    budget: &mut Budget,
-    span: Span,
-    edit: impl FnOnce(&mut [Value]),
-) -> Result<Value, Diagnostic> {
-    let mut elements = reserve_array_snapshot(array, array.len(), budget, span)?;
-    elements.extend_from_slice(array.elements());
-    edit(&mut elements);
-    Ok(Value::Array(ArrayValue::from_checked(
-        array.kind().clone(),
-        elements,
-    )))
+// Only consume evaluated arguments which will be truncated after the call.
+// An environment binding, pending output or other live alias retains its Arc.
+fn take_argument(slot: &mut Value) -> Value {
+    std::mem::replace(slot, Value::Unit)
 }
 
-fn reserve_array_snapshot(
+fn snapshot_array(
+    slot: &mut Value,
+    budget: &mut Budget,
+    span: Span,
+    edit: Edit<Value>,
+) -> Result<Value, Diagnostic> {
+    let array = slot.as_array().expect("checked array argument");
+    charge_array_snapshot(array, array.len(), budget, span)?;
+    let kind = array.kind().clone();
+    let Value::Array(input) = take_argument(slot) else {
+        unreachable!()
+    };
+    let elements = snapshot::apply(input, ArrayValue::into_buffer, ArrayValue::elements, edit)
+        .map_err(|_| array_reservation_error(span))?;
+    Ok(Value::Array(ArrayValue::from_checked(kind, elements)))
+}
+
+fn charge_array_snapshot(
     array: &ArrayValue,
     length: usize,
     budget: &mut Budget,
     span: Span,
-) -> Result<Vec<Value>, Diagnostic> {
-    // Each snapshot owns a new immutable backing. Charge work and the shared
-    // array/list/map allocation quota before attempting a fallible reservation.
+) -> Result<(), Diagnostic> {
+    // Quotas account for the logical snapshot even if its backing is recycled.
     budget.charge((length + array.kind().node_count() + 1) as u64, span)?;
     let bytes = ArrayValue::allocation_bytes(array.element_type(), length).ok_or_else(|| {
         Diagnostic::new(
@@ -1695,15 +1699,28 @@ fn reserve_array_snapshot(
             "array snapshot allocation size overflow",
         )
     })?;
-    budget.charge_array_allocation(bytes, span)?;
+    budget.charge_array_allocation(bytes, span)
+}
+
+fn array_reservation_error(span: Span) -> Diagnostic {
+    Diagnostic::new(
+        DiagnosticKind::ArrayAllocation,
+        span,
+        "could not reserve new immutable array storage",
+    )
+}
+
+fn reserve_array_snapshot(
+    array: &ArrayValue,
+    length: usize,
+    budget: &mut Budget,
+    span: Span,
+) -> Result<Vec<Value>, Diagnostic> {
+    charge_array_snapshot(array, length, budget, span)?;
     let mut elements = Vec::new();
-    elements.try_reserve_exact(length).map_err(|_| {
-        Diagnostic::new(
-            DiagnosticKind::ArrayAllocation,
-            span,
-            "could not reserve new immutable array storage",
-        )
-    })?;
+    elements
+        .try_reserve_exact(length)
+        .map_err(|_| array_reservation_error(span))?;
     Ok(elements)
 }
 
