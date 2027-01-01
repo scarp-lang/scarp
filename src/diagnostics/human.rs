@@ -1,14 +1,32 @@
 //! Bounded terminal excerpts. Machine coordinates remain byte/scalar based.
 
-use super::{boundary, location, Span};
+use super::{boundary, location, Location, LocationIndex, Span};
 use std::{borrow::Cow, fmt::Write as _};
 
 const VIEW: usize = 88;
 
 pub(crate) fn excerpt(span: Span, filename: &str, source: &str) -> String {
+    excerpt_at(span, filename, source, |start| location(source, start))
+}
+
+pub(crate) fn indexed_excerpt(
+    span: Span,
+    filename: &str,
+    source: &str,
+    index: &LocationIndex,
+) -> String {
+    excerpt_at(span, filename, source, |start| index.at(source, start))
+}
+
+fn excerpt_at(
+    span: Span,
+    filename: &str,
+    source: &str,
+    position_of: impl FnOnce(usize) -> Location,
+) -> String {
     let start = boundary(source, span.start);
     let end = boundary(source, span.end).max(start);
-    let position = location(source, start);
+    let position = position_of(start);
     let first = line_start(source, start);
     // Spans are half-open: an end at the next line start must not
     // manufacture an additional highlighted row, even after CRLF.

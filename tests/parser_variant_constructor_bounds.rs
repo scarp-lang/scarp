@@ -64,8 +64,17 @@ fn variant_syntax_still_requires_adjacent_case_separator_colons() {
         let text = format!("bind value = new option<integer>:{gap}:None();");
         let diagnostic = scarp::parse(&text).unwrap_err();
         assert_eq!(diagnostic.kind, DiagnosticKind::UnexpectedToken);
+        let first = text.find(':').unwrap();
         let second = text.rfind(':').unwrap();
-        assert_eq!(diagnostic.span.start, second);
+        // The modern diagnostic covers both colons and the invalid gap.
+        assert_eq!(diagnostic.span.start, first);
         assert_eq!(diagnostic.span.end, second + 1);
+        assert!(diagnostic
+            .message
+            .contains("must not contain whitespace or comments"));
+        assert!(diagnostic
+            .help
+            .as_deref()
+            .is_some_and(|help| help.contains("nothing between")));
     }
 }
