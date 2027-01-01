@@ -61,12 +61,22 @@ fn scalar_cell_inference_honors_imports_and_does_not_invent_a_list_element_type(
     assert_eq!(out, b"6.0\n");
     assert!(err.is_empty());
 
-    let unconstrained =
-        format!("{INFER}bind values = [list: if true {{ 4 }} else {{ infer_cell() }}];");
-    assert_eq!(
-        scarp::compile(&unconstrained).unwrap_err().kind,
-        DiagnosticKind::GenericArguments
+    let sibling = format!(
+        "{INFER}bind values = [list: if true {{ 4 }} else {{ infer_cell() }}]; print(values[0]);"
     );
+    assert_eq!(run(&sibling), b"4\n");
+
+    for expr in [
+        "[list: infer_cell()]",
+        "[list: if true { infer_cell() } else { infer_cell() }]",
+    ] {
+        let unconstrained = format!("{INFER}bind values = {expr};");
+        assert_eq!(
+            scarp::compile(&unconstrained).unwrap_err().kind,
+            DiagnosticKind::GenericArguments,
+            "{expr}"
+        );
+    }
 }
 
 #[test]

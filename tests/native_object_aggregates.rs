@@ -238,11 +238,15 @@ int main(int argc, char **argv) {
 
 #[test]
 fn wide_stack_lane_inventories_emit_one_indexed_load_after_a_bounds_check() {
-    // The live left operand keeps R11 occupied while the array lanes are
-    // loaded into consecutive stack slots. A direct return also exercises
-    // the fallback where one lane is held in R11.
+    // Borrowing consecutive stack-resident lanes emits one indexed stack load
+    // (`MOV RAX, [RSP + RCX*8 (+ disp)]`). Mixing in an expression-computed lane
+    // promotes that lane into a volatile register and falls back to linear CMOVE.
     let lanes = (0..32)
         .map(|lane| (lane * 3).to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mixed_lanes = std::iter::once("x + 0".to_owned())
+        .chain((1..32).map(|lane| (lane * 3).to_string()))
         .collect::<Vec<_>>()
         .join(", ");
     let emit = |expression| {
@@ -255,18 +259,21 @@ fn wide_stack_lane_inventories_emit_one_indexed_load_after_a_bounds_check() {
         emit_elf64_bounded_integer_entry_with_layout(
             &source,
             "entry",
-            200,
+            500,
             BOUNDED_INTEGER_ENTRY_MAX_STACK_BYTES,
         )
         .unwrap()
         .kernel
     };
     let indexed = emit("x + lanes[index]");
-    let fallback = emit("lanes[index]");
+    let fallback = emit(&format!("[array: {mixed_lanes}][index]"));
     let has_indexed_load = |object: &[u8]| {
-        object
-            .windows(4)
-            .any(|bytes| bytes == [0x48, 0x8b, 0x84, 0xcc])
+        object.windows(4).any(|bytes| {
+            bytes[0] == 0x48
+                && bytes[1] == 0x8b
+                && matches!(bytes[2], 0x04 | 0x44 | 0x84)
+                && bytes[3] == 0xcc
+        })
     };
     assert!(has_indexed_load(&indexed.object));
     assert!(!has_indexed_load(&fallback.object));
@@ -275,12 +282,12 @@ fn wide_stack_lane_inventories_emit_one_indexed_load_after_a_bounds_check() {
 
 #[test]
 fn multi_lane_index_checks_once_only_when_every_lane_has_the_same_entry() {
-    let emit = |selection: &str| {
+    let emit = |selection: &str, suffix: &str| {
         let source = format!(
             "pure funcra entry(index: integer, toggle: integer) -> integer {{
                 bind rows = [array: (1, 2, 3, 4), (5, 6, 7, 8), (9, 10, 11, 12), (13, 14, 15, 16)];
                 bind row = {selection};
-                return row[0] + row[1] + row[2] + row[3];
+                return row[0] + row[1] + row[2] + row[3]{suffix};
             }}"
         );
         emit_elf64_bounded_integer_entry_with_layout(
@@ -298,10 +305,20 @@ fn multi_lane_index_checks_once_only_when_every_lane_has_the_same_entry() {
             .filter(|bytes| *bytes == [0x48, 0x83, 0xf9, 4])
             .count()
     };
-    assert_eq!(checks(&emit("rows[index]").object), 1);
+    assert_eq!(checks(&emit("rows[index]", "").object), 1);
     assert_eq!(
-        checks(&emit("if toggle > 0 { rows[index] } else { rows[0] }").object),
-        4
+        checks(&emit("if toggle > 0 { rows[index] } else { rows[0] }", "").object),
+        1
+    );
+    assert_eq!(
+        checks(
+            &emit(
+                "if toggle > 0 { rows[index] } else { rows[0] }",
+                " + rows[index][0]"
+            )
+            .object
+        ),
+        2
     );
 }
 

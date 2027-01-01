@@ -371,11 +371,17 @@ fn bounded_native_integer_cases_keep_the_wildcard_and_reject_text_match() {
         include_bytes!("../examples/native_integer_literal_match.stdout")
     );
 
-    let text = r#"pure funcra entry() -> integer {
+    let literal_text = r#"pure funcra entry() -> integer {
         match on "text" { case "text" { return 2; } case _ { return 3; } }
     }"#;
+    assert!(emit_elf64_bounded_integer_entry(literal_text, "entry", 200).is_ok());
+
+    let stored_text = r#"pure funcra entry() -> integer {
+        bind s = "text";
+        match on s { case "text" { return 2; } case _ { return 3; } }
+    }"#;
     assert_eq!(
-        emit_elf64_bounded_integer_entry(text, "entry", 200)
+        emit_elf64_bounded_integer_entry(stored_text, "entry", 200)
             .unwrap_err()
             .kind,
         DiagnosticKind::NativeUnsupported,

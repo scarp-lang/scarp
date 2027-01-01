@@ -80,10 +80,18 @@ fn collection_context_does_not_invent_lengths_or_bypass_shape_checking() {
     for (expression, kind) in [
         (
             "bind a: array<list<integer>, 2> = array_fill(vacant(), 3);",
+            Kind::GenericArguments,
+        ),
+        (
+            "bind a: array<list<integer>, 2> = array_fill(vacant::<integer>(), 3);",
             Kind::TypeMismatch,
         ),
         (
             "bind a: array<list<integer>, 2> = array_fill(vacant(), 1 + 1);",
+            Kind::GenericArguments,
+        ),
+        (
+            "bind a: array<list<integer>, 2> = array_fill(vacant::<integer>(), 1 + 1);",
             Kind::ArrayLimit,
         ),
         (

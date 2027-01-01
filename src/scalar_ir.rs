@@ -58,7 +58,7 @@ fn integer_unary(call: &ResolvedCall) -> Option<IntegerUnary> {
     }
 }
 
-use std::{borrow::Cow, collections::BTreeMap, ops::Range};
+use std::{collections::BTreeMap, ops::Range};
 
 const MAX_IR_REGISTERS: usize = 1024;
 const MAX_IR_STEPS: usize = 8192;
