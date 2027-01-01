@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.0.9-alpha.6 - prerelease candidate, 2027-01-01
+
+- Extend source training gradients and optimizer scheduling ([#567](https://github.com/scarp-lang/scarp/pull/567)).
+- Improve bounded native integer reductions ([#568](https://github.com/scarp-lang/scarp/pull/568)).
+- Add syntax-diagnostic recovery and richer generic inference ([#569](https://github.com/scarp-lang/scarp/pull/569), [#570](https://github.com/scarp-lang/scarp/pull/570)).
+- Introduce opt-in revision-aware incremental compiler sessions ([#571](https://github.com/scarp-lang/scarp/pull/571)).
+- Expand scale-safe tensor reduction and gradient operations ([#572](https://github.com/scarp-lang/scarp/pull/572)).
+- Repair post-merge compiler integration and existing regression and release gates ([#454](https://github.com/scarp-lang/scarp/pull/454), [#573](https://github.com/scarp-lang/scarp/pull/573)).
+
+See [source notes](docs/releases/v0.0.9-alpha.6.md). Publication is separately gated.
+
 ## 0.0.9-alpha.5 - prerelease candidate, 2026-12-31
 
 - Plan a batch of changed modules with stable shortest-hop witnesses and

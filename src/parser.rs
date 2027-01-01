@@ -576,7 +576,7 @@ impl<'a> Parser<'a> {
                         recovery_boundary(self.tokens, start, self.cursor, missing_semicolon);
                     // Type-close fragments and generic scope can have been
                     // left behind by a failure inside a declaration.
-                    self.pending.clear();
+                    self.pending = None;
                     self.type_end = 0;
                     self.type_parameters.clear();
                     // Keep concrete variants from earlier valid statements:

@@ -171,6 +171,13 @@ jobs:
               printf 'Published alpha.5 tag does not resolve to the approved baseline.\n' >&2
               exit 1
             fi
+          elif grep -Fqx 'version = "0.0.9-alpha.6"' Cargo.toml; then
+            base=d97396e0ee833c536c281c497fa658aea97cd9ae
+            published="$(git rev-parse 'refs/tags/v0.0.9-alpha.5^{commit}')"
+            if [[ "$published" != "$base" ]]; then
+              printf 'Published alpha.5 tag does not resolve to the approved baseline.\n' >&2
+              exit 1
+            fi
           elif grep -Fqx 'version = "0.0.9-alpha.5"' Cargo.toml; then
             base=1f75be38ec98106a3efe7a333bfd699b22e57acd
             published="$(git rev-parse 'refs/tags/v0.0.9-alpha.4^{commit}')"

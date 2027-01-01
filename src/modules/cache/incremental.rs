@@ -459,7 +459,7 @@ impl IncrementalCompiler {
         program: &ModuleProgram,
         revisions: &[Option<u64>],
     ) -> IncrementalTransition {
-        let source_bytes = program.sources().text.len();
+        let source_bytes = program.sources().retained_bytes();
         let old = self.baseline.take();
         if self.limits.max_transition_source_bytes == 0
             || source_bytes > self.limits.max_transition_source_bytes

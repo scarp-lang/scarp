@@ -21,6 +21,7 @@ use crate::{
 };
 use integer_reductions::integer_reduction;
 use integer_width::IntegerWidth;
+use register_set::RegisterSet;
 
 // Only these builtins have the same width, signed bit-pattern semantics and
 // single-operation work charge as the private fixed-width bit instructions.
@@ -57,7 +58,7 @@ fn integer_unary(call: &ResolvedCall) -> Option<IntegerUnary> {
     }
 }
 
-use std::{borrow::Cow, ops::Range};
+use std::{borrow::Cow, collections::BTreeMap, ops::Range};
 
 const MAX_IR_REGISTERS: usize = 1024;
 const MAX_IR_STEPS: usize = 8192;
