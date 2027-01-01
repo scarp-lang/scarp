@@ -1,4 +1,4 @@
-# Incremental module invalidation — phase 1 (development API)
+# Incremental module invalidation â€” phase 1 (development API)
 
 This page specifies the **verified dependency invalidation foundation** added
 after v0.0.6-alpha.1. It is not a cache, a fast compiler, a file watcher, a
@@ -90,8 +90,11 @@ names in diagnostics, and alias bindings.
 The comparison does **not** verify compiler version, type/constant/index
 budgets, external runtime settings, edited document revisions, origin-root
 trust, or plugin/host configuration. It is **not** a cache-hit decision.
-A future cache must include these dimensions in its key and enforce limits
-before allowing any semantic result reuse.
+An actual cache must include these dimensions in its key and enforce limits
+before allowing any semantic result reuse. The optional
+[incremental compilation session](incremental-compilation-session.md)
+combines the existing bounded caches with revision-aware transition reporting
+and a deterministic dependency-first order.
 
 ## Embedding example
 
