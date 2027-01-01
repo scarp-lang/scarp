@@ -366,6 +366,20 @@ mod tests {
     }"#;
 
     #[test]
+    fn comment_and_coordinate_rules_agree_for_all_manifest_line_endings() {
+        for ending in ["\n", "\r\n", "\r"] {
+            let good = GOOD.replace('\n', ending);
+            let commented = good.replace("version:", &format!("// नमस्ते{ending}version:"));
+            assert_eq!(parse(&commented).unwrap(), parse(GOOD).unwrap());
+            let invalid = format!("project \"a\" {{{ending}entry: \"नमस्ते.srp\" !{ending}}}");
+            assert_eq!(
+                parse(&invalid).unwrap_err(),
+                "scarp.project:2:21: unexpected character in manifest",
+            );
+        }
+    }
+
+    #[test]
     fn parses_a_real_project_without_executing_it() {
         let manifest = parse(GOOD).unwrap();
         assert_eq!(manifest.entry, "src/main.srp");

@@ -8,6 +8,88 @@ fn values(tensor: &NumericTensor) -> Vec<f64> {
 }
 
 #[test]
+fn matrix_product_recovers_finite_results_after_product_or_sum_overflow() {
+    use scarp::numeric::tensor::{matmul, TensorLimits};
+    let limits = TensorLimits {
+        max_steps: 30_000,
+        max_vector_bytes: 32,
+    };
+    let max = f64::MAX;
+    let x = NumericTensor::new(&[max, max, 1.0, max, max, -2.0], &[2, 1, 3]).unwrap();
+    let y = NumericTensor::new(&[2.0, 4.0, -2.0, -4.0, 3.0, 5.0], &[3, 2]).unwrap();
+    let output = matmul(&x, &y, limits).unwrap();
+    assert_eq!(output.shape(), &[2, 1, 2]);
+    assert_eq!(values(&output), vec![3.0, 5.0, -6.0, -10.0]);
+
+    let x = NumericTensor::new(&[max, max, -max, -max, 3.0], &[1, 5]).unwrap();
+    let y = NumericTensor::new(&[1.0; 5], &[5, 1]).unwrap();
+    assert_eq!(values(&matmul(&x, &y, limits).unwrap()), vec![3.0]);
+}
+
+#[test]
+fn matrix_product_charges_exact_replay_and_still_rejects_true_overflow() {
+    use scarp::{
+        diagnostics::DiagnosticKind,
+        numeric::tensor::{matmul, TensorLimits},
+    };
+    let max = f64::MAX;
+    let x = NumericTensor::new(&[max, max, 1.0], &[1, 3]).unwrap();
+    let y = NumericTensor::new(&[2.0, -2.0, 3.0], &[3, 1]).unwrap();
+    let replay = TensorLimits {
+        max_steps: 1097,
+        max_vector_bytes: 8,
+    };
+    assert_eq!(values(&matmul(&x, &y, replay).unwrap()), vec![3.0]);
+    assert_eq!(
+        matmul(
+            &x,
+            &y,
+            TensorLimits {
+                max_steps: 1096,
+                ..replay
+            }
+        )
+        .unwrap_err()
+        .kind,
+        DiagnosticKind::ExecutionLimit
+    );
+    assert_eq!(
+        matmul(
+            &x,
+            &y,
+            TensorLimits {
+                max_vector_bytes: 7,
+                ..replay
+            }
+        )
+        .unwrap_err()
+        .kind,
+        DiagnosticKind::VectorBudget
+    );
+    let y = NumericTensor::new(&[2.0, 2.0, 3.0], &[3, 1]).unwrap();
+    assert_eq!(
+        matmul(&x, &y, replay).unwrap_err().kind,
+        DiagnosticKind::NonFiniteNumber
+    );
+
+    let ordinary_x = NumericTensor::new(&[2.0, 3.0, 1.0], &[1, 3]).unwrap();
+    assert_eq!(
+        values(
+            &matmul(
+                &ordinary_x,
+                &y,
+                TensorLimits {
+                    max_steps: 7,
+                    ..replay
+                },
+            )
+            .unwrap()
+        ),
+        vec![13.0]
+    );
+}
+
+#[test]
 fn scalar_vector_and_three_axis_coordinates() {
     let scalar = NumericTensor::new(&[3.0], &[]).unwrap();
     assert_eq!(scalar.rank(), 0);

@@ -1,0 +1,8 @@
+pure funcra entry(n: integer, divisor: integer) -> integer {
+    if n == -7 {
+        return 19;
+    }
+    assert(n > 0 and 20 / divisor > 1);
+    assert(n < 10);
+    return n + 3;
+}

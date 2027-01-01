@@ -15,6 +15,15 @@ fn valid_radix(radix: i64, span: Span) -> Result<u64, Diagnostic> {
     Ok(radix as u64)
 }
 
+fn invalid_digit(base: u64, span: Span) -> Diagnostic {
+    Diagnostic::new(
+        DiagnosticKind::InvalidBigInt,
+        span,
+        format!("invalid digit for base-{base} bigint"),
+    )
+    .with_help("use only ASCII digits 0-9 and letters a-z within the selected radix")
+}
+
 // Carry and remainder both stay below BASE, so multiplying a decimal limb
 // by the largest usable radix power takes at most a u64 intermediate.
 fn radix_chunk(base: u64) -> (usize, u64) {
@@ -83,6 +92,16 @@ impl BigInt {
             ));
         }
 
+        // Decimal input is already in the magnitude's storage radix
+        // when grouped by nine. Avoid repeated multiplication of an
+        // ever-growing prefix; keep the same raw digit validation.
+        if base == 10 {
+            budget.charge(numeral.len() as u64, text_span)?;
+            if !numeral.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(invalid_digit(base, text_span));
+            }
+            return Self::from_decimal_digits(numeral, negative, budget, text_span);
+        }
         let (width, power) = radix_chunk(base);
         let first_width = (numeral.len() - 1) % width + 1;
         let (first, rest) = numeral.as_bytes().split_at(first_width);
@@ -98,14 +117,7 @@ impl BigInt {
                     _ => base,
                 };
                 if digit >= base {
-                    return Err(Diagnostic::new(
-                        DiagnosticKind::InvalidBigInt,
-                        text_span,
-                        format!("invalid digit for base-{base} bigint"),
-                    )
-                    .with_help(
-                        "use only ASCII digits 0-9 and letters a-z within the selected radix",
-                    ));
+                    return Err(invalid_digit(base, text_span));
                 }
                 carry = carry * base + digit;
             }
@@ -143,6 +155,11 @@ impl BigInt {
         radix_span: Span,
     ) -> Result<Arc<str>, Diagnostic> {
         let base = valid_radix(radix, radix_span)?;
+        if base == 10 {
+            // Format the groups directly instead of repeatedly dividing
+            // an allocated copy of the base-10^9 magnitude by 10^9.
+            return self.to_text(budget, value_span);
+        }
         let (width, power) = radix_chunk(base);
         budget.check_bigint_digits(self.decimal_digits(), value_span)?;
         budget.charge(1, value_span)?;

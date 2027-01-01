@@ -290,12 +290,22 @@ pub(crate) fn matmul_with_budget(
         decode(batch, &shape[..batch_rank], coordinates);
         let lbase = projected_offset(&lshape[..lrank], coordinates) * rows * inner;
         let rbase = projected_offset(&rshape[..rrank], coordinates) * inner * columns;
-        let terms = (0..inner).map(|k| {
-            let a = left.cells()[lbase + row * inner + k].get();
-            let b = right.cells()[rbase + k * columns + column].get();
-            finite_number(a * b, span).map(crate::value::FiniteFloat::get)
-        });
-        output.push(finite_number(compensated(terms, span)?, span)?);
+        let inputs = || {
+            (0..inner).map(|k| {
+                let a = left.cells()[lbase + row * inner + k].get();
+                let b = right.cells()[rbase + k * columns + column].get();
+                (a, b)
+            })
+        };
+        let terms =
+            inputs().map(|(a, b)| finite_number(a * b, span).map(crate::value::FiniteFloat::get));
+        let cell = match compensated(terms, span) {
+            Ok(value) => value,
+            // An overflowing product or partial sum need not imply an
+            // overflowing final dot. Replay only this exceptional cell.
+            Err(_) => linear::exact_products::dot_terms(inputs(), budget)?,
+        };
+        output.push(finite_number(cell, span)?);
     }
     finish(output, shape)
 }
@@ -386,26 +396,36 @@ pub(crate) fn sum_to_shape_with_budget(
     // Both counts are nonzero and the target is broadcast-compatible, so
     // every output receives exactly this many input terms.
     let terms_per_output = input.len() / output_count;
-    let mut source_coordinates = [0; MAX_TENSOR_RANK];
-    let mut reduced_coordinates = [0; MAX_TENSOR_RANK];
     let reduced_shape = &reduced_shape[..reduced_rank];
-    let reduced_coordinates = &mut reduced_coordinates[..reduced_rank];
     for flat in 0..output_count {
-        source_coordinates.fill(0);
-        decode(flat, target, &mut source_coordinates[leading..rank]);
-        let terms = (0..terms_per_output).map(|term| {
-            decode(term, reduced_shape, reduced_coordinates);
-            for (i, &axis) in reduced_axes[..reduced_rank].iter().enumerate() {
-                source_coordinates[axis] = reduced_coordinates[i];
-            }
-            // Every coordinate is checked by shape validation and decoding.
-            let offset = source
-                .iter()
-                .zip(&source_coordinates)
-                .fold(0usize, |offset, (&extent, &index)| offset * extent + index);
-            Ok(input.cells()[offset].get())
-        });
-        output.push(finite_number(compensated(terms, span)?, span)?);
+        let mut fixed = [0; MAX_TENSOR_RANK];
+        decode(flat, target, &mut fixed[leading..rank]);
+        let values = || {
+            let mut source_coordinates = fixed;
+            let mut reduced_coordinates = [0; MAX_TENSOR_RANK];
+            (0..terms_per_output).map(move |term| {
+                // Own the scratch arrays so a fresh replay never depends on
+                // how far the ordinary compensated scan progressed.
+                decode(
+                    term,
+                    reduced_shape,
+                    &mut reduced_coordinates[..reduced_rank],
+                );
+                for (i, &axis) in reduced_axes[..reduced_rank].iter().enumerate() {
+                    source_coordinates[axis] = reduced_coordinates[i];
+                }
+                let offset = source
+                    .iter()
+                    .zip(&source_coordinates)
+                    .fold(0usize, |offset, (&extent, &index)| offset * extent + index);
+                input.cells()[offset].get()
+            })
+        };
+        let total = match compensated(values().map(Ok), span) {
+            Ok(total) => total,
+            Err(_) => linear::exact_products::dot_terms(values().map(|term| (term, 1.0)), budget)?,
+        };
+        output.push(finite_number(total, span)?);
     }
     finish(output, target)
 }
@@ -515,6 +535,7 @@ impl MatmulGradient<'_> {
         &self,
         for_left: bool,
         output: &mut Vec<crate::value::FiniteFloat>,
+        budget: &mut Budget,
     ) -> Result<(), Diagnostic> {
         let span = Span::default();
         let own = if for_left { self.left } else { self.right };
@@ -557,7 +578,8 @@ impl MatmulGradient<'_> {
             // Enumerate only matching broadcast batches, and visit their
             // reduction dimension in increasing order. No transpose or
             // broadcast-sized temporary is materialized.
-            let terms = (0..plan.repeats * reduction).map(|term| {
+            let count = plan.repeats * reduction;
+            let pair = |term: usize, coordinates: &mut [usize]| {
                 let batch = plan.select_batch(term / reduction, coordinates);
                 let axis = term % reduction;
                 let other_base = projected_offset(other_batch, coordinates) * other_matrix;
@@ -573,9 +595,29 @@ impl MatmulGradient<'_> {
                         other.cells()[other_base + axis * self.inner + k],
                     )
                 };
-                finite_number(g.get() * value.get(), span).map(crate::value::FiniteFloat::get)
-            });
-            output.push(finite_number(compensated(terms, span)?, span)?);
+                (g.get(), value.get())
+            };
+            let ordinary = compensated(
+                (0..count).map(|term| {
+                    let (g, value) = pair(term, coordinates);
+                    finite_number(g * value, span).map(crate::value::FiniteFloat::get)
+                }),
+                span,
+            );
+            let gradient = match ordinary {
+                Ok(value) => value,
+                Err(_) => {
+                    // Reset the fixed coordinates and replay the identical
+                    // broadcast slice; the existing exact accumulator adds
+                    // no tensor storage and prepays its bounded work.
+                    plan.fixed_coordinates(flat / own_matrix, coordinates);
+                    linear::exact_products::dot_terms(
+                        (0..count).map(|term| pair(term, coordinates)),
+                        budget,
+                    )?
+                }
+            };
+            output.push(finite_number(gradient, span)?);
         }
         Ok(())
     }
@@ -591,7 +633,8 @@ impl MatmulGradient<'_> {
 ///
 /// Work is input cell count times (1 + input rank), for each input separately,
 /// plus two times the forward multiply-accumulate term count times
-/// (4 + 4 * broadcast batch rank). All charges precede computation.
+/// (4 + 4 * broadcast batch rank). This base work is prepaid; an exceptional
+/// contraction that overflows intermediates additionally prepays exact replay.
 pub fn matmul_backward(
     left: &NumericTensor,
     right: &NumericTensor,
@@ -634,8 +677,8 @@ pub(crate) fn matmul_backward_with_budget(
         inner,
         columns: shape[batch_rank + 1],
     };
-    gradient.accumulate(true, &mut left_output)?;
-    gradient.accumulate(false, &mut right_output)?;
+    gradient.accumulate(true, &mut left_output, budget)?;
+    gradient.accumulate(false, &mut right_output, budget)?;
     Ok((
         finish(left_output, left.shape())?,
         finish(right_output, right.shape())?,
@@ -651,11 +694,25 @@ struct BinaryGradient<'a> {
     upstream: &'a NumericTensor,
 }
 
+// A division adjoint is -g*a/b². Keep the established multiplication
+// when both divided intermediates are normal, but transfer a premature
+// subnormal division into a weighted product when the other is normal.
+fn division_right_gradient(g: f64, a: f64, b: f64, left: f64, quotient: f64) -> f64 {
+    if !left.is_normal() && quotient.is_normal() {
+        variance::exponent_product_ratio([-g, quotient, b.signum()], b.abs())
+    } else if left.is_normal() && !quotient.is_normal() {
+        variance::exponent_product_ratio([-a, left, b.signum()], b.abs())
+    } else {
+        -left * quotient
+    }
+}
+
 impl BinaryGradient<'_> {
     fn accumulate(
         &self,
         for_left: bool,
         output: &mut Vec<crate::value::FiniteFloat>,
+        budget: &mut Budget,
     ) -> Result<(), Diagnostic> {
         let span = Span::default();
         let own = if for_left { self.left } else { self.right };
@@ -673,11 +730,15 @@ impl BinaryGradient<'_> {
         let coordinates = &mut coordinates[..shape.len()];
         for index in 0..own.len() {
             plan.fixed_coordinates(index, coordinates);
-            let terms = (0..plan.repeats).map(|term| {
+            let operands = |term: usize, coordinates: &mut [usize]| {
                 let flat = plan.select_batch(term, coordinates);
                 let g = self.upstream.cells()[flat].get();
                 let a = self.left.cells()[projected_offset(self.left.shape(), coordinates)].get();
                 let b = self.right.cells()[projected_offset(self.right.shape(), coordinates)].get();
+                (g, a, b)
+            };
+            let terms = (0..plan.repeats).map(|term| {
+                let (g, a, b) = operands(term, coordinates);
                 let value = match self.operation {
                     TensorBinary::Add => g,
                     TensorBinary::Subtract if for_left => g,
@@ -693,13 +754,35 @@ impl BinaryGradient<'_> {
                             left
                         } else {
                             let quotient = finite_number(a / b, span)?.get();
-                            -left * quotient
+                            division_right_gradient(g, a, b, left, quotient)
                         }
                     }
                 };
                 finite_number(value, span).map(crate::value::FiniteFloat::get)
             });
-            output.push(finite_number(compensated(terms, span)?, span)?);
+            let value = match compensated(terms, span) {
+                Ok(value) => value,
+                Err(error) if self.operation == TensorBinary::Divide => return Err(error),
+                Err(_) => {
+                    // These adjoints are exact sums of finite products.
+                    // Division has a different domain and is not replayed.
+                    plan.fixed_coordinates(index, coordinates);
+                    let pairs = (0..plan.repeats).map(|term| {
+                        let (g, a, b) = operands(term, coordinates);
+                        let factor = match self.operation {
+                            TensorBinary::Add => 1.0,
+                            TensorBinary::Subtract if for_left => 1.0,
+                            TensorBinary::Subtract => -1.0,
+                            TensorBinary::Multiply if for_left => b,
+                            TensorBinary::Multiply => a,
+                            TensorBinary::Divide => unreachable!("division is not replayed"),
+                        };
+                        (g, factor)
+                    });
+                    linear::exact_products::dot_terms(pairs, budget)?
+                }
+            };
+            output.push(finite_number(value, span)?);
         }
         Ok(())
     }
@@ -753,8 +836,8 @@ pub(crate) fn binary_backward_with_budget(
         right,
         upstream,
     };
-    gradient.accumulate(true, &mut left_output)?;
-    gradient.accumulate(false, &mut right_output)?;
+    gradient.accumulate(true, &mut left_output, budget)?;
+    gradient.accumulate(false, &mut right_output, budget)?;
     Ok((
         finish(left_output, left.shape())?,
         finish(right_output, right.shape())?,

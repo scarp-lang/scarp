@@ -3,3 +3,8 @@ error[E0024]: parameter "n" was supplied twice
   |
 4 | print(count(n: 1, n: 2));
   |                   ^
+ = note: the first argument for this parameter is here
+ --> named_argument.srp:4:13
+  |
+4 | print(count(n: 1, n: 2));
+  |             ^

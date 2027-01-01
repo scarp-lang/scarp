@@ -12,7 +12,7 @@ use crate::{
     value::{finite_number, FiniteFloat, NumericTensor},
 };
 
-use super::{finish, TensorLimits};
+use super::{finish, linear::exact_products, variance::exponent_product_ratio, TensorLimits};
 
 fn shape_error(message: &str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::VectorLength, Span::default(), message)
@@ -58,36 +58,84 @@ fn geometry(
     Ok((queries, keys, depth, value_depth))
 }
 
-fn score(
-    query: &NumericTensor,
-    key: &NumericTensor,
-    query_row: usize,
-    key_row: usize,
+// Applying the scale to a tiny operand can erase bits before a large
+// multiplier has a chance to lift their product back into range. Keep the
+// existing order for normal intermediates, but scale the other operand if
+// this multiplication would introduce premature subnormal rounding.
+fn scaled_product(multiplier: f64, scaled_operand: f64, scale: f64) -> f64 {
+    let scaled = scaled_operand * scale;
+    if scaled_operand != 0.0 && scaled.abs() < f64::MIN_POSITIVE {
+        (multiplier * scale) * scaled_operand
+    } else {
+        multiplier * scaled
+    }
+}
+
+struct AttentionScores<'a> {
+    query: &'a NumericTensor,
+    key: &'a NumericTensor,
     depth: usize,
-) -> Result<f64, Diagnostic> {
-    let scale = 1.0 / (depth as f64).sqrt();
-    let terms = (0..depth).map(|column| {
-        let q = query.cells()[query_row * depth + column].get();
-        let k = key.cells()[key_row * depth + column].get();
-        finite_number(q * (k * scale), Span::default()).map(FiniteFloat::get)
-    });
-    compensated(terms, Span::default())
+    scale: f64,
+}
+
+impl AttentionScores<'_> {
+    fn score(
+        &self,
+        query_row: usize,
+        key_row: usize,
+        budget: &mut Budget,
+    ) -> Result<f64, Diagnostic> {
+        let depth = self.depth;
+        let query = &self.query.cells()[query_row * depth..(query_row + 1) * depth];
+        let key = &self.key.cells()[key_row * depth..(key_row + 1) * depth];
+        let inputs = || query.iter().zip(key).map(|(q, k)| (q.get(), k.get()));
+        let ordinary = compensated(
+            inputs().map(|(q, k)| {
+                finite_number(scaled_product(q, k, self.scale), Span::default())
+                    .map(FiniteFloat::get)
+            }),
+            Span::default(),
+        );
+        let score = match ordinary {
+            Ok(value) => return Ok(value),
+            Err(_) => exact_products::scaled_dot_terms(inputs(), self.scale, budget)?,
+        };
+        finite_number(score, Span::default()).map(FiniteFloat::get)
+    }
+}
+
+struct SoftmaxRow {
+    active: usize,
+    denominator: f64,
+    tails: u64,
+}
+
+// Ordinary probabilities are nonnegative. A negative entry holds the
+// fourth root of an exceptional, unnormalized weight. Keeping the root
+// preserves information for later weighted products without a larger
+// scratch buffer or recomputing exp for every value/gradient column.
+fn weighted_value(encoded: f64, denominator: f64, value: f64) -> f64 {
+    if encoded < 0.0 {
+        let root = -encoded;
+        exponent_product_ratio([value, root, root, root, root], denominator)
+    } else {
+        encoded * value
+    }
 }
 
 fn probabilities(
-    query: &NumericTensor,
-    key: &NumericTensor,
+    scores: &AttentionScores<'_>,
     query_row: usize,
     keys: usize,
-    depth: usize,
     causal: bool,
     scratch: &mut Vec<f64>,
-) -> Result<usize, Diagnostic> {
+    budget: &mut Budget,
+) -> Result<SoftmaxRow, Diagnostic> {
     scratch.clear();
     let active = if causal { query_row + 1 } else { keys };
     let mut maximum = f64::NEG_INFINITY;
     for key_row in 0..active {
-        let value = score(query, key, query_row, key_row, depth)?;
+        let value = scores.score(query_row, key_row, budget)?;
         maximum = maximum.max(value);
         scratch.push(value);
     }
@@ -103,15 +151,29 @@ fn probabilities(
         Span::default(),
     )?;
     debug_assert!(sum > 0.0 && sum.is_finite());
+    let mut tails = 0;
     for value in scratch.iter_mut() {
         let shifted = *value - maximum;
-        *value = if shifted.is_finite() {
-            shifted.exp() / sum
+        if !shifted.is_finite() {
+            *value = 0.0;
+            continue;
+        }
+        let probability = shifted.exp() / sum;
+        *value = if probability < f64::MIN_POSITIVE {
+            let root = (shifted * 0.25).exp();
+            // A zero fourth root cannot be rescued even by multiplying
+            // the original exponential by two maximum finite values.
+            tails += u64::from(root != 0.0);
+            -root
         } else {
-            0.0
+            probability
         };
     }
-    Ok(active)
+    Ok(SoftmaxRow {
+        active,
+        denominator: sum,
+        tails,
+    })
 }
 
 fn charge_forward(
@@ -163,12 +225,23 @@ pub(crate) fn scaled_dot_product_attention_with_budget(
     if queries == 0 || value_depth == 0 {
         return finish(output, &[queries, value_depth]);
     }
+    let scores = AttentionScores {
+        query,
+        key,
+        depth,
+        scale: 1.0 / (depth as f64).sqrt(),
+    };
     for query_row in 0..queries {
-        let active = probabilities(query, key, query_row, keys, depth, causal, &mut weights)?;
+        let row = probabilities(&scores, query_row, keys, causal, &mut weights, budget)?;
+        budget.charge(row.tails * 12 * value_depth as u64, Span::default())?;
         for column in 0..value_depth {
-            let terms = (0..active).map(|key_row| {
+            let terms = (0..row.active).map(|key_row| {
                 finite_number(
-                    weights[key_row] * value.cells()[key_row * value_depth + column].get(),
+                    weighted_value(
+                        weights[key_row],
+                        row.denominator,
+                        value.cells()[key_row * value_depth + column].get(),
+                    ),
                     Span::default(),
                 )
                 .map(FiniteFloat::get)
@@ -236,10 +309,20 @@ pub(crate) fn scaled_dot_product_attention_backward_with_budget(
     } else {
         1.0 / (depth as f64).sqrt()
     };
+    let scores = AttentionScores {
+        query,
+        key,
+        depth,
+        scale,
+    };
     for query_row in 0..queries {
-        let active = probabilities(query, key, query_row, keys, depth, causal, &mut weights)?;
+        let row = probabilities(&scores, query_row, keys, causal, &mut weights, budget)?;
+        budget.charge(
+            row.tails * (12 * (value_depth as u64 + 1) + 40 * depth as u64),
+            Span::default(),
+        )?;
         dweights.clear();
-        for (key_row, &weight) in weights.iter().take(active).enumerate() {
+        for (key_row, &weight) in weights.iter().take(row.active).enumerate() {
             let terms = (0..value_depth).map(|column| {
                 finite_number(
                     upstream.cells()[query_row * value_depth + column].get()
@@ -252,7 +335,11 @@ pub(crate) fn scaled_dot_product_attention_backward_with_budget(
             for column in 0..value_depth {
                 let index = key_row * value_depth + column;
                 let contribution = finite_number(
-                    weight * upstream.cells()[query_row * value_depth + column].get(),
+                    weighted_value(
+                        weight,
+                        row.denominator,
+                        upstream.cells()[query_row * value_depth + column].get(),
+                    ),
                     Span::default(),
                 )?
                 .get();
@@ -260,28 +347,47 @@ pub(crate) fn scaled_dot_product_attention_backward_with_budget(
             }
         }
         let weighted = compensated(
-            (0..active).map(|key_row| Ok(weights[key_row] * dweights[key_row])),
+            (0..row.active).map(|key_row| {
+                Ok(weighted_value(
+                    weights[key_row],
+                    row.denominator,
+                    dweights[key_row],
+                ))
+            }),
             Span::default(),
         )?;
-        for key_row in 0..active {
-            let dscore = finite_number(
-                weights[key_row] * (dweights[key_row] - weighted),
-                Span::default(),
-            )?
-            .get();
+        for key_row in 0..row.active {
+            let weight = weights[key_row];
+            let direct = dweights[key_row] - weighted;
+            let (direction, factor) = if direct.is_finite() {
+                (direct, 1.0)
+            } else {
+                // Overflow requires large opposite signs. Halving both
+                // terms keeps the difference finite without losing low bits.
+                (dweights[key_row] * 0.5 - weighted * 0.5, 2.0)
+            };
+            let dscore = if weight < 0.0 {
+                0.0
+            } else {
+                finite_number((weight * factor) * direction, Span::default())?.get()
+            };
+            let contribution = |cell| {
+                let value = if weight < 0.0 {
+                    let root = -weight;
+                    exponent_product_ratio(
+                        [direction, cell, factor, scale, root, root, root, root],
+                        row.denominator,
+                    )
+                } else {
+                    scaled_product(dscore, cell, scale)
+                };
+                finite_number(value, Span::default()).map(FiniteFloat::get)
+            };
             for column in 0..depth {
                 let q_index = query_row * depth + column;
                 let k_index = key_row * depth + column;
-                let q_contribution = finite_number(
-                    dscore * (key.cells()[k_index].get() * scale),
-                    Span::default(),
-                )?
-                .get();
-                let k_contribution = finite_number(
-                    dscore * (query.cells()[q_index].get() * scale),
-                    Span::default(),
-                )?
-                .get();
+                let q_contribution = contribution(key.cells()[k_index].get())?;
+                let k_contribution = contribution(query.cells()[q_index].get())?;
                 dq[q_index] = finite_number(dq[q_index].get() + q_contribution, Span::default())?;
                 dk[k_index] = finite_number(dk[k_index].get() + k_contribution, Span::default())?;
             }

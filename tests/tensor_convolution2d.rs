@@ -126,6 +126,115 @@ fn conv2d_padding_uses_zeros() {
 }
 
 #[test]
+fn clipped_2d_rectangles_match_independent_dense_scatter() {
+    for (h, w) in [(0, 3), (3, 0), (1, 1), (3, 4), (4, 3)] {
+        for [kh, kw] in [[1, 1], [2, 4], [4, 2], [4, 4]] {
+            for (sy, sx, dy, dx) in [(1, 1, 1, 1), (2, 1, 2, 3), (1, 3, 3, 2)] {
+                for (top, bottom, left, right) in [(0, 0, 0, 0), (9, 1, 0, 7), (2, 8, 9, 1)] {
+                    let shape = [2, h, w];
+                    let kernel_shape = [kh, kw];
+                    let input: Vec<_> = (0..2 * h * w).map(|i| (i as i32 % 7 - 3) as f64).collect();
+                    let weights: Vec<_> = (0..kh * kw).map(|i| (i as i32 % 5 - 2) as f64).collect();
+                    let x = t(&input, &shape);
+                    let k = t(&weights, &kernel_shape);
+                    let (values, out_shape) = reference_conv2d(
+                        &input,
+                        &shape,
+                        &weights,
+                        &kernel_shape,
+                        sy,
+                        sx,
+                        dy,
+                        dx,
+                        top,
+                        bottom,
+                        left,
+                        right,
+                    );
+                    let result =
+                        conv2d(&x, &k, sy, sx, dy, dx, top, bottom, left, right, LIMITS).unwrap();
+                    assert_eq!(result, t(&values, &out_shape));
+                    let (oh, ow) = (out_shape[1], out_shape[2]);
+                    let cotangent: Vec<_> = (0..2 * oh * ow)
+                        .map(|i| ((i as i32 * 13) % 9 - 4) as f64)
+                        .collect();
+                    let mut input_grad = vec![0.0; input.len()];
+                    let mut kernel_grad = vec![0.0; weights.len()];
+                    for n in 0..2 {
+                        for y in 0..oh {
+                            for x in 0..ow {
+                                let grad = cotangent[n * oh * ow + y * ow + x];
+                                for (j, &weight) in weights.iter().enumerate() {
+                                    let iy = (y * sy + (j / kw) * dy).checked_sub(top);
+                                    let ix = (x * sx + (j % kw) * dx).checked_sub(left);
+                                    if let (Some(iy), Some(ix)) = (iy, ix) {
+                                        if iy < h && ix < w {
+                                            let i = n * h * w + iy * w + ix;
+                                            input_grad[i] += grad * weight;
+                                            kernel_grad[j] += grad * input[i];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let g = t(&cotangent, &out_shape);
+                    let actual = conv2d_backward(
+                        &x, &k, sy, sx, dy, dx, top, bottom, left, right, &g, LIMITS,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        actual,
+                        (t(&input_grad, &shape), t(&kernel_grad, &kernel_shape))
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn clipping_2d_preserves_extreme_checked_geometry() {
+    let x = t(&[3.0], &[1, 1]);
+    let k = t(&[2.0, 5.0, 7.0, 11.0], &[2, 2]);
+    let pad = usize::MAX - 1;
+    let result = conv2d(
+        &x,
+        &k,
+        usize::MAX,
+        usize::MAX,
+        pad,
+        pad,
+        pad,
+        0,
+        pad,
+        0,
+        LIMITS,
+    )
+    .unwrap();
+    assert_eq!(result, t(&[33.0], &[1, 1]));
+    let upstream = t(&[2.0], &[1, 1]);
+    assert_eq!(
+        conv2d_backward(
+            &x,
+            &k,
+            usize::MAX,
+            usize::MAX,
+            pad,
+            pad,
+            pad,
+            0,
+            pad,
+            0,
+            &upstream,
+            LIMITS
+        )
+        .unwrap(),
+        (t(&[22.0], &[1, 1]), t(&[0.0, 0.0, 0.0, 6.0], &[2, 2]))
+    );
+}
+
+#[test]
 fn stride_and_dilation_geometry_matches_reference() {
     let data: Vec<f64> = (1..=30).map(|x| x as f64).collect();
     let input = t(&data, &[5, 6]);
@@ -615,4 +724,38 @@ fn generated_small_spatial_cases_match_reference() {
             }
         }
     }
+}
+
+#[test]
+fn exact_conv2d_recovers_a_dilated_window_without_expanding_padding() {
+    let x = t(
+        &[f64::MAX, 0.0, 3.0, 0.0, 0.0, 0.0, -f64::MAX, 0.0, 2.0],
+        &[3, 3],
+    );
+    let k = t(&[2.0, 1.0, 2.0, -0.5], &[2, 2]);
+    // Taps at (0,0), (0,2), (2,0), (2,2) contribute 2*MAX,
+    // 3, -2*MAX and -1. The exact contraction is 2.
+    assert_eq!(
+        conv2d(&x, &k, 1, 1, 2, 2, 0, 0, 0, 0, LIMITS).unwrap(),
+        t(&[2.0], &[1, 1]),
+    );
+}
+
+#[test]
+fn exact_conv2d_handles_shared_kernel_and_input_gradient_replay() {
+    let input = t(&[f64::MAX, -f64::MAX, 11.0], &[3, 1, 1]);
+    let incoming = t(&[3.0, 3.0, 0.5], &[3, 1, 1]);
+    let kernel = t(&[0.0], &[1, 1]);
+    let (dx, dk) =
+        conv2d_backward(&input, &kernel, 1, 1, 1, 1, 0, 0, 0, 0, &incoming, LIMITS).unwrap();
+    assert_eq!(dx, t(&[0.0; 3], &[3, 1, 1]));
+    assert_eq!(dk, t(&[5.5], &[1, 1]));
+
+    let input = t(&[0.0; 5], &[5, 1]);
+    let kernel = t(&[0.75, 0.5, 0.25], &[3, 1]);
+    let incoming = t(&[-f64::MAX, f64::MAX, f64::MAX], &[3, 1]);
+    let (dx, dk) =
+        conv2d_backward(&input, &kernel, 1, 1, 1, 1, 0, 0, 0, 0, &incoming, LIMITS).unwrap();
+    assert_eq!(dx.cells()[2].get(), f64::MAX);
+    assert_eq!(dk, t(&[0.0; 3], &[3, 1]));
 }

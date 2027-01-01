@@ -1,6 +1,6 @@
 //! Temporary storage for verified scalar expressions.
 use super::{failure, Diagnostic, Operation, ScalarExpressionIr};
-use crate::scalar_ir::MAX_IR_REGISTERS;
+use crate::scalar_ir::register_set::RegisterSet;
 use std::collections::BTreeSet;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -11,6 +11,7 @@ pub(super) struct TemporaryLayout {
     r11: Option<usize>,
     r9: Option<usize>,
     r8: Option<usize>,
+    has_branches: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,53 +36,6 @@ struct Interval {
     first: usize,
     last: usize,
     register: usize,
-}
-
-#[derive(Clone, Copy)]
-struct RegisterSet([u64; MAX_IR_REGISTERS.div_ceil(64)]);
-
-impl RegisterSet {
-    const EMPTY: Self = Self([0; MAX_IR_REGISTERS.div_ceil(64)]);
-
-    fn insert(&mut self, register: usize) {
-        self.0[register / 64] |= 1 << (register % 64);
-    }
-
-    fn remove(&mut self, register: usize) {
-        self.0[register / 64] &= !(1 << (register % 64));
-    }
-
-    fn contains(self, register: usize) -> bool {
-        self.0[register / 64] & (1 << (register % 64)) != 0
-    }
-
-    fn union(&mut self, other: Self) {
-        for (word, other_word) in self.0.iter_mut().zip(other.0) {
-            *word |= other_word;
-        }
-    }
-
-    fn members(self) -> impl Iterator<Item = usize> {
-        self.0
-            .into_iter()
-            .enumerate()
-            .flat_map(|(index, mut word)| {
-                std::iter::from_fn(move || {
-                    if word == 0 {
-                        return None;
-                    }
-                    let bit = word.trailing_zeros() as usize;
-                    word &= word - 1;
-                    Some(index * 64 + bit)
-                })
-            })
-    }
-
-    fn first_free(self) -> Option<usize> {
-        self.0.iter().enumerate().find_map(|(index, word)| {
-            (*word != u64::MAX).then_some(index * 64 + word.trailing_ones() as usize)
-        })
-    }
 }
 
 fn register_sets(len: usize) -> Result<Vec<RegisterSet>, Diagnostic> {
@@ -312,6 +266,7 @@ impl TemporaryLayout {
             r11: None,
             r9: None,
             r8: None,
+            has_branches: false,
         })
     }
 
@@ -427,6 +382,7 @@ impl TemporaryLayout {
             r11: None,
             r9: None,
             r8: None,
+            has_branches: true,
         })
     }
 
@@ -529,6 +485,10 @@ impl TemporaryLayout {
             targets.save(pc, live);
         }
         Some(blocked)
+    }
+
+    pub(super) fn has_branches(&self) -> bool {
+        self.has_branches
     }
 
     pub(super) fn count(&self) -> usize {
@@ -1231,5 +1191,45 @@ mod tests {
         };
         *target = usize::MAX;
         assert!(plan(&ir).is_err());
+    }
+
+    #[test]
+    fn straight_line_definition_ties_keep_register_order_for_dual_writes() {
+        let ir = ScalarExpressionIr {
+            registers: vec![
+                ValueType::Integer,
+                ValueType::Boolean,
+                ValueType::U8,
+                ValueType::U8,
+                ValueType::U8,
+            ],
+            slots: Vec::new(),
+            root: 2,
+            result_width: 1,
+            steps: [
+                Operation::Integer { dst: 0, value: 8 },
+                Operation::FixedCast { dst: 3, src: 0 },
+                Operation::FixedCast { dst: 4, src: 0 },
+                Operation::FixedIntrinsic {
+                    dst: 2,
+                    overflow: Some(1),
+                    left: 3,
+                    right: Some(4),
+                    op: crate::value::fixed_integer::intrinsics::Intrinsic::named(
+                        "overflowing_add",
+                    )
+                    .unwrap(),
+                },
+            ]
+            .into_iter()
+            .map(|kind| Instruction {
+                kind,
+                span: Span::default(),
+            })
+            .collect(),
+        };
+        let layout = plan(&ir).unwrap();
+        assert_eq!(layout.slots, [0, 0, 3, 1, 2]);
+        assert_eq!(layout.count(), 4);
     }
 }

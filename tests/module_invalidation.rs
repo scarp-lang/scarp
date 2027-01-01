@@ -683,3 +683,131 @@ fn diagnostic_qualifier_changes_invalidate_only_that_module_and_transitive_impor
         assert!(rendered.contains(qualifier), "{rendered}");
     }
 }
+
+#[test]
+fn compact_snapshot_keeps_utf8_identity_boundaries_after_program_drops() {
+    let program = build(&[
+        (
+            "main.srp",
+            "import \"α.srp\" as a; import \"αβ.srp\" as b; print(a.x,b.x);",
+        ),
+        ("α.srp", "pub bind x=1;"),
+        ("αβ.srp", "pub bind x=2;"),
+    ])
+    .unwrap();
+    let exact_bytes = ["main.srp", "α.srp", "αβ.srp"]
+        .iter()
+        .map(|v| v.len())
+        .sum();
+    assert!(matches!(
+        InvalidationSnapshot::new(
+            &program,
+            InvalidationLimits {
+                max_identity_bytes: exact_bytes - 1,
+                ..InvalidationLimits::default()
+            }
+        ),
+        Err(InvalidationError::IdentityLimit)
+    ));
+    let initial = InvalidationSnapshot::new(
+        &program,
+        InvalidationLimits {
+            max_identity_bytes: exact_bytes,
+            ..InvalidationLimits::default()
+        },
+    )
+    .unwrap();
+    let clone = initial.clone();
+    let original_alpha = initial.identity(1).unwrap().as_ptr();
+    assert_eq!(clone.identity(1).unwrap().as_ptr(), original_alpha);
+    drop(initial);
+    drop(program);
+    assert_eq!(clone.identity(0), Some("main.srp"));
+    assert_eq!(clone.identity(1), Some("α.srp"));
+    assert_eq!(clone.identity(2), Some("αβ.srp"));
+    assert_eq!(clone.identity(3), None);
+    assert_eq!(clone.plan_edits(&["αβ.srp"]).unwrap().affected, [0, 2]);
+    assert_eq!(clone.plan_edits(&["α.srp"]).unwrap().affected, [0, 1]);
+}
+
+#[test]
+fn compact_edges_match_independent_fixed_point_on_varied_acyclic_graphs() {
+    const FILES: usize = 17;
+    for seed in 0..8 {
+        let labels = (0..FILES)
+            .map(|i| {
+                if i == 0 {
+                    "main.srp".to_owned()
+                } else {
+                    format!("zig-{i}.srp")
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut edges = Vec::<(usize, usize)>::new();
+        let mut loader = MemorySourceLoader::new();
+        for source in 0..FILES {
+            let mut text = String::new();
+            for (target, label) in labels.iter().enumerate().skip(source + 1) {
+                if source == 0 || (source * 31 + target * 53 + seed * 37 + source * target) % 19 < 4
+                {
+                    text.push_str(&format!("import \"{label}\" as p{target}; "));
+                    edges.push((source, target));
+                    if (source + target + seed) % 4 == 0 {
+                        text.push_str(&format!("import \"{label}\" as extra{target}; "));
+                        edges.push((source, target));
+                    }
+                }
+            }
+            text.push_str("pub bind x=1;");
+            loader.insert(&labels[source], &text).unwrap();
+        }
+        let program =
+            modules::compile_with_loader("main.srp", &loader, ModuleLimits::default()).unwrap();
+        let limits = InvalidationLimits {
+            max_files: FILES,
+            max_edges: edges.len(),
+            ..InvalidationLimits::default()
+        };
+        assert!(matches!(
+            InvalidationSnapshot::new(
+                &program,
+                InvalidationLimits {
+                    max_edges: edges.len() - 1,
+                    ..limits
+                }
+            ),
+            Err(InvalidationError::EdgeLimit)
+        ));
+        let graph = InvalidationSnapshot::new(&program, limits).unwrap();
+        for (root, label) in labels.iter().enumerate() {
+            let mut expected = [false; FILES];
+            expected[root] = true;
+            loop {
+                let mut changed = false;
+                for &(importer, target) in &edges {
+                    if expected[target] && !expected[importer] {
+                        expected[importer] = true;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            let plan = graph.plan_edits(&[label, label]).unwrap();
+            let expected = (0..FILES)
+                .filter(|&id| {
+                    let name = graph.identity(id).unwrap();
+                    expected[labels.iter().position(|label| label == name).unwrap()]
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(plan.affected, expected, "seed {seed}, root {root}");
+        }
+        assert_eq!(graph.compare(&graph.clone()), TransitionImpact::default());
+        let independently_extracted = InvalidationSnapshot::new(&program, limits).unwrap();
+        assert_eq!(
+            graph.compare(&independently_extracted),
+            TransitionImpact::default()
+        );
+    }
+}

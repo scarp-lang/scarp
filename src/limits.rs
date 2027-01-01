@@ -335,6 +335,10 @@ impl Budget {
         Ok(())
     }
 
+    pub(crate) fn remaining_steps(&self) -> u64 {
+        self.remaining
+    }
+
     pub fn charge(&mut self, amount: u64, span: Span) -> Result<(), Diagnostic> {
         self.preflight_steps(amount, span)?;
         self.remaining -= amount;

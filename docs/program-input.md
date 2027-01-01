@@ -190,8 +190,12 @@ An empty prompt is valid, and prompt text has no implicit newline.
 
 CLI execution requires an explicit `--interactive` option to enable prompts
 and terminal stdin. The opt-in works with redirected stdin and also with
-`--input-file PATH` for reproducible interactive program testing; without it, `ask` returns E0054 without writing a prompt or consuming
-input. The Rust embedding APIs `run_with_interactive_input`,
+`--input-file PATH` for reproducible interactive program testing. This option
+requires a regular file even if the source does not read it. It accepts a
+symlink to a regular file, but rejects directories and special files. Use
+redirected stdin for streams. Without interactive opt-in on the legacy
+route, `ask` returns E0054 without writing a prompt or consuming input.
+The Rust embedding APIs `run_with_interactive_input`,
 `run_with_interactive_input_and_options`, interpreter
 `execute_with_interactive_input_and_options` and module
 `execute_with_interactive_input` require caller-supplied readers/writers.

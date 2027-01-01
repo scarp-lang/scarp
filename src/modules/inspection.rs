@@ -77,6 +77,9 @@ pub struct ImportInfo {
     pub alias_span: Span,
 }
 
+/// Backward-compatible spelling for the same validated shortest import route.
+pub type ImportPath<'a> = ImportRoute<'a>;
+
 /// Validated file-local span and one-based Unicode-scalar locations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceLocation {
@@ -144,6 +147,7 @@ impl Inspection {
 }
 
 /// A shortest route through a statically checked source graph.
+#[derive(Debug)]
 pub struct ImportRoute<'a> {
     pub(super) program: &'a ModuleProgram,
     pub(super) source: SourceId,
@@ -152,6 +156,14 @@ pub struct ImportRoute<'a> {
 }
 
 impl ImportRoute<'_> {
+    pub fn source(&self) -> SourceId {
+        self.source
+    }
+
+    pub fn target(&self) -> SourceId {
+        self.target
+    }
+
     /// Import declarations in traversal order, retaining parallel edge aliases.
     pub fn imports(&self) -> &[&ImportInfo] {
         &self.imports
@@ -170,15 +182,22 @@ impl ImportRoute<'_> {
             self.imports.len()
         )?;
         for import in &self.imports {
+            let location = self
+                .program
+                .sources
+                .locate_span(import.path_span)
+                .expect("validated import has a source span");
             writeln!(
                 out,
-                "  [{}] {:?} imports {:?} as {:?} -> [{}] {:?}",
+                "  [{}] {:?} imports {:?} as {:?} -> [{}] {:?} @ {}:{}",
                 import.source,
                 files[import.source].name,
                 import.path,
                 import.alias,
                 import.target,
-                files[import.target].name
+                files[import.target].name,
+                location.start.line,
+                location.start.column
             )?;
         }
         Ok(())
@@ -571,15 +590,19 @@ impl ModuleProgram {
 }
 
 fn closure(links: &[Vec<SourceId>], source: SourceId) -> Option<Vec<SourceId>> {
-    let mut stack = links.get(source)?.clone();
+    links.get(source)?;
     let mut seen = vec![false; links.len()];
+    let mut stack = vec![source];
     seen[source] = true;
     while let Some(id) = stack.pop() {
-        if seen[id] {
-            continue;
+        // Mark on discovery, not removal. Dense overlapping branches can
+        // otherwise queue the same target repeatedly before visiting it.
+        for &next in &links[id] {
+            if !seen[next] {
+                seen[next] = true;
+                stack.push(next);
+            }
         }
-        seen[id] = true;
-        stack.extend(links[id].iter().copied().filter(|&next| !seen[next]));
     }
     Some(
         seen.into_iter()

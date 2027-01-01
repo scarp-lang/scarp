@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+mod argument_lookup;
 mod callable;
 mod functions;
 mod generics;
@@ -22,12 +23,14 @@ pub use callable::{
 pub use type_info::{ExpressionContext, TypedExpression, TypedNode};
 #[cfg(test)]
 mod retirement_audit;
+use argument_lookup::CallParameterLookup;
 use functions::{build_call_graph, resolve_function};
 
 use crate::{
     ast::{
         AssignmentOperator, BinaryOperator, BindingPattern, Expression, ExpressionKind,
         FunctionDeclaration, OutputTarget, PatternKind, PrintArgument, Program, Statement,
+        MAX_FUNCTION_PARAMETERS,
     },
     diagnostics::{Diagnostic, DiagnosticKind, Span},
     native_platform::{NativeIntrinsic, NativeProfile, NativeValueOp},
@@ -411,6 +414,7 @@ pub(crate) fn is_builtin_name(name: &str) -> bool {
         || crate::value::fixed_integer::named_cast(name).is_some()
         || crate::value::fixed_integer::intrinsics::Intrinsic::named(name).is_some()
         || name == source_autodiff::VALUE_GRAD
+        || name == source_autodiff::VALUE_GRAD_MANY
         || crate::numeric::tensor_graph::GradientCall::named(name).is_some()
         || crate::numeric::source_optimizer::TensorOptimizer::named(name).is_some()
         || source_autodiff::named_unary(name).is_some()
@@ -625,11 +629,11 @@ fn resolve_for_target(
                 )
                 .with_related(metadata[previous].span, "the first definition is here"));
             }
-            if metadata.len() >= 4096 || function.parameters.len() > 1024 {
+            if metadata.len() >= 4096 || function.parameters.len() > MAX_FUNCTION_PARAMETERS {
                 return Err(Diagnostic::new(
                     DiagnosticKind::FunctionDefinition,
                     function.span,
-                    "function declarations exceed 4096 functions or 1024 parameters per function",
+                    format!("function declarations exceed 4096 functions or {MAX_FUNCTION_PARAMETERS} parameters per function"),
                 ));
             }
             let bindings = generics::declare(
@@ -861,6 +865,13 @@ impl<'a> Resolver<'a> {
         resolve_expression(syntax, self, expected)
     }
 
+    fn condition_expression(
+        &mut self,
+        syntax: Expression,
+    ) -> Result<ResolvedExpression, Diagnostic> {
+        self.expression_with_expected(syntax, Some(&SourceType::from(ValueType::Boolean)))
+    }
+
     /// A propagation binding annotates the successful value, not the entire
     /// initializer. Reconstruct only the operand shape justified by both that
     /// annotation and the enclosing function's declared failure channel.
@@ -1041,7 +1052,7 @@ impl<'a> Resolver<'a> {
                         "assertion message exceeds 256 UTF-8 bytes",
                     ));
                 }
-                let condition = self.expression(condition)?;
+                let condition = self.condition_expression(condition)?;
                 let condition_span = condition.syntax.nodes()[condition.syntax.root()].span;
                 require_type(&condition.kind, ValueType::Boolean, condition_span)?;
                 self.emit(ResolvedStatement::Assert { condition, message }, span);
@@ -1093,7 +1104,11 @@ impl<'a> Resolver<'a> {
                 // Resolve before insertion: a shadowing initializer sees the outer name.
                 let expected = annotation.as_ref().map(|a| &a.kind);
                 let operand_context = match (expected, propagate) {
-                    (Some(success), Some(marker)) if !mutable && self.has_generics => {
+                    (Some(success), Some(marker))
+                        if !mutable
+                            && self.has_generics
+                            && generics::needs_result_inference(&initializer, self) =>
+                    {
                         self.propagation_operand_context(success, marker)?
                     }
                     _ => None,
@@ -1279,25 +1294,17 @@ impl<'a> Resolver<'a> {
                 )
                 .with_help("use var tuple = (...); or replace a non-tuple collection as a whole")
             })?;
-            let mut literal = index_expression.root();
-            while let ExpressionKind::Group { expression } = index_expression.nodes()[literal].kind
-            {
-                literal = expression;
-            }
-            let element = match &index_expression.nodes()[literal].kind {
-                ExpressionKind::Integer(n) if *n >= 0 => usize::try_from(*n)
-                    .ok()
-                    .and_then(|n| members.get(n).map(|member| (n, member.clone()))),
-                _ => None,
-            }
-            .ok_or_else(|| {
-                Diagnostic::new(
+            let element = integer_literal_under_groups(&index_expression, index_expression.root())
+                .and_then(|n| usize::try_from(n).ok())
+                .and_then(|n| members.get(n).map(|member| (n, member.clone())))
+                .ok_or_else(|| {
+                    Diagnostic::new(
                     DiagnosticKind::TupleIndex,
                     index_span,
                     "tuple assignment index must be a nonnegative integer literal within its arity",
                 )
                 .with_help("use tuple[0] = value; dynamic and computed indices are not supported")
-            })?;
+                })?;
             let value = self.expression_with_expected(value, Some(&element.1))?;
             if value.kind != element.1 {
                 let span = value.syntax.nodes()[value.syntax.root()].span;
@@ -1406,7 +1413,8 @@ impl<'a> Resolver<'a> {
         statements: Vec<Statement>,
         span: Span,
     ) -> Result<(), Diagnostic> {
-        let count = self.expression(count)?;
+        let count =
+            self.expression_with_expected(count, Some(&SourceType::from(ValueType::Integer)))?;
         let count_span = count.syntax.nodes()[count.syntax.root()].span;
         require_type(&count.kind, ValueType::Integer, count_span).map_err(|error| {
             error.with_help("repeat needs an integer count: repeat 5 as index { statements }")
@@ -1479,7 +1487,7 @@ impl<'a> Resolver<'a> {
         statements: Vec<Statement>,
         span: Span,
     ) -> Result<(), Diagnostic> {
-        let condition = self.expression(condition)?;
+        let condition = self.condition_expression(condition)?;
         let condition_span = condition.syntax.nodes()[condition.syntax.root()].span;
         require_type(&condition.kind, ValueType::Boolean, condition_span).map_err(|error|
             error.with_help("while needs a boolean guard; compare values, for example while index < count { statements }"))?;
@@ -1522,7 +1530,7 @@ impl<'a> Resolver<'a> {
         }
         let mut exits = Vec::new();
         for branch in branches {
-            let condition = self.expression(branch.condition)?;
+            let condition = self.condition_expression(branch.condition)?;
             let condition_span = condition.syntax.nodes()[condition.syntax.root()].span;
             require_conditional_guard(&condition.kind, condition_span)?;
             let guard = self.emit(
@@ -1762,9 +1770,12 @@ fn resolve_numeric_call(
         )));
     }
     let scalar = ValueType::Float;
-    if name == source_autodiff::VALUE_GRAD {
-        let graph = ScalarGraph::compile(syntax, arguments, types, slots, calls, span)?;
-        let pair = SourceType::tuple(vec![scalar.into(), scalar.into()]).expect("float pair type");
+    if name == source_autodiff::VALUE_GRAD || name == source_autodiff::VALUE_GRAD_MANY {
+        let many = name == source_autodiff::VALUE_GRAD_MANY;
+        let graph = ScalarGraph::compile(syntax, arguments, types, slots, calls, span, many)?;
+        let gradient = if many { ValueType::Vector } else { scalar };
+        let pair =
+            SourceType::tuple(vec![scalar.into(), gradient.into()]).expect("gradient pair type");
         return Ok(Some((
             pair,
             ResolvedCall::ScalarGraph(std::sync::Arc::new(graph)),
@@ -1842,6 +1853,18 @@ fn require_integer_operation(
     integer_operator_requirement(kind, bound, supported, span)
 }
 
+/// Parentheses do not turn a literal into a computed value. This deliberately
+/// does not walk arithmetic, variables, or other constant-looking syntax.
+fn integer_literal_under_groups(syntax: &Expression, mut index: usize) -> Option<i64> {
+    loop {
+        match syntax.nodes()[index].kind {
+            ExpressionKind::Group { expression } => index = expression,
+            ExpressionKind::Integer(value) => return Some(value),
+            _ => return None,
+        }
+    }
+}
+
 // Keep collection-specific type resolution out of the general expression
 // frame. Deeply nested match blocks have a bounded host stack in debug builds.
 #[inline(never)]
@@ -1877,14 +1900,14 @@ fn resolve_collection_call(
             let count = arguments[1].expression;
             let count_node = &syntax.nodes()[count];
             require_type(&types[count], ValueType::Integer, count_node.span)?;
-            let ExpressionKind::Integer(length) = &count_node.kind else {
-                return Err(Diagnostic::new(
+            let literal = integer_literal_under_groups(syntax, count).ok_or_else(|| {
+                Diagnostic::new(
                     DiagnosticKind::ArrayLimit,
                     count_node.span,
                     "array_fill requires a nonnegative integer literal length",
-                ));
-            };
-            let length = usize::try_from(*length)
+                )
+            })?;
+            let length = usize::try_from(literal)
                 .ok()
                 .filter(|&length| length <= crate::types::MAX_ARRAY_LENGTH)
                 .ok_or_else(|| {
@@ -2204,19 +2227,14 @@ fn resolve_expression(
                         format!("field access requires a record, found {kind}"),
                     )
                 })?;
-                let (index_in_layout, (_, field_type)) = record
-                    .fields()
-                    .iter()
-                    .enumerate()
-                    .find(|(_, (field, _))| field == name)
-                    .ok_or_else(|| {
-                        records::field_error(
-                            *name_span,
-                            format!("{} has no field {name:?}", record.name()),
-                        )
-                    })?;
+                let index_in_layout = record.field_offset(name).ok_or_else(|| {
+                    records::field_error(
+                        *name_span,
+                        format!("{} has no field {name:?}", record.name()),
+                    )
+                })?;
                 node_metadata.insert(index, NodeMetadata::Field(index_in_layout));
-                (field_type.clone(), None)
+                (record.fields()[index_in_layout].1.clone(), None)
             }
             ExpressionKind::Tuple { elements } => {
                 let mut members = Vec::new();
@@ -2430,19 +2448,14 @@ fn resolve_expression(
                     continue;
                 }
                 if let Some(elements) = types[*vector].tuple_elements() {
-                    let mut literal = *index;
-                    while let ExpressionKind::Group { expression } = syntax.nodes()[literal].kind {
-                        literal = expression;
-                    }
                     let index_span = syntax.nodes()[*index].span;
-                    let element = match (&syntax.nodes()[literal].kind, source_literal) {
-                        (ExpressionKind::Integer(n), true) => {
-                            usize::try_from(*n).ok().and_then(|n| elements.get(n))
-                        }
-                        _ => None,
-                    }
-                    .ok_or_else(|| {
-                        Diagnostic::new(
+                    let element = source_literal
+                        .then(|| integer_literal_under_groups(&syntax, *index))
+                        .flatten()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .and_then(|n| elements.get(n))
+                        .ok_or_else(|| {
+                            Diagnostic::new(
                             DiagnosticKind::TupleIndex,
                             index_span,
                             "tuple index must be a nonnegative integer literal within its arity",
@@ -2450,7 +2463,7 @@ fn resolve_expression(
                         .with_help(
                             "use t[0], t[1], ...; dynamic and computed tuple indices are deferred",
                         )
-                    })?;
+                        })?;
                     slots.push(None);
                     calls.push(None);
                     types.push(element.clone());
@@ -2768,41 +2781,58 @@ fn resolve_expression(
                 .transpose()?;
                 let mut parameters = Vec::new();
                 let mut supplied = vec![false; function.parameters.len()];
-                let mut named = false;
+                let parameter_lookup = CallParameterLookup::new(&function.parameters, arguments);
+                let mut first_named = None;
                 for (position, argument) in arguments.iter().enumerate() {
                     let parameter = if let Some((label, span)) = &argument.label {
-                        named = true;
-                        function
-                            .parameters
-                            .iter()
-                            .position(|p| &p.name == label)
-                            .ok_or_else(|| {
-                                Diagnostic::new(
-                                    DiagnosticKind::CallArguments,
-                                    *span,
-                                    format!("unknown parameter {label:?} in {name:?}"),
-                                )
-                            })?
+                        first_named.get_or_insert(*span);
+                        parameter_lookup.named(label).ok_or_else(|| {
+                            Diagnostic::new(
+                                DiagnosticKind::CallArguments,
+                                *span,
+                                format!("unknown parameter {label:?} in {name:?}"),
+                            )
+                        })?
                     } else {
-                        if named || position >= supplied.len() {
-                            return Err(Diagnostic::new(DiagnosticKind::CallArguments,
-                                syntax.nodes()[argument.expression].span,
-                                "positional arguments must precede named arguments and fit the signature"));
+                        let span = syntax.nodes()[argument.expression].span;
+                        if let Some(first) = first_named {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::CallArguments,
+                                span,
+                                "positional arguments must precede named arguments",
+                            )
+                            .with_related(first, "the first named argument is here"));
+                        }
+                        if position >= supplied.len() {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::CallArguments,
+                                span,
+                                format!(
+                                    "too many positional arguments: {name:?} accepts at most {}",
+                                    supplied.len(),
+                                ),
+                            ));
                         }
                         position
                     };
                     if supplied[parameter] {
-                        return Err(Diagnostic::new(
+                        let name = &function.parameters[parameter].name;
+                        let mut error = Diagnostic::new(
                             DiagnosticKind::CallArguments,
-                            argument
-                                .label
-                                .as_ref()
-                                .map_or(syntax.nodes()[argument.expression].span, |a| a.1),
-                            format!(
-                                "parameter {:?} was supplied twice",
-                                function.parameters[parameter].name
-                            ),
-                        ));
+                            source_argument_span(&syntax, argument),
+                            format!("parameter {name:?} was supplied twice"),
+                        );
+                        // Earlier arguments and their parameter slots are
+                        // already retained in source order. Look up the first
+                        // occurrence only on failure; successful calls do
+                        // not need a second map of diagnostic spans.
+                        if let Some(first) = parameters.iter().position(|&slot| slot == parameter) {
+                            error = error.with_related(
+                                source_argument_span(&syntax, &arguments[first]),
+                                "the first argument for this parameter is here",
+                            );
+                        }
+                        return Err(error);
                     }
                     let parameter_info = &function.parameters[parameter];
                     let kind = &types[argument.expression];
@@ -2821,7 +2851,8 @@ fn resolve_expression(
                             DiagnosticKind::CallArguments,
                             *function_span,
                             format!("missing required argument {:?}", parameter.name),
-                        ));
+                        )
+                        .with_related(parameter.span, "the required parameter is declared here"));
                     }
                 }
                 let (id, result) = if let Some(inference) = inference {
@@ -2970,7 +3001,12 @@ fn resolve_expression(
                 operand,
                 operator_span,
             } => {
-                require_type(&types[*operand], ValueType::Boolean, *operator_span)?;
+                require_logical_operand(
+                    &types[*operand],
+                    syntax.nodes()[*operand].span,
+                    *operator_span,
+                    "not needs one boolean operand",
+                )?;
                 (SourceType::from(ValueType::Boolean), None)
             }
             ExpressionKind::Logical {
@@ -2979,8 +3015,18 @@ fn resolve_expression(
                 operator_span,
                 ..
             } => {
-                require_type(&types[*left], ValueType::Boolean, *operator_span)?;
-                require_type(&types[*right], ValueType::Boolean, *operator_span)?;
+                require_logical_operand(
+                    &types[*left],
+                    syntax.nodes()[*left].span,
+                    *operator_span,
+                    "the left operand must be boolean",
+                )?;
+                require_logical_operand(
+                    &types[*right],
+                    syntax.nodes()[*right].span,
+                    *operator_span,
+                    "the right operand must be boolean, even when skipped at runtime",
+                )?;
                 (SourceType::from(ValueType::Boolean), None)
             }
             ExpressionKind::Binary {
@@ -3122,6 +3168,13 @@ pub(crate) fn resolve_closed_expression(
     .expression(syntax)
 }
 
+fn source_argument_span(syntax: &Expression, argument: &crate::ast::CallArgument) -> Span {
+    argument
+        .label
+        .as_ref()
+        .map_or(syntax.nodes()[argument.expression].span, |(_, span)| *span)
+}
+
 fn check_argument(
     parameter: &ParameterInfo,
     found: &SourceType,
@@ -3215,6 +3268,20 @@ pub(crate) fn require_type(
         }
         Err(error)
     }
+}
+
+#[inline(never)]
+fn require_logical_operand(
+    found: &SourceType,
+    operand_span: Span,
+    operator_span: Span,
+    requirement: &'static str,
+) -> Result<(), Diagnostic> {
+    require_type(found, ValueType::Boolean, operator_span).map_err(|error| {
+        error
+            .with_related(operand_span, requirement)
+            .with_help("use a boolean expression, such as an explicit comparison")
+    })
 }
 
 fn check_pattern_arity(

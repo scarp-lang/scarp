@@ -14,10 +14,12 @@ scarp test
 ```
 
 The command validates the project's `scarp.project` manifest (or legacy
-`Scarp.project`) and its configured entrypoint first. It then enumerates
-direct `.srp` files under `tests/`, sorts their UTF-8 filenames
-lexicographically and compiles/executes each test with the real module
-resolver and interpreter. Test files in nested directories are not run.
+`Scarp.project`) and its configured entrypoint first. It enumerates direct
+`.srp` files under `tests/`, then validates and runs them in UTF-8 filename
+order. Invalid file-type errors identify the project-relative test label,
+independent of checkout path or directory iteration order. Scarp compiles
+and runs each test with the real module resolver and interpreter. Test
+files in nested directories are not run.
 A legacy v1 project may create its own `tests/` directory. A missing
 `tests/` directory is an empty suite, including after cloning a project whose
 empty directories were omitted from Git.
@@ -84,7 +86,12 @@ scarp test --json --list calculator # Read-only discovery as JSON
 
 `--list` inspects the same validated manifest, entrypoint and immediate
 `tests/*.srp` files as a normal test run, including symlink and 64-test
-limits. It **does not compile or execute any Scarp test source**. Plain-text
+limits. Both listing and execution inspect at most 4,096 immediate entries
+in `tests/`, including non-source files and directories. If both limits are
+exceeded, the directory scan limit is reported first. A filter does not
+bypass either limit. Move unrelated files into a subdirectory if necessary;
+the scanner does not descend into it. It **does not compile or execute any
+Scarp test source during listing**. Plain-text
 listing prints the sorted relative filenames followed by the test count.
 For empty suites it prints an explicit zero-discovered message.
 
@@ -119,13 +126,17 @@ CI users who require tests must explicitly check this count.
 
 Unsafe project/test paths, malformed manifests, and invalid CLI arguments
 produce an error on stderr and **no JSON stdout**.
-The `--json` flag does not make these setup errors machine-readable yet.
-The normal human-readable `scarp test` format is unchanged.
+To get machine-readable setup and usage failures on stderr, add
+`--diagnostic-format=json`. It is independent of the stdout report flag:
+`scarp test --json=v2 --diagnostic-format=json` keeps the schema-2 report
+and sends a standalone diagnostic envelope only for setup or usage errors.
+With a JSON report, per-test failures still appear only in that report; the human-readable
+default and `--diagnostic-format=text` retain ordinary text stderr.
 
 ### Structured failure reports
 
 Use `scarp test --json=v2` in v0.0.6-alpha.9 for diagnostic codes and source
-ranges in CI or editors. It accepts the same project path, `--filter`, `--list`,
+ranges in CI or editors. It accepts the same project path, `--filter`, `--case`, `--list`,
 and `--require-tests` arguments as `--json`. Use one JSON flag per command.
 
 The outer report has `schema_version: 2` and the same modes, counts, path
@@ -149,8 +160,12 @@ messages can still include source text such as an explicit assertion message.
 
 Messages are capped at 1600 Unicode scalar values. Help and each of the first
 eight related notes are capped at 512 scalar values. A location path longer
-than 4096 UTF-8 bytes is null. Discovery remains read-only. Passing and listed
-cases carry no failure fields. Project setup errors remain on stderr, while
+than 4096 UTF-8 bytes is null. A schema-2 report fits in 256 KiB, including
+JSON escaping. A large failure is summarized within its share of the budget:
+it retains its diagnostic code and a short message; related notes and help
+are omitted, and the primary location may be omitted if it cannot fit.
+Test paths, counts, phases and statuses are never silently dropped.
+Discovery remains read-only. Passing and listed cases carry no failure fields. Project setup errors remain on stderr, while
 per-test failures and strict empty selections return status 1 with a complete
 JSON report.
 
@@ -204,6 +219,25 @@ compiled, executed or included in the report. Both human-readable
 only, in the same lexicographical order. A valid filter matching nothing
 returns the existing zero-test report; with `--require-tests`, its status
 is 1. Without `--filter`, behavior and JSON schema remain unchanged.
+
+### Rerun one exact result
+
+Copy the `path` from either JSON report or from `--list`:
+
+```sh
+scarp test --case 'tests/math add.srp' calculator
+scarp test --json=v2 --list --case 'tests/math add.srp' calculator
+```
+
+The label is case-sensitive and must name one immediate `tests/` child with
+a `.srp` suffix, using the report’s forward slash on every platform. It is
+matched literally, not opened as a path. Discovery still checks every entry
+before selecting it. A missing label returns status 1 and a setup diagnostic
+without writing a test report, so a stale result cannot silently pass.
+A malformed or repeated selector, or using it together with `--filter`,
+is a usage error (status 2). The report schema and selected-case failure
+status are unchanged.
+
 
 ## Optional per-test stdin fixtures
 
