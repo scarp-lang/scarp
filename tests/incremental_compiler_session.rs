@@ -508,8 +508,10 @@ fn entry_change_is_new_context_and_distinct_semantic_output() {
 #[test]
 fn baseline_source_budget_is_independent_of_successful_compilation() {
     let loader = diamond();
-    let mut limits = IncrementalCacheLimits::default();
-    limits.max_transition_source_bytes = 1;
+    let mut limits = IncrementalCacheLimits {
+        max_transition_source_bytes: 1,
+        ..IncrementalCacheLimits::default()
+    };
     let mut session = IncrementalCompiler::new(limits);
     let first = compile(&mut session, &loader);
     assert_eq!(
@@ -800,8 +802,8 @@ fn dependency_order_matches_independent_reachability_oracle_on_small_dags() {
             let order = snapshot.dependency_order(&impact.affected).unwrap();
             let position = names(&compiled, &order);
             let mut expected_names = vec!["main.srp".to_string()];
-            for v in 1..=4 {
-                if expected[v] {
+            for (v, &affected) in expected.iter().enumerate().skip(1) {
+                if affected {
                     expected_names.push(format!("m{v}.srp"));
                 }
             }

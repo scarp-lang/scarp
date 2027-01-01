@@ -132,7 +132,7 @@ pub enum IncrementalTransition {
     /// the graphs are equivalent, even when their source contents coincide.
     ContextChanged,
     Compared {
-        impact: RevisionTransition,
+        impact: Box<RevisionTransition>,
         /// Dependency-first order of affected sources in the current graph.
         rebuild_order: Vec<SourceId>,
     },
@@ -487,7 +487,7 @@ impl IncrementalCompiler {
                 {
                     Ok(impact) => match snapshot.dependency_order(&impact.affected_new) {
                         Ok(rebuild_order) => IncrementalTransition::Compared {
-                            impact,
+                            impact: Box::new(impact),
                             rebuild_order,
                         },
                         Err(error) => IncrementalTransition::Unavailable(
