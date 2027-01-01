@@ -140,3 +140,124 @@ storage. Native code generation currently supports a separate scalar subset.
 
 Run the checked end-to-end example with
 `scarp exec examples/tensor_learning.srp`.
+
+## Norm reductions and gradient clipping
+
+The following pure source functions accept finite `tensor<float, ...>` values.
+The axis is a statically known zero-based integer. Reduction outputs remove
+the selected dimension; a rank-one input reduces to a rank-zero tensor.
+Use `tensor_item` to extract its float.
+
+| Forward | Explicit backward (same input and axis, plus upstream tensor) |
+| --- | --- |
+| `tensor_max_axis(input, axis)` | `tensor_max_axis_backward(input, axis, upstream)` |
+| `tensor_min_axis(input, axis)` | `tensor_min_axis_backward(input, axis, upstream)` |
+| `tensor_l1_norm_axis(input, axis)` | `tensor_l1_norm_axis_backward(input, axis, upstream)` |
+| `tensor_l2_norm_axis(input, axis)` | `tensor_l2_norm_axis_backward(input, axis, upstream)` |
+
+For extrema, ties select the first occurrence on the reduced axis. L1 uses a
+zero subgradient at zero and L2 uses a zero gradient for an all-zero slice.
+The reduced axis must be nonempty when a reduction has at least one output
+cell. The upstream shape must exactly match the reduction output shape.
+
+Global norms return a single float rather than a rank-zero tensor:
+`tensor_l1_norm(input)`, `tensor_l2_norm(input)`, and
+`tensor_inf_norm(input)`. They compute respectively the sum of absolute
+values, Euclidean norm, and largest absolute value. An empty tensor has global
+norm zero. Norms use scale-normalized accumulation and report a diagnostic
+when the final norm is not representable as a finite float.
+
+Gradient clipping preserves the shape and relative directions of the input.
+It scales values only when the corresponding norm exceeds a finite,
+nonnegative maximum. A zero maximum maps nonzero values to signed zeros;
+a bound above the norm leaves the input unchanged.
+
+| Whole tensor | Independent slices along one axis |
+| --- | --- |
+| `tensor_clip_l1_norm(input, maximum)` | `tensor_clip_l1_norm_axis(input, axis, maximum)` |
+| `tensor_clip_l2_norm(input, maximum)` | `tensor_clip_l2_norm_axis(input, axis, maximum)` |
+| `tensor_clip_inf_norm(input, maximum)` | `tensor_clip_inf_norm_axis(input, axis, maximum)` |
+
+The maximum must be a float but may be computed at runtime. Infinity-norm
+clipping scales the entire vector or slice by a common factor; it is not
+elementwise clamping. Clipping does not require the unscaled norm to be
+representable. The implementation retains a binary exponent separately
+when the clipping factor would underflow, preserving representable small
+results. Floating-point rounding can introduce a last-bit difference from
+an exact real-number clipping bound. Signed zeros are preserved.
+
+```scarp
+bind gradient: tensor<float, 2, 2> = [[3.0, 4.0], [0.6, -0.8]];
+bind clipped = tensor_clip_l2_norm_axis(gradient, 1, 2.5);
+print(clipped[0][0], clipped[0][1]); // 1.5 2.0
+print(clipped[1][0], clipped[1][1]); // 0.6 -0.8
+```
+
+These functions are explicit operations for use with manually computed
+gradients and optimizers. The automatic gradient graph supports the four axis reduction families, the first difference and moving mean, static index selection, diagonal selection and trace. Global scalar norms and clipping are explicit operations outside the graph.
+
+## Finite differences and moving means
+
+`tensor_diff_axis(input, axis)` computes the adjacent difference
+`next - current` along an axis. Other dimensions are unchanged, and the
+selected dimension becomes `max(length - 1, 0)`.
+`tensor_moving_mean_axis(input, axis, window)` computes complete stride-one
+windows (no padding). The window must be a positive, statically known integer.
+The selected dimension becomes `max(length - window + 1, 0)`. Window size
+one is the identity. Both operations accept empty inputs and preserve other
+dimensions.
+
+```scarp
+bind samples: tensor<float, 4> = [2.0, 4.0, 6.0, 8.0];
+bind differences: tensor<float, 3> = tensor_diff_axis(samples, 0);
+bind means: tensor<float, 3> = tensor_moving_mean_axis(samples, 0, 2);
+print(differences[0], differences[1], differences[2]); // 2.0 2.0 2.0
+print(means[0], means[1], means[2]); // 3.0 5.0 7.0
+```
+
+The explicit backwards accept the original input and the exact forward output
+shape for upstream, returning input-shaped gradients:
+
+- `tensor_diff_axis_backward(input, axis, upstream)`.
+- `tensor_moving_mean_axis_backward(input, axis, window, upstream)`.
+
+Differences deposit a negative gradient at each window start and a positive
+gradient at its end. Moving means divide the upstream gradient by the full
+window size and sum overlapping contributions. An oversized window gives an
+empty forward axis and an all-zero input gradient. Moving means use compensated
+summation, with scale-normalized and divided accumulation fallbacks for large
+values. The algorithm uses O(output cells * window) arithmetic, conservatively
+charged to the execution budget; it does not allocate a transposed tensor or
+intermediate window arrays.
+
+## Static index selection and diagonal operations
+
+`tensor_take_axis(input, axis, index0, index1, ...)` selects positions in
+the specified order along one axis. Indices are zero-based, statically
+known nonnegative integers. The operation permits repeated indices and
+an empty selection (no index arguments); the output axis length is the
+number of requested indices. Its explicit counterpart,
+`tensor_take_axis_backward(input, axis, index0, index1, ..., upstream)`,
+scatters incoming gradients and adds contributions for repeated selections.
+
+`tensor_diagonal(input, offset)` selects a diagonal of the last two
+dimensions. The static signed offset is zero on the main diagonal,
+positive toward larger column indices, and negative toward larger row
+indices. Leading batch dimensions remain in order. The last two dimensions
+are replaced by one diagonal-length dimension.
+`tensor_trace(input, offset)` sums the same diagonal and removes both
+matrix dimensions; it returns a scalar tensor for a rank-two input.
+Offsets outside the matrix give empty diagonals and zero traces.
+`tensor_diagonal_backward(input, offset, upstream)` and
+`tensor_trace_backward(input, offset, upstream)` scatter gradients only
+onto the selected diagonal. The upstream tensor must have the exact
+forward shape.
+
+```scarp
+bind matrix: tensor<float, 2, 3> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]];
+bind reorder = tensor_take_axis(matrix, 1, 2, 0, 2);
+print(reorder[0][0], reorder[0][1], reorder[0][2]); // 3.0 1.0 3.0
+bind diagonal = tensor_diagonal(matrix, 1);
+print(diagonal[0], diagonal[1]); // 2.0 6.0
+print(tensor_item(tensor_trace(matrix, 1))); // 8.0
+```
