@@ -68,7 +68,10 @@ pub(crate) fn take_axis_with_budget(
     if indices.len() > MAX_VECTOR_LENGTH {
         return Err(shape_error("tensor take index count exceeds its bound"));
     }
-    let (outer, extent, inner) = axis_parts(input.shape(), axis)?;
+    let extent = *input
+        .shape()
+        .get(axis)
+        .ok_or_else(|| shape_error("tensor take axis is outside the input rank"))?;
     if let Some(&bad) = indices.iter().find(|&&index| index >= extent) {
         return Err(Diagnostic::new(
             DiagnosticKind::VectorIndex,
@@ -76,14 +79,14 @@ pub(crate) fn take_axis_with_budget(
             format!("tensor take index {bad} is outside axis length {extent}"),
         ));
     }
+    budget.charge(indices.len() as u64, Span::default())?;
     let shape = replaced_shape(input.shape(), axis, indices.len())?;
     let output_count = count(&shape[..input.rank()])?;
-    budget.charge(
-        (output_count as u64)
-            .saturating_mul(2)
-            .saturating_add(indices.len() as u64),
-        Span::default(),
-    )?;
+    budget.charge((output_count as u64).saturating_mul(2), Span::default())?;
+    if output_count == 0 {
+        return finish(Vec::new(), &shape[..input.rank()]);
+    }
+    let (outer, _, inner) = axis_parts(input.shape(), axis)?;
     let mut output = buffer(output_count, budget, Span::default())?;
     for outer_index in 0..outer {
         let base = outer_index * extent * inner;
@@ -120,7 +123,7 @@ pub(crate) fn take_axis_backward_with_budget(
         ));
     }
     let original_count = count(original_shape)?;
-    let (outer, extent, inner) = axis_parts(original_shape, axis)?;
+    let extent = original_shape[axis];
     if let Some(&bad) = indices.iter().find(|&&index| index >= extent) {
         return Err(Diagnostic::new(
             DiagnosticKind::VectorIndex,
@@ -128,6 +131,7 @@ pub(crate) fn take_axis_backward_with_budget(
             format!("tensor take index {bad} is outside axis length {extent}"),
         ));
     }
+    budget.charge(indices.len() as u64, Span::default())?;
     budget.charge(
         (upstream.len() as u64)
             .saturating_mul(4)
@@ -137,6 +141,10 @@ pub(crate) fn take_axis_backward_with_budget(
     let zero = finite_number(0.0, Span::default())?;
     let mut output = buffer(original_count, budget, Span::default())?;
     output.resize(original_count, zero);
+    if original_count == 0 || indices.is_empty() {
+        return finish(output, original_shape);
+    }
+    let (outer, _, inner) = axis_parts(original_shape, axis)?;
     for outer_index in 0..outer {
         let destination_base = outer_index * extent * inner;
         let source_base = outer_index * indices.len() * inner;
@@ -328,7 +336,10 @@ pub(crate) fn repeat_axis_backward_with_budget(
     finish(output, original_shape)
 }
 
-fn diagonal_geometry(shape: &[usize], offset: i64) -> Result<(usize, usize, usize), Diagnostic> {
+pub(crate) fn diagonal_geometry(
+    shape: &[usize],
+    offset: i64,
+) -> Result<(usize, usize, usize), Diagnostic> {
     if shape.len() < 2 {
         return Err(shape_error("tensor diagonal requires rank at least two"));
     }
@@ -376,6 +387,9 @@ pub(crate) fn diagonal_with_budget(
     let shape = diagonal_shape(input.shape(), length)?;
     let output_count = count(&shape[..rank - 1])?;
     budget.charge(output_count as u64 * 3, Span::default())?;
+    if output_count == 0 {
+        return finish(Vec::new(), &shape[..rank - 1]);
+    }
     let mut output = buffer(output_count, budget, Span::default())?;
     let rows = input.shape()[rank - 2];
     let columns = input.shape()[rank - 1];
@@ -421,6 +435,9 @@ pub(crate) fn diagonal_backward_with_budget(
     let zero = finite_number(0.0, Span::default())?;
     let mut output = buffer(original_count, budget, Span::default())?;
     output.resize(original_count, zero);
+    if original_count == 0 || length == 0 {
+        return finish(output, original_shape);
+    }
     let rank = original_shape.len();
     let rows = original_shape[rank - 2];
     let columns = original_shape[rank - 1];
@@ -459,6 +476,10 @@ pub(crate) fn trace_with_budget(
         Span::default(),
     )?;
     let mut output = buffer(output_count, budget, Span::default())?;
+    if output_count == 0 || length == 0 {
+        output.resize(output_count, finite_number(0.0, Span::default())?);
+        return finish(output, output_shape);
+    }
     let rows = input.shape()[rank - 2];
     let columns = input.shape()[rank - 1];
     let matrix = rows * columns;
@@ -506,6 +527,9 @@ pub(crate) fn trace_backward_with_budget(
     let zero = finite_number(0.0, Span::default())?;
     let mut output = buffer(original_count, budget, Span::default())?;
     output.resize(original_count, zero);
+    if original_count == 0 || length == 0 {
+        return finish(output, original_shape);
+    }
     let rows = original_shape[rank - 2];
     let columns = original_shape[rank - 1];
     let matrix = rows * columns;
