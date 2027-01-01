@@ -114,6 +114,31 @@ impl fmt::Display for TokenKind {
     }
 }
 
+impl TokenKind {
+    /// Bound diagnostic payloads without truncating the token or its span.
+    /// Keep the full Display implementation for existing embedding clients.
+    pub(crate) fn diagnostic_preview(&self) -> String {
+        const MAX_SCALARS: usize = 64;
+        let (label, text, quoted) = match self {
+            Self::Identifier(text) => ("identifier", text, false),
+            Self::String(text) => ("string", text, true),
+            Self::Integer(text) => ("integer", text, false),
+            Self::Float(text) => ("float", text, false),
+            Self::Decimal(text) => ("decimal", text, false),
+            _ => return self.to_string(),
+        };
+        let Some((end, _)) = text.char_indices().nth(MAX_SCALARS) else {
+            return self.to_string();
+        };
+        let preview = &text[..end];
+        if quoted {
+            format!("{label}({preview:?}...)")
+        } else {
+            format!("{label}({preview}...)")
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Token {
     pub kind: TokenKind,
@@ -122,6 +147,45 @@ pub struct Token {
 
 pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
     Lexer { source, cursor: 0 }.scan()
+}
+
+/// Lex the source for syntax diagnostics. If any lexical error occurs,
+/// discard the partial token stream so parser errors cannot cascade from
+/// missing or invalid tokens.
+pub(crate) fn lex_for_diagnostics(
+    source: &str,
+    limit: usize,
+) -> Result<Vec<Token>, (Vec<Diagnostic>, bool)> {
+    let mut lexer = Lexer { source, cursor: 0 };
+    lexer.skip_bom();
+    let mut tokens = Vec::new();
+    let mut errors = Vec::new();
+    loop {
+        let before = lexer.cursor;
+        match lexer.next_token() {
+            Ok(token) => {
+                let eof = token.kind == TokenKind::Eof;
+                if errors.is_empty() {
+                    tokens.push(token);
+                }
+                if eof {
+                    return if errors.is_empty() {
+                        Ok(tokens)
+                    } else {
+                        Err((errors, true))
+                    };
+                }
+            }
+            Err(error) => {
+                lexer.recover(&error, before);
+                errors.push(error);
+                tokens.clear();
+                if errors.len() == limit {
+                    return Err((errors, lexer.cursor == source.len()));
+                }
+            }
+        }
+    }
 }
 
 struct Lexer<'a> {
@@ -141,11 +205,26 @@ impl Lexer<'_> {
     }
 
     fn scan(mut self) -> Result<Vec<Token>, Diagnostic> {
+        self.skip_bom();
         let mut tokens = Vec::new();
-        // Some editors save UTF-8 files with a leading byte order mark.
-        if self.peek() == Some('\u{feff}') {
+        loop {
+            let token = self.next_token()?;
+            let eof = token.kind == TokenKind::Eof;
+            tokens.push(token);
+            if eof {
+                return Ok(tokens);
+            }
+        }
+    }
+
+    fn skip_bom(&mut self) {
+        // A byte order mark is accepted only at the start of the file.
+        if self.cursor == 0 && self.peek() == Some('\u{feff}') {
             self.bump();
         }
+    }
+
+    fn next_token(&mut self) -> Result<Token, Diagnostic> {
         while let Some(character) = self.peek() {
             let start = self.cursor;
             if character.is_whitespace() {
@@ -374,6 +453,24 @@ impl Lexer<'_> {
                         '\u{2212}' => {
                             Some("use the ASCII '-' for subtraction or a negative number")
                         }
+                        '\u{2018}' | '\u{2019}' | '\x27' => {
+                            Some("Scarp strings use straight double quotes; apostrophes belong inside strings")
+                        }
+                        '\u{00d7}' => Some("use ASCII '*' for multiplication"),
+                        '\u{00f7}' => Some("use ASCII '/' for division"),
+                        '\u{2260}' => Some("use ASCII '!=' to compare for inequality"),
+                        '\u{2264}' => Some("use ASCII '<=' for less than or equal to"),
+                        '\u{2265}' => Some("use ASCII '>=' for greater than or equal to"),
+                        '\u{ff08}' | '\u{ff09}' => Some("use ASCII '(' and ')' for groups and calls"),
+                        '\u{ff3b}' | '\u{ff3d}' => Some("use ASCII '[' and ']' for collections and indices"),
+                        '\u{ff5b}' | '\u{ff5d}' => Some("use ASCII '{' and '}' for blocks"),
+                        '\u{ff0c}' => Some("use the ASCII ',' item separator"),
+                        '\u{ff1b}' => Some("use the ASCII ';' statement terminator"),
+                        '\u{ff1a}' => Some("use the ASCII ':' for type annotations and labels"),
+                        '\u{feff}' => Some("a UTF-8 byte order mark belongs only at the beginning of the file"),
+                        ch if ch.is_alphabetic() || ch.is_numeric() => {
+                            Some("source identifiers use ASCII letters, digits and underscores; Unicode text is allowed inside strings")
+                        }
                         _ => None,
                     };
                     return Err(match help {
@@ -382,16 +479,79 @@ impl Lexer<'_> {
                     });
                 }
             };
-            tokens.push(Token {
+            return Ok(Token {
                 kind,
                 span: Span::new(start, self.cursor),
             });
         }
-        tokens.push(Token {
+        Ok(Token {
             kind: TokenKind::Eof,
             span: Span::new(self.cursor, self.cursor),
-        });
-        Ok(tokens)
+        })
+    }
+
+    /// Resume at a safe lexical boundary after one diagnostic. No malformed
+    /// token is emitted, and every recovery step advances the byte cursor.
+    fn recover(&mut self, diagnostic: &Diagnostic, before: usize) {
+        match diagnostic.kind {
+            DiagnosticKind::UnterminatedBlockComment => self.cursor = self.source.len(),
+            DiagnosticKind::InvalidEscape => {
+                // Skip the rest of the *ordinary* string that had an invalid
+                // escape, respecting escaped quotes and physical newlines.
+                // The invalid character itself may not have been consumed.
+                if self.cursor < diagnostic.span.end {
+                    self.cursor = diagnostic.span.end.min(self.source.len());
+                }
+                while let Some(ch) = self.peek() {
+                    match ch {
+                        '\n' | '\r' => break,
+                        '"' => {
+                            self.bump();
+                            break;
+                        }
+                        '\\' => {
+                            self.bump();
+                            if !matches!(self.peek(), None | Some('\r' | '\n')) {
+                                self.bump();
+                            }
+                        }
+                        _ => {
+                            self.bump();
+                        }
+                    }
+                }
+            }
+            DiagnosticKind::RawStringFenceLimit => {
+                // The rejected opening fence is still a string, so consume
+                // its body rather than diagnosing the raw contents as code.
+                let start = diagnostic.span.start;
+                let body = diagnostic.span.end;
+                let fence = &self.source[start + 1..body - 1];
+                let mut search = body;
+                self.cursor = self.source.len();
+                while let Some(relative) = self.source[search..].find('"') {
+                    let quote_end = search + relative + 1;
+                    if self.source[quote_end..].starts_with(fence) {
+                        self.cursor = quote_end + fence.len();
+                        break;
+                    }
+                    search = quote_end;
+                }
+            }
+            DiagnosticKind::UnterminatedString if self.cursor == diagnostic.span.start => {
+                // Fenced raw strings can span newlines; an unclosed fence
+                // consumes the entire remaining source.
+                self.cursor = self.source.len();
+            }
+            _ => {
+                // Complete the invalid token if the scanner stopped before
+                // its highlighted end (notably a single unexpected scalar).
+                self.cursor = self.cursor.max(diagnostic.span.end).min(self.source.len());
+            }
+        }
+        if self.cursor <= before {
+            self.bump();
+        }
     }
 
     fn number(&mut self, start: usize) -> Result<TokenKind, Diagnostic> {
