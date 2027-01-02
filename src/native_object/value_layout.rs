@@ -121,6 +121,7 @@ pub fn plan_x86_64_value_layout(
             )
         }
         TypeKind::Variant { cases, .. } => planner.tagged(root, cases)?,
+        TypeKind::Union(_) => return Err(NativeLayoutError::UnsupportedType(root)),
         _ => match kind.builtin_variant_cases() {
             Some(cases) => planner.tagged(root, &cases)?,
             None => (planner.extent(root)?, NativeLayoutShape::Scalar),
@@ -199,6 +200,7 @@ impl Planner<'_> {
                 length: Some(length),
             } => self.array(*element, *length)?.0,
             TypeKind::Variant { cases, .. } => self.tagged(id, cases)?.0,
+            TypeKind::Union(_) => return Err(NativeLayoutError::UnsupportedType(id)),
             _ => match kind.builtin_variant_cases() {
                 Some(cases) => self.tagged(id, &cases)?.0,
                 None => return Err(NativeLayoutError::UnsupportedType(id)),

@@ -272,6 +272,9 @@ pub enum FunctionEffect {
 pub enum TypeKind {
     Primitive(PrimitiveType),
     Tuple(Box<[TypeId]>),
+    /// Structural alternatives, not a declared variant. Interning flattens
+    /// unions, removes duplicates and orders members by exact arena identity.
+    Union(Box<[TypeId]>),
     Record {
         definition: DefinitionId,
         fields: Box<[TypeId]>,
@@ -309,7 +312,9 @@ pub enum TypeKind {
 impl TypeKind {
     fn children(&self) -> impl Iterator<Item = TypeId> + '_ {
         let (single, others): (Option<TypeId>, &[TypeId]) = match self {
-            Self::Tuple(values) | Self::Record { fields: values, .. } => (None, values),
+            Self::Tuple(values) | Self::Union(values) | Self::Record { fields: values, .. } => {
+                (None, values)
+            }
             Self::Sequence { element, .. } | Self::Tensor { element, .. } => (Some(*element), &[]),
             Self::Mapping { key, value } => (Some(*key), std::slice::from_ref(value)),
             Self::Applied { arguments, .. } => (None, arguments),
@@ -349,7 +354,7 @@ impl TypeKind {
             return cases.len();
         }
         match self {
-            Self::Tuple(v) | Self::Record { fields: v, .. } => v.len(),
+            Self::Tuple(v) | Self::Union(v) | Self::Record { fields: v, .. } => v.len(),
             Self::Variant { cases, .. } => cases.len(),
             Self::Applied { arguments, .. } => arguments.len(),
             Self::Function { parameters, .. } => parameters.len(),
@@ -406,6 +411,8 @@ pub enum TypeRegistryError {
     UnresolvedRecord,
     UnresolvedVariant,
     UnresolvedParameter,
+    EmptyUnion,
+    UnitUnionMember,
     Limit {
         resource: TypeResource,
         limit: usize,
@@ -422,6 +429,8 @@ impl fmt::Display for TypeRegistryError {
             Self::UnresolvedRecord => f.write_str("record type was not resolved"),
             Self::UnresolvedVariant => f.write_str("variant type was not resolved"),
             Self::UnresolvedParameter => f.write_str("type parameter binder was not resolved"),
+            Self::EmptyUnion => f.write_str("a type union needs at least one alternative"),
+            Self::UnitUnionMember => f.write_str("a type union cannot contain unit"),
             Self::UnknownType(_) => f.write_str("type handle does not belong to this registry"),
             Self::Limit { resource, limit } => {
                 write!(f, "semantic type {resource:?} limit of {limit} exceeded")
@@ -587,6 +596,11 @@ impl TypeRegistry {
     }
 }
 
+// Independent work and fan-out bounds for a join. Configured registry limits
+// may reduce the number of retained members further.
+const MAX_UNION_INPUTS: usize = 1024;
+const MAX_UNION_MEMBERS: usize = 32;
+
 pub struct TypeRegistryBuilder {
     storage: Storage,
     index: HashMap<Arc<TypeKind>, TypeId>,
@@ -648,6 +662,75 @@ impl TypeRegistryBuilder {
             .map(|entry| entry.depth)
     }
     pub fn intern(&mut self, kind: TypeKind) -> Result<TypeId, TypeRegistryError> {
+        match kind {
+            TypeKind::Union(members) => self.intern_union(&members),
+            kind => self.intern_canonical(kind),
+        }
+    }
+
+    fn intern_union(&mut self, inputs: &[TypeId]) -> Result<TypeId, TypeRegistryError> {
+        if inputs.is_empty() {
+            return Err(TypeRegistryError::EmptyUnion);
+        }
+        if inputs.len() > MAX_UNION_INPUTS {
+            return Err(TypeRegistryError::Limit {
+                resource: TypeResource::Arity,
+                limit: MAX_UNION_INPUTS,
+            });
+        }
+
+        let limit = self.limits.max_arity.min(MAX_UNION_MEMBERS);
+        let mut members = Vec::<TypeId>::new();
+        let mut insert = |id: TypeId| -> Result<(), TypeRegistryError> {
+            if id == PrimitiveType::Unit.id() {
+                return Err(TypeRegistryError::UnitUnionMember);
+            }
+            let Err(position) = members.binary_search_by_key(&id.0, |member| member.0) else {
+                return Ok(());
+            };
+            // Delay the first insertion's arity check: a singleton normalizes
+            // to its member and has no registry width of its own.
+            if !members.is_empty() && members.len() >= limit {
+                return Err(TypeRegistryError::Limit {
+                    resource: TypeResource::Arity,
+                    limit,
+                });
+            }
+            members
+                .try_reserve(1)
+                .map_err(|_| TypeRegistryError::Allocation)?;
+            members.insert(position, id);
+            Ok(())
+        };
+
+        for &id in inputs {
+            if id.primitive().is_some() {
+                insert(id)?;
+                continue;
+            }
+            let entry = (id.arena() == self.storage.arena)
+                .then(|| id.index().checked_sub(PRIMITIVES.len()))
+                .flatten()
+                .and_then(|index| self.storage.entries.get(index))
+                .ok_or(TypeRegistryError::UnknownType(id))?;
+            if let TypeKind::Union(nested) = entry.kind.as_ref() {
+                // All allocated unions are already flat and contain checked
+                // handles, so no recursive walk or second arena lookup is needed.
+                for &member in nested.iter() {
+                    insert(member)?;
+                }
+            } else {
+                insert(id)?;
+            }
+        }
+
+        if let [member] = members.as_slice() {
+            return Ok(*member);
+        }
+        self.intern_canonical(TypeKind::Union(members.into_boxed_slice()))
+    }
+
+    fn intern_canonical(&mut self, kind: TypeKind) -> Result<TypeId, TypeRegistryError> {
         if let TypeKind::Primitive(kind) = kind {
             return Ok(kind.id());
         }
